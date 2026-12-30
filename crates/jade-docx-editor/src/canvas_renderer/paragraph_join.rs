@@ -109,14 +109,26 @@ impl JoinedRender {
             .filter(|offset| self.repeats_first_lines && *offset > 0)
     }
 
+    /// In Windows Word each wrapped line up to and including the line
+    /// starting at the last member's boundary shows the joined list label.
+    /// An empty final member has no run to record its offset.
+    pub(super) fn repeats_label_at(&self, line_start: usize) -> bool {
+        self.member_offsets
+            .last()
+            .is_some_and(|last| last.is_none_or(|offset| line_start <= offset))
+    }
+
     /// Called for every run of the joined paragraph as its layout text is
-    /// built.
-    pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) {
+    /// built. Returns whether a hidden paragraph mark precedes this run.
+    pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) -> bool {
+        let mut begins_member = false;
         for (member, &first_run) in self.member_runs.iter().enumerate() {
             if first_run == run_index && self.member_offsets[member].is_none() {
                 self.member_offsets[member] = Some(offset);
+                begins_member = true;
             }
         }
+        begins_member
     }
 }
 
@@ -538,11 +550,9 @@ where
     }
 
     /// Whether neither the text nor the mark of `paragraph` is shown. Word for
-    /// Mac 16.118 paints no label for such a list item.
+    /// Windows and Mac paints no label for such a list item.
     pub(super) fn paragraph_is_wholly_hidden(&self, paragraph: &Paragraph) -> bool {
         mark_may_be_hidden_text(paragraph)
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && self.mark_run_is_hidden(paragraph)
             && !self.shows_unhidden_text(paragraph)
     }
@@ -595,6 +605,15 @@ where
         body_element_index: usize,
         section_index: usize,
     ) -> Option<Result<(), JsValue>> {
+        // Auxiliary stories restart their element indexes at zero. Their
+        // paragraphs cannot belong to a pending join in the main body,
+        // even if we draw the story in the middle of rendering the join.
+        if self.rendering_header_footer_story
+            || self.rendering_note_story
+            || self.rendering_page_furniture
+        {
+            return None;
+        }
         let head = self
             .paragraph_join
             .as_ref()
@@ -878,6 +897,24 @@ mod tests {
             selection.hit_test(click_at(0, 4), y),
             Some(TextPosition::new(0, 4))
         );
+    }
+
+    #[test]
+    fn a_join_at_the_end_of_the_body_does_not_hide_the_footer() {
+        let footer = load("<w:p><w:r><w:t>Footer</w:t></w:r></w:p>");
+        let footer_body = footer.document.as_ref().unwrap().body.clone().unwrap();
+        let doc = load(&format!(
+            "<w:p>{DELETED_MARK}<w:r><w:t>Left</w:t></w:r></w:p>\
+             <w:p><w:r><w:t>Right</w:t></w:r></w:p>"
+        ));
+        let mut renderer = recording_renderer();
+        renderer.footer_body = Some(Rc::new(footer_body));
+        renderer.set_auxiliary_story_capture_enabled(true);
+        render(&mut renderer, &doc, false);
+        assert!(renderer
+            .auxiliary_story_debug_lines()
+            .iter()
+            .any(|line| line.story == "footer" && line.line.text == "Footer"));
     }
 
     #[test]

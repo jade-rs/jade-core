@@ -479,6 +479,17 @@ fn hyphenate_at_wrap<C: LineWrapContext>(
     Ok(false)
 }
 
+/// Relative cost of changing the word spaces on a justified Windows line.
+/// Stretch can use twice the space available to contraction. Sweeping the
+/// width one twip at a time with Arial, Calibri and Times New Roman gives
+/// a cubic spacing penalty, squared after a small base cost. The constants
+/// approximate the Windows proofing engine's break decisions.
+fn windows_spacing_cost(change: f64, shrink: f64) -> f64 {
+    let capacity = if change > 0.0 { 2.0 * shrink } else { shrink };
+    let ratio = (1024.0 * change.abs() / capacity).round() / 1024.0;
+    (ratio.powi(3) + 0.095).powi(2)
+}
+
 /// Hyphenates the word starting line `index + 1` onto the end of line
 /// `index`, when Word would. Returns whether it did.
 fn hyphenate_line_end<C: LineWrapContext>(
@@ -550,28 +561,56 @@ fn hyphenate_line_end<C: LineWrapContext>(
     let points = if mac {
         crate::hyphenation::word_mac_hyphenation_points(&word, language)
     } else {
-        crate::hyphenation::hyphenation_points(&word, language)
+        crate::hyphenation::word_windows_hyphenation_points(
+            &word,
+            language,
+            super::is_before_word_2013_layout(paragraph_style),
+        )
     };
     if points.is_empty() {
         return Ok(false);
     }
     let hyphen = measure_hyphen(ctx, properties.as_deref())?;
-    // Word for Mac 16.118 narrows the spaces of a justified line for the part
-    // before the hyphen as it does for a whole word.
-    let narrowing = if mac && is_justified_alignment(&paragraph_style.alignment) {
+    // A prefix can also contract the space immediately before it. When
+    // the whole word moves, that trailing space is outside the line.
+    let justified = is_justified_alignment(&paragraph_style.alignment);
+    let narrowing = if justified {
         let mut clusters = line.clusters.clone();
         clusters.push(next.clusters[0].clone());
         justified_word_space_shrink_capacity(&clusters, paragraph_style)
     } else {
         0.0
     };
-    let room = available - used + narrowing;
-    let Some(kept) = points
+    let room = available - used;
+    let fits = |kept: usize| {
+        let change = room - width(&next.clusters[..kept]) - hyphen;
+        (change + narrowing >= -WRAP_FIT_TOLERANCE_PX).then_some(change)
+    };
+    let mut candidates = points
         .iter()
         .rev()
         .copied()
-        .find(|&kept| width(&next.clusters[..kept]) + hyphen <= room + WRAP_FIT_TOLERANCE_PX)
-    else {
+        .filter_map(|kept| Some((kept, fits(kept)?)));
+    let earlier = if !mac && narrowing > 0.0 && !super::is_before_word_2013_layout(paragraph_style)
+    {
+        justified_word_space_shrink_capacity(&line.clusters, paragraph_style)
+    } else {
+        0.0
+    };
+    let kept = if earlier > 0.0 {
+        // In Word 2013 layout, a shorter prefix can preserve more natural
+        // spacing, and a small amount of stretch can avoid the hyphen.
+        const HYPHEN_COST: f64 = 1.0312;
+        let normal = windows_spacing_cost((room + trailing_space).max(0.0), earlier);
+        candidates
+            .map(|(kept, change)| (kept, windows_spacing_cost(change, narrowing)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, cost)| cost + HYPHEN_COST <= normal)
+            .map(|(kept, _)| kept)
+    } else {
+        candidates.next().map(|(kept, _)| kept)
+    };
+    let Some(kept) = kept else {
         return Ok(false);
     };
     for _ in 0..kept {
@@ -1179,7 +1218,7 @@ mod tests {
     /// Word for Mac 16.118 sets `tem-` 5.2pt past the edge of a justified
     /// 10.5pt line, which its thirteen spaces give up by a sixth of theirs.
     #[test]
-    fn mac_narrows_the_spaces_of_a_justified_line_for_a_hyphen() {
+    fn justified_line_can_narrow_the_spaces_before_a_hyphen() {
         use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
         let first = |word_platform, alignment: &str| {
             let text = "a b c d e tempor a";
@@ -1205,7 +1244,8 @@ mod tests {
         let (hyphen, width) = first(Mac, "both");
         assert!(hyphen && (width - 133.0).abs() < 1e-6, "{width}");
         assert!(!first(Mac, "left").0);
-        assert!(!first(Windows, "both").0);
+        assert!(first(Windows, "both").0);
+        assert!(!first(Windows, "left").0);
     }
 
     #[test]

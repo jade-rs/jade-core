@@ -1,5 +1,4 @@
-//! `w:useWord97LineBreakRules` in Word for Mac: field results take no auto
-//! spacing.
+//! Word 16 omits automatic spacing at legacy field results on both platforms.
 
 use super::recording_host::recording_renderer;
 use super::*;
@@ -216,10 +215,13 @@ fn marked_field_results_save_the_same_xml() {
     let edited = |platform| {
         let _platform = RestorePlatform::after_setting(platform);
         let mut document = load(&body, FLAG, 11);
-        assert_eq!(
-            document.paragraph(0).unwrap().runs[0].is_in_field_result(),
-            platform == WordLayoutPlatform::Mac
-        );
+        assert!(document.paragraph(0).unwrap().runs[0].is_in_field_result());
+        for (mode, flag) in [(15, FLAG), (11, "")] {
+            assert_eq!(
+                load(&body, flag, mode).paragraph(0).unwrap().runs[0].is_in_field_result(),
+                platform == WordLayoutPlatform::Windows
+            );
+        }
         for (index, offset) in [(1, "う6え".len()), (0, "あ".len())] {
             assert!(document.split_paragraph_at(index, offset));
         }

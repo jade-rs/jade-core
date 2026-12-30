@@ -3081,6 +3081,19 @@ impl RunFieldKind {
         matches!(self, Self::Locked { .. })
     }
 
+    pub fn is_page_counter(&self) -> bool {
+        matches!(
+            self.base_kind(),
+            Self::PageNumber | Self::NumPages | Self::SectionNumber | Self::SectionPages
+        )
+    }
+
+    /// Word for Windows evaluates PAGE and NUMPAGES on each printed
+    /// header and footer even when the field has a saved, locked result.
+    pub fn live_in_windows_header_footer(&self) -> bool {
+        matches!(self.base_kind(), Self::PageNumber | Self::NumPages)
+    }
+
     /// Original semantic kind, for formatting/inspection rather than refresh.
     pub fn base_kind(&self) -> &Self {
         let mut kind = self;
@@ -5611,6 +5624,10 @@ pub struct ParagraphProperties {
     /// adds to. Set when the document is loaded.
     #[serde(skip)]
     pub div_left_margin: f32,
+    /// Right margin of the enclosing divisions in points. Like the left
+    /// margin this is resolved from web settings, never a paragraph edit.
+    #[serde(skip)]
+    pub div_right_margin: f32,
     /// Whether the paragraph's formatting carries a tracked change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_format_change: bool,
@@ -7098,6 +7115,10 @@ impl HyphenationSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTextEffects {
+    /// The run has a DrawingML scene (`w14:scene3d`). Even a front
+    /// view with zero extrusion is composited on Windows print targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_3d: Option<bool>,
     /// `w14:ligatures/@w14:val`: `none`, `standard`, `contextual`, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ligatures: Option<Rc<str>>,

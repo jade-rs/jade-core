@@ -40,17 +40,13 @@ fn stands_alone(ch: char) -> bool {
     )
 }
 
-/// `text`'s extended grapheme clusters with their byte offsets, as
-/// `text.grapheme_indices(true)` yields them. Word for Mac 16.118 sets a
-/// half-width voicing mark (`ﾞ`, `ﾟ`) as a character of its own, half a cell
-/// wide, so there it stands apart from its kana.
+/// Layout clusters with byte offsets. Word for Windows 16.0.19127 and Mac
+/// 16.118 give a spacing half-width voicing mark (`ﾞ`, `ﾟ`) a glyph origin
+/// and advance of its own. Combining dakuten still belong to their base.
 pub fn grapheme_indices(text: &str) -> Clusters<'_> {
     if text.chars().all(stands_alone) {
         Clusters::Chars(text, text.char_indices())
-    } else if crate::line_metrics::word_layout_platform()
-        == crate::line_metrics::WordLayoutPlatform::Mac
-        && text.contains(HALF_WIDTH_VOICING_MARKS)
-    {
+    } else if text.contains(HALF_WIDTH_VOICING_MARKS) {
         Clusters::SplitVoicing(text.grapheme_indices(true), None)
     } else {
         Clusters::Segmented(text.grapheme_indices(true))
@@ -116,21 +112,17 @@ mod tests {
     }
 
     #[test]
-    fn mac_half_width_voicing_marks_are_characters_of_their_own() {
-        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
-        let split = |platform| {
-            set_word_layout_platform(platform);
-            let clusters: Vec<_> = grapheme_indices("ｶﾞあﾊﾟ").collect();
-            set_word_layout_platform(WordLayoutPlatform::Windows);
-            clusters
-        };
+    fn half_width_voicing_marks_are_characters_of_their_own() {
         assert_eq!(
-            split(WordLayoutPlatform::Mac),
-            [(0, "ｶ"), (3, "ﾞ"), (6, "あ"), (9, "ﾊ"), (12, "ﾟ")]
-        );
-        assert_eq!(
-            split(WordLayoutPlatform::Windows),
-            [(0, "ｶﾞ"), (6, "あ"), (9, "ﾊﾟ")]
+            grapheme_indices("ｶﾞあﾊﾟか\u{3099}").collect::<Vec<_>>(),
+            [
+                (0, "ｶ"),
+                (3, "ﾞ"),
+                (6, "あ"),
+                (9, "ﾊ"),
+                (12, "ﾟ"),
+                (15, "か\u{3099}")
+            ]
         );
     }
 
@@ -141,14 +133,23 @@ mod tests {
         fn clusters_match_unicode_segmentation(text in proptest::collection::vec(standalone_char(), 0..40)) {
             let text: String = text.into_iter().collect();
             let fast: Vec<_> = grapheme_indices(&text).collect();
-            let full: Vec<_> = text.grapheme_indices(true).collect();
+            let mut full = Vec::new();
+            for (start, cluster) in text.grapheme_indices(true) {
+                let (last, ch) = cluster.char_indices().next_back().unwrap();
+                if last > 0 && matches!(ch, 'ﾞ' | 'ﾟ') {
+                    full.push((start, &cluster[..last]));
+                    full.push((start + last, &cluster[last..]));
+                } else {
+                    full.push((start, cluster));
+                }
+            }
             prop_assert_eq!(fast, full);
         }
     }
 
     #[test]
     fn joining_characters_take_the_slow_path() {
-        for text in ["か\u{3099}", "a\u{301}", "\r\n", "ｶﾞ", "👍🏽", "e\u{200D}"] {
+        for text in ["か\u{3099}", "a\u{301}", "\r\n", "👍🏽", "e\u{200D}"] {
             assert!(
                 matches!(grapheme_indices(text), Clusters::Segmented(_)),
                 "{text:?}"

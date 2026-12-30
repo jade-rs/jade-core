@@ -83,6 +83,11 @@ pub(super) struct PageLayers {
     body: RefCell<Option<CaptureSink>>,
     /// Whether the body capture is still receiving drawing.
     body_open: Cell<bool>,
+    // A floating table stays in the body flow for pagination. In a
+    // Windows vector export the page paints these frames after its
+    // paragraphs, including paragraphs following the table's anchor.
+    tables: RefCell<Option<CaptureSink>>,
+    in_floating_table: Cell<bool>,
     objects: RefCell<Vec<HeldObject>>,
     next_sequence: Cell<usize>,
     /// Whether the document has an object behind text in its body.
@@ -96,13 +101,16 @@ impl PageLayers {
     }
 
     fn is_empty(&self) -> bool {
-        self.body.borrow().is_none() && self.objects.borrow().is_empty()
+        self.body.borrow().is_none()
+            && self.tables.borrow().is_none()
+            && self.objects.borrow().is_empty()
     }
 
     fn reset(&self) {
         self.stack.borrow_mut().clear();
         self.images.borrow_mut().clear();
         *self.body.borrow_mut() = None;
+        *self.tables.borrow_mut() = None;
         self.body_open.set(false);
         self.objects.borrow_mut().clear();
     }
@@ -347,6 +355,7 @@ where
     /// of `document` only when it has objects behind text.
     pub(super) fn reset_page_layers(&mut self, document: &Rc<Document>) {
         self.host.layers.reset();
+        self.host.layers.in_floating_table.set(false);
         // Layout-only passes and hosts without page captures never consume the
         // answer. Bitmap refreshes of the same immutable document share it.
         let holds_body = !self.render_skip_draw
@@ -404,10 +413,17 @@ where
             || self.page_layers_supported() && (!behind_text || self.host.layers.body_open.get())
     }
 
-    /// Called once the header is on the page: on a page that may get objects
-    /// behind text, hold the body so they can go under it.
+    /// After drawing the header, defer the body when anything must be
+    /// painted underneath. The Windows print stream emits both page
+    /// stories before the main text, even on pages without floating objects.
     pub(super) fn begin_page_body_layer(&mut self) {
-        if !self.host.layers.holds_body.get()
+        let footer_below_body = self.page_export_mode
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self
+                .active_footer_body()
+                .is_some_and(|body| !body.elements.is_empty());
+        if !(self.host.layers.holds_body.get() || footer_below_body)
             || self.host.layers.body.borrow().is_some()
             || !self.page_layers_available()
         {
@@ -418,6 +434,56 @@ where
         *self.host.layers.body.borrow_mut() = Some(sink);
         self.host.layers.body_open.set(true);
         self.invalidate_context_state_tracking();
+    }
+
+    pub(super) fn begin_windows_table_layer(&mut self) -> bool {
+        if !self.page_export_mode
+            || !self.page_layers_supported()
+            || self.rendering_header_footer_story
+            || self.host.layers.in_floating_table.get()
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return false;
+        }
+        self.host.layers.in_floating_table.set(true);
+        self.resume_table_layer();
+        true
+    }
+
+    /// A table may continue after the current page has been composited.
+    /// Only the table fragments belong here, never a header or footer.
+    pub(super) fn resume_table_layer(&mut self) {
+        if !self.host.layers.in_floating_table.get() || !self.page_layers_available() {
+            return;
+        }
+        let sink = self
+            .host
+            .layers
+            .tables
+            .borrow_mut()
+            .get_or_insert_with(capture::new_sink)
+            .clone();
+        self.host.layers.stack.borrow_mut().push(sink);
+        self.invalidate_context_state_tracking();
+    }
+
+    pub(super) fn suspend_table_layer(&mut self) {
+        if !self.host.layers.in_floating_table.get() {
+            return;
+        }
+        if let Some(table) = self.host.layers.tables.borrow().as_ref() {
+            let mut stack = self.host.layers.stack.borrow_mut();
+            if let Some(position) = stack.iter().rposition(|sink| Rc::ptr_eq(sink, table)) {
+                stack.truncate(position);
+            }
+        }
+        self.invalidate_context_state_tracking();
+    }
+
+    pub(super) fn end_windows_table_layer(&mut self) {
+        self.suspend_table_layer();
+        self.host.layers.in_floating_table.set(false);
     }
 
     /// Called before the footer: the body is complete.
@@ -528,6 +594,9 @@ where
         }
         if let Some(body) = body {
             result = result.and(self.host.replay_onto_page(&body.borrow()));
+        }
+        if let Some(tables) = layers.tables.borrow_mut().take() {
+            result = result.and(self.host.replay_onto_page(&tables.borrow()));
         }
         for object in objects.iter().filter(|object| !object.behind_text) {
             result = result.and(self.host.replay_onto_page(&object.ops));

@@ -32,6 +32,8 @@ pub enum PaintOp {
     Translate(f64, f64),
     Scale(f64, f64),
     Rotate(f64),
+    TextBoxLayer([f64; 4], Rc<[PaintOp]>),
+    TextSceneLayer([f64; 4], Rc<[PaintOp]>),
     SetFillStyle(Rc<str>),
     SetStrokeStyle(Rc<str>),
     SetLineWidth(f64),
@@ -137,6 +139,14 @@ pub fn replay<P: Painter>(
     painter: &P,
     mut on_marker: impl FnMut(usize),
 ) -> Result<(), P::Error> {
+    replay_layer(ops, painter, &mut on_marker)
+}
+
+fn replay_layer<P: Painter>(
+    ops: &[PaintOp],
+    painter: &P,
+    on_marker: &mut dyn FnMut(usize),
+) -> Result<(), P::Error> {
     for op in ops {
         match op {
             PaintOp::DrawImage {
@@ -152,6 +162,15 @@ pub fn replay<P: Painter>(
             PaintOp::Translate(x, y) => painter.translate(*x, *y)?,
             PaintOp::Scale(x, y) => painter.scale(*x, *y)?,
             PaintOp::Rotate(angle) => painter.rotate(*angle)?,
+            PaintOp::TextBoxLayer(bounds, children) => {
+                painter
+                    .with_text_box_layer(*bounds, || replay_layer(children, painter, on_marker))?;
+            }
+            PaintOp::TextSceneLayer(bounds, children) => {
+                painter.with_text_scene_layer(*bounds, || {
+                    replay_layer(children, painter, on_marker)
+                })?;
+            }
             PaintOp::SetFillStyle(value) => painter.set_fill_style_str(value),
             PaintOp::SetStrokeStyle(value) => painter.set_stroke_style_str(value),
             PaintOp::SetLineWidth(width) => painter.set_line_width(*width),
@@ -297,6 +316,30 @@ impl<P: Painter> Painter for RoutedPainter<P> {
             return Ok(());
         }
         self.inner.rotate(angle)
+    }
+
+    fn with_text_box_layer<T>(&self, bounds: [f64; 4], draw: impl FnOnce() -> T) -> T {
+        let Some(sink) = &self.sink else {
+            return self.inner.with_text_box_layer(bounds, draw);
+        };
+        let start = sink.borrow().len();
+        let result = draw();
+        let mut ops = sink.borrow_mut();
+        let children = ops.split_off(start);
+        ops.push(PaintOp::TextBoxLayer(bounds, children.into()));
+        result
+    }
+
+    fn with_text_scene_layer<T>(&self, bounds: [f64; 4], draw: impl FnOnce() -> T) -> T {
+        let Some(sink) = &self.sink else {
+            return self.inner.with_text_scene_layer(bounds, draw);
+        };
+        let start = sink.borrow().len();
+        let result = draw();
+        let mut ops = sink.borrow_mut();
+        let children = ops.split_off(start);
+        ops.push(PaintOp::TextSceneLayer(bounds, children.into()));
+        result
     }
 
     fn set_fill_style_str(&self, value: &str) {
@@ -821,6 +864,34 @@ mod tests {
                 Op::FillRect(1.0, 2.0, 3.0, 4.0),
                 Op::SetFont("12px Arial".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn recorded_box_layers_keep_nested_operations_and_markers_in_order() {
+        let surface = RecordingPainter::new();
+        let sink = new_sink();
+        let captured = RoutedPainter::new(surface.clone(), Some(sink.clone()));
+        let bounds = [1.0, 2.0, 30.0, 10.0];
+        captured.save();
+        let value = captured.with_text_box_layer(bounds, || {
+            captured.fill_rect(1.0, 2.0, 3.0, 4.0);
+            captured.with_text_box_layer(bounds, || sink.borrow_mut().push(PaintOp::Marker(9)));
+            42
+        });
+        captured.restore();
+        assert_eq!(value, 42);
+        assert!(surface.ops().is_empty());
+        let ops = sink.borrow();
+        assert!(
+            matches!(ops.as_slice(), [PaintOp::Save, PaintOp::TextBoxLayer(rect, _), PaintOp::Restore] if *rect == bounds)
+        );
+        let mut seen = Vec::new();
+        replay(&ops, &surface, |id| seen.push((id, surface.ops().len()))).unwrap();
+        assert_eq!(seen, vec![(9, 2)]);
+        assert_eq!(
+            surface.ops(),
+            vec![Op::Save, Op::FillRect(1.0, 2.0, 3.0, 4.0), Op::Restore]
         );
     }
 

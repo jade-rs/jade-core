@@ -100,14 +100,24 @@ fn a_justified_line_broken_after_a_hyphen_widens_its_last_space() {
             "the first line {line:?} ends after {separator:?}"
         );
         assert!(spaces.len() > 3);
-        let last = *spaces.last().unwrap();
-        assert!(
-            last > natural[0] + 0.05,
-            "after {separator:?} the last space is {last}, a natural one {}",
-            natural[0]
-        );
-        for space in &spaces {
-            assert!((space - last).abs() < 0.01, "{spaces:?}");
+        assert_eq!(spaces.len(), natural.len());
+        // Every space must expand, including the last one. At 600 dpi
+        // Word can split an equal expansion between adjacent dot counts.
+        // For example, with a 11680-twip page the hyphen case prints
+        // 72, 72, 72, 73, 72, 73 dots in Times New Roman on Windows.
+        const DOT: f64 = 96.0 / 600.0;
+        let total_dots = (spaces.iter().sum::<f64>() / DOT).round();
+        let mean = total_dots / spaces.len() as f64;
+        for (&space, &original) in spaces.iter().zip(&natural) {
+            assert!(
+                space > original + 0.05,
+                "after {separator:?}: {spaces:?} vs {natural:?}"
+            );
+            assert!(
+                (space - mean.floor() * DOT).abs() < 0.01
+                    || (space - mean.ceil() * DOT).abs() < 0.01,
+                "{spaces:?}"
+            );
         }
     }
 }

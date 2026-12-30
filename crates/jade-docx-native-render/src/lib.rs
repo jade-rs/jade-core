@@ -33,6 +33,8 @@
 pub mod document;
 pub mod system_fonts;
 mod tagging;
+#[cfg(windows)]
+mod windows_text;
 pub mod word_hyphen_records;
 pub use document::{
     CaretAffinity, CaretRect, CharacterFormat, FaceSpec, FontFace, NativeDocument, ObjectHit,
@@ -88,6 +90,7 @@ pub struct SkiaRenderHost {
     measurer: Rc<ShapingMeasurer>,
     recording: bool,
     pdf_options: PdfExportOptions,
+    print_sheet: jade_docx_layout::windows_print::PrintSheet,
     /// Page count already used by the live host to resolve early NUMPAGES fields.
     page_count_hint: usize,
     render_error: RefCell<Option<String>>,
@@ -238,6 +241,7 @@ impl SkiaRenderHost {
             )),
             recording: false,
             pdf_options: PdfExportOptions::default(),
+            print_sheet: Default::default(),
             page_count_hint: 0,
             render_error: RefCell::new(None),
             faces: RefCell::new(Vec::new()),
@@ -313,6 +317,7 @@ impl SkiaRenderHost {
             measurer: Rc::clone(&fonts.measurer),
             recording: true,
             pdf_options: options,
+            print_sheet: Default::default(),
             page_count_hint,
             render_error: RefCell::new(None),
             faces: RefCell::new(fonts.faces.clone()),
@@ -370,6 +375,11 @@ impl SkiaRenderHost {
         };
         if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
             Self::configure_word_vector_surface(&surface);
+            if word_layout_platform() == WordLayoutPlatform::Windows {
+                if let Some(first) = self.pages.borrow().first() {
+                    surface.share_pdf_glyph_mappings(first);
+                }
+            }
         }
         // Parsed faces, not bytes. A new Skia surface starts with none, and a
         // document that paginates mid-render creates surfaces on the hot path —
@@ -548,6 +558,27 @@ impl SkiaRenderHost {
 
 impl CanvasRenderHost for SkiaRenderHost {
     type Painter = SkiaPainter;
+
+    fn set_windows_print_sheet(&mut self, sheet: jade_docx_layout::windows_print::PrintSheet) {
+        self.print_sheet = sheet;
+    }
+
+    fn windows_print_page(
+        &self,
+        width_px: f64,
+        height_px: f64,
+    ) -> Option<jade_docx_layout::windows_print::PrintPage> {
+        let page = jade_docx_layout::windows_print::PrintPage::new(width_px, height_px)?;
+        #[cfg(windows)]
+        let page = page.with_device_metrics(windows_text::advance);
+        Some(
+            if self.recording && self.pdf_options.rendering == PdfRenderingMode::Vector {
+                page.for_pdf_on(self.print_sheet)
+            } else {
+                page
+            },
+        )
+    }
 
     fn painter(&self) -> Self::Painter {
         // Cloning shares a surface, so every call within a page paints onto the

@@ -10,7 +10,7 @@ mod common;
 
 use common::open_bytes;
 use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
-use jade_docx_native_render::NativeDocument;
+use jade_docx_native_render::{CaretAffinity, NativeDocument};
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
@@ -236,9 +236,6 @@ fn a_cap_the_editor_sets_wraps_exactly_its_lines() {
     use jade_docx_editor::Options;
 
     let plain = plain_lines();
-    // Every word starts with the same letter. The position where a line wraps
-    // belongs to the line before, so a line is first met after its first
-    // letter, whose width is taken off again.
     let words = "alpha aorta amber actor adapt arena ankle abbey ";
     for size in [21, 24, 28] {
         let lead = format!(
@@ -256,12 +253,16 @@ fn a_cap_the_editor_sets_wraps_exactly_its_lines() {
             let mut document = open_bytes(&word.export_docx().unwrap());
             let length = document.paragraph_text(1).unwrap().len();
             let first = document.position_rect(1, 0).unwrap();
-            let first_letter = document.position_rect(1, 1).unwrap().x - first.x;
+            // Ask for the actual start of the next line at a soft wrap.
+            // Subtracting the first letter's advance would assume the
+            // same printer-dot rounding beside the cap and at the margin.
             let mut starts = vec![(first.x, first.document_y)];
             for offset in 1..length {
-                let rect = document.position_rect(1, offset).unwrap();
+                let rect = document
+                    .place_caret_with_affinity(1, offset, CaretAffinity::Downstream)
+                    .unwrap();
                 if rect.document_y > starts[starts.len() - 1].1 + 1.0 {
-                    starts.push((rect.x - first_letter, rect.document_y));
+                    starts.push((rect.x, rect.document_y));
                 }
             }
             assert!(starts.len() > lines + 1, "{} lines of text", starts.len());

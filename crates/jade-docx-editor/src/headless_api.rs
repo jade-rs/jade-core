@@ -15966,25 +15966,18 @@ mod tests {
     }
 
     #[test]
-    fn a_paragraph_whose_style_numbering_is_taken_off_keeps_the_styles_indent() {
+    fn explicit_numbering_cancellation_drops_the_style_indent_on_edit_and_reload() {
         // numbering-by-style.docx's heading 3 numbers its paragraphs and
         // declares its own indent. Taking the numbering off writes
-        // `w:numId w:val="0"`; the load read that as a list and dropped the
-        // style's indent, so the paragraph moved left when the file was
-        // reopened. Word for Mac drops the style's indent.
+        // `w:numId w:val="0"`. Word for Windows 16.0.19127 moves the text from
+        // 81.50 pt to the 70.94 pt margin, matching the Mac indent behavior.
         let bytes = std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../public/fixtures/numbering-by-style.docx"),
         )
         .expect("read fixture");
         use jade_docx_layout::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
-        for (platform, expected) in [
-            (
-                WordLayoutPlatform::Windows,
-                Some((Some(26.25), Some(15.75))),
-            ),
-            (WordLayoutPlatform::Mac, Some((None, None))),
-        ] {
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
             set_word_layout_platform(platform);
             let mut word_doc =
                 executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
@@ -16007,7 +16000,7 @@ mod tests {
                     .and_then(|properties| properties.indent.as_ref())
                     .map(|indent| (indent.left, indent.hanging))
             };
-            assert_eq!(indent(&word_doc), expected);
+            assert_eq!(indent(&word_doc), Some((None, None)));
             let reloaded = executor::block_on(WordDocument::load(
                 &word_doc.export_docx().expect("export"),
                 &Options::default(),

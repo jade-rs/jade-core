@@ -43,17 +43,17 @@ use jade_docx_layout::line_metrics::{
     WidowOrphanDecision, WordRunFaces,
 };
 #[cfg(test)]
-use jade_docx_layout::line_wrap::{apply_paragraph_indent, classify_script};
+use jade_docx_layout::line_wrap::apply_paragraph_indent;
 use jade_docx_layout::line_wrap::{
-    apply_paragraph_indent_with_char_unit, distribute_east_asian_justification,
-    east_asian_justification_gap, is_justified_alignment, justification_gap,
-    merge_east_asian_rules, mirror_indent_for_page, prepare_drop_cap_layout,
-    resolve_indent_first_line_pt, resolve_indent_left_pt, resolve_physical_paragraph_alignment,
-    resolve_tab_stops, walk_text_advance_steps, EastAsianJustificationGap,
-    EastAsianLineBreakingRules, FloatExclusion, FloatPoint, FloatWrapPolygon, InlineCluster,
-    InlineClusterKind, InlineObject, LineBreakKind, LineWrapContext, ParagraphStyle,
-    PhysicalParagraphAlignment, RunStyle, ScriptCategory, TabAlignment, TabLeader,
-    TabLeaderSegment, TextAdvanceState, TextSegment, WrappedLine, DEFAULT_INDENT_CHAR_UNIT_PT,
+    apply_paragraph_indent_with_char_unit, classify_script, distribute_east_asian_justification,
+    is_justified_alignment, justification_gap, merge_east_asian_rules, mirror_indent_for_page,
+    prepare_drop_cap_layout, resolve_indent_first_line_pt, resolve_indent_left_pt,
+    resolve_physical_paragraph_alignment, resolve_tab_stops, walk_text_advance_steps,
+    EastAsianJustificationGap, EastAsianLineBreakingRules, FloatExclusion, FloatPoint,
+    FloatWrapPolygon, InlineCluster, InlineClusterKind, InlineObject, LineBreakKind,
+    LineWrapContext, ParagraphStyle, PhysicalParagraphAlignment, RunStyle, ScriptCategory,
+    TabAlignment, TabLeader, TabLeaderSegment, TextAdvanceState, TextSegment, WrappedLine,
+    DEFAULT_INDENT_CHAR_UNIT_PT,
 };
 use jade_docx_layout::note_area::{
     fitting_note_prefix_height, fitting_note_prefix_height_strict, note_area_top,
@@ -643,6 +643,7 @@ mod paragraph_join;
 mod planned_batch_tests;
 #[cfg(test)]
 mod preset_shape_tests;
+mod print_pieces;
 #[cfg(test)]
 mod recording_host;
 mod run_style_key;
@@ -710,10 +711,13 @@ const BAND_PAINT_EPS: f64 = 0.01;
 /// bottom is within this distance of the band top paints under the clip.
 const BAND_ABOVE_SLACK: f64 = 80.0;
 
-/// Paragraphs on each side of the edited one whose ink a band may reach and
-/// repaint under its clip; reaching more falls back to the dirty-page render.
-const BAND_MAX_REPAINTED_NEIGHBORS: usize = 2;
-const BAND_PARAGRAPH_WINDOW_RADIUS: usize = BAND_MAX_REPAINTED_NEIGHBORS + 1;
+/// A clip may cross two short empty spacers and reach the next line of
+/// text when Word gives each spacer a tenth of a 1 pt line. Inspect one
+/// more paragraph on either side to prove the clip stops there.
+const BAND_MAX_PRECEDING: usize = 2;
+const BAND_MAX_FOLLOWING: usize = 3;
+const BAND_WINDOW_BEFORE: usize = BAND_MAX_PRECEDING + 1;
+const BAND_WINDOW_LEN: usize = BAND_WINDOW_BEFORE + 1 + BAND_MAX_FOLLOWING + 1;
 
 /// Page-local vertical bounds `(top, bottom)` for a band redraw of a single
 /// paragraph, given its page-local start Y, advance-end Y, and last-line
@@ -777,13 +781,7 @@ fn text_sizes_no_line(
     text: &str,
     platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
 ) -> bool {
-    use jade_docx_layout::line_metrics::WordLayoutPlatform;
-    match platform {
-        // Reads text no further than its first visible character. On Mac a
-        // zero-width space, which is no white space, is blank as well.
-        WordLayoutPlatform::Windows => !text_has_visible_char(text),
-        platform => jade_docx_layout::line_metrics::blank_text_sizes_no_line(text, platform),
-    }
+    jade_docx_layout::line_metrics::blank_text_sizes_no_line(text, platform)
 }
 
 /// Whether `text` has a character that is not white space. Most text is
@@ -1296,14 +1294,12 @@ fn is_empty_section_mark(paragraph: &Paragraph) -> bool {
                     && run.footnote_reference_ids.is_empty()
                     && run.endnote_reference_ids.is_empty()
             }));
-    let mac = jade_docx_layout::line_metrics::word_layout_platform()
-        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+    // An empty section mark neither prints nor consumes a list number.
     no_content
-        && paragraph.properties.as_ref().is_some_and(|props| {
-            // Word for Mac 16.118 neither draws nor counts the number of a
-            // section mark in a list.
-            props.section.is_some() && (mac || props.numbering.is_none())
-        })
+        && paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.section.is_some())
 }
 
 /// Maps a normalized `w:vAlign` token to [`SectionVerticalAlign`]. `top` and any
@@ -2083,7 +2079,28 @@ struct LineAnchoredDrawing<'a> {
     resolved: Option<(usize, FloatingObjectTransform)>,
 }
 
+/// A character-relative drawing follows the logical advance before Word
+/// rounds the glyphs for the printer. Keep only the requested anchors,
+/// leaving the printed glyph positions available for selection.
+struct PictureCharacter {
+    offset: usize,
+    preceding: usize,
+    position: Option<(usize, f64)>,
+}
+
+impl PictureCharacter {
+    fn x(anchors: &[Self], offset: usize, page: usize) -> Option<f64> {
+        anchors
+            .iter()
+            .find(|a| a.offset == offset)?
+            .position
+            .filter(|&(p, _)| p == page)
+            .map(|(_, x)| x)
+    }
+}
+
 struct TextRelativePictures<'a> {
+    characters: Vec<PictureCharacter>,
     pictures: Vec<DeferredTextAnchoredPicture<'a>>,
     drawings: Vec<LineAnchoredDrawing<'a>>,
     /// The page and column the paragraph is in, and its top there.
@@ -2092,6 +2109,21 @@ struct TextRelativePictures<'a> {
     paragraph_top: f64,
     line_height: f64,
     column: Option<(f64, f64)>,
+}
+
+impl TextRelativePictures<'_> {
+    fn record_characters(&mut self, segments: &[PreparedSegment<'_, '_>], page: usize) {
+        for anchor in &mut self.characters {
+            if let Some(fragment) = segments
+                .iter()
+                .map(|segment| &segment.fragment)
+                .find(|f| f.start <= anchor.preceding && anchor.preceding < f.end)
+            {
+                let x = fragment.x + fragment.relative_x_for_start(anchor.preceding);
+                anchor.position = Some((page, x));
+            }
+        }
+    }
 }
 
 struct FloatingImageAnchors {
@@ -2838,6 +2870,19 @@ struct PendingNumberingRender {
     following_grapheme: Option<CompactString>,
     /// A picture bullet (`w:lvlPicBulletId`), drawn instead of the text.
     picture: Option<NumberingPicture>,
+}
+
+impl PendingNumberingRender {
+    // A cleared list (numId=0) may still carry a level after saving.
+    // The marker has no ink, so it must not move an empty line's caret.
+    fn has_text_label(&self) -> bool {
+        self.picture.is_none()
+            && (!self.display_text.is_empty()
+                || self
+                    .deleted_text
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty()))
+    }
 }
 
 /// A list level's picture bullet as it is drawn: the image and its box in
@@ -4555,10 +4600,21 @@ fn horizontal_float_wrap_witness(document: &Document) -> Option<usize> {
         .position(body_element_has_horizontal_float_wrap)
 }
 
+/// Only for an immutable, top-level body paragraph. The render fingerprint
+/// includes the current wrapping and painting context. A source containing
+/// fields or note references cannot be cached as its text can depend on the page.
+#[derive(Clone, Copy)]
+struct BodyParagraphHashes {
+    content: ContentHash,
+    context: u64,
+    render: ContentHash,
+}
+
 /// Feature facts from the snapshot immediately before a local text
 /// edit. Contains no document references, so it does not make `Rc::make_mut`
 /// copy or relocate the document.
 pub struct LocalTextEditCache {
+    body_hashes: Vec<Option<BodyParagraphHashes>>,
     /// `CanvasRenderer::header_footer_epoch` at capture. Negative answers
     /// cover header/footer stories too, so they carry only if those are the
     /// same stories at restore.
@@ -4574,6 +4630,7 @@ pub struct LocalTextEditCache {
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+    no_page_relative_drawings: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -4708,6 +4765,9 @@ enum DeletedRunsWitness {
 struct HorizontalFloatWrapCache {
     document: std::rc::Weak<Document>,
     witness: Option<usize>,
+    /// Square wraps still guard seek replay, but only a page-relative
+    /// top/bottom drawing needs the section-wide search for preceding breaks.
+    no_page_relative_drawings: bool,
     /// Whether the last body render saw a wrapping float. Survives
     /// `drop_document_cache`, so an edit that removes the only float still
     /// treats its render as a float edit.
@@ -4724,6 +4784,16 @@ impl HorizontalFloatWrapCache {
         let identity = Rc::downgrade(document);
         if !self.document.ptr_eq(&identity) {
             self.witness = horizontal_float_wrap_witness(document);
+            // The first wrapping element is also the earliest possible such anchor.
+            self.no_page_relative_drawings = self.witness.is_none_or(|first| {
+                !document.body.as_ref().is_some_and(|body| {
+                    body.elements[first..].iter().any(|element| {
+                        element
+                            .as_paragraph()
+                            .is_some_and(float_lookahead::has_page_relative_drawing)
+                    })
+                })
+            });
             self.document = identity;
             #[cfg(test)]
             {
@@ -5659,8 +5729,6 @@ fn effect_extent(layout: &RunImageLayout) -> Option<jade_docx_reader::document::
         .map(|extent| extent.clamped())
 }
 
-/// An inline picture's effect insets `(left, top, right, bottom)`: its
-/// `wp:effectExtent` (ECMA-376 Part 1 §20.4.2.6), each edge at least 0.
 fn uses_word_raster_alignment(image: &RunImage) -> bool {
     image.data_uri.is_some()
         && image.shape_group.is_none()
@@ -5669,6 +5737,39 @@ fn uses_word_raster_alignment(image: &RunImage) -> bool {
         && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
 }
 
+// A plain vector shape, group or picture uses its drawing run's font
+// to compute the extra leading even in an otherwise empty paragraph.
+fn uses_word_drawing_metrics(image: &RunImage) -> bool {
+    uses_word_shape_alignment(image)
+        || (uses_word_raster_alignment(image)
+            && image.ole_relationship_id.is_none()
+            && image.chart.is_none())
+}
+
+fn uses_word_shape_alignment(image: &RunImage) -> bool {
+    (image.shape_group.is_some() || (image.relationship_id.is_none() && image.data_uri.is_none()))
+        && image.ole_relationship_id.is_none()
+        && image.chart.is_none()
+        && !has_ink_strokes(image)
+        && image.layout.rotation_deg.unwrap_or(0.0) == 0.0
+        && inline_picture_insets(image) == (0.0, 0.0, 0.0, 0.0)
+}
+
+// In the Windows line box, Word truncates the authored extent to whole
+// twips before applying the effect insets. Recover the integer EMUs first
+// so a round trip through pixels cannot remove a full twip at a boundary.
+fn inline_shape_extent(px: f64) -> f64 {
+    if jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        ((px * 9525.0).round() / 635.0).trunc() / 15.0
+    } else {
+        px
+    }
+}
+
+/// An inline picture's effect insets `(left, top, right, bottom)`: its
+/// `wp:effectExtent` (ECMA-376 Part 1 §20.4.2.6), each edge at least 0.
 fn inline_picture_insets(image: &RunImage) -> (f64, f64, f64, f64) {
     effect_extent(&image.layout).map_or((0.0, 0.0, 0.0, 0.0), |extent| {
         (extent.left, extent.top, extent.right, extent.bottom)
@@ -5678,8 +5779,14 @@ fn inline_picture_insets(image: &RunImage) -> (f64, f64, f64, f64) {
 /// The box an inline picture reserves in its line: its layout frame
 /// grown by its effect insets.
 fn inline_picture_size(image: &RunImage, fallback: f64) -> (f64, f64) {
-    let width = image.width_px.unwrap_or(fallback).max(1.0);
-    let height = image.height_px.unwrap_or(fallback).max(1.0);
+    let align = uses_word_drawing_metrics(image);
+    let extent = |v: Option<f64>| {
+        v.map(|px| if align { inline_shape_extent(px) } else { px })
+            .unwrap_or(fallback)
+            .max(1.0)
+    };
+    let width = extent(image.width_px);
+    let height = extent(image.height_px);
     let (left, top, right, bottom) = inline_picture_insets(image);
     if inline_picture_swaps_extents(image) {
         (height + left + right, width + top + bottom)
@@ -5772,8 +5879,8 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
 
 /// Whether nothing gives `paragraph` a height: its lines have none
 /// ([`jade_docx_layout::line_metrics::word_lines_have_no_height`]) and it keeps
-/// no space before or after, no border and no object. Word for Mac 16.118 draws
-/// neither its text nor its list label, however many lines it has.
+/// no space before or after, no border and no object. Windows and Mac Word
+/// draw neither its text nor its list label, however many lines it has.
 fn paragraph_takes_no_height(
     paragraph: &Paragraph,
     drops_space_before: bool,
@@ -5931,6 +6038,12 @@ struct PhysicalPageOrigin {
     top: f64,
     width: f64,
     height: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BookmarkBreaks {
+    count: usize,
+    previous_page: Option<usize>,
 }
 
 /// High-level renderer that projects parsed DOCX documents into a 2D canvas.
@@ -6267,6 +6380,7 @@ where
     /// Shared reference to the last rendered document.
     /// Using `Rc` avoids expensive cloning of large documents on every render.
     last_document: Option<Rc<Document>>,
+    print_pieces: print_pieces::PrintPieces,
     last_options: Option<Options>,
     /// Previous-frame compatibility captured before last_options becomes current.
     /// Only set while a render pass is active.
@@ -6559,7 +6673,10 @@ where
     /// `Document::bookmarks`.
     bookmark_paragraphs: HashMap<String, usize>,
     /// Page breaks before the bookmark in its own paragraph, when any.
-    bookmark_page_breaks: HashMap<String, usize>,
+    bookmark_page_breaks: HashMap<String, BookmarkBreaks>,
+    /// A fresh print recording has no paragraph cache for forward references.
+    /// Keep its labels separate from the editable runs and their saved results.
+    print_bookmark_labels: HashMap<String, String>,
     bookmark_note_targets: HashMap<String, (bool, String)>,
     /// Host clock snapshot used to resolve `DATE`/`TIME` fields. Injected at
     /// load time (wasm: `js_sys::Date`); `None` falls back to the field's
@@ -6960,6 +7077,9 @@ where
     /// Avoids recomputing FxHash over all run text bytes when the Paragraph
     /// allocation has not changed (pointer-stable via Box).
     paragraph_content_hash_cache: RefCell<FxHashMap<usize, ContentHash>>,
+    // The body slot is stable across a proven single-paragraph edit even
+    // when copy-on-write relocated the paragraph. Never retain its address.
+    body_hashes: RefCell<Vec<Option<BodyParagraphHashes>>>,
     /// Whether incremental layout is enabled.
     incremental_layout_enabled: bool,
     /// 表を描いている間だけ立てる「変更履歴を描くか」。
@@ -7536,6 +7656,14 @@ where
             .as_ref()
             .and_then(|styles| styles.resolve_effective_run_properties(paragraph_style_id, direct))
             .or_else(|| direct.cloned());
+        if let (Some(styles), Some(effective)) = (self.styles_part.as_ref(), effective.as_mut()) {
+            jade_docx_layout::font_resolver::apply_windows_default_east_asia(
+                styles,
+                paragraph_style_id,
+                direct,
+                effective,
+            );
+        }
         if let Some(authored_hint) = direct.and_then(|props| props.authored_east_asia_font_hint) {
             let effective = effective.get_or_insert_with(RunProperties::default);
             effective.authored_east_asia_font_hint = Some(authored_hint);
@@ -11339,7 +11467,11 @@ where
     }
 
     fn at_page_body_top(&self) -> bool {
-        self.current_y <= self.effective_body_top() + self.current_page_valign_offset() + 0.5
+        self.is_page_body_top(self.current_y)
+    }
+
+    fn is_page_body_top(&self, y: f64) -> bool {
+        y <= self.effective_body_top() + self.current_page_valign_offset() + 0.5
     }
 
     /// Height of the current page's footnote area as it stands: the
@@ -13241,6 +13373,7 @@ where
             header_distance: points_to_px(36.0),
             footer_distance: points_to_px(36.0),
             last_document: None,
+            print_pieces: print_pieces::PrintPieces::default(),
             last_options: None,
             render_replay_options_compatible: None,
             last_numbering_part: None,
@@ -13340,6 +13473,7 @@ where
             line_number_section: 0,
             bookmark_paragraphs: HashMap::new(),
             bookmark_page_breaks: HashMap::new(),
+            print_bookmark_labels: HashMap::new(),
             bookmark_note_targets: HashMap::new(),
             current_datetime: None,
             field_code_display: None,
@@ -13533,6 +13667,7 @@ where
             word_run_faces_cache: RefCell::new(FxHashMap::default()),
             paragraph_layout_cache: RefCell::new(ParagraphLayoutCache::new()),
             paragraph_content_hash_cache: RefCell::new(FxHashMap::default()),
+            body_hashes: RefCell::default(),
             incremental_layout_enabled: true,
             table_render_changes: std::cell::Cell::new(false),
             table_show_formatting_marks: std::cell::Cell::new(false),
@@ -16096,7 +16231,14 @@ where
             if (stretch - 1.0).abs() > 1e-3 {
                 context.scale(stretch, 1.0)?;
             }
-            context.fill_text(text, -measured_width / 2.0, font_size * 0.34)
+            // WordArt watermarks are decoration, emitted as outlines in the
+            // Windows print stream. Retain the same baseline and transform.
+            let (x, y) = (-measured_width / 2.0, font_size * 0.34);
+            if context.text_output_dpi().is_some() && context.supports_text_decoration_paths() {
+                context.fill_text_decoration_path(text, x, y)
+            } else {
+                context.fill_text(text, x, y)
+            }
         })();
         context.restore();
         draw_result.map_err(PainterError::into_js_value)
@@ -16412,6 +16554,7 @@ where
     /// Must be called when the document structure changes (insert/delete/replace).
     pub fn invalidate_paragraph_content_hash_cache(&self) {
         self.paragraph_content_hash_cache.borrow_mut().clear();
+        self.body_hashes.borrow_mut().clear();
     }
 
     /// Computes a content hash for a paragraph.
@@ -16512,11 +16655,22 @@ where
     /// Unlike `compute_paragraph_content_hash`, this hash includes run-level styling
     /// and renderer/environment parameters that affect drawing output (e.g. column width,
     /// grid spacing, dark mode, and relevant option flags).
+    #[cfg(test)]
     fn compute_paragraph_render_hash(
         &self,
         paragraph: &Paragraph,
         options: &Options,
         content_hash: Option<ContentHash>,
+    ) -> ContentHash {
+        self.paragraph_render_hash_at(paragraph, options, content_hash, None)
+    }
+
+    fn paragraph_render_hash_at(
+        &self,
+        paragraph: &Paragraph,
+        options: &Options,
+        content_hash: Option<ContentHash>,
+        mut cache_index: Option<usize>,
     ) -> ContentHash {
         fn hash_shape_shadow(
             shadow: &ShapeShadow,
@@ -16719,6 +16873,18 @@ where
             0_u8.hash(&mut hasher);
         }
 
+        // Check the drawing options, column geometry and page grid every
+        // time. The remaining inputs belong to the paragraph, except for the
+        // page-dependent cases below which never populate a slot.
+        let context = hasher.finish();
+        if let Some(hit) =
+            cache_index.and_then(|i| self.body_hashes.borrow().get(i).copied().flatten())
+        {
+            if hit.context == context {
+                return hit.render;
+            }
+        }
+
         // Paragraph properties (same subset as incremental layout)
         {
             let props = paragraph
@@ -16871,6 +17037,7 @@ where
 
             // Field resolution affects drawn text
             if let Some(field) = run.field.as_ref() {
+                cache_index = None;
                 let field_tag: u8 = match &field.kind {
                     RunFieldKind::Locked { .. } => 255,
                     RunFieldKind::Formatted { .. } => 254,
@@ -17155,12 +17322,14 @@ where
             // in for paragraphs carrying references so a numbering change
             // invalidates the cached render.
             if !run.footnote_reference_ids.is_empty() {
+                cache_index = None;
                 let numbering = self.note_numbering_for_section(true, self.active_section_index);
                 numbering.format.hash(&mut hasher);
                 numbering.start.hash(&mut hasher);
                 (numbering.restart as u8).hash(&mut hasher);
             }
             if !run.endnote_reference_ids.is_empty() {
+                cache_index = None;
                 let numbering = self.note_numbering_for_section(false, self.active_section_index);
                 numbering.format.hash(&mut hasher);
                 numbering.start.hash(&mut hasher);
@@ -17246,7 +17415,19 @@ where
             }
         }
 
-        ContentHash::new(hasher.finish())
+        let render = ContentHash::new(hasher.finish());
+        if let (Some(index), Some(content)) = (cache_index, content_hash) {
+            let mut hashes = self.body_hashes.borrow_mut();
+            if hashes.len() <= index {
+                hashes.resize(index + 1, None);
+            }
+            hashes[index] = Some(BodyParagraphHashes {
+                content,
+                context,
+                render,
+            });
+        }
+        render
     }
 
     /// Ends a complete layout pass: drops the page-start, page and column seek
@@ -17633,6 +17814,7 @@ where
     /// Clears the paragraph render cache.
     #[allow(dead_code)]
     pub fn clear_paragraph_render_cache(&mut self) {
+        self.body_hashes.get_mut().clear();
         self.keep_next_group_surfaces.clear();
         self.paragraph_join_surfaces.clear();
         self.paragraph_render_cache.borrow_mut().clear();
@@ -17711,7 +17893,7 @@ where
             // glyph-ink checks would allow a clip. Exclude reviewed paragraphs
             // in the bounded preceding band check. Both joined paragraphs
             // are checked below, regardless of the review display mode.
-            let first_checked = edited.saturating_sub(BAND_MAX_REPAINTED_NEIGHBORS + 1);
+            let first_checked = edited.saturating_sub(BAND_WINDOW_BEFORE);
             if !unchanged_revision_prefix
                 || (first_checked..edited).any(|index| {
                     model
@@ -18141,7 +18323,7 @@ where
         }
         let cache = self.page_start_seek_cache_by_page.borrow();
         let snapshot = cache.get(&page)?;
-        let first = edited.saturating_sub(BAND_PARAGRAPH_WINDOW_RADIUS);
+        let first = edited.saturating_sub(BAND_WINDOW_BEFORE);
         if snapshot.spanning
             || snapshot.paragraph_index > first
             || snapshot.paragraph_index >= edited
@@ -18293,8 +18475,7 @@ where
         let is_terminal_target = |paragraph: &Paragraph| {
             terminal_target.is_none_or(|target| std::ptr::eq(target, paragraph))
         };
-        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
-        let first = edited.saturating_sub(RADIUS);
+        let first = edited.saturating_sub(BAND_WINDOW_BEFORE);
         let window = trailing_join
             .and_then(|candidate| candidate.window_anchor)
             .filter(|anchor| anchor.edited == edited)
@@ -18302,12 +18483,12 @@ where
                 let relative_first = first.checked_sub(anchor.paragraph_index)?;
                 let elements = body.elements.get(anchor.body_element_index..)?;
                 let window =
-                    top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(elements, relative_first);
+                    top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, relative_first);
                 let paragraph = window.paragraphs[edited - first]?;
                 is_terminal_target(paragraph).then_some(window)
             })
             .unwrap_or_else(|| {
-                top_level_paragraph_window::<{ 2 * RADIUS + 1 }>(&body.elements, first)
+                top_level_paragraph_window::<BAND_WINDOW_LEN>(&body.elements, first)
             });
         let paragraph_at = |index: usize| {
             index
@@ -18495,7 +18676,9 @@ where
         // Word's single line box is the font's ascent + descent with no
         // leading, so the split above stops inside the edited line's own
         // descent and every repaint of that line escapes the band. Extend the
-        // band to the paragraph's own line boxes (never past its advance end);
+        // band to the paragraph's own line boxes. On Windows the printer
+        // baseline can put that box just past its logical advance end even
+        // at single spacing. Include the measured ink in the neighbour check;
         // a following line the clip then reaches is repainted under the clip.
         let own_box_bottom = paragraphs
             .get(edited)
@@ -18514,7 +18697,22 @@ where
             })
             .map(|absolute| absolute - layout.start_page_offset_y);
         let local_bottom = own_box_bottom
-            .map(|bottom| local_bottom.max(bottom.min(end_local)))
+            .map(|bottom| {
+                let limit = if bottom > end_local
+                    && bottom <= end_local + 96.0 / 600.0
+                    && self
+                        .host
+                        .windows_print_page(self.page_width, self.page_height)
+                        .is_some()
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    bottom
+                } else {
+                    end_local
+                };
+                local_bottom.max(bottom.min(limit))
+            })
             .unwrap_or(local_bottom);
         // A numbering marker paints with the first line, at its baseline, in
         // the marker's own font, so its ink can reach past the text lines'.
@@ -18733,7 +18931,7 @@ where
         }
         if self.band_clip_cuts_revision_marks(
             paragraph_at,
-            first..first + 2 * RADIUS + 1,
+            first..first + BAND_WINDOW_LEN,
             edited,
             &layout,
             clip_top,
@@ -19328,7 +19526,7 @@ where
     ) -> Option<(f64, usize)> {
         let mut paint_bottom = local_bottom;
         let mut last_paragraph = edited;
-        for index in edited + 1..=edited + BAND_MAX_REPAINTED_NEIGHBORS + 1 {
+        for index in edited + 1..=edited + BAND_MAX_FOLLOWING + 1 {
             // The walk reached every paragraph between the band and this
             // table, so the table may lie within the clip's reach. Its rows
             // and borders are culled by the row top, not by the lines of its
@@ -19358,7 +19556,7 @@ where
             if reached.is_empty() {
                 return Some((paint_bottom, last_paragraph));
             }
-            if index > edited + BAND_MAX_REPAINTED_NEIGHBORS
+            if index > edited + BAND_MAX_FOLLOWING
                 || !Self::band_neighbor_paints_in_line_pass(paragraph)
             {
                 return None;
@@ -19416,9 +19614,7 @@ where
             if reached.is_empty() {
                 return Some(first);
             }
-            if step >= BAND_MAX_REPAINTED_NEIGHBORS
-                || !Self::band_neighbor_paints_in_line_pass(paragraph)
-            {
+            if step >= BAND_MAX_PRECEDING || !Self::band_neighbor_paints_in_line_pass(paragraph) {
                 return None;
             }
             for line in reached {
@@ -19509,6 +19705,7 @@ where
         self.keep_next_group_surfaces.clear();
         // Joins stay: the edit that follows maps its paragraph to the first
         // member through them (`set_incremental_dirty_from`).
+        self.table_autofit_cache.borrow_mut().forget_document();
         self.last_document = None;
         self.last_document_comment_anchors = None;
         self.last_document_deleted_runs = None;
@@ -19527,6 +19724,7 @@ where
                 .then_some(&self.horizontal_float_wrap_cache)
         });
         LocalTextEditCache {
+            body_hashes: self.body_hashes.take(),
             header_footer_epoch: self.header_footer_epoch,
             auxiliary_story_base: None,
             unanchored_footnote_body_count: self
@@ -19549,6 +19747,7 @@ where
             footnote_surface_layout: None,
             no_horizontal_float_wrap: float_cache.is_some_and(|cache| cache.witness.is_none()),
             horizontal_float_wrap_witness: float_cache.and_then(|cache| cache.witness),
+            no_page_relative_drawings: float_cache.is_some_and(|c| c.no_page_relative_drawings),
         }
     }
 
@@ -19619,7 +19818,7 @@ where
     /// its body element still wraps horizontally in the edited document.
     pub fn restore_local_text_edit_cache(
         &mut self,
-        cache: LocalTextEditCache,
+        mut cache: LocalTextEditCache,
         model: &WordDocument,
         paragraph_index: usize,
     ) {
@@ -19658,7 +19857,16 @@ where
         {
             self.footnote_surface_layout_document = Rc::downgrade(document);
         }
+        // Only this operation proves every other body element remained at
+        // its old index. Structural edits and table stories discard the map.
+        let mut hashes = std::mem::take(&mut cache.body_hashes);
         self.restore_edit_feature_cache(cache, document, &[paragraph]);
+        if let Some(index) = model.top_level_body_index(paragraph_index) {
+            if let Some(slot) = hashes.get_mut(index) {
+                *slot = None;
+            }
+            *self.body_hashes.get_mut() = hashes;
+        }
     }
 
     /// Reuse feature scans when the command proved that only the last one or
@@ -19788,6 +19996,14 @@ where
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
+            // Recheck every changed paragraph even when an unchanged square
+            // wrap elsewhere still proves the positive horizontal-wrap fact.
+            self.horizontal_float_wrap_cache.no_page_relative_drawings = cache
+                .no_page_relative_drawings
+                && (witness.is_none()
+                    || !paragraphs
+                        .iter()
+                        .any(|p| float_lookahead::has_page_relative_drawing(p)));
         }
     }
 
@@ -19827,6 +20043,7 @@ where
     /// re-established it. Commands validate before mutating and roll back on
     /// failure, so this is normally the document the renderer last laid out.
     pub fn restore_document_cache(&mut self, document: Rc<Document>) {
+        self.invalidate_paragraph_content_hash_cache();
         self.last_document_comment_anchors = None;
         self.last_document_deleted_runs = None;
         self.last_document = Some(document);
@@ -21244,6 +21461,9 @@ where
             snapshot_authoritative_pagination.then(|| self.mid_page_section_starts.clone());
         let authoritative_parity_filler_pages =
             snapshot_authoritative_pagination.then(|| self.parity_filler_pages.clone());
+        if !self.bookmark_page_breaks.is_empty() {
+            self.remember_break_bookmark_pages();
+        }
         let previous_page_origins = self.page_origins.clone();
         // One buffer across passes: a seek restores the skipped pages from it.
         let mut previous_page_sections = std::mem::take(&mut self.page_sections_before_pass);
@@ -21315,6 +21535,18 @@ where
             // Old paragraph addresses may be reused by a replacement document.
             // Bitmap/layout refreshes of this same Rc retain their hash memo.
             self.invalidate_paragraph_content_hash_cache();
+            self.print_pieces = if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                print_pieces::PrintPieces::new(
+                    document,
+                    self.host
+                        .windows_print_page(self.page_width, self.page_height)
+                        .is_some(),
+                )
+            } else {
+                print_pieces::PrintPieces::default()
+            };
         }
         self.last_document = Some(Rc::clone(&document_rc));
         self.last_options = Some(options.clone());
@@ -21684,12 +21916,15 @@ where
         self.current_doc_grid = None;
         self.current_doc_grid_char_spacing_px = None;
         self.document_snap_to_grid_default = document.snap_to_grid_default;
-        // Word COM TRACE evidence: `tests/word-oracle/tab/word-trace.json`
-        // places `World` at the document default tab stop from
-        // `<w:defaultTabStop w:val="840"/>` (42pt). Keep this document setting
-        // in the runtime wrap style instead of falling back to Word's 36pt
-        // built-in default for every document.
-        self.document_default_tab_width = document.default_tab_stop.map(points_to_px);
+        // The Japanese Windows Word reference uses 840 twips when
+        // w:defaultTabStop is missing. An explicit stop (including 720)
+        // always wins, independent of the script and point size.
+        self.document_default_tab_width =
+            document.default_tab_stop.map(points_to_px).or_else(|| {
+                (jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+                    .then_some(points_to_px(42.0))
+            });
         self.math_settings = math::settings_from(&document.math_properties);
         let math_family = document
             .math_properties
@@ -21762,12 +21997,19 @@ where
             &document.compat,
             document.east_asian_line_breaking.compatibility_mode,
         );
+        let mut new_east_asian_rules = EastAsianLineBreakingRules::from_document(document);
+        let slots_changed = jade_docx_layout::font_resolver::set_document_latin_uses_east_asia(
+            new_east_asian_rules.no_auto_space
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows,
+        );
         if jade_docx_layout::font_resolver::set_document_opentype_features_enabled(
             jade_docx_layout::font_resolver::word_document_opentype_features_apply(
                 document.east_asian_line_breaking.compatibility_mode,
                 &document.compat,
             ),
         ) || leading_changed
+            || slots_changed
         {
             // The same run properties now resolve to other descriptors, or
             // the same descriptors to other line boxes.
@@ -21778,7 +22020,6 @@ where
             self.clear_paragraph_layout_cache();
             self.clear_paragraph_render_cache();
         }
-        let mut new_east_asian_rules = EastAsianLineBreakingRules::from_document(document);
         new_east_asian_rules.space_for_underline |= document.compat.space_for_underline();
         if self.document_east_asian_rules != new_east_asian_rules {
             self.paragraph_wrap_cache.borrow_mut().clear();
@@ -21801,6 +22042,8 @@ where
 
         let explicit_disable = self.disable_seek_replay_once;
         let horizontal_float_wrap = self.horizontal_float_wrap_cache.get(&document_rc);
+        let needs_page_drawing_spans =
+            horizontal_float_wrap && !self.horizontal_float_wrap_cache.no_page_relative_drawings;
         let float_seek_guard =
             horizontal_float_wrap || self.horizontal_float_wrap_cache.last_render_wrapped;
         self.horizontal_float_wrap_cache.seek_guard = float_seek_guard;
@@ -22463,6 +22706,12 @@ where
                         start
                     };
 
+                let page_drawings = if needs_page_drawing_spans {
+                    self.page_drawing_spans(&body.elements, element_start, end)
+                } else {
+                    Vec::new()
+                };
+                let mut drawing_spans = page_drawings.iter().peekable();
                 for (local_index, element) in body.elements[element_start..end].iter().enumerate() {
                     // Hard stop before starting a new element past the limit.
                     if self.layout_limit_reached() {
@@ -22470,6 +22719,12 @@ where
                         break 'sections;
                     }
                     let body_element_index = element_start + local_index;
+                    if drawing_spans
+                        .next_if(|s| s.anchor == body_element_index)
+                        .is_some_and(|s| s.deferred_on(self.current_page_number))
+                    {
+                        self.force_page_break()?;
+                    }
                     if self
                         .active_keep_next_group_end
                         .is_some_and(|last| body_element_index > last)
@@ -22596,7 +22851,11 @@ where
                     // The snapshot records body drawings that can wrap
                     // preceding text. Ordinary documents skip this scan.
                     self.float_lookahead = if horizontal_float_wrap {
-                        self.float_lookahead_for(&body.elements, body_element_index, end)
+                        let span = drawing_spans
+                            .peek()
+                            .copied()
+                            .filter(|s| s.offers(body_element_index));
+                        self.float_lookahead_for(&body.elements, body_element_index, end, span)
                             .filter(|lookahead| {
                                 !incoming_continuous_floats.iter().flatten().any(|floats| {
                                     floats.moves_anchor(
@@ -22826,15 +23085,19 @@ where
                             })
                             .is_some_and(|_| {
                                 // A positioned frame can paint back into the band.
+                                // Every candidate here is a real body index in
+                                // the same section. Check the story and writing
+                                // direction once for the entire retained tail.
+                                if !self.allows_paragraph_frames() {
+                                    return true;
+                                }
                                 let next_element = body_element_index + 1;
                                 !body.elements[next_element..end].iter().enumerate().any(
                                     |(offset, element)| {
                                         let index = next_element + offset;
                                         element
                                             .as_paragraph()
-                                            .and_then(|paragraph| {
-                                                self.body_paragraph_frame(paragraph, index)
-                                            })
+                                            .and_then(Self::paragraph_frame_properties)
                                             .is_some()
                                             && options
                                                 .collapsed_blocks()
@@ -23311,11 +23574,22 @@ where
             // The first pass may have proved the edited paragraph stable and
             // stopped at fast_replay_from. The escalation must repaint the
             // entire visible window, including its unchanged paragraph tail.
+            // The retry renders the same edit. A bounded caller still
+            // needs the lines and cells from before that edit. Keep a
+            // detached tail across the retry. If fast replay restored
+            // the old tail in place, let the retry set it aside again.
+            let downstream = self.edit_downstream.take();
+            if self.last_completed_pagination_edit_preserved {
+                self.edit_downstream_request = edit_downstream_request;
+            }
             self.clear_fast_replay();
             self.layout_page_limit = render_entry_layout_page_limit;
             self.band_retry_keep_next_once = rejected_band_keep_next;
             let was_painting_band_retry = self.host.set_band_retry_painting(true);
             let result = self.rerender_with_cached_state();
+            if let Some(saved) = downstream {
+                self.edit_downstream = Some(saved);
+            }
             self.band_retry_keep_next_once = None;
             self.host.set_band_retry_painting(was_painting_band_retry);
             self.record_escalated_edit_render(edited);
@@ -24702,6 +24976,7 @@ where
         let mut footer_distance_pt = 36.0_f32;
         let mut gutter_pt = 0.0_f32;
 
+        self.set_windows_print_sheet(document.page_settings.as_ref(), document);
         if let Some(settings) = &document.page_settings {
             if let Some(w) = settings.width {
                 width_pt = w;
@@ -24983,6 +25258,7 @@ where
         // The columns of the section ending get their rules.
         self.finish_column_separators();
         let resolved = Self::resolve_section_page_settings(section_props, document);
+        self.set_windows_print_sheet(resolved, document);
         let resolved_direction = Self::resolve_section_text_direction(section_props, document);
 
         let mut width_pt = DEFAULT_PAGE_WIDTH_PT;
@@ -25343,28 +25619,46 @@ where
             .or(document.page_settings.as_ref())
     }
 
+    fn set_windows_print_sheet(&mut self, settings: Option<&PageSettings>, document: &Document) {
+        if let Some(host) = self.host.value.as_mut() {
+            host.set_windows_print_sheet(jade_docx_layout::windows_print::PrintSheet {
+                landscape: settings.and_then(|page| page.orientation.as_deref())
+                    == Some("landscape"),
+                two_up: document.print_two_on_one || document.book_fold_printing,
+            });
+        }
+    }
+
     /// The left and right margins of an odd page, and whether even pages swap
-    /// them. Word for Mac prints two landscape-oriented pages to a sheet side
-    /// by side as facing pages, the first of which is the left one.
+    /// them. Word starts a landscape two-up sheet on its left page.
+    /// On Windows this also applies to book folds. In portrait the
+    /// pages stack vertically and keep their horizontal margins.
     fn facing_page_margins(
         settings: Option<&PageSettings>,
         document: &Document,
         left: f32,
         right: f32,
     ) -> (f32, f32, bool) {
-        let side_by_side = document.print_two_on_one
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            && settings.and_then(|s| s.orientation.as_deref()) == Some("landscape");
-        if side_by_side {
-            (right, left, true)
-        } else {
-            (
-                left,
-                right,
-                document.mirror_margins || document.book_fold_printing,
-            )
+        if document.print_two_on_one || document.book_fold_printing {
+            let landscape = settings.and_then(|s| s.orientation.as_deref()) == Some("landscape");
+            if jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                return if landscape {
+                    (right, left, true)
+                } else {
+                    (left, right, false)
+                };
+            }
+            if document.print_two_on_one && landscape {
+                return (right, left, true);
+            }
         }
+        (
+            left,
+            right,
+            document.mirror_margins || document.book_fold_printing,
+        )
     }
 
     fn resolve_section_columns<'a>(
@@ -25403,7 +25697,8 @@ where
     }
 
     fn update_doc_grid(&mut self, section_props: Option<&SectionProperties>, document: &Document) {
-        let resolved = Self::resolve_section_doc_grid(section_props, document).cloned();
+        let resolved = Self::resolve_section_doc_grid(section_props, document)
+            .map(|grid| jade_docx_layout::line_metrics::section_doc_grid(grid).into_owned());
 
         let char_spacing_px = resolved.as_ref().and_then(|grid| {
             let matches_lines_and_chars = grid
@@ -26139,6 +26434,14 @@ where
             .as_ref()
             .is_some_and(|wrap| wrap.may_wrap(body_element_index));
 
+        // An edit in an earlier paragraph can change this run without
+        // changing the paragraph's own text or properties.
+        let print_run = self.print_pieces.run(body_element_index).filter(|_| {
+            !self.rendering_header_footer_story
+                && !self.rendering_page_footnotes
+                && self.joined_render.is_none()
+        });
+
         // Try the cheapest path first: if we're in a replay window (prefix replay or fast replay),
         // attempt unchecked cache replay BEFORE scanning runs to decide cache eligibility.
         //
@@ -26146,6 +26449,7 @@ where
         // entries from earlier render modes (e.g. before toggling comments/formatting marks) could
         // be replayed incorrectly.
         if (prefix_replay || fast_replay || shift_replay)
+            && print_run.is_none()
             && !windows_grouped_border
             && !windows_open_bottom
             && self.active_float_exclusions.is_empty()
@@ -26529,6 +26833,7 @@ where
             && options.render_comments
             && Self::paragraph_contains_comment_anchors(paragraph);
         let cache_eligible = !has_comment_anchors
+            && print_run.is_none()
             // The grouped outline spans the preceding paragraph's spacing.
             && !windows_grouped_border
             && !windows_open_bottom
@@ -26745,13 +27050,29 @@ where
             }
         }
 
+        // Exclude tables, headers, joined paragraphs and synthetic copies.
+        // A seek into a very long document must not cause an unbounded allocation.
+        let body_hash_index = (cache_eligible
+            && self.incremental_layout_enabled
+            && !self.skip_layout_cache_update
+            && body_element_index < WRAP_CACHE_MAX_CAPACITY
+            && self.joined_render.is_none()
+            && matches!(self.last_document.as_ref().and_then(|d| d.body.as_ref()).
+                and_then(|body| body.elements.get(body_element_index)),
+                Some(BodyElement::Paragraph(source)) if std::ptr::eq(source.as_ref(),paragraph)))
+        .then_some(body_element_index);
         let layout_content_hash =
             if self.incremental_layout_enabled && !self.skip_layout_cache_update {
                 // A joined paragraph is cached under its first member's hash,
                 // which `find_first_changed_paragraph` compares.
                 Some(match self.joined_render.as_ref() {
                     Some(joined) => joined.head_hash,
-                    None => self.paragraph_content_hash_cached(paragraph),
+                    None => body_hash_index
+                        .and_then(|i| self.body_hashes.borrow().get(i).copied().flatten())
+                        .map_or_else(
+                            || self.paragraph_content_hash_cached(paragraph),
+                            |entry| entry.content,
+                        ),
                 })
             } else {
                 None
@@ -27039,7 +27360,12 @@ where
 
         // Only compute the expensive render hash when fast replay couldn't be used.
         let cache_render_hash = if cache_eligible {
-            Some(self.compute_paragraph_render_hash(paragraph, options, layout_content_hash))
+            Some(self.paragraph_render_hash_at(
+                paragraph,
+                options,
+                layout_content_hash,
+                body_hash_index,
+            ))
         } else {
             None
         };
@@ -27577,6 +27903,7 @@ where
                         .insert(paragraph_index, offsets);
                 }
             }
+            paragraph_style.right_indent += points_to_px(props.div_right_margin);
         }
         // アウトライン: the paragraph sits at its level's indent from the
         // margin, its own first-line indent gone.
@@ -27777,12 +28104,13 @@ where
                 }
             });
         let mut applied_spacing_before = 0.0;
+        let mut requested_before = 0.0;
         let page_before_spacing = self.current_page_number;
         if spacing_ref
             .is_some_and(|spacing| spacing.before.is_some() || spacing.before_lines.is_some())
             && !suppress_spacing_before
         {
-            let requested_before = jade_docx_layout::text_extract::spacing_before_px_on_grid(
+            requested_before = jade_docx_layout::text_extract::spacing_before_px_on_grid(
                 paragraph,
                 line_height_points,
                 self.paragraph_spacing_grid_pitch_pt(paragraph),
@@ -27952,12 +28280,12 @@ where
         let mut numbering_first_line_offset = 0.0_f64;
         let mut pending_numbering: Option<PendingNumberingRender> = None;
         let mut windows_tall_label = false;
-        let numbers_nothing = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            && is_empty_section_mark(paragraph);
-
         if let Some(props) = &paragraph.properties {
-            if let Some(numbering) = props.numbering.as_ref().filter(|_| !numbers_nothing) {
+            if let Some(numbering) = props
+                .numbering
+                .as_ref()
+                .filter(|_| props.section.is_none() || !is_empty_section_mark(paragraph))
+            {
                 if let (Some(num_id), Some(level)) = (&numbering.id, numbering.level) {
                     if let Some(numbering_part) = numbering_part {
                         let level_info = numbering_part.get_level_info(num_id, level);
@@ -28054,9 +28382,17 @@ where
                                 .as_ref()
                                 .and_then(|info| info.run_props.as_ref()?.font_size)
                                 .is_some_and(|label| {
-                                    paragraph_fallback_run_props
-                                        .as_ref()
-                                        .and_then(|props| props.font_size)
+                                    // A leading blank or the paragraph mark
+                                    // can be larger than the first word.
+                                    // Compare with the run that sizes the line.
+                                    paragraph
+                                        .runs
+                                        .iter()
+                                        .find(|run| text_has_visible_char(&run.text))
+                                        .and_then(|run| run.properties.as_ref()?.font_size)
+                                        .or_else(|| {
+                                            paragraph_fallback_run_props.as_ref()?.font_size
+                                        })
                                         .is_none_or(|text| label > text)
                                 });
                         let suffix_space = level_info
@@ -28329,8 +28665,12 @@ where
         }
 
         // The item still counts in its list.
-        let takes_no_height = paragraph_style.word_platform
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+        let takes_no_height = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.spacing.as_ref())
+            .and_then(|spacing| spacing.line)
+            .is_some_and(|line| line <= 0.0)
             && paragraph_takes_no_height(
                 paragraph,
                 suppress_spacing_before,
@@ -28346,12 +28686,7 @@ where
         // Exact line spacing owns its authored height, including any overflow.
         if !paragraph_style.exact_line_spacing {
             if let Some(numbering) = pending_numbering.as_ref().filter(|numbering| {
-                numbering.picture.is_none()
-                    && (!numbering.display_text.is_empty()
-                        || numbering
-                            .deleted_text
-                            .as_ref()
-                            .is_some_and(|text| !text.is_empty()))
+                numbering.has_text_label()
                     && numbering
                         .display_props
                         .as_ref()
@@ -28368,10 +28703,25 @@ where
             }
             // Grid and minimum spacing take the label's ascent on their own
             // paths.
+            // A Japanese label can have a larger ascent even at a smaller
+            // point size. Compare the first printed glyph, including when
+            // the level inherits its size from the paragraph.
+            windows_tall_label |= paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && pending_numbering.as_ref().is_some_and(|n| {
+                    Self::first_grapheme(n.display_text.trim_start()).is_some_and(|text| {
+                        jade_docx_layout::line_wrap::classify_script(text)
+                            == jade_docx_layout::line_wrap::ScriptCategory::EastAsia
+                    })
+                });
             if windows_tall_label
                 && paragraph_style.numbering_border_box.is_none()
                 && paragraph_style.word_grid_line_sizing.is_none()
                 && paragraph_style.word_proportional_line_sizing.is_none()
+                && !paragraph
+                    .runs
+                    .iter()
+                    .any(|run| text_has_visible_char(&run.text))
             {
                 if let Some(numbering) = pending_numbering
                     .as_ref()
@@ -28430,6 +28780,15 @@ where
         let mut run_layout_starts: Vec<usize> = Vec::with_capacity(paragraph.runs.len());
         for (run_index, run) in paragraph.runs.iter().enumerate() {
             run_layout_starts.push(layout_text.len());
+            // Equal styles may share a text matrix across runs. A change
+            // in either editing session resets its origin on Windows.
+            if print_run == Some(run_index)
+                || (paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && run.starts_print_record())
+            {
+                paragraph_style.record_windows_print_boundary(layout_text.len());
+            }
             if let Some(from) = format_change_from.take() {
                 format_change_ranges.push((from, current_pos));
             }
@@ -28443,7 +28802,9 @@ where
                 format_change_from = Some(current_pos);
             }
             if let Some(joined) = self.joined_render.as_mut() {
-                joined.record_run_start(run_index, layout_text.len());
+                if joined.record_run_start(run_index, layout_text.len()) {
+                    paragraph_style.record_windows_print_boundary(layout_text.len());
+                }
             }
             // With field codes shown, a field's first run carries `{ CODE }`
             // and its other runs nothing.
@@ -28564,6 +28925,9 @@ where
                         .as_ref()
                         .is_some_and(|mark| revision_view.drops(mark)))
             {
+                if !run.text.is_empty() {
+                    paragraph_style.record_windows_print_boundary(layout_text.len());
+                }
                 if !run.text.is_empty()
                     && run
                         .revision
@@ -28692,10 +29056,48 @@ where
                 });
                 current_pos + Self::apply_caps_display_transform(before, caps).len()
             };
+            let drawing_face_height = |renderer: &Self| {
+                if paragraph_style.word_platform
+                    != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    || paragraph_style.exact_line_spacing
+                    || paragraph_style.word_grid_line_sizing.is_some()
+                {
+                    return 0.0;
+                }
+                // An explicitly formatted paragraph mark supplies the
+                // pitch of a picture-only line, even when the drawing
+                // runs declare other sizes. Otherwise use the run face.
+                let mark = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|p| p.mark_run_properties.as_ref())
+                    .filter(|mark| {
+                        mark.font_size.is_some()
+                            || mark.fonts.is_some()
+                            || mark.font_family.is_some()
+                    })
+                    .and_then(|p| renderer.effective_run_properties(paragraph, Some(p)));
+                let style = if let Some(mark) = &mark {
+                    renderer.resolve_applied_run_style_cached(Some(mark))
+                } else {
+                    renderer.resolve_applied_run_style_cached_rc(resolved_run_properties.as_ref())
+                };
+                word_empty_paragraph_line_height_pt(&style.resolved.font_descriptor_latin_ascii)
+                    .map_or(0.0, |pt| points_to_px(pt) as f32)
+            };
             if let Some(text_box) = run.text_box.as_ref().filter(|_| field_code.is_none()) {
+                let face_height = if matches!(text_box.layout.kind, RunImageKind::Floating) {
+                    0.0
+                } else {
+                    drawing_face_height(self)
+                };
                 self.note_fitted_text_box_height(run.node_id, text_box);
                 if matches!(text_box.layout.kind, RunImageKind::Floating) {
-                    floating_text_boxes.push((run_index, text_box, floating_anchor()));
+                    // Word resets the text matrix at the anchor even if the
+                    // drawing has zero layout width and the style is unchanged.
+                    let anchor = floating_anchor();
+                    paragraph_style.record_windows_print_boundary(anchor);
+                    floating_text_boxes.push((run_index, text_box, anchor));
                     if run.text.is_empty() {
                         continue;
                     }
@@ -28708,21 +29110,35 @@ where
                         .push('\u{fffc}');
                     layout_text.push('\u{fffc}');
                     current_pos = layout_text.len();
-                    let width = text_box.width_px.unwrap_or(200.0).max(1.0);
-                    let saved_height = text_box.height_px.unwrap_or(line_height * 2.0).max(
-                        // On Word for Mac the text beside a low text box sizes
-                        // the line, not the box.
-                        if paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                        {
-                            1.0
-                        } else {
-                            line_height
-                        },
-                    );
+                    let effects = self.inline_text_box_effects(text_box);
+                    let width = text_box
+                        .width_px
+                        .map(inline_shape_extent)
+                        .unwrap_or(200.0)
+                        .max(1.0)
+                        + effects.left
+                        + effects.right;
+                    let saved_height = text_box
+                        .height_px
+                        .map(inline_shape_extent)
+                        .unwrap_or(line_height * 2.0)
+                        .max(
+                            // On Word for Mac the text beside a low text box sizes
+                            // the line, not the box.
+                            if face_height > 0.0
+                                || paragraph_style.word_platform
+                                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                            {
+                                1.0
+                            } else {
+                                line_height
+                            },
+                        );
                     let height = self
                         .fitted_text_box_height(text_box, run.node_id)
                         .unwrap_or(saved_height)
+                        + effects.top
+                        + effects.bottom
                         + self.inline_text_box_outline_space_px(text_box);
                     inline_text_boxes.insert(start_pos, (run_index, text_box.clone()));
                     run_styles.push(RunStyle {
@@ -28735,14 +29151,16 @@ where
                             width,
                             height,
                             descent: 0.0,
-                            face_height: Some(0.0),
+                            face_height: Some(face_height),
                         }),
                     });
                     continue;
                 }
             } else if let Some(image) = run.image.as_ref().filter(|_| field_code.is_none()) {
                 if matches!(image.layout.kind, RunImageKind::Floating) {
-                    floating_images.push((run_index, image, floating_anchor()));
+                    let anchor = floating_anchor();
+                    paragraph_style.record_windows_print_boundary(anchor);
+                    floating_images.push((run_index, image, anchor));
                     if run.text.is_empty() {
                         continue;
                     }
@@ -28756,6 +29174,11 @@ where
                     current_pos = layout_text.len();
                     let (width, height) = inline_picture_size(image, line_height);
                     inline_images.insert(start_pos, (run_index, image));
+                    let face_height = if uses_word_drawing_metrics(image) {
+                        drawing_face_height(self)
+                    } else {
+                        0.0
+                    };
                     run_styles.push(RunStyle {
                         start: start_pos,
                         end: current_pos,
@@ -28766,7 +29189,7 @@ where
                             width,
                             height,
                             descent: 0.0,
-                            face_height: Some(0.0),
+                            face_height: Some(face_height),
                         }),
                     });
                     continue;
@@ -28777,11 +29200,18 @@ where
             // buffer so run boundaries do not each incur a fresh allocation.
             segment.clear();
             note_marker_text.clear();
-            // Word sets its field syntax error in bold.
-            let resolved_run_properties = if run
-                .field
-                .as_ref()
-                .is_some_and(|field| field.shows_word_syntax_error())
+            // Word updates missing page references before fitting the
+            // right-aligned tab. Both the message and its weight matter.
+            let missing_reference = field_code.is_none()
+                && run
+                    .field
+                    .as_ref()
+                    .is_some_and(|field| self.prints_missing_page_reference(field));
+            let resolved_run_properties = if missing_reference
+                || run
+                    .field
+                    .as_ref()
+                    .is_some_and(|field| field.shows_word_syntax_error())
             {
                 let mut properties = resolved_run_properties
                     .as_deref()
@@ -28801,7 +29231,10 @@ where
                 // the same visible byte space as ordinary text. A freshly
                 // resolved value replaces that saved result; it must not be
                 // appended or the field would render twice.
-                let value = if matches!(field.kind, RunFieldKind::PageNumber) {
+                let value = if missing_reference {
+                    let japanese = crate::fields::FieldEnvironment::default().japanese;
+                    Some(crate::fields::undefined_bookmark_message(japanese).to_owned())
+                } else if matches!(field.kind, RunFieldKind::PageNumber) {
                     self.windows_later_page_number(&layout_text, line_height)
                 } else {
                     None
@@ -29167,7 +29600,26 @@ where
                 run_layout_starts[run_index]..end,
             );
         }
-        if layout_text.contains('\n')
+        // Runs, fields and note markers have now contributed all their
+        // layout text. Most paragraphs contain no breaks. Scan those once
+        // and share the result across wrapping, float and widow planning.
+        let (has_line_break, has_page_break, has_column_break) = {
+            const PAGE: u8 = PAGE_BREAK_CHAR as u8;
+            const COLUMN: u8 = jade_docx_reader::COLUMN_BREAK_CHAR as u8;
+            let bytes = layout_text.as_bytes();
+            match memchr::memchr3(b'\n', PAGE, COLUMN, bytes) {
+                None => (false, false, false),
+                Some(first) => {
+                    let tail = &bytes[first..];
+                    (
+                        tail.contains(&b'\n'),
+                        tail.contains(&PAGE),
+                        tail.contains(&COLUMN),
+                    )
+                }
+            }
+        };
+        if has_line_break
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_style.word_grid_line_sizing.is_none()
@@ -29391,7 +29843,6 @@ where
                         self.column_layout.width(column),
                     )
                 });
-        let float_anchor_page = self.current_page_number;
         let mut floating_paint_objects = floating_images
             .iter()
             .map(
@@ -29414,6 +29865,24 @@ where
             )
             .collect::<Vec<_>>();
         floating_paint_objects.sort_by_key(FloatingPaintObject::run_index);
+        // A paragraph-relative top-and-bottom drawing is measured
+        // from the paragraph's start, including the space before it.
+        // If it covers the first line, keep that space below the
+        // drawing. A drawing lower down must not move with the line.
+        if paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && applied_spacing_before > 0.0
+            && !spacing_advanced_page
+            && floating_paint_objects.iter().any(|object| {
+                let layout = object.layout();
+                layout.wrap == WrapMode::TopAndBottom
+                    && layout.position_v.as_ref().is_some_and(|pos| {
+                        pos.relative_from.as_deref() == Some("paragraph") && pos.offset_px.is_some()
+                    })
+            })
+        {
+            self.float_space_before_px = applied_spacing_before;
+        }
         let mut fitted_shape_heights = HashMap::new();
         for &(run_index, text_box, _) in &floating_text_boxes {
             if text_box.extras().fits_shape_to_text
@@ -29428,6 +29897,51 @@ where
                 }
             }
         }
+        // A paragraph-relative object displaced below a floating table
+        // can carry its anchor to the next page. Resolve that before any
+        // wrapping or page-relative exclusions are recorded.
+        if paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !floating_paint_objects.is_empty()
+            && !self.measuring_keep_next
+            && self.column_layout.count() == 1
+            && !has_page_break
+            && self.drawing_table_frames().next().is_some()
+        {
+            let collisions = self.plan_windows_drawing_overlap(
+                paragraph_index,
+                &floating_paint_objects,
+                &fitted_shape_heights,
+                FloatingImageAnchors {
+                    paragraph_top: float_anchor_top,
+                    line_height,
+                    column: float_anchor_column,
+                    text: None,
+                    resolved: None,
+                },
+                |_, _| (0, float_anchor_column),
+                false,
+                |_, _| Ok(None),
+            )?;
+            if floating_paint_objects.iter().any(|drawing| {
+                drawing
+                    .layout()
+                    .position_v
+                    .as_ref()
+                    .is_some_and(|position| position.relative_from.as_deref() == Some("paragraph"))
+                    && collisions.get(&drawing.run_index()).is_some_and(|placed| {
+                        placed.y + placed.height > self.effective_body_bottom()
+                            && self
+                                .drawing_table_frames()
+                                .any(|table| (placed.y - table.bounds().3).abs() < 0.1)
+                    })
+            }) {
+                self.force_page_break()?;
+                paragraph_top_y = self.current_y;
+            }
+        }
+        let float_anchor_page = self.current_page_number;
+        let float_anchor_top = self.float_anchor_top(body_element_index, paragraph_top_y);
         let pin_line_anchors = (floating_paint_objects.len() > 1
             || !floating_text_boxes.is_empty())
             && floating_paint_objects
@@ -29948,6 +30462,15 @@ where
             sole_inline_picture(paragraph).map_or(line_height, |image| {
                 line_height.max(inline_picture_size(image, line_height).1)
             })
+        } else if !paragraph_style.exact_line_spacing && layout_text.trim_matches(' ') == "\u{fffc}"
+        {
+            // The full height of a lone inline object can reach a
+            // page-fixed exclusion several lines below its top.
+            run_styles
+                .iter()
+                .filter_map(|run| run.inline_object)
+                .map(|object| object.height + object.descent)
+                .fold(line_height, f64::max)
         } else {
             line_height
         };
@@ -29961,6 +30484,7 @@ where
             paragraph_style.word_grid_line_sizing.is_none(),
             None,
             float_line_bottom_leading,
+            paragraph_style.line_indent(0),
         );
         if let Some((first_lines_end, earlier_line_advance)) =
             self.joined_render.as_ref().and_then(|joined| {
@@ -30069,10 +30593,31 @@ where
             && paragraph_style.word_grid_line_sizing.is_none()
             && jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
                 .is_some_and(|multiple| multiple > 1.0);
+        // At the page foot a blank line still has a font box. The lower
+        // half of the line-grid padding may cross the bottom margin.
+        let windows_blank_grid_line = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.word_grid_line_sizing.is_some()
+            && !has_inline_objects
+            && (layout_text == jade_docx_reader::PAGE_BREAK_STR
+                || layout_text.is_empty()
+                    && self
+                        .document_east_asian_rules
+                        .compatibility_mode
+                        .unwrap_or(15)
+                        >= 15);
+        let windows_empty_label = paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && layout_text.is_empty()
+            && pending_numbering
+                .as_ref()
+                .is_some_and(PendingNumberingRender::has_text_label);
         let (paragraph_mark_font_box, object_line_extra_px) = if (paragraph_style.word_platform
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
             && (object_only || text_single_line_spacing))
             || windows_object_mark
+            || windows_blank_grid_line
+            || windows_empty_label
         {
             let mark = paragraph
                 .properties
@@ -30116,7 +30661,10 @@ where
                     jade_docx_layout::line_metrics::word_latin_font_line_height_pt(descriptor)
                         .map(|single| points_to_px(single) * (multiple - 1.0))
                 });
-            let mark_box = (object_only || mark_shares_last_run_font)
+            let mark_box = (object_only
+                || mark_shares_last_run_font
+                || windows_blank_grid_line
+                || windows_empty_label)
                 .then(|| jade_docx_layout::line_metrics::word_font_vertical_metrics_px(descriptor))
                 .flatten();
             // Word for Mac 16.118 sets a line of nothing but objects on its
@@ -30254,7 +30802,20 @@ where
             let numbering_ascent = pending_numbering
                 .as_ref()
                 .and_then(|numbering| self.numbering_first_line_ascent(numbering));
-            for _ in 0..(blockers.len() + square_shapes.len()) {
+            let far_edges = if !legacy
+                && !blockers.is_empty()
+                && paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            {
+                paragraph_style
+                    .float_line_segments
+                    .iter()
+                    .filter(|s| s.shares_band_with_previous && !s.windows_square_drawing)
+                    .count()
+            } else {
+                0
+            };
+            for _ in 0..(blockers.len() + square_shapes.len() + far_edges) {
                 let lines = self.wrap_text_into_lines_cached(
                     &layout_text,
                     &run_styles,
@@ -30295,6 +30856,23 @@ where
                 let Some(split_line) = split_line else {
                     break;
                 };
+                // A word moved back from a soft wrap can land on a
+                // narrow strip beyond a floating table. Skip just this
+                // strip if the next band can take it, keeping the text
+                // already fitted on the near side of the table.
+                if far_edges > 0
+                    && paragraph_style.line_shares_float_band(split_line)
+                    && !paragraph_style.float_line_segments[split_line].windows_square_drawing
+                    && lines[split_line]
+                        .clusters
+                        .iter()
+                        .all(|c| c.text.as_bytes().iter().all(u8::is_ascii_alphanumeric))
+                    && paragraph_style.line_base_width(full_width, split_line + 1)
+                        > paragraph_style.line_base_width(full_width, split_line)
+                {
+                    paragraph_style.float_line_segments.remove(split_line);
+                    continue;
+                }
                 let mut band = split_line;
                 while paragraph_style.line_shares_float_band(band) {
                     band -= 1;
@@ -30376,6 +30954,7 @@ where
                     paragraph_style.word_grid_line_sizing.is_none(),
                     None,
                     float_line_bottom_leading,
+                    paragraph_style.line_indent(0),
                 );
             }
         }
@@ -30496,7 +31075,7 @@ where
                     )
                 };
                 let fixed_page_clearance = self.column_layout.count() == 1
-                    && !layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
+                    && !has_column_break
                     && lookahead_exclusions.as_deref().is_some_and(|bounds| {
                         bounds.iter().any(|bounds| bounds.fixed_wrap_span.is_some())
                     });
@@ -30506,7 +31085,7 @@ where
                     proposed.extend(lookahead_exclusions.iter().flatten().cloned());
                     cleared.float_line_segments = self.plan_paragraph_float_segments(
                         self.current_y,
-                        line_height,
+                        if mac { line_height } else { float_line_height },
                         x,
                         column_right - cleared.right_indent,
                         &proposed,
@@ -30514,6 +31093,7 @@ where
                         cleared.word_grid_line_sizing.is_none(),
                         table_spacing,
                         float_line_bottom_leading,
+                        cleared.line_indent(0),
                     );
                     let lines = self.wrap_text_into_lines_cached(
                         &layout_text,
@@ -30550,14 +31130,15 @@ where
                 if fixed_page_clearance {
                     if lookahead.crosses_section() {
                         lookahead.record_continuous_fit(self.current_page_number, same_flow);
-                    } else if !same_flow {
+                    } else if !same_flow && !lookahead.defer_later_anchor(self.current_page_number)
+                    {
                         // If the cleared bands cannot share the page with the
                         // anchor, Word moves the anchor and keeps this paragraph.
                         defer_fixed_anchor_from_page = Some(self.current_page_number);
                     }
                 }
                 if let Some(lookahead_exclusions) = lookahead_exclusions.filter(|_| same_flow) {
-                    if layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR) {
+                    if has_column_break {
                         fixed_column_lookahead.extend(
                             lookahead_exclusions
                                 .iter()
@@ -30580,7 +31161,7 @@ where
             if table_spacing.is_some() || float_lookahead_applied.is_some() {
                 paragraph_style.float_line_segments = self.plan_paragraph_float_segments(
                     self.current_y,
-                    line_height,
+                    if mac { line_height } else { float_line_height },
                     x,
                     column_right - paragraph_style.right_indent,
                     &exclusions,
@@ -30588,6 +31169,7 @@ where
                     paragraph_style.word_grid_line_sizing.is_none(),
                     table_spacing,
                     float_line_bottom_leading,
+                    paragraph_style.line_indent(0),
                 );
                 if let Some(applied) = float_lookahead_applied.as_mut().filter(|_| mac) {
                     let lines = self.wrap_text_into_lines_cached(
@@ -30655,8 +31237,18 @@ where
                         && earlier_page_offset(object.anchor_offset(), object.layout()).is_none()
                 })
                 .all(|object| float_lookahead::page_relative_top_bottom_drawing(object.layout()));
+        // Windows counts lines for widow control only up to a hard page
+        // break. The text beyond that break (including the empty end mark)
+        // cannot force the line carrying the break onto the next page.
         let split_widow_at_authored_breaks = destination_page_lookahead.is_some()
-            && layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR);
+            && has_column_break
+            || paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && has_page_break
+                // An earlier column boundary belongs to the source flow.
+                // Replan the break and its floating anchor in that column.
+                && (!has_column_break || layout_text.find(PAGE_BREAK_CHAR)
+                      < layout_text.find(jade_docx_reader::COLUMN_BREAK_CHAR));
         let replan_fixed_breaks = owns_fixed_clearance
             || destination_page_lookahead.is_some()
             || keep_fixed_leading_columns
@@ -30714,6 +31306,7 @@ where
         // anchor line and still paint on that line's page. Reserve sequence
         // numbers before capture so equal relativeHeight draws keep run order.
         let mut text_anchored_pictures = TextRelativePictures {
+            characters: Vec::new(),
             pictures: Vec::new(),
             drawings: Vec::new(),
             flow_top: (
@@ -30751,13 +31344,27 @@ where
                 anchor_offset: offset,
             } = object
             {
+                let preceding_offset = || {
+                    layout_text
+                        .get(..offset)
+                        .and_then(|prefix| prefix.grapheme_indices(true).next_back())
+                        .map_or(offset, |(preceding, _)| preceding)
+                };
+                if !mac
+                    && image.layout.position_h.as_ref().is_some_and(|pos| {
+                        pos.relative_from.as_deref() == Some("character") && pos.offset_px.is_some()
+                    })
+                {
+                    text_anchored_pictures.characters.push(PictureCharacter {
+                        offset,
+                        preceding: preceding_offset(),
+                        position: None,
+                    });
+                }
                 if let Some(sequence) = sequence
                     .filter(|_| Self::windows_no_wrap_picture_uses_text_anchor(&image.layout))
                 {
-                    let preceding_offset = layout_text
-                        .get(..offset)
-                        .and_then(|prefix| prefix.grapheme_indices(true).next_back())
-                        .map_or(offset, |(preceding, _)| preceding);
+                    let preceding_offset = preceding_offset();
                     text_anchored_pictures
                         .pictures
                         .push(DeferredTextAnchoredPicture {
@@ -30854,8 +31461,7 @@ where
             // continued from the previous page, or the first line whose
             // references were renumbered on the page they moved to.
             let mut resume_from = note_resume_from.min(layout_text.len());
-            let mixed_picture_breaks = layout_text.contains(jade_docx_reader::COLUMN_BREAK_CHAR)
-                && layout_text.contains(jade_docx_reader::PAGE_BREAK_CHAR);
+            let mixed_picture_breaks = has_column_break && has_page_break;
             let mut restarts = 0usize;
             let mut first_line_positioned = false;
             let mut continuing_in_column = false;
@@ -31007,6 +31613,7 @@ where
                         style.word_grid_line_sizing.is_none(),
                         None,
                         float_line_bottom_leading,
+                        style.line_indent(0),
                     );
                 }
                 if page_relative_clearance
@@ -31159,6 +31766,7 @@ where
                             style.word_grid_line_sizing.is_none(),
                             None,
                             float_line_bottom_leading,
+                            cleared.line_indent(0),
                         );
                         let lines = self.wrap_text_into_lines_cached(
                             text,
@@ -31340,7 +31948,25 @@ where
                     if continuing_in_column {
                         0.0
                     } else {
+                        requested_before
+                    },
+                    if continuing_in_column {
+                        0.0
+                    } else {
                         applied_spacing_before
+                    },
+                    if paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && slice_origin + text.len() == layout_text.len()
+                        && !self.contextual_suppresses_spacing_after(body_element_index)
+                    {
+                        jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                            paragraph,
+                            line_height_points,
+                            self.paragraph_spacing_grid_pitch_pt(paragraph),
+                        )
+                    } else {
+                        0.0
                     },
                     opens_with_page_break && !continuing_in_column,
                     spacing_advanced_page && !continuing_in_column,
@@ -31497,7 +32123,29 @@ where
                 .map_or((min_top_offset, content_height), |(ascent, descent)| {
                     (-ascent, ascent + descent)
                 });
-            let line_height = if (framed_numbering || mac_tall_label.is_some())
+            // With no body text the mark still supplies the descent. A
+            // taller label contributes its ascent before Word multiplies
+            // the empty line or centres its contents on the line grid.
+            let label_box = paragraph_mark_font_box
+                .filter(|_| windows_empty_label && !framed_numbering)
+                .zip(jade_docx_layout::line_metrics::word_auto_line_multiple(
+                    spacing_ref,
+                ))
+                .and_then(|(mark, multiple)| {
+                    let label = self.numbering_first_line_ascent(pending_numbering.as_ref()?)?;
+                    (label > mark.0).then_some((label, label + mark.1, multiple))
+                });
+            let (min_top_offset, content_height) = label_box
+                .map_or((min_top_offset, content_height), |(ascent, height, _)| {
+                    (-ascent, height)
+                });
+            let line_height = if let Some((_, single, multiple)) = label_box {
+                paragraph_style
+                    .word_grid_line_sizing
+                    .map_or(single * multiple, |sizing| {
+                        sizing.line_height_px(Some(single), line_height)
+                    })
+            } else if (framed_numbering || mac_tall_label.is_some())
                 && !paragraph_style.exact_line_spacing
             {
                 paragraph_style
@@ -31525,13 +32173,39 @@ where
             // two-line minimum rather than a single orphaned line.
             let required_height = if self.pageless_mode {
                 line_height
+            } else if windows_blank_grid_line && pending_numbering.is_none() && !keep_next_enabled {
+                // As on a visible line, fit the centered mark on this page
+                // and advance by the complete pitch after it is placed.
+                paragraph_mark_font_box.map_or(line_height, |(ascent, descent)| {
+                    ((line_height + ascent + descent) * 0.5).min(line_height)
+                })
+            } else if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && paragraph_style.word_grid_line_sizing.is_none()
+                && pending_numbering.is_none()
+                && !keep_next_enabled
+                && layout_text.is_empty()
+            {
+                // An empty paragraph uses the same fitting band as a
+                // whitespace-only line. Its trailing leading may cross
+                // the page foot, but still advances the next paragraph.
+                let multiple = jade_docx_layout::line_metrics::word_auto_line_multiple(spacing_ref)
+                    .unwrap_or(1.0);
+                line_height / multiple.max(1.0)
             } else {
                 empty_keep_next_required_height(line_height, keep_next_enabled)
             };
             let skipped_float_height = paragraph_style.skipped_float_height_before(0, line_height);
             if skipped_float_height > 0.0 {
+                let page = self.current_page_number;
                 self.ensure_space(skipped_float_height)?;
-                self.current_y += skipped_float_height;
+                if self.current_page_number == page
+                    || owns_fixed_clearance
+                    || paragraph_style.word_platform
+                        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    self.current_y += skipped_float_height;
+                }
             }
             if !self.rendering_hanging_section_mark {
                 self.ensure_space(required_height)?;
@@ -31565,7 +32239,47 @@ where
             if vertical_column.is_none() {
                 self.current_y += line_height;
             }
-            let baseline = top + top_leading - min_top_offset;
+            // An empty list item has no text segments, but its label
+            // shares the printer baseline of an ordinary text line.
+            let print_page = (paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !self.pageless_mode()
+                && !paragraph_style.bidi
+                && vertical_column.is_none()
+                && !numbering_consumed
+                && pending_numbering
+                    .as_ref()
+                    .is_some_and(PendingNumberingRender::has_text_label))
+            .then(|| {
+                self.host
+                    .windows_print_page(self.page_width, self.page_height)
+            })
+            .flatten();
+            let baseline = print_page.map_or_else(
+                || top + top_leading - min_top_offset,
+                |page| {
+                    let after_px = if self.contextual_suppresses_spacing_after(body_element_index) {
+                        0.0
+                    } else {
+                        jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                            paragraph,
+                            line_height_points,
+                            self.paragraph_spacing_grid_pitch_pt(paragraph),
+                        )
+                    };
+                    page.baseline(jade_docx_layout::windows_print::PrintLine {
+                        top_px: top,
+                        before_px: applied_spacing_before,
+                        after_px,
+                        height_px: line_height,
+                        ascent_px: -min_top_offset,
+                        descent_px: content_height + min_top_offset,
+                        leading_px: top_leading,
+                        minimum_extra_px: 0.0,
+                        exact: exact_line_baseline_share.is_some(),
+                    })
+                },
+            );
             let absolute_top = self.page_offset_y + top;
             let content_top = baseline + min_top_offset;
             let right_limit = column_right - paragraph_style.right_indent;
@@ -31615,7 +32329,11 @@ where
             let mut final_end_x = line_start_x;
 
             if !numbering_consumed {
-                if let Some(numbering) = pending_numbering.as_ref() {
+                if let Some(numbering) = pending_numbering.as_mut() {
+                    if vertical_column.is_none() {
+                        numbering.number_x +=
+                            line_start_x - (x + paragraph_style.first_line_indent);
+                    }
                     // Empty numbered paragraphs still need cached marker draw commands.
                     // Visible-page bitmap refresh can replay the paragraph cache after Enter,
                     // and dropping the marker here makes the new empty item look blank until
@@ -31796,12 +32514,18 @@ where
                     image,
                     anchor_offset,
                 } => {
+                    let character_x = PictureCharacter::x(
+                        &text_anchored_pictures.characters,
+                        anchor_offset,
+                        self.current_page_number,
+                    );
                     let mut text_anchor = early_picture_anchor.or_else(|| {
                         self.floating_picture_text_anchor(
                             paragraph_index,
                             anchor_offset,
                             &image.layout,
                         )
+                        .map(|(x, y)| (character_x.unwrap_or(x), y))
                     });
                     if self.current_page_number == float_anchor_page {
                         if let Some(provisional) = text_anchored_picture_exclusions.get(&run_index)
@@ -31815,6 +32539,7 @@ where
                                 line_height,
                                 drawing_column,
                                 provisional,
+                                character_x,
                             );
                         }
                     }
@@ -32243,6 +32968,8 @@ where
                 layout_cache_start_last_line_baseline_abs,
                 self.last_line_baseline + self.page_offset_y,
             );
+            result.local_end_y = self.current_y;
+            result.local_end_baseline = self.last_line_baseline;
             result.trailing_spacing_after = self.trailing_spacing_after.map(|tail| tail.amount);
             result.trailing_spacing_after_consumed =
                 self.current_spacing_after_consumed().unwrap_or(f64::NAN);
@@ -32416,7 +33143,12 @@ where
     fn paragraph_loses_its_number(paragraph: &Paragraph, options: &Options) -> bool {
         use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
         let platform = word_layout_platform();
-        if platform == WordLayoutPlatform::Mac && is_empty_section_mark(paragraph) {
+        if paragraph
+            .properties
+            .as_ref()
+            .is_some_and(|props| props.section.is_some())
+            && is_empty_section_mark(paragraph)
+        {
             return true;
         }
         if options.render_changes && platform == WordLayoutPlatform::Mac {
@@ -32544,21 +33276,24 @@ where
     }
 
     /// The positioned `w:framePr` frame of a body, header or footer paragraph.
-    /// Drop caps, notes, vertical sections and, in Word for Windows, headers
-    /// and footers keep the in-flow path. Word for Mac 16.118 centres a framed
-    /// page number on the footer line after it, which then has one line.
+    /// Drop caps, notes and vertical sections keep the in-flow path. Word
+    /// positions a framed page number over the following footer paragraph
+    /// without reserving a second line at the bottom of the body.
     fn body_paragraph_frame(
         &self,
         paragraph: &Paragraph,
         body_element_index: usize,
     ) -> Option<ParagraphFrame> {
-        if body_element_index == usize::MAX
-            || (self.rendering_header_footer_story
-                && jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
-            || self.rendering_note_story
-            || self.pageless_mode
-            || matches!(
+        if body_element_index == usize::MAX || !self.allows_paragraph_frames() {
+            return None;
+        }
+        Self::paragraph_frame_properties(paragraph)
+    }
+
+    fn allows_paragraph_frames(&self) -> bool {
+        !self.rendering_note_story
+            && !self.pageless_mode
+            && !matches!(
                 self.current_text_direction,
                 Some(
                     TextDirection::TbRl
@@ -32568,9 +33303,9 @@ where
                         | TextDirection::TbLrV
                 )
             )
-        {
-            return None;
-        }
+    }
+
+    fn paragraph_frame_properties(paragraph: &Paragraph) -> Option<ParagraphFrame> {
         let props = paragraph.properties.as_ref()?;
         if props.drop_cap.is_some() {
             return Self::word_drop_cap_frame(props);
@@ -33094,6 +33829,33 @@ where
             implicit_line_box_pt,
             default_line_spacing_multiplier,
         );
+        // Empty paragraphs bypass the wrapped-line pass. Windows Word still
+        // fits their mark to whole grid pitches and applies the line multiple
+        // to the pitch, just as it does for a visible line.
+        if word_layout_platform() == WordLayoutPlatform::Windows
+            && word_grid_line_box
+            && paragraph.runs.iter().all(|run| {
+                run.text.bytes().all(|byte| byte == b'\t')
+                    && run.image.is_none()
+                    && run.text_box.is_none()
+                    && run.math.is_none()
+                    && run.note_separator.is_none()
+            })
+        {
+            if let (Some(single), Some(grid)) = (
+                single_line_pt,
+                jade_docx_layout::line_metrics::WordGridLineSizing::new(
+                    spacing_ref,
+                    snap_to_grid,
+                    current_doc_grid,
+                    section_content_height_pt,
+                ),
+            ) {
+                let height =
+                    grid.line_height_px(Some(points_to_px(single)), points_to_px(line_height));
+                return Ok(((height * 0.75) as f32, None));
+            }
+        }
         if word_font_line_box {
             if let Some(blank_run) = Self::paragraph_blank_line_run_properties(paragraph) {
                 let effective = self.effective_run_properties_rc(paragraph, blank_run);
@@ -33133,10 +33895,9 @@ where
     }
 
     /// The run properties Word sizes a paragraph's only line by when the
-    /// paragraph draws nothing: its mark's when it has no text, or its first
-    /// run's when it holds only tabs and ASCII spaces, which Word sets in the
-    /// Latin face (Word for Mac 16.113 gives a tab-only 10.5pt Century/MS
-    /// Mincho paragraph Century's 12.6pt line, not MS Mincho's 13.65pt).
+    /// paragraph draws nothing. In Windows Word, ordinary spaces, tabs and
+    /// ideographic spaces alone leave sizing to the mark. A nonbreaking space keeps
+    /// the blank run's Latin face.
     /// Word for Mac 16.118 sizes a paragraph of nothing but blanks by its mark:
     /// ideographic spaces in 10.5pt MS Mincho over a Century mark make a 12.6pt
     /// line, and 10.5pt spaces over a 10pt Calibri mark a 12.2pt one.
@@ -33149,7 +33910,9 @@ where
         let mut first_blank_run = None;
         let mut has_object = false;
         for run in &paragraph.runs {
-            if run.note_separator.is_some() {
+            if run.note_separator.is_some()
+                || jade_docx_layout::line_metrics::windows_page_counter(run)
+            {
                 return None;
             }
             has_object |= run.image.is_some() || run.text_box.is_some() || run.math.is_some();
@@ -33164,7 +33927,7 @@ where
             } else {
                 run.text
                     .chars()
-                    .all(|ch| matches!(ch, '\t' | ' ' | '\u{a0}'))
+                    .all(|ch| matches!(ch, '\t' | ' ' | '\u{a0}' | '\u{3000}'))
             };
             if !blank {
                 return None;
@@ -33174,12 +33937,21 @@ where
         if first_blank_run.is_some() && has_object {
             return None;
         }
-        Some(first_blank_run.filter(|_| !mac).unwrap_or_else(|| {
-            paragraph
-                .properties
-                .as_ref()
-                .and_then(|props| props.mark_run_properties.as_ref())
-        }))
+        let only_separators = paragraph.runs.iter().all(|run| {
+            run.text
+                .chars()
+                .all(|ch| matches!(ch, '\t' | ' ' | '\u{3000}'))
+        });
+        Some(
+            first_blank_run
+                .filter(|_| !mac && !only_separators)
+                .unwrap_or_else(|| {
+                    paragraph
+                        .properties
+                        .as_ref()
+                        .and_then(|props| props.mark_run_properties.as_ref())
+                }),
+        )
     }
 
     /// Whether nothing but pictures and shapes shows among the blanks and line
@@ -33244,7 +34016,9 @@ where
         let space_for_underline = self.document_east_asian_rules.space_for_underline;
         let mut previous: Option<(Option<&RunProperties>, Rc<AppliedRunStyle>, f32, f32)> = None;
         for run in &paragraph.runs {
-            if (run.text.is_empty() && run.note_separator.is_none())
+            if (run.text.is_empty()
+                && run.note_separator.is_none()
+                && !jade_docx_layout::line_metrics::windows_page_counter(run))
                 || run.suppresses_line_height_contribution()
             {
                 continue;
@@ -33258,7 +34032,7 @@ where
                 _ => {
                     let effective =
                         self.effective_run_properties_rc(paragraph, run.properties.as_ref());
-                    let style = self.resolve_applied_run_style_cached_rc(effective.as_ref());
+                    let style = self.resolve_line_height_style(effective.as_ref());
                     let border_extent = word_run_border_extent_pt(effective.as_deref());
                     let underline_depth = if space_for_underline {
                         jade_docx_layout::line_metrics::word_space_for_underline_depth_pt(
@@ -33403,8 +34177,9 @@ where
         let mut known_len = 0;
         let mut tallest = (0.0_f64, 0.0_f64);
         let mut mixed = false;
-        // The properties and box of the last run that showed text.
-        let mut previous_properties: Option<&Rc<RunProperties>> = None;
+        // Only blanks inherit a previous extent unconditionally. Equal run
+        // properties can select different font slots, for instance a Latin
+        // bullet and Japanese text in the same Calibri/MS Gothic style.
         let mut previous_extent: Option<(f64, f64)> = None;
         for run in run_styles {
             if run.inline_object.is_some() {
@@ -33413,13 +34188,7 @@ where
             let text = layout_text.get(run.start..run.end)?;
             let visible = text_has_visible_char(text);
             let extent = match previous_extent {
-                Some(extent)
-                    if !visible
-                        || previous_properties.map(Rc::as_ptr)
-                            == run.properties.as_ref().map(Rc::as_ptr) =>
-                {
-                    extent
-                }
+                Some(extent) if !visible => extent,
                 _ => {
                     let properties = run.properties.as_deref();
                     if properties.is_some_and(|props| {
@@ -33445,8 +34214,7 @@ where
                     match found {
                         Some(extent) => extent,
                         None => {
-                            let style =
-                                self.resolve_applied_run_style_cached_rc(run.properties.as_ref());
+                            let style = self.resolve_line_height_style(run.properties.as_ref());
                             let (ascent, descent) = self
                                 .word_run_faces(&style.resolved, east_asian_faces_size_lines)
                                 .run_vertical_extent_pt(
@@ -33466,7 +34234,6 @@ where
             };
             if visible {
                 mixed |= previous_extent.is_some_and(|earlier| earlier != extent);
-                previous_properties = run.properties.as_ref();
                 previous_extent = Some(extent);
                 tallest = (tallest.0.max(extent.0), tallest.1.max(extent.1));
             }
@@ -33483,6 +34250,32 @@ where
             multiple,
             runs: runs.into(),
         })
+    }
+
+    /// Windows takes proportional leading from the unraised face even
+    /// when the largest type is a superscript. Use the same size for the
+    /// paragraph's tallest run and each wrapped line. Keep the original
+    /// properties for shaping, placement, painting and editing.
+    fn resolve_line_height_style(
+        &self,
+        properties: Option<&Rc<RunProperties>>,
+    ) -> Rc<AppliedRunStyle> {
+        use jade_docx_layout::line_metrics::{
+            word_ignores_script_shift_for_line_height, word_layout_platform, WordLayoutPlatform,
+        };
+        let style = self.resolve_applied_run_style_cached_rc(properties);
+        if let Some(props) = properties.filter(|p| {
+            matches!(
+                p.baseline.as_deref(),
+                Some("superscript" | "super" | "subscript" | "sub")
+            ) && word_layout_platform() == WordLayoutPlatform::Windows
+                && word_ignores_script_shift_for_line_height(style.families.latin_ascii_stack())
+        }) {
+            let mut normal = props.as_ref().clone();
+            normal.baseline = None;
+            return self.resolve_applied_run_style_cached(Some(&normal));
+        }
+        style
     }
 
     /// [`WordRunFaces`] of `resolved`'s font descriptors, parsed once per
@@ -34926,6 +35719,7 @@ where
         east_asian.then_some(latin_leading).flatten()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn windows_flexible_line(
         &self,
         line: &WrappedLine,
@@ -34934,12 +35728,21 @@ where
         mark_line_height: Option<f64>,
         minimum: Option<jade_docx_layout::line_metrics::WordProportionalLineSizing>,
         multiple: f64,
+        numbering_ascent: Option<f64>,
     ) -> Option<text_alignment::FlexibleWordLine> {
         let mut picture_height = 0.0_f64;
         for cluster in &line.clusters {
             if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
-                let (_, image) = inline_images.get(&cluster.start)?;
-                if !uses_word_raster_alignment(image) || bottom.abs() > 1e-6 {
+                let shape = cluster
+                    .inline_object?
+                    .face_height
+                    .is_some_and(|height| height > 0.0);
+                if !shape
+                    && !inline_images
+                        .get(&cluster.start)
+                        .is_some_and(|(_, image)| uses_word_raster_alignment(image))
+                    || bottom.abs() > 1e-6
+                {
                     return None;
                 }
                 picture_height = picture_height.max(-top);
@@ -34971,19 +35774,59 @@ where
                 }
                 previous_font_slot = Some(layout.font_slot);
                 let descriptor = style.resolved.descriptor_for_slot(layout.font_slot);
+                // Word compresses the natural line box before displacing
+                // superscripts/subscripts. Their reduced ink must not enlarge
+                // a line where the corresponding unshifted run would fit.
+                let script = style.script_shift_px != 0.0
+                    && segment.text.is_ascii()
+                    && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
+                        style.families.latin_ascii_stack(),
+                    );
+                let original;
+                let descriptor = if script {
+                    let size = segment
+                        .properties
+                        .as_deref()
+                        .and_then(|p| p.font_size)
+                        .unwrap_or(12.0);
+                    original = format!(
+                        "{}{size:.2}pt {}",
+                        style.font_style_prefix,
+                        style.families.latin_ascii_stack()
+                    );
+                    original.as_str()
+                } else {
+                    descriptor.as_ref()
+                };
                 let (ascent, descent, leading) =
                     jade_docx_layout::line_metrics::word_windows_flexible_alignment_font_box_px(
                         descriptor,
-                    )?;
+                    )
+                    .or_else(|| {
+                        // A compressed text line scales its natural pitch
+                        // even for faces without a separate alignment box.
+                        if multiple < 1.0 && alignment.is_none() && picture_height == 0.0 {
+                            jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
+                                descriptor,
+                            )
+                            .map(|(a, d)| (a, d, 0.0))
+                        } else {
+                            None
+                        }
+                    })?;
                 let offset = alignment.map_or(0.0, |share| {
                     text_alignment::windows_baseline_offset(share, ascent, descent)
-                }) + style.baseline_shift_px;
+                }) + style.baseline_shift_px
+                    - if script { style.script_shift_px } else { 0.0 };
                 above = above.max(ascent + leading - offset);
                 below = below.max(descent + offset);
                 font_pitch = font_pitch.max(ascent + descent + leading);
             }
             previous_font_slot?;
         }
+        // A taller label raises just the first line. Compression applies
+        // to the body font pitch, never to the excess label ascent.
+        above = above.max(numbering_ascent.unwrap_or_default());
         let content_height = above + below;
         let leading = if font_pitch > 0.0 {
             minimum.map_or(0.0, |spacing| {
@@ -34993,7 +35836,14 @@ where
             if picture_height <= 0.0 {
                 return None;
             }
-            font_pitch = mark_line_height?;
+            let object_pitch = line.object_face_height_px();
+            // At-least spacing still supplies the minimum line pitch
+            // for an aligned picture on a line of its own.
+            font_pitch = if object_pitch > 0.0 && minimum.is_none() {
+                object_pitch
+            } else {
+                mark_line_height?
+            };
             (font_pitch - content_height).max(0.0)
         };
         // Word varies the text font pitch. The raster box keeps its height.
@@ -35043,7 +35893,9 @@ where
         keep_next_enabled: bool,
         top_leading_share: f64,
         exact_line_baseline_share: Option<f64>,
+        requested_before: f64,
         spacing_before: f64,
+        spacing_after: f64,
         opens_with_page_break: bool,
         spacing_advanced_page: bool,
         first_line_positioned: bool,
@@ -35395,6 +36247,39 @@ where
             (paragraph_style, wrap(paragraph_style)?)
         };
 
+        // Beside a square drawing the first interval can be too
+        // narrow for even the first word. Its empty soft wrap does not
+        // consume the first-line indent. Refit the word and any tabs
+        // from the next interval of the same physical line.
+        let mut indented_style;
+        let (paragraph_style, lines) = if paragraph_style.word_platform
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !paragraph_style.bidi
+            && paragraph_style.line_indent(0) > 0.0
+            && paragraph_style.line_shares_float_band(1)
+            && paragraph_style.float_line_segments[0].windows_square_drawing
+            && lines.first().is_some_and(|line| {
+                line.clusters.is_empty() && line.break_kind == LineBreakKind::Soft
+            }) {
+            indented_style = paragraph_style.clone();
+            let mut lines = lines;
+            while indented_style.line_shares_float_band(1)
+                && lines.first().is_some_and(|line| {
+                    line.clusters.is_empty() && line.break_kind == LineBreakKind::Soft
+                })
+            {
+                let segments = &mut indented_style.float_line_segments;
+                let skipped = segments.remove(0);
+                segments[0].shares_band_with_previous = false;
+                segments[0].skipped_lines_before = skipped.skipped_lines_before;
+                segments[0].exact_clearance_height = skipped.exact_clearance_height;
+                lines = wrap(&indented_style)?;
+            }
+            (&indented_style, lines)
+        } else {
+            (paragraph_style, lines)
+        };
+
         if lines.is_empty() {
             self.band_redraw_in_edited_paragraph = saved_band_in_edited;
             return Ok(None);
@@ -35573,12 +36458,17 @@ where
         } else {
             paragraph_style.first_content_band(lines.len())
         };
-        // Shared grid/auto plans consume the wrapper's existing font boxes.
-        // Constant-height auto paragraphs do not allocate a line-height plan.
+        // Compare with the metrics of the wrapped line. Its first visible
+        // glyph can be lower than a subsequent run in a different script.
         let numbering_ascent = pending_numbering
-            .filter(|_| {
+            .filter(|numbering| {
                 paragraph_style.word_grid_line_sizing.is_some()
                     || paragraph_style.word_proportional_line_sizing.is_some()
+                    || (paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && !paragraph_style.exact_line_spacing
+                        && paragraph_style.numbering_border_box.is_none()
+                        && numbering.picture.is_none())
             })
             .and_then(|numbering| self.numbering_first_line_ascent(numbering));
         let tall_minimum_picture = |ascent: f64| {
@@ -35586,19 +36476,26 @@ where
                 && ascent > paragraph_mark_font_box.map_or(line_height, |(ascent, _)| ascent)
         };
         // The mark sizes it: see `paragraph_blank_line_run_properties`.
-        let mac_blank_paragraph = |wrapped: &[WrappedLine]| {
-            paragraph_style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                && !paragraph_style.exact_line_spacing
+        let sized_by_mark = |wrapped: &[WrappedLine]| {
+            !paragraph_style.exact_line_spacing
                 && pending_numbering.is_none()
                 && wrapped.len() == 1
                 && !wrapped[0].clusters.is_empty()
                 && wrapped[0].clusters.iter().all(|cluster| {
-                    text_sizes_no_line(&cluster.text, paragraph_style.word_platform)
-                        && cluster.inline_object.is_none()
+                    cluster.inline_object.is_none()
+                        && match paragraph_style.word_platform {
+                            jade_docx_layout::line_metrics::WordLayoutPlatform::Mac => {
+                                text_sizes_no_line(&cluster.text, paragraph_style.word_platform)
+                            }
+                            jade_docx_layout::line_metrics::WordLayoutPlatform::Windows => cluster
+                                .text
+                                .chars()
+                                .all(|ch| matches!(ch, ' ' | '\t' | '\u{3000}')),
+                        }
                 })
         };
         let measure_line_heights = |renderer: &Self, wrapped: &Rc<[WrappedLine]>| {
-            if mac_blank_paragraph(wrapped) {
+            if sized_by_mark(wrapped) {
                 None
             } else if minimum_picture_line {
                 Some(line_height_cache::LineHeights::Fresh(
@@ -35638,7 +36535,7 @@ where
         let single_spacing = auto_line_multiple == Some(1.0);
         let multiple = auto_line_multiple.filter(|value| value.is_finite() && *value > 0.0);
         let proportional = multiple.is_some_and(|value| value != 1.0);
-        let measure_flexible_word_line = |renderer: &Self, line: &WrappedLine| {
+        let measure_flexible_word_line = |renderer: &Self, index: usize, line: &WrappedLine| {
             if !proportional
                 && !line
                     .clusters
@@ -35685,19 +36582,35 @@ where
                 },
                 minimum_spacing,
                 multiple.unwrap_or(1.0),
+                numbering_ascent
+                    .or_else(|| {
+                        paragraph_style
+                            .numbering_border_box
+                            .map(|(ascent, _)| ascent)
+                    })
+                    .filter(|_| first_band.contains(&index)),
             )
         };
+        let has_drawings = !inline_images.is_empty() || !inline_text_boxes.is_empty();
         let flexible_word_lines = (!paragraph_style.exact_line_spacing
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && paragraph_style.word_grid_line_sizing.is_none()
             && line_height_neutral_ranges.is_empty()
-            && pending_numbering.is_none()
+            && (pending_numbering.is_none()
+                || (multiple.is_some_and(|value| value < 1.0)
+                    && alignment_share.is_none()
+                    && !has_drawings
+                    // The first-line label box also represents the excess
+                    // ascent of an unbordered label larger than its text.
+                    && pending_numbering.is_some_and(|n| n.picture.is_none()
+                       && !n.display_props.as_ref().and_then(|props| props.border.as_ref())
+                           .is_some_and(|border| border.is_visible()))))
             && ((proportional
                 && (alignment_share.is_some()
-                    || !inline_images.is_empty()
+                    || has_drawings
                     || multiple.is_some_and(|value| value < 1.0)))
-                || (!inline_images.is_empty()
+                || (has_drawings
                     && (single_spacing
                         || (alignment_share.is_some() && minimum_spacing.is_some())))
                 || (alignment_share == Some(0.0)
@@ -35705,7 +36618,8 @@ where
         .then(|| {
             lines
                 .iter()
-                .map(|line| measure_flexible_word_line(self, line))
+                .enumerate()
+                .map(|(index, line)| measure_flexible_word_line(self, index, line))
                 .collect::<Vec<_>>()
         });
         let line_heights = if let Some(aligned) = flexible_word_lines
@@ -36144,7 +37058,8 @@ where
                             )?;
                             let measured: Vec<_> = wrapped
                                 .iter()
-                                .map(|line| measure_flexible_word_line(self, line))
+                                .enumerate()
+                                .map(|(index, line)| measure_flexible_word_line(self, index, line))
                                 .collect();
                             let Some((height, _)) = picture_bands_fit(&wrapped, &measured) else {
                                 return Ok(None);
@@ -36230,13 +37145,9 @@ where
                         line.break_kind,
                         LineBreakKind::Soft | LineBreakKind::Hard(_) | LineBreakKind::ParagraphEnd
                     ) && line
-                        .segments
+                        .clusters
                         .iter()
-                        .any(|segment| !segment_text_is_whitespace(&segment.text))
-                        && line
-                            .clusters
-                            .iter()
-                            .all(|cluster| cluster.inline_object_bounds_px().is_none())
+                        .all(|cluster| cluster.inline_object_bounds_px().is_none())
                 });
                 if (!padding_may_cross && plain_auto_multiple.is_none()) || !single_line {
                     return height;
@@ -36352,7 +37263,7 @@ where
                                         .map(|(index, line)| {
                                             let aligned =
                                                 flexible_word_lines.as_ref().and_then(|_| {
-                                                    measure_flexible_word_line(self, line)
+                                                    measure_flexible_word_line(self, index, line)
                                                 });
                                             aligned.map_or_else(
                                                 || {
@@ -36443,18 +37354,6 @@ where
             && !self.rendering_page_footnotes
             && paragraph_style.word_platform
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-
-        struct PreparedSegment<'segment, 'arena> {
-            segment: &'segment TextSegment,
-            fragment: SelectionFragmentLayout,
-            style: Rc<AppliedRunStyle>,
-            width: f64,
-            top_offset: f64,
-            bottom_offset: f64,
-            glyph_steps: BumpVec<'arena, PlannedGlyphLayoutStep>,
-            has_soft_hyphen: bool,
-            text_alignment_shift: f64,
-        }
 
         // On Word for Mac, the line's first and last text glyphs when every
         // space between them stands between East Asian characters and so is
@@ -36702,7 +37601,8 @@ where
             prepared_segments: &mut [PreparedSegment<'_, '_>],
             paragraph_style: &ParagraphStyle,
             extra_total: f64,
-            origin_x: &mut f64,
+            origin_x: Option<&mut f64>,
+            tab_field: bool,
         ) -> Option<f64> {
             use jade_docx_layout::line_wrap::{
                 classify_script, distribute_windows_legacy_mixed_justification,
@@ -36713,6 +37613,7 @@ where
                 || !matches!(paragraph_style.alignment.as_str(), "both" | "justify")
                 || prepared_segments
                     .iter()
+                    .skip(usize::from(tab_field))
                     .any(|p| p.segment.leading_width.abs() > 1e-9)
             {
                 return None;
@@ -36754,7 +37655,9 @@ where
                             continue;
                         }
                         if text.contains('\u{fffc}')
-                            || text.chars().any(|ch| ch.is_whitespace() && ch != ' ')
+                            || text
+                                .chars()
+                                .any(|ch| ch.is_whitespace() && !matches!(ch, ' ' | '\u{3000}'))
                         {
                             return None;
                         }
@@ -36768,9 +37671,11 @@ where
                         Some(12 | 14)
                     );
                 if !nodes.iter().any(|n| is_east_asian(n.2))
-                    || !nodes
-                        .iter()
-                        .any(|n| n.2.chars().any(|ch| ch.is_ascii_alphanumeric()))
+                    || !nodes.iter().any(|n| {
+                        n.2.chars().any(|ch| {
+                            ch.is_ascii_alphanumeric() || tab_field && ch.is_ascii_punctuation()
+                        })
+                    })
                 {
                     return None;
                 }
@@ -36791,12 +37696,22 @@ where
                         inter_character_capacity_px: 0.0,
                     };
                     if left.2 == " " {
-                        let balanced = paragraph_style
-                            .east_asian_rules
-                            .balance_single_byte_double_byte_width
-                            && !prepared_segments[left.0].style.resolved.has_same_requested_times_east_asia()
-                            && (index > 0 && is_east_asian(nodes[index - 1].2)
-                                || is_east_asian(right.2));
+                        let style = &prepared_segments[left.0].style.resolved;
+                        let previous = index > 0 && is_east_asian(nodes[index - 1].2);
+                        let next = is_east_asian(right.2);
+                        let fixed = matches!(paragraph_style.east_asian_rules.compatibility_mode, Some(15))
+                            && jade_docx_layout::line_metrics::word_fixed_ascii_advance_px(
+                                style.descriptor_for_grapheme(" ", classify_script(" ")),
+                            ).is_some();
+                        // A single balanced space between ideographs
+                        // expands with the ordinary inter-character gaps.
+                        // Adjacent ones have their own expansion budget
+                        // in a fixed face.
+                        let balanced = paragraph_style.east_asian_rules.balance_single_byte_double_byte_width
+                            && !(tab_field && index > 0
+                                && nodes[index - 1].2.chars().all(|c| c.is_ascii_punctuation()))
+                            && !style.has_same_requested_times_east_asia()
+                            && if fixed { previous && next } else { previous || next };
                         if !balanced {
                             opportunity.space_capacity_px = if legacy {
                                 let style = &prepared_segments[left.0].style.resolved;
@@ -36850,7 +37765,7 @@ where
                         // Explicit Times/Times slots allocate to word spaces only.
                         continue;
                     } else if matches!(
-                        east_asian_justification_gap(left.2, right.2),
+                        justification_gap(paragraph_style, left.2, right.2),
                         Some(
                             jade_docx_layout::line_wrap::EastAsianJustificationGap::AutoSpace { .. }
                         )
@@ -36870,7 +37785,7 @@ where
                             // capacity, including the original 20/24pt Arial controls.
                             left.4.max(right.4) * 0.25
                         };
-                    } else if east_asian_justification_gap(left.2, right.2).is_none()
+                    } else if justification_gap(paragraph_style, left.2, right.2).is_none()
                         && !(is_east_asian(left.2)
                             && right.2 == " "
                             && (paragraph_style
@@ -36934,7 +37849,9 @@ where
                 prepared.fragment.width += accumulated;
                 prepared.width += accumulated;
             }
-            if legacy && distributed > 0.0 {
+            // The print pass rounds the column and indent separately.
+            // Rounding their sum here would change the indent once more.
+            if let Some(origin_x) = origin_x.filter(|_| legacy && distributed > 0.0) {
                 *origin_x =
                     jade_docx_layout::line_metrics::word_windows_legacy_justification_origin_px(
                         paragraph_style.word_platform,
@@ -37205,6 +38122,7 @@ where
             && self.keep_next_tail_pending == Some(true)
             && self.keep_next_wraps_authored_picture_field;
         let mut placed_end = base_offset;
+        let mut print_records: Option<WindowsPrintRecords> = None;
         // `(page, column, top, bottom)` of the previous line's band, for lines
         // that continue it on the far side of a `bothSides` float.
         let mut float_band: Option<(usize, usize, f64, f64)> = None;
@@ -37292,6 +38210,7 @@ where
             if (leading_page_breaks != 0 || mac_break_before_text)
                 && line_index == 0
                 && spacing_advanced_page
+                && text != jade_docx_reader::PAGE_BREAK_STR
             {
                 // Spacing already took the first break to the next page.
                 // Keep that advance and transfer the space to the text.
@@ -37495,6 +38414,7 @@ where
                     bottom_offset: planned.bottom_offset,
                     glyph_steps: planned.glyph_steps,
                     has_soft_hyphen: planned.has_soft_hyphen,
+                    has_print_origins: false,
                     text_alignment_shift: 0.0,
                 });
                 build_state = planned.end_state;
@@ -37524,9 +38444,9 @@ where
             if !line_has_visible_text {
                 self.band_note_control_marks.set(true);
             }
-            // Beside a picture alone, an ideographic space has no box on Mac.
-            let mac_only_pictures_show = mac_line_ignores_script_shift
-                && !line_has_visible_text
+            // Beside a picture alone, a blank has no text descent on
+            // Windows. Mac ignores an ideographic space in this position.
+            let only_pictures_show = !line_has_visible_text
                 && wrapped_line
                     .clusters
                     .iter()
@@ -37540,8 +38460,9 @@ where
                             &prepared.segment.text,
                             paragraph_style.word_platform,
                         ))
-                    || (mac_only_pictures_show
-                        && prepared.segment.text.chars().all(|ch| ch == '\u{3000}'))
+                    || (only_pictures_show
+                        && (!mac_line_ignores_script_shift
+                            || prepared.segment.text.chars().all(|ch| ch == '\u{3000}')))
                 {
                     continue;
                 }
@@ -37703,7 +38624,15 @@ where
                     .clusters
                     .is_empty()
                     .then(|| wrapped_line.font_box_px())
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        (paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                            && paragraph_style.word_grid_line_sizing.is_some()
+                            && !has_inline_object)
+                            .then_some(paragraph_mark_font_box)
+                            .flatten()
+                    });
                 if !min_top_offset.is_finite() {
                     min_top_offset = font_box.map_or(-line_height * 0.8, |(ascent, _)| -ascent);
                 }
@@ -37720,6 +38649,7 @@ where
                 min_top_offset = -ascent;
                 max_bottom_offset = descent;
             }
+            let body_descent = max_bottom_offset;
             if let Some((ascent, descent)) = paragraph_style
                 .numbering_border_box
                 .filter(|_| first_band.contains(&line_index))
@@ -37840,7 +38770,7 @@ where
             let content_height = (max_bottom_offset - min_top_offset).max(1.0);
             let line_box_height = if let Some(bounds) = flexible_word_line {
                 bounds.height
-            } else if paragraph_style.exact_line_spacing || mac_blank_paragraph(&lines) {
+            } else if paragraph_style.exact_line_spacing || sized_by_mark(&lines) {
                 line_height
             } else {
                 match object_line_extra {
@@ -37988,11 +38918,13 @@ where
                     if !keeps_fixed_anchor_line {
                         self.ensure_space(skipped_float_height)?;
                     }
-                    // A drawing at the foot of the page left behind takes no
-                    // room on this one (Word for Mac 16.118).
+                    // A preceding paragraph's drawing at the foot of the
+                    // page takes no room after a page break. Windows can
+                    // still carry this paragraph's own fixed drawing.
                     let left_behind = self.current_page_number != page
-                        && paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+                        && (paragraph_style.word_platform
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
+                            || !owns_fixed_clearance);
                     if !left_behind {
                         self.current_y += skipped_float_height;
                     }
@@ -38188,7 +39120,13 @@ where
                         wrapped_line.break_kind,
                         LineBreakKind::Soft | LineBreakKind::Hard(_)
                     );
-                let fit_height = if line_has_visible_text && (fits_final_line || fits_plain_line) {
+                // A paragraph mark alone, or a line of spaces, also fits
+                // on its single-spaced band. Extra leading is still part of
+                // the advance when the following line fits on this page.
+                let plain_mark = windows_plain_auto_fit.is_some() && !has_inline_object;
+                let fit_height = if (line_has_visible_text || plain_mark)
+                    && (fits_final_line || fits_plain_line)
+                {
                     single_spaced_fit()
                 } else {
                     fit_height
@@ -38322,12 +39260,12 @@ where
                 && !has_inline_object
                 && paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-            // Word for Mac 16 moves a paragraph of only a page break to the next
-            // page when it does not fit, and breaks again there.
-            let mac_moves_and_breaks =
-                mac_opening_break && text == jade_docx_reader::PAGE_BREAK_STR;
+            // A paragraph containing only a page break moves to a fresh
+            // page when it does not fit, and breaks again there. With more
+            // text in the same paragraph the natural advance suffices.
+            let moves_and_breaks = text == jade_docx_reader::PAGE_BREAK_STR;
             if (line_index < leading_page_breaks || mac_break_only_line)
-                && !mac_moves_and_breaks
+                && !moves_and_breaks
                 && self.current_page_number != page_before_space
             {
                 // A leading break's line box can fail to fit at the foot of
@@ -38391,7 +39329,13 @@ where
             }
             let top = self.current_y;
             if !section_only_mark {
-                self.current_y += line_box_height;
+                self.current_y += if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    jade_docx_layout::windows_print::vertical_advance_px(line_box_height)
+                } else {
+                    line_box_height
+                };
             }
             if let Some((_, band_bottom)) = continued_band {
                 self.current_y = self.current_y.max(band_bottom);
@@ -38431,7 +39375,90 @@ where
                 top,
                 self.current_y,
             ));
-            let baseline = top + top_leading - min_top_offset;
+            let print_drawing_line = has_inline_object
+                && (flexible_word_line.is_some() || single_spacing)
+                && alignment_share.is_none()
+                && wrapped_line.clusters.iter().all(|cluster| {
+                    cluster
+                        .inline_object
+                        .is_none_or(|o| o.face_height.is_some_and(|h| h > 0.0))
+                });
+            let print_page = if paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !self.pageless_mode()
+                && !paragraph_style.bidi
+                && (print_drawing_line
+                    || (!has_inline_object
+                        && (!uses_word_alignment_anchor
+                            || (flexible_word_line.is_some()
+                                && alignment_share.is_none()
+                                && multiple.is_some_and(|value| value < 1.0)))))
+                && !prepared_segments.is_empty()
+            {
+                self.host
+                    .windows_print_page(self.page_width, self.page_height)
+            } else {
+                None
+            };
+            let printed_line = print_page.map(|page| {
+                (
+                    page,
+                    jade_docx_layout::windows_print::PrintLine {
+                        top_px: top,
+                        // At the top of a page the before space may be
+                        // suppressed, or transferred past leading breaks.
+                        // Word still rounds an exact-pitch first line as
+                        // part of the original paragraph box. The page
+                        // cursor has already moved by the visible space.
+                        before_px: if line_index == leading_page_breaks
+                            && exact_line_baseline_share.is_some()
+                            && (leading_page_breaks != 0
+                                || (self.current_page_number, self.column_index) != entry_flow
+                                // A zero gap inside the page can instead be
+                                // the overlap with the preceding after-space.
+                                // Its rounding already belongs to that line.
+                                // Use the saved line top: the cursor now
+                                // points at the bottom of the line.
+                                || (spacing_before == 0.0 && self.is_page_body_top(top)))
+                        {
+                            requested_before
+                        } else if line_index == 0
+                            && (self.current_page_number, self.column_index) == entry_flow
+                        {
+                            spacing_before
+                        } else {
+                            0.0
+                        },
+                        after_px: if line_index + 1 == lines_len {
+                            spacing_after
+                        } else {
+                            0.0
+                        },
+                        height_px: line_box_height,
+                        ascent_px: -min_top_offset,
+                        descent_px: if multiple.is_some_and(|multiple| multiple > 1.0)
+                            && pending_numbering.is_some_and(|n| {
+                                n.picture.is_none()
+                                    && !n
+                                        .display_props
+                                        .as_ref()
+                                        .and_then(|props| props.border.as_ref())
+                                        .is_some_and(|border| border.is_visible())
+                            }) {
+                            body_descent
+                        } else {
+                            max_bottom_offset
+                        },
+                        leading_px: top_leading,
+                        minimum_extra_px: windows_minimum_leading,
+                        exact: exact_line_baseline_share.is_some(),
+                    },
+                )
+            });
+            // Inline drawings use the unrounded line geometry. Applying
+            // printer rounding twice can enlarge the raster by a pixel.
+            let layout_baseline = top + top_leading - min_top_offset;
+            let baseline = printed_line.map_or(layout_baseline, |(page, line)| page.baseline(line));
             let absolute_top = self.page_offset_y + top;
             let (paint_top, paint_bottom) = if uses_word_alignment_anchor {
                 let text_bounds = prepared_segments.iter().map(|prepared| {
@@ -38503,7 +39530,15 @@ where
                 }
             }
             let mut aligned_label = None;
-            if line_index == leading_page_breaks {
+            if line_index == leading_page_breaks
+                || pending_numbering.is_some()
+                    && paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self
+                        .joined_render
+                        .as_ref()
+                        .is_some_and(|joined| joined.repeats_label_at(line_start))
+            {
                 if let Some(numbering) = pending_numbering {
                     // Its number goes along when the paragraph started in a
                     // later column than the one it was measured in.
@@ -38518,17 +39553,16 @@ where
                     } else {
                         numbering
                     };
-                    // Word for Mac 16.118 centres the label with its text.
-                    if paragraph_style.word_platform
-                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                        && matches!(
-                            resolve_physical_paragraph_alignment(
-                                paragraph_style.alignment.as_str(),
-                                paragraph_style.bidi,
-                            ),
-                            PhysicalParagraphAlignment::Center | PhysicalParagraphAlignment::Right
-                        )
-                    {
+                    // A centred or right-aligned paragraph moves its label
+                    // by the same distance as the first line, including the
+                    // space or tab between them.
+                    if matches!(
+                        resolve_physical_paragraph_alignment(
+                            paragraph_style.alignment.as_str(),
+                            paragraph_style.bidi,
+                        ),
+                        PhysicalParagraphAlignment::Center | PhysicalParagraphAlignment::Right
+                    ) {
                         aligned_label = Some(numbering.clone());
                     } else {
                         self.draw_pending_numbering_marker(
@@ -38847,6 +39881,20 @@ where
              -> Result<(), JsValue> {
                 let context = renderer.host.painter();
                 let style = renderer.apply_run_style_rc(leader.properties.as_ref())?;
+                let mut realized_leader;
+                let leader = if let Some(positions) = print_page.and_then(|page| {
+                    page.tab_leader_origins(
+                        &leader.glyph_positions,
+                        style.descriptor_for(ScriptCategory::Latin),
+                        leader.leader.character(),
+                    )
+                }) {
+                    realized_leader = leader.clone();
+                    realized_leader.glyph_positions = positions.into();
+                    &realized_leader
+                } else {
+                    leader
+                };
                 let leader_shift = jade_docx_layout::line_metrics::word_font_vertical_metrics_px(
                     style.descriptor_for(ScriptCategory::Latin),
                 )
@@ -39164,6 +40212,16 @@ where
             let mut inline_text_box_draws: Vec<(usize, RunTextBox, FloatingObjectTransform)> =
                 Vec::new();
             let mut cursor_x = line_start_x;
+            let automatic_hyphen = wrapped_line
+                .hyphen
+                .filter(|_| {
+                    wrapped_line
+                        .clusters
+                        .last()
+                        .is_some_and(|c| c.text != "\u{ad}")
+                })
+                .map(|h| h.width);
+            let printed_hyphen;
             if has_inline_objects {
                 let mut segment_positions: HashMap<usize, f64> = HashMap::new();
                 let mut inline_object_fragments = Vec::new();
@@ -39198,7 +40256,7 @@ where
                             let (x, y, width, height) = inline_picture_draw_rect(
                                 image,
                                 cursor_x,
-                                baseline
+                                layout_baseline
                                     + object_shift
                                     + object_top
                                     + picture_offset
@@ -39211,14 +40269,17 @@ where
                         if let (Some((run_index, text_box)), Some(object)) =
                             (inline_text_boxes.get(&cluster.start), cluster.inline_object)
                         {
+                            let effects = self.inline_text_box_effects(text_box);
                             inline_text_box_draws.push((
                                 *run_index,
                                 text_box.clone(),
                                 FloatingObjectTransform {
-                                    x: cursor_x,
-                                    y: baseline + object_shift + object_top,
-                                    width: object.width.max(1.0),
+                                    x: cursor_x + effects.left,
+                                    y: baseline + object_shift + object_top + effects.top,
+                                    width: (object.width - effects.left - effects.right).max(1.0),
                                     height: (object.height
+                                        - effects.top
+                                        - effects.bottom
                                         - self.inline_text_box_outline_space_px(text_box))
                                     .max(1.0),
                                     rotation_deg: text_box.layout.rotation_deg.unwrap_or(0.0),
@@ -39245,7 +40306,14 @@ where
                             }
                         }
                     }
-                    cursor_x += cluster.width;
+                    cursor_x += if print_page.is_some()
+                        && cluster.inline_object.is_some()
+                        && inline_text_boxes.contains_key(&cluster.start)
+                    {
+                        jade_docx_layout::windows_print::inline_shape_advance_px(cluster.width)
+                    } else {
+                        cluster.width
+                    };
                 }
 
                 for prepared in prepared_segments.iter_mut() {
@@ -39254,8 +40322,23 @@ where
                         .copied()
                         .unwrap_or(cursor_x);
                     prepared.fragment.x = position;
-                    fragments.push(std::mem::take(&mut prepared.fragment));
                     positions.push(position);
+                }
+                printed_hyphen = print_page.and_then(|page| {
+                    text_anchored_pictures
+                        .record_characters(&prepared_segments, self.current_page_number);
+                    position_windows_text(
+                        page.in_column(column_origin_x, base_x - column_origin_x),
+                        paragraph_style,
+                        jade_docx_layout::windows_print::PrintAlignment::Start,
+                        None,
+                        &[],
+                        &mut prepared_segments,
+                        automatic_hyphen,
+                    )
+                });
+                for prepared in &mut prepared_segments {
+                    fragments.push(std::mem::take(&mut prepared.fragment));
                 }
                 fragments.extend(inline_object_fragments);
                 fragments.sort_by(|a, b| {
@@ -39271,12 +40354,16 @@ where
                     line_width,
                     available_for_line,
                 );
-                // A final mark that hung its blank half past the edge
-                // (`compress_mac_punctuation_on_completed_line`) leaves the
-                // line justified to the edge, the paragraph's last line too.
-                let hung_terminal_blank = paragraph_style.word_platform
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                    && is_justified_alignment(&paragraph_style.alignment)
+                // A final mark that gave up its trailing half-cell leaves
+                // the preceding gaps spread to the edge even at paragraph
+                // end. Older Windows modes also do this in ragged text.
+                let hung_terminal_blank = (is_justified_alignment(&paragraph_style.alignment)
+                    || (paragraph_style.word_platform
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && paragraph_style
+                            .east_asian_rules
+                            .compatibility_mode
+                            .is_some_and(|mode| mode < 15)))
                     && paragraph_style.allows_hanging_punctuation_at(break_kind)
                     && wrapped_line.clusters.last().is_some_and(|cluster| {
                         cluster.can_hang_line_end
@@ -39324,7 +40411,21 @@ where
                 // Word spreads only the words after the line's last tab; the
                 // text before it keeps its natural widths.
                 let justification_start = wrapped_line.justification_start();
-                let distributed_space_extra = if justify
+                let windows_tab = paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && !wrapped_line.tab_stops.is_empty();
+                let first_segment = if windows_tab {
+                    prepared_segments
+                        .iter()
+                        .take_while(|p| p.segment.end <= justification_start)
+                        .count()
+                } else {
+                    0
+                };
+                let distributed_space_extra = if (justify
+                    || (windows_tab
+                        && justify_line
+                        && is_justified_alignment(&paragraph_style.alignment)))
                     && extra_total > 0.0
                     && wrapped_line
                         .mac_justified_line_advances_px(paragraph_style, extra_total)
@@ -39343,10 +40444,11 @@ where
                         .then(|| {
                             distribute_windows_mixed(
                                 self,
-                                prepared_segments.as_mut_slice(),
+                                &mut prepared_segments[first_segment..],
                                 paragraph_style,
                                 extra_total,
-                                &mut cursor_x,
+                                print_page.is_none().then_some(&mut cursor_x),
+                                windows_tab,
                             )
                         })
                         .flatten();
@@ -39357,7 +40459,7 @@ where
                     }
                     mixed.unwrap_or_else(|| {
                         distribute_justification_to_whitespace(
-                            prepared_segments.as_mut_slice(),
+                            &mut prepared_segments[first_segment..],
                             wrapped_line,
                             extra_total,
                             matches!(break_kind, LineBreakKind::Soft),
@@ -39372,7 +40474,7 @@ where
                         || wrapped_line.mac_justification(paragraph_style).is_some())
                 {
                     distribute_justification_to_east_asian_gaps(
-                        prepared_segments.as_mut_slice(),
+                        &mut prepared_segments[first_segment..],
                         wrapped_line,
                         (extra_total - distributed_space_extra).max(0.0),
                     )
@@ -39424,12 +40526,166 @@ where
                         cursor_x += prepared.segment.leading_width;
                     }
                     prepared.fragment.x = cursor_x;
-                    fragments.push(std::mem::take(&mut prepared.fragment));
                     positions.push(cursor_x);
                     cursor_x += prepared.width;
                     if justify && idx + 1 < segment_count {
                         cursor_x += extra_per_gap;
                     }
+                }
+                if let Some(page) = print_page {
+                    use jade_docx_layout::windows_print::PrintAlignment;
+                    let alignment = if wrapped_line.tab_stops.is_empty()
+                        && (break_kind == LineBreakKind::ParagraphEnd
+                            || (break_kind == LineBreakKind::Soft
+                                && is_justified_alignment(&paragraph_style.alignment)))
+                        && matches!(
+                            paragraph_style.alignment.as_str(),
+                            "both" | "justify" | "left" | "start"
+                        )
+                        && paragraph_style.allows_hanging_punctuation_at(break_kind)
+                        && wrapped_line
+                            .clusters
+                            .iter()
+                            .rfind(|c| !c.is_whitespace)
+                            .is_some_and(|c| c.can_hang_line_end)
+                        && jade_docx_layout::line_wrap::compresses_punctuation(
+                            paragraph_style
+                                .east_asian_rules
+                                .character_spacing_control
+                                .as_deref(),
+                        ) {
+                        PrintAlignment::TerminalStop {
+                            soft_wrap: break_kind == LineBreakKind::Soft,
+                            right: jade_docx_layout::windows_print::justified_right_edge_px(
+                                column_origin_x,
+                                right_limit,
+                                paragraph_style.right_indent,
+                            ),
+                            legacy: paragraph_style
+                                .east_asian_rules
+                                .compatibility_mode
+                                .is_some_and(|mode| mode < 15),
+                        }
+                    // Beside a float, Word expands interior spaces to
+                    // place a hanging Western mark at the text edge, even
+                    // in a right-aligned paragraph. Print those spaces
+                    // with the same rounding as a justified line.
+                    } else if (is_justified_alignment(&paragraph_style.alignment)
+                        || hanging_float_mark > 0.0 && wrapped_line.tab_stops.is_empty())
+                        && (wrapped_line.tab_stops.is_empty()
+                            || (windows_tab
+                                && !paragraph_style.bidi
+                                && picture_field_tab.is_none()))
+                    {
+                        PrintAlignment::Justified {
+                            right: jade_docx_layout::windows_print::justified_right_edge_px(
+                                column_origin_x,
+                                right_limit,
+                                paragraph_style.right_indent,
+                            ),
+                            fill_cell: false,
+                            fill_characters: break_kind == LineBreakKind::Soft
+                                && paragraph_style.windows_character_wrap(),
+                        }
+                    } else if !justify
+                        && picture_field_tab.is_none()
+                        && (!windows_tab
+                            || (!paragraph_style.bidi
+                                && !wrapped_line.clusters.last().is_some_and(|c| c.text == "\t")))
+                        && ((cursor_x - line_start_x - alignment_width).abs() < 1e-5
+                            || (!paragraph_style.aligns_trailing_spaces()
+                                && prepared_segments
+                                    .last()
+                                    .is_some_and(|p| p.segment.text.ends_with([' ', '　']))))
+                    {
+                        let left = base_x + first_line_offset;
+                        let available = right_limit - left;
+                        match resolve_physical_paragraph_alignment(
+                            &paragraph_style.alignment,
+                            false,
+                        ) {
+                            PhysicalParagraphAlignment::Center => {
+                                PrintAlignment::Center { left, available }
+                            }
+                            PhysicalParagraphAlignment::Right => {
+                                PrintAlignment::Right { left, available }
+                            }
+                            PhysicalParagraphAlignment::Left
+                                if wrapped_line.tab_stops.is_empty() =>
+                            {
+                                PrintAlignment::Left {
+                                    right: jade_docx_layout::windows_print::justified_right_edge_px(
+                                        column_origin_x,
+                                        right_limit,
+                                        paragraph_style.right_indent,
+                                    ),
+                                }
+                            }
+                            _ => PrintAlignment::Start,
+                        }
+                    } else {
+                        PrintAlignment::Start
+                    };
+                    // Word restarts its text records on the physical
+                    // page, even when the paragraph continues. Page
+                    // placement is final only after widow and float fit.
+                    let print_style = if text.len() > 256 {
+                        let records = print_records
+                            .get_or_insert_with(|| WindowsPrintRecords::new(paragraph_style));
+                        if records.page != Some(self.current_page_number) {
+                            let continues = !records.opentype
+                                && {
+                                    let mut room = self.effective_body_bottom() - top;
+                                    band_starts.iter().enumerate()
+                                    .skip_while(|&(_, &start)| start < line_index)
+                                    .any(|(band, &start)| {
+                                        room -= band_height(band);
+                                        room < -jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX
+                                            || lines[start].break_kind == LineBreakKind::Page
+                                    })
+                                };
+                            records.begin_page(self.current_page_number, line_start, continues);
+                        } else if line_index > 0 && !paragraph_style.float_line_segments.is_empty()
+                        {
+                            // Re-entering full-width text (or a new strip
+                            // beside a float) starts a fresh shaping run.
+                            // The page's 512-unit block continues across it.
+                            let previous = line_index - 1;
+                            if paragraph_style.line_base_x(paragraph_base_x, previous) != base_x
+                                || paragraph_style.line_base_width(default_base_width, previous)
+                                    != paragraph_style
+                                        .line_base_width(default_base_width, line_index)
+                            {
+                                records.record = 0;
+                            }
+                        }
+                        let end = wrapped_line
+                            .segments
+                            .iter()
+                            .map(|s| s.end)
+                            .max()
+                            .unwrap_or(line_start);
+                        records.extend(paragraph_style, text, run_styles, base_offset, end);
+                        &records.style
+                    } else {
+                        paragraph_style
+                    };
+                    text_anchored_pictures
+                        .record_characters(&prepared_segments, self.current_page_number);
+                    printed_hyphen = position_windows_text(
+                        page.in_column(column_origin_x, base_x - column_origin_x),
+                        print_style,
+                        alignment,
+                        windows_tab.then_some(line_start_x),
+                        &wrapped_line.tab_stops,
+                        &mut prepared_segments,
+                        automatic_hyphen,
+                    );
+                } else {
+                    printed_hyphen = None;
+                }
+                for prepared in &mut prepared_segments {
+                    fragments.push(std::mem::take(&mut prepared.fragment));
                 }
             }
 
@@ -39671,15 +40927,18 @@ where
                     }))
                 })
                 .flatten();
-            let first_print_picture_end = if self.page_export_mode && !inline_images.is_empty() {
-                wrapped_line.clusters.iter().find_map(|cluster| {
-                    inline_images
-                        .contains_key(&cluster.start)
-                        .then_some(cluster.end)
-                })
-            } else {
-                None
-            };
+            // A positioned line already includes the physical picture
+            // boundary and font advances. Do not snap the same text twice.
+            let first_print_picture_end =
+                if print_page.is_none() && self.page_export_mode && !inline_images.is_empty() {
+                    wrapped_line.clusters.iter().find_map(|cluster| {
+                        inline_images
+                            .contains_key(&cluster.start)
+                            .then_some(cluster.end)
+                    })
+                } else {
+                    None
+                };
             for (segment_index, (prepared, start_x)) in
                 prepared_segments.iter().zip(positions.iter()).enumerate()
             {
@@ -39738,17 +40997,48 @@ where
                 // line the band cull skips draws no glyphs, so it needs no
                 // color: this is the same check `draw_planned_text` makes, at
                 // the same `current_y`.
-                let text_style = self.cmd_text_style_on_background(
+                let mut text_style = self.cmd_text_style_on_background(
                     prepared.segment.properties.as_deref(),
                     style,
                     paragraph_shading
                         .as_ref()
                         .and_then(|shading| shading.fill.as_deref()),
                 );
+                if style.enable_pair_kerning && style.letter_spacing_px == 0.0 {
+                    if let Some(dpi) = context.text_output_dpi() {
+                        crate::draw_command::executor::windows_pdf_text::prepare_latin_composition(
+                            &mut text_style,
+                            &prepared.segment.text,
+                            style.families.latin_hansi_stack(),
+                            prepared
+                                .segment
+                                .properties
+                                .as_deref()
+                                .and_then(|p| p.language.as_deref()),
+                            dpi,
+                        );
+                    }
+                }
+                if prepared.has_print_origins && context.text_output_dpi().is_some() {
+                    // The physical glyph origins already include tracking at
+                    // the realized em. Do not rescale the advances again in
+                    // the PDF executor. The source style stays unchanged.
+                    text_style.letter_spacing_px = 0.0;
+                }
                 if self.should_draw_current_page_for_render() {
                     self.set_fill_style_if_changed(text_style.fill_color.as_ref());
                 }
-                let text_y = baseline + style.baseline_shift_px + advance_line_shift;
+                let text_y = if let Some((page, line)) = printed_line.filter(|_| {
+                    style.script_shift_px != 0.0
+                        && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
+                            style.families.latin_ascii_stack(),
+                        )
+                }) {
+                    page.shifted_baseline(line, style.script_shift_px)
+                        + (style.baseline_shift_px - style.script_shift_px)
+                } else {
+                    baseline + style.baseline_shift_px
+                } + advance_line_shift;
                 // Draw highlight background behind the text when present.
                 if let Some(hl_color) = text_style.highlight_color.as_deref() {
                     let (hl_top, hl_height) = Self::text_highlight_vertical_bounds(
@@ -39914,7 +41204,8 @@ where
                         .last()
                         .and_then(|cluster| cluster.layout.as_ref())
                         .map_or(0.0, |layout| layout.glyph_box_width - hyphen.width);
-                    let hyphen_x = *start_x + last_step.x_offset + letter.max(0.0);
+                    let hyphen_x =
+                        printed_hyphen.unwrap_or(*start_x + last_step.x_offset + letter.max(0.0));
                     if wrapped_line
                         .clusters
                         .last()
@@ -40650,7 +41941,14 @@ where
                     continue;
                 }
                 Some((
-                    line.floating_character_x(picture.offset, picture.preceding_offset),
+                    PictureCharacter::x(
+                        &anchors.characters,
+                        picture.offset,
+                        self.current_page_number,
+                    )
+                    .unwrap_or_else(|| {
+                        line.floating_character_x(picture.offset, picture.preceding_offset)
+                    }),
                     line.top,
                 ))
             } else {
@@ -44108,26 +45406,30 @@ where
             // grab region but must not synthesize an editable empty paragraph.
             true
         } else {
-            self.render_text_box_blocks(
-                &text_box.blocks,
-                content_left,
-                content_right,
-                &mut cursor_y,
-                box_bottom,
-                if chain.is_some() {
-                    TextBoxLineAdmission::Baseline
-                } else if mac_layout {
-                    TextBoxLineAdmission::LineTop
-                } else if clip_story {
-                    TextBoxLineAdmission::VisibleInk
-                } else {
-                    TextBoxLineAdmission::Baseline
-                },
-                &mut NumberingCounter::new(),
-                vertical_layout.line_gap,
-                &mut remaining_line_gaps,
-                &mut block_layout,
-            )?
+            self.host
+                .painter()
+                .with_text_box_layer([draw_x, draw_y, width, height], || {
+                    self.render_text_box_blocks(
+                        &text_box.blocks,
+                        content_left,
+                        content_right,
+                        &mut cursor_y,
+                        box_bottom,
+                        if chain.is_some() {
+                            TextBoxLineAdmission::Baseline
+                        } else if mac_layout {
+                            TextBoxLineAdmission::LineTop
+                        } else if clip_story {
+                            TextBoxLineAdmission::VisibleInk
+                        } else {
+                            TextBoxLineAdmission::Baseline
+                        },
+                        &mut NumberingCounter::new(),
+                        vertical_layout.line_gap,
+                        &mut remaining_line_gaps,
+                        &mut block_layout,
+                    )
+                })?
         };
 
         if !rendered {
@@ -45763,6 +47065,48 @@ where
                 } else {
                     baseline - line_pitch
                 };
+                // Text boxes use the same printer face and page transform
+                // as body text. Do not feed the realized baseline or ink
+                // back into line admission or the next paragraph.
+                let print_page = if paragraph_style.word_platform
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && !self.pageless_mode()
+                    && !paragraph_style.bidi
+                    && !has_objects
+                {
+                    self.host
+                        .windows_print_page(self.page_width, self.page_height)
+                } else {
+                    None
+                };
+                let baseline = if let Some(page) = print_page {
+                    for (fragment, (segment, x, steps, width, _, _, soft)) in
+                        fragments.iter_mut().zip(draw_segments.iter_mut())
+                    {
+                        if *soft || steps.len() != fragment.glyphs.len() || steps.is_empty() {
+                            continue;
+                        }
+                        let style = self.apply_run_style_rc(segment.properties.as_ref())?;
+                        if let Some(origins) = page.glyph_origins(
+                            *x,
+                            *width,
+                            jade_docx_layout::windows_print::PrintAlignment::Start,
+                            windows_print_glyphs(
+                                &paragraph_style,
+                                &style,
+                                steps,
+                                &segment.text,
+                                0.0,
+                                Some(segment.start),
+                            ),
+                        ) {
+                            apply_windows_print_origins(fragment, steps, *x, *x + *width, &origins);
+                        }
+                    }
+                    page.drawing_baseline(baseline)
+                } else {
+                    baseline
+                };
                 let content_top = baseline + min_top_offset;
                 let content_height = (max_bottom_offset - min_top_offset).max(1.0);
 
@@ -45802,11 +47146,7 @@ where
                     if let Some(marker) = format.marker.as_ref() {
                         let mut pending = marker.clone();
                         pending.paragraph_index = paragraph_index;
-                        if paragraph_style.word_platform
-                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                        {
-                            pending.number_x += alignment_shift;
-                        }
+                        pending.number_x += alignment_shift;
                         self.draw_pending_numbering_marker(
                             &pending,
                             baseline,
@@ -46935,22 +48275,24 @@ where
         let page = self.current_page_number;
         let (count, lines) = self.paint_without_surfaces(|renderer| -> Result<_, JsValue> {
             renderer.paragraph_counter = 0;
-            renderer.render_text_box_blocks(
-                &shape.blocks.0,
-                left,
-                right,
-                &mut (top + vertical.offset),
-                bottom,
-                if mac_layout {
-                    TextBoxLineAdmission::LineTop
-                } else {
-                    TextBoxLineAdmission::Baseline
-                },
-                &mut NumberingCounter::new(),
-                vertical.line_gap,
-                &mut layout.line_count.saturating_sub(1),
-                &mut layout,
-            )?;
+            context.with_text_box_layer([x, y, width, height], || {
+                renderer.render_text_box_blocks(
+                    &shape.blocks.0,
+                    left,
+                    right,
+                    &mut (top + vertical.offset),
+                    bottom,
+                    if mac_layout {
+                        TextBoxLineAdmission::LineTop
+                    } else {
+                        TextBoxLineAdmission::Baseline
+                    },
+                    &mut NumberingCounter::new(),
+                    vertical.line_gap,
+                    &mut layout.line_count.saturating_sub(1),
+                    &mut layout,
+                )
+            })?;
             let count = renderer.paragraph_counter;
             let lines = if capture {
                 renderer.layout_debug_lines_for(0..count)
@@ -48259,6 +49601,7 @@ where
         let mut prev_raw_glyph_width: Option<f64> = None;
         let mut prev_font_descriptor_hash: Option<u64> = None;
 
+        let mut skip_blank_metrics = None;
         for (cluster_i, cluster) in segment_clusters.iter().enumerate() {
             if let Some(object) = cluster.inline_object {
                 if let Some(slots) = glyph_slots.as_deref_mut() {
@@ -48322,8 +49665,21 @@ where
             };
             let top_offset = style.baseline_shift_px - font_ascent;
             let bottom_offset = style.baseline_shift_px + font_descent;
-            min_top_offset = min_top_offset.min(top_offset);
-            max_bottom_offset = max_bottom_offset.max(bottom_offset);
+            // A segment can contain both a Western space and East Asian
+            // text. Use the visible clusters for the line box just as the
+            // wrapper does, retaining every glyph's advance and caret.
+            if !cluster.is_whitespace
+                || !*skip_blank_metrics.get_or_insert_with(|| {
+                    jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        && segment_clusters
+                            .iter()
+                            .any(|c| !c.is_whitespace && c.inline_object.is_none())
+                })
+            {
+                min_top_offset = min_top_offset.min(top_offset);
+                max_bottom_offset = max_bottom_offset.max(bottom_offset);
+            }
             if VISUALS {
                 glyph_steps.push(PlannedGlyphLayoutStep {
                     text_start,
@@ -50717,6 +52073,8 @@ where
         // larger numbering label (word-mac-probe-numbering-label, row 3).
         // Unknown label metrics still retain the existing fallback.
         let style = self.resolve_applied_run_style_cached(numbering.display_props.as_ref());
+        let first_only = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
         let mut ascent: Option<f64> = None;
         for text in numbering
             .deleted_text
@@ -50750,6 +52108,11 @@ where
                     }
                     let value = (previous_ascent? - style.baseline_shift_px).max(0.0);
                     ascent = Some(ascent.map_or(value, |current| current.max(value)));
+                    // A mixed label such as (１) sizes the line from '('.
+                    // Its full-width digit still paints in the CJK face.
+                    if first_only {
+                        break;
+                    }
                 }
             }
         }
@@ -50794,14 +52157,17 @@ where
         numbering: &PendingNumberingRender,
     ) -> Option<(f64, f64)> {
         let label = self.numbering_first_line_ascent(numbering)?;
-        let run = paragraph.runs.iter().find(|run| !run.text.is_empty());
+        let run = paragraph
+            .runs
+            .iter()
+            .find(|run| text_has_visible_char(&run.text));
         let props = match run {
             Some(run) => self.effective_run_properties(paragraph, run.properties.as_ref()),
             None => self.paragraph_numbering_fallback_props(paragraph),
         };
         let style = self.resolve_applied_run_style_cached(props.as_ref());
         let grapheme = run
-            .and_then(|run| Self::first_grapheme(&run.text))
+            .and_then(|run| Self::first_grapheme(run.text.trim_start()))
             .unwrap_or("0");
         let descriptor = style.resolved.descriptor_for_grapheme(
             grapheme,
@@ -51089,6 +52455,7 @@ where
             None,
             None,
             None,
+            // Its advance includes tracking when body text follows.
             context.following_grapheme,
             ink_bounds,
         )?;
@@ -51425,7 +52792,8 @@ where
         } else {
             FragmentInkBounds::Unused
         };
-        let plan = self.build_numbering_layout::<true>(&arena, text, style, context, ink_bounds)?;
+        let mut plan =
+            self.build_numbering_layout::<true>(&arena, text, style, context, ink_bounds)?;
         // distance measures from the right edge of a margin line number to
         // the column's text margin. The shared glyph plan owns its width.
         // Word for Windows keeps that distance in a margin too narrow for
@@ -51442,6 +52810,62 @@ where
         } else {
             position
         };
+        if let Some(paragraph) = context.paragraph_style.filter(|p| {
+            p.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !context.margin_line_number
+                && !p.bidi
+                && style.text_scale_x == 1.0
+                && !style.small_caps_reduced
+                && style.baseline_shift_px == 0.0
+                && style.ruby.is_none()
+                && plan.glyph_steps.len() == plan.fragment.glyphs.len()
+        }) {
+            if let Some(page) = self
+                .host
+                .windows_print_page(self.page_width, self.page_height)
+            {
+                // As for the text on this line, the left and hanging
+                // indents round independently before they are combined.
+                let page = page.in_column(self.current_column_x(), -paragraph.tab_origin_offset);
+                let suffix = (context.suffix_space && text.ends_with(' '))
+                    .then(|| {
+                        jade_docx_layout::line_metrics::word_numbering_suffix_space_descriptor(
+                            &style.resolved.font_descriptor_latin_hansi,
+                        )
+                    })
+                    .flatten();
+                let glyphs =
+                    windows_print_glyphs(paragraph, style, &plan.glyph_steps, text, 0.0, None)
+                        .enumerate()
+                        .map(|(i, mut glyph)| {
+                            // The label and its generated separator have
+                            // separate PDF text matrices. In particular,
+                            // the placeholder for a tab must not participate
+                            // in the label's character spacing calculation.
+                            if i + 1 == plan.glyph_steps.len() && glyph.text == " " {
+                                glyph.starts_run = true;
+                                if let Some(descriptor) = suffix.as_deref() {
+                                    glyph.descriptor = descriptor;
+                                }
+                            }
+                            glyph
+                        });
+                if let Some(origins) = page.glyph_origins(
+                    position.0,
+                    plan.width,
+                    jade_docx_layout::windows_print::PrintAlignment::Start,
+                    glyphs,
+                ) {
+                    apply_windows_print_origins(
+                        &mut plan.fragment,
+                        &mut plan.glyph_steps,
+                        position.0,
+                        position.0 + plan.width,
+                        &origins,
+                    );
+                }
+            }
+        }
         let text_style = self.cmd_text_style(props, style);
         // Numbering bypasses the body run decoration pass, so paint its
         // background explicitly before recording or painting any glyphs.
@@ -55006,11 +56430,13 @@ where
         line_height: f64,
         anchor_column: Option<(f64, f64)>,
         provisional: &FloatExclusion,
+        character_x: Option<f64>,
     ) -> Option<(f64, f64)> {
         if provisional.top < self.current_y {
             return None;
         }
-        let text_anchor = self.floating_text_anchor_on_current_page(paragraph_index, offset)?;
+        let (x, y) = self.floating_text_anchor_on_current_page(paragraph_index, offset)?;
+        let text_anchor = (character_x.unwrap_or(x), y);
         let bounds = self.floating_object_wrap_exclusion_in_column(
             FloatingObjectTarget {
                 paragraph_index,
@@ -55056,10 +56482,9 @@ where
     }
 
     fn windows_picture_overlap_option(&self, image: &RunImage) -> Option<bool> {
-        let mac_group = image.shape_group.is_some()
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-        if (image.data_uri.is_some() || mac_group) && image.chart.is_none() {
+        // A DrawingML group occupies its outer anchor rectangle as one
+        // object, even when it has no fallback picture.
+        if (image.data_uri.is_some() || image.shape_group.is_some()) && image.chart.is_none() {
             self.windows_drawing_overlap_option(&image.layout)
         } else {
             None
@@ -55086,18 +56511,19 @@ where
         }
     }
 
-    /// The floating tables on this page with `w:tblOverlap="never"`. Word for
-    /// Mac 16.118 moves a drawing beside them, as beside a drawing that may not
-    /// be overlapped.
-    fn tables_forbidding_overlap(&self) -> impl Iterator<Item = DrawingOverlapFrame> + '_ {
-        let mac = jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+    /// On Windows either object may forbid the intersection. On Mac
+    /// only the table's own w:tblOverlap="never" reserves its rectangle.
+    fn drawing_table_frames(&self) -> impl Iterator<Item = DrawingOverlapFrame> + '_ {
+        use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
+        let platform = word_layout_platform();
         self.floating_table_frames
             .iter()
             .filter(move |table| {
-                mac && table.prevents_overlap && table.page_number == self.current_page_number
+                table.page_number == self.current_page_number
+                    && (platform == WordLayoutPlatform::Windows
+                        || platform == WordLayoutPlatform::Mac && table.prevents_overlap)
             })
-            .map(|table| {
+            .map(move |table| {
                 // The drawing clears the table's rules as text beside it does.
                 let right = self
                     .active_float_exclusions
@@ -55111,7 +56537,19 @@ where
                     .map(|entry| entry.bounds.right)
                     .find(|right| *right >= table.right)
                     .unwrap_or(table.right);
-                DrawingOverlapFrame::from_table(&table::FloatingTableFrame { right, ..*table })
+                let left = if platform == WordLayoutPlatform::Windows {
+                    // The absolute table origin already includes Word's
+                    // one-twip displacement. The drawing leaves another
+                    // half point before that edge.
+                    table.left - points_to_px(0.5)
+                } else {
+                    table.left
+                };
+                DrawingOverlapFrame::from_table(&table::FloatingTableFrame {
+                    left,
+                    right,
+                    ..*table
+                })
             })
     }
 
@@ -55183,7 +56621,9 @@ where
                     .drawing_collision
                     .is_some_and(|options| !options.allow_overlap)
             })
-            && self.tables_forbidding_overlap().next().is_none()
+            && !self
+                .drawing_table_frames()
+                .any(|frame| !frame.allow_overlap)
         {
             return Ok(result);
         }
@@ -55194,7 +56634,7 @@ where
             (
                 previous()
                     .filter_map(DrawingOverlapFrame::from_region)
-                    .chain(self.tables_forbidding_overlap())
+                    .chain(self.drawing_table_frames())
                     .collect::<Vec<_>>(),
                 Vec::<FloatExclusion>::new(),
             ),
@@ -55379,9 +56819,19 @@ where
                                 }
                             }
                         }
+                        let before = if layout.wrap == WrapMode::TopAndBottom
+                            && pos.relative_from.as_deref() == Some("paragraph")
+                            && pos.offset_px.is_some()
+                            && jade_docx_layout::line_metrics::word_layout_platform()
+                                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                        {
+                            self.float_space_before_px
+                        } else {
+                            0.0
+                        };
                         self.resolve_vertical_position(
                             pos,
-                            paragraph_start_y,
+                            paragraph_start_y - before,
                             line_height,
                             position_height,
                         )
@@ -55406,15 +56856,13 @@ where
         }
     }
 
-    /// Whether Word for Mac 16.118 keeps a drawing that text wraps, placed
-    /// from its paragraph, inside the body in compatibility mode 15.
+    /// In compatibility mode 15 both Word platforms clamp negative
+    /// paragraph offsets of wrapped drawings at the body top, before
+    /// testing for collisions with earlier drawings.
     fn keeps_drawing_below_body_top(&self, layout: &RunImageLayout) -> bool {
-        jade_docx_layout::line_metrics::word_layout_platform()
-            == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            && self
-                .document_east_asian_rules
-                .compatibility_mode
-                .is_some_and(|mode| mode >= 15)
+        self.document_east_asian_rules
+            .compatibility_mode
+            .is_some_and(|mode| mode >= 15)
             && layout.wrap != WrapMode::None
             && layout.simple_position.is_none()
             && layout.position_v.as_ref().is_some_and(|position| {
@@ -55693,9 +57141,9 @@ where
         } else {
             layout.wrap_text
         };
-        if windows_picture && wrap_text == WrapTextSide::Left {
+        if windows_picture && !legacy_contour && wrap_text == WrapTextSide::Left {
             if let Some(polygon) = &mut polygon {
-                // Word leaves two twips at the selected left contour edge.
+                // Modern Word leaves two twips at the selected left contour edge.
                 polygon.distance_left += points_to_px(0.10);
             }
         }
@@ -55709,6 +57157,25 @@ where
             square_drawing: layout.wrap == WrapMode::Square,
             polygon,
         })
+    }
+
+    // Reserve the effects in the line, leaving the text frame and its
+    // painted contents at the authored size. Legacy outline accounting
+    // below is independent of the modern inline drawing model.
+    fn inline_text_box_effects(
+        &self,
+        text_box: &RunTextBox,
+    ) -> jade_docx_reader::document::EffectExtent {
+        effect_extent(&text_box.layout)
+            .filter(|_| {
+                jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self
+                        .document_east_asian_rules
+                        .compatibility_mode
+                        .is_some_and(|m| m >= 15)
+            })
+            .unwrap_or_default()
     }
 
     // Keep Mac outline spacing unchanged. Test legacy Windows body outline
@@ -55800,6 +57267,7 @@ where
         exact_clearance: bool,
         table_spacing: Option<FloatTableSpacing>,
         line_bottom_leading: f64,
+        first_indent: f64,
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
         let current_page_number = self.current_page_number;
         let multiple_columns = self.column_layout.count() > 1;
@@ -55850,7 +57318,51 @@ where
             self.float_space_before_px,
         );
         exclusions.retain(|bounds| bounds.bottom > first_line_top);
-        self.plan_float_segments(
+        // A hanging indent widens the first band, but cannot hang back
+        // into a square drawing. The paragraph's normal inset may even
+        // hide a usable interval on the near side of the drawing.
+        let mode = self
+            .document_east_asian_rules
+            .compatibility_mode
+            .unwrap_or(15);
+        let mut hanging = if !mac
+            && mode >= 15
+            && first_indent < 0.0
+            && exclusions.iter().any(|bounds| {
+                bounds.square_drawing
+                    && bounds.wrap_text == WrapTextSide::BothSides
+                    && bounds.top < first_line_top + line_height
+                    && bounds.left < content_right
+                    && bounds.right > content_left + first_indent
+            }) {
+            let left = (content_left + first_indent).max(self.current_column_x().min(content_left));
+            let mut band = jade_docx_layout::line_wrap::plan_usable_line_segments_for_word(
+                first_line_top,
+                line_height.max(1.0),
+                contour_font_box,
+                1,
+                left,
+                content_right,
+                &exclusions,
+                exact_clearance,
+                mode,
+            );
+            if let Some(first) = band.first_mut() {
+                // Wrapping and drawing both add first_indent to this
+                // base. Preserve the right edge and tab origin.
+                let start = if first.start_x > left + 1e-7 {
+                    first.start_x - first_indent
+                } else {
+                    content_left
+                };
+                first.width += first.start_x - start;
+                first.start_x = start;
+            }
+            band
+        } else {
+            Vec::new()
+        };
+        let mut plan = self.plan_float_segments(
             first_line_top,
             line_height,
             content_left,
@@ -55859,7 +57371,20 @@ where
             contour_font_box,
             exact_clearance,
             line_bottom_leading,
-        )
+        );
+        if !hanging.is_empty()
+            && plan
+                .first()
+                .is_some_and(|first| first.skipped_lines_before == 0)
+        {
+            let n = 1 + plan
+                .iter()
+                .skip(1)
+                .take_while(|s| s.shares_band_with_previous)
+                .count();
+            plan.splice(..n, hanging.drain(..));
+        }
+        plan
     }
 
     fn fixed_wrap_intersects_column(
@@ -55893,7 +57418,18 @@ where
         exact_clearance: bool,
         line_bottom_leading: f64,
     ) -> Vec<jade_docx_layout::line_wrap::FloatLineSegment> {
-        exclusions.retain(|bounds| self.float_affects_current_column(bounds));
+        let column_left = self.current_column_x();
+        let column_right = column_left + self.current_column_width();
+        let windows = jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        exclusions.retain(|bounds| {
+            self.float_affects_current_column(bounds)
+                && (!windows
+                    || !bounds.square_drawing
+                    || bounds.wrap_text != WrapTextSide::BothSides
+                    || (bounds.right > column_left.min(content_left)
+                        && bounds.left < column_right.max(content_right)))
+        });
         if line_bottom_leading.is_finite() && line_bottom_leading > 0.0 {
             let mac = jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
@@ -57503,7 +59039,9 @@ where
     fn render_header_simple(&mut self) -> Result<(), JsValue> {
         self.render_page_header()?;
         self.begin_page_body_layer();
-        self.reserve_carried_footnote_on_new_page()
+        self.reserve_carried_footnote_on_new_page()?;
+        self.resume_table_layer();
+        Ok(())
     }
 
     fn terminal_chrome_geometry(&self) -> [f64; 9] {
@@ -57803,6 +59341,7 @@ where
             return Ok(());
         }
 
+        self.suspend_table_layer();
         self.render_pending_footnotes_for_current_page()?;
         // The footer belongs under the body's floating objects.
         self.end_page_body_layer();
@@ -57966,6 +59505,27 @@ where
         context.measure_text_width(text).unwrap_or(0.0)
     }
 
+    /// Unlocked PAGEREFs are refreshed for Windows print layout. A
+    /// bookmark whose paragraph has yet to be paginated is still valid.
+    /// Leave the saved run and the editable document untouched.
+    fn prints_missing_page_reference(&self, field: &RunField) -> bool {
+        let RunFieldKind::PageRef { name, .. } = field.kind.without_format() else {
+            return false;
+        };
+        !name.is_empty()
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && self
+                .host
+                .windows_print_page(self.page_width, self.page_height)
+                .is_some()
+            && !self.bookmark_paragraphs.contains_key(name)
+            && !self
+                .bookmark_paragraphs
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(name))
+    }
+
     /// The value that replaces `run`'s saved field result, or `None` to show
     /// the run's own text. Word for Mac 16 lays out and prints a body PAGEREF
     /// at its saved result: a contents table whose entries all say 1 keeps
@@ -57984,19 +59544,32 @@ where
     }
 
     fn resolve_run_field(&self, field: &RunField) -> Option<String> {
-        // A body NUMPAGES or SECTIONPAGES shows its saved result until
-        // fields are updated; a header's or footer's shows the final count,
-        // as does a printed page's.
+        // Mac leaves a saved page total in the main story until fields
+        // are updated. Windows repaginates these counters on opening as
+        // well as on printing. Locked body counters keep their cache.
         if matches!(
             field.kind.without_format(),
             RunFieldKind::NumPages | RunFieldKind::SectionPages
         ) && !self.rendering_header_footer_story
             && !self.spelling_export_mode
             && field.cached_text.is_some()
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
         {
             return field.cached_text.clone();
         }
-        match &field.kind {
+        let kind = match &field.kind {
+            RunFieldKind::Locked { kind }
+                if self.rendering_header_footer_story
+                    && kind.live_in_windows_header_footer()
+                    && jade_docx_layout::line_metrics::word_layout_platform()
+                        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows =>
+            {
+                kind.as_ref()
+            }
+            other => other,
+        };
+        match kind {
             RunFieldKind::Locked { kind } => {
                 if matches!(
                     kind.base_kind(),
@@ -58113,13 +59686,9 @@ where
                 // layout catches up). ECMA-376 §17.16.5.45.
                 self.bookmark_paragraphs
                     .get(name)
-                    .and_then(|&paragraph| self.cached_paragraph_start_page(paragraph))
-                    .map(|page| {
-                        // The paragraph can start on the page its own break
-                        // ends, with the bookmark on the next one.
-                        let breaks = self.bookmark_page_breaks.get(name).copied();
-                        self.page_reference_number(page + breaks.unwrap_or(0))
-                    })
+                    .and_then(|&paragraph| self.cached_bookmark_page(name, paragraph))
+                    .map(|page| self.page_reference_number(page))
+                    .or_else(|| self.print_bookmark_labels.get(name).cloned())
                     .or_else(|| field.cached_text.clone())
             }
             RunFieldKind::NoteRef {
@@ -58264,8 +59833,96 @@ where
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
-            self.bookmark_page_breaks = document.bookmark_page_breaks();
+            self.bookmark_page_breaks = document
+                .bookmark_page_breaks()
+                .into_iter()
+                .map(|(name, count)| {
+                    (
+                        name,
+                        BookmarkBreaks {
+                            count,
+                            previous_page: None,
+                        },
+                    )
+                })
+                .collect();
         }
+    }
+
+    /// If the leading break did not fit at the foot of a page, the natural
+    /// page advance consumed it. In that case the first recorded line begins
+    /// after the break and its page already includes that advance. A break
+    /// which has its own recorded line still counts, as does an interior one.
+    fn cached_bookmark_page(&self, name: &str, paragraph: usize) -> Option<usize> {
+        let Some(target) = self.bookmark_page_breaks.get(name) else {
+            return self.cached_paragraph_start_page(paragraph);
+        };
+        self.placed_bookmark_page(paragraph, target.count)
+            .or(target.previous_page)
+            .or_else(|| {
+                self.cached_paragraph_start_page(paragraph)?
+                    .checked_add(target.count)
+            })
+    }
+
+    fn placed_bookmark_page(&self, paragraph: usize, breaks: usize) -> Option<usize> {
+        let layout = self.selection.paragraphs().get(paragraph)?;
+        let first = layout.lines.first()?;
+        let start = self.cached_paragraph_start_page(paragraph)?;
+        if self.page_for_y(first.absolute_top) + 1 != start {
+            return None;
+        }
+        let consumed = first
+            .logical_source_range()
+            .and_then(|(offset, _)| layout.text.as_bytes().get(..offset))
+            .map_or(0, |prefix| {
+                prefix
+                    .iter()
+                    .take_while(|&&b| b == PAGE_BREAK_CHAR as u8)
+                    .count()
+            });
+        start.checked_add(breaks.saturating_sub(consumed))
+    }
+
+    // A forward PAGEREF can be laid out after the selection registrations
+    // have been cleared, before the target has been visited again. The
+    // paragraph cache only records where the previous paragraph ended.
+    // Retain the page of the first placed line and the effect of any
+    // breaks before the bookmark. Current placements always take priority.
+    fn remember_break_bookmark_pages(&mut self) {
+        let mut targets = std::mem::take(&mut self.bookmark_page_breaks);
+        for (name, target) in &mut targets {
+            target.previous_page = self
+                .bookmark_paragraphs
+                .get(name)
+                .and_then(|&paragraph| self.placed_bookmark_page(paragraph, target.count));
+        }
+        self.bookmark_page_breaks = targets;
+    }
+
+    /// Capture displayed page labels after pagination. A change of section
+    /// can restart the count or change the numeral format, and a bookmark
+    /// can follow a page break in its own paragraph.
+    pub fn windows_print_bookmark_labels(&self) -> HashMap<String, String> {
+        if self.bookmark_paragraphs.is_empty()
+            || jade_docx_layout::line_metrics::word_layout_platform()
+                != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            return HashMap::new();
+        }
+        let labels = self.displayed_page_labels();
+        self.bookmark_paragraphs
+            .iter()
+            .filter_map(|(name, &paragraph)| {
+                let page = self.cached_bookmark_page(name, paragraph)?;
+                let label = labels.get(page.checked_sub(1)?)?;
+                Some((name.clone(), label.text.clone()))
+            })
+            .collect()
+    }
+
+    pub fn set_print_bookmark_labels(&mut self, labels: &HashMap<String, String>) {
+        self.print_bookmark_labels.clone_from(labels);
     }
 
     pub fn set_bookmark_note_targets(&mut self, map: HashMap<String, (bool, String)>) {
@@ -59779,14 +61436,17 @@ fn text_effect_style(
             }
         });
     let enclosure = effects.enclosure.clone();
-    (glow.is_some() || outline.is_some() || combine.is_some() || enclosure.is_some()).then(|| {
-        Box::new(crate::draw_command::TextEffectStyle {
-            glow,
-            outline,
-            combine,
-            enclosure,
+    let scene_3d = effects.scene_3d == Some(true);
+    (scene_3d || glow.is_some() || outline.is_some() || combine.is_some() || enclosure.is_some())
+        .then(|| {
+            Box::new(crate::draw_command::TextEffectStyle {
+                scene_3d,
+                glow,
+                outline,
+                combine,
+                enclosure,
+            })
         })
-    })
 }
 
 struct DisplayMathNoteMarker<'a> {
@@ -59848,6 +61508,322 @@ struct AppliedRunStyle {
     resolved: Rc<ResolvedRunStyle>,
 }
 
+struct PreparedSegment<'segment, 'arena> {
+    segment: &'segment TextSegment,
+    fragment: SelectionFragmentLayout,
+    style: Rc<AppliedRunStyle>,
+    width: f64,
+    top_offset: f64,
+    bottom_offset: f64,
+    glyph_steps: BumpVec<'arena, PlannedGlyphLayoutStep>,
+    has_soft_hyphen: bool,
+    has_print_origins: bool,
+    text_alignment_shift: f64,
+}
+
+impl PreparedSegment<'_, '_> {
+    fn supports_print_positions(&self) -> bool {
+        !self.glyph_steps.is_empty()
+            && self.glyph_steps.len() == self.fragment.glyphs.len()
+            && self.style.text_scale_x == 1.0
+            && !self.style.small_caps_reduced
+            && (self.style.baseline_shift_px == 0.0
+                || self.style.baseline_shift_px == self.style.script_shift_px
+                    && jade_docx_layout::line_metrics::word_ignores_script_shift_for_line_height(
+                        self.style.families.latin_ascii_stack(),
+                    ))
+            && self.style.ruby.is_none()
+    }
+}
+
+// The selection of an hAnsi slot by an accent does not change
+// the text matrix when both Latin slots use the very same face.
+fn same_print_face(style: &AppliedRunStyle, a: ResolvedFontSlot, b: ResolvedFontSlot) -> bool {
+    let latin = |slot| {
+        matches!(
+            slot,
+            ResolvedFontSlot::LatinAscii | ResolvedFontSlot::LatinHansi
+        )
+    };
+    a == b
+        || (latin(a)
+            && latin(b)
+            && style.resolved.descriptor_for_slot(a) == style.resolved.descriptor_for_slot(b))
+}
+
+fn windows_print_glyphs<'a>(
+    paragraph: &'a ParagraphStyle,
+    style: &'a AppliedRunStyle,
+    steps: &'a [PlannedGlyphLayoutStep],
+    text: &'a str,
+    origin: f64,
+    layout_start: Option<usize>,
+) -> impl Iterator<Item = jade_docx_layout::windows_print::PrintGlyph<'a>> + 'a {
+    use jade_docx_layout::windows_print::{PrintGlyph, PrintSpacing};
+    let spacing = PrintSpacing::for_paragraph(paragraph)
+        .for_run(
+            style.letter_spacing_px,
+            style.resolved.snap_to_grid,
+            // A combining voicing mark makes Word itemize this text
+            // by script, even in a fixed-width Japanese face.
+            style.resolved.joins_characters || text.contains(['\u{3099}', '\u{309a}']),
+            style.resolved.enable_pair_kerning,
+        )
+        .with_substituted_ascii(style.resolved.windows_substituted_ascii)
+        .with_word_space_justification(style.resolved.has_same_requested_times_east_asia())
+        .with_latin_east_asia(
+            style.resolved.uses_requested_latin_east_asia_fallback()
+                || style.resolved.requested_latin_east_asia_face().is_some(),
+        )
+        .with_east_asian_hint(style.resolved.font_hint == Some(FontHint::EastAsia));
+    let fields = layout_start.filter(|_| !paragraph.unspaced_field_results.is_empty());
+    steps.iter().enumerate().map(move |(i, s)| {
+        let descriptor = style.resolved.descriptor_for_slot(s.font_slot);
+        let starts_run = i == 0
+            || layout_start
+                .is_some_and(|start| paragraph.starts_print_record(start + s.text_start as usize))
+            || !same_print_face(style, steps[i - 1].font_slot, s.font_slot);
+        PrintGlyph {
+            text: s.text(text),
+            offset_px: origin + s.x_offset,
+            descriptor,
+            starts_run,
+            // In Word 97 layout the wrap pass has already removed the
+            // East Asian gap at and inside the field. A small positive
+            // justification share must not recreate a quarter-cell gap.
+            spacing: if fields
+                .is_some_and(|start| paragraph.omits_auto_space_at(start + s.text_end as usize))
+            {
+                spacing.without_auto_space_after()
+            } else {
+                spacing
+            },
+        }
+    })
+}
+
+fn apply_windows_print_origins(
+    glyphs: &mut SelectionFragmentLayout,
+    steps: &mut [PlannedGlyphLayoutStep],
+    origin: f64,
+    end: f64,
+    origins: &[f64],
+) {
+    for (i, (glyph, step)) in Rc::make_mut(&mut glyphs.glyphs)
+        .iter_mut()
+        .zip(steps)
+        .enumerate()
+    {
+        let x = origins[i] - origin;
+        step.x_offset = x;
+        glyph.x = x;
+        glyph.width = (origins.get(i + 1).copied().unwrap_or(end) - origins[i]).max(0.0);
+    }
+}
+
+/// Carry layout rounding through changes in colour, font, size and
+/// script. Only the physical text matrix starts again at a run boundary.
+/// A tab or a non-text object instead anchors a new sequence.
+fn position_windows_text(
+    page: jade_docx_layout::windows_print::PrintPage,
+    paragraph: &ParagraphStyle,
+    alignment: jade_docx_layout::windows_print::PrintAlignment,
+    tabbed_start: Option<f64>,
+    stops: &[jade_docx_layout::line_wrap::TabStopSegment],
+    segments: &mut [PreparedSegment<'_, '_>],
+    automatic_hyphen: Option<f64>,
+) -> Option<f64> {
+    use jade_docx_layout::windows_print::PrintAlignment;
+    let whole = segments.len();
+    let mut printed_hyphen = None;
+    let mut last_group = true;
+    // Only the final field expands to the margin. Earlier fields keep
+    // their natural spaces up to the following stop.
+    let last_field = stops.last().map(|stop| stop.end_offset);
+    let mut tabbed = tabbed_start
+        .filter(|_| {
+            segments
+                .iter()
+                .all(PreparedSegment::supports_print_positions)
+        })
+        .and_then(|origin| match alignment {
+            PrintAlignment::Center { left, available }
+            | PrintAlignment::Right { left, available } => Some((origin - left, left + available)),
+            _ => None,
+        });
+    let mut earlier = None;
+    for group in segments
+        .chunk_by_mut(|a, b| {
+            a.supports_print_positions()
+                && b.supports_print_positions()
+                && (a.fragment.x + a.fragment.width - b.fragment.x).abs() < 1e-5
+        })
+        .rev()
+    {
+        let hyphen_width = automatic_hyphen.filter(|_| last_group);
+        last_group = false;
+        if !group[0].supports_print_positions() {
+            continue;
+        }
+        let start = group[0].fragment.x;
+        let last = &group[group.len() - 1].fragment;
+        let width = last.x - start + last.width;
+        // Word aligns the whole line using the *printed* end of
+        // the last tab field. Undo the layout shift, then translate
+        // all of the stops by the same whole number of device dots.
+        let (physical_start, align) = if let Some((shift, right)) = tabbed {
+            let left = start - shift;
+            let available = right - left;
+            let last_alignment = if matches!(alignment, PrintAlignment::Center { .. }) {
+                PrintAlignment::Center { left, available }
+            } else {
+                PrintAlignment::Right { left, available }
+            };
+            (left, earlier.unwrap_or(last_alignment))
+        } else if let Some((kind, stop)) = stops
+            .iter()
+            .find(|tab| {
+                tab.end_offset == group[0].segment.start && tab.closed_for_final_mark == 0.0
+            })
+            .and_then(|tab| tab.print_stop)
+        {
+            let centered = kind == jade_docx_layout::line_wrap::TabAlignment::Center;
+            (start, PrintAlignment::Tab { stop, centered })
+        } else if group.len() == whole
+            || matches!(alignment, PrintAlignment::Justified { .. })
+                && last_field == Some(group[0].segment.start)
+        {
+            (start, alignment)
+        } else {
+            (start, PrintAlignment::Start)
+        };
+        let glyphs = group.iter().enumerate().flat_map(|(index, part)| {
+            // A tab can split a word into multiple wrapping segments.
+            // Word merges runs with identical formatting, even mid-word.
+            let after_tab = index > 0 && group[index - 1].segment.end < part.segment.start;
+            let continues = index > 0 && !paragraph.starts_print_record(part.segment.start) && {
+                let prev = &group[index - 1];
+                prev.segment.end == part.segment.start
+                    && prev.segment.properties == part.segment.properties
+                    && prev.segment.hyperlink == part.segment.hyperlink
+                    && prev.segment.revision == part.segment.revision
+                    && prev
+                        .glyph_steps
+                        .last()
+                        .zip(part.glyph_steps.first())
+                        .is_some_and(|(left, right)| {
+                            same_print_face(&part.style, left.font_slot, right.font_slot)
+                        })
+            };
+            windows_print_glyphs(
+                paragraph,
+                &part.style,
+                &part.glyph_steps,
+                &part.segment.text,
+                part.fragment.x - start,
+                Some(part.segment.start),
+            )
+            .enumerate()
+            .map(move |(i, mut glyph)| {
+                if continues && i == 0 {
+                    glyph.starts_run = false;
+                }
+                if after_tab && i == 0 {
+                    glyph.spacing = glyph.spacing.after_tab();
+                }
+                glyph
+            })
+        });
+        // The manufactured hyphen is in the final word's print record.
+        // Keep it out of the editable text and selection offsets.
+        let hyphen_step = [PlannedGlyphLayoutStep {
+            text_start: 0,
+            text_end: 1,
+            font_slot: ResolvedFontSlot::LatinAscii,
+            x_offset: 0.0,
+        }];
+        let hyphen = hyphen_width.and_then(|advance| {
+            let mut glyph = windows_print_glyphs(
+                paragraph,
+                &group.last()?.style,
+                &hyphen_step,
+                "-",
+                width - advance,
+                None,
+            )
+            .next()?;
+            glyph.starts_run = false;
+            glyph.spacing = glyph.spacing.automatic_hyphen();
+            Some(glyph)
+        });
+        // Left tabs set an absolute position. The preceding fragment's
+        // measured glyph advances can differ from the layout widths by a
+        // fraction of a device dot. Never carry that error across the tab.
+        let physical_start = if !stops.is_empty()
+            && tabbed.is_none()
+            && matches!(
+                align,
+                PrintAlignment::Start | PrintAlignment::Justified { .. }
+            ) {
+            stops
+                .iter()
+                .find(|tab| {
+                    tab.end_offset == group[0].segment.start
+                        && tab.print_stop.is_none()
+                        && tab.closed_for_final_mark == 0.0
+                        && !tab.reanchor_after_picture_field
+                        && tab.end_x > tab.start_x
+                })
+                .map_or(physical_start, |tab| tab.end_x)
+        } else {
+            physical_start
+        };
+        let Some((origins, shift)) =
+            page.field_origins(physical_start, width, align, glyphs.chain(hyphen))
+        else {
+            tabbed = None;
+            // Keep independent, supported runs positioned if a different
+            // run on the line needs the original shaping path.
+            if group.len() > 1 {
+                let end = group.len() - 1;
+                for (index, part) in group.iter_mut().enumerate() {
+                    let x = position_windows_text(
+                        page,
+                        paragraph,
+                        PrintAlignment::Start,
+                        None,
+                        &[],
+                        std::slice::from_mut(part),
+                        hyphen_width.filter(|_| index == end),
+                    );
+                    if x.is_some() {
+                        printed_hyphen = x;
+                    }
+                }
+            }
+            continue;
+        };
+        earlier = Some(shift);
+        if hyphen_width.is_some() {
+            printed_hyphen = origins.last().copied();
+        }
+        let mut i = 0;
+        for part in group {
+            let x = part.fragment.x;
+            apply_windows_print_origins(
+                &mut part.fragment,
+                &mut part.glyph_steps,
+                x,
+                start + width,
+                &origins[i..],
+            );
+            part.has_print_origins = true;
+            i += part.glyph_steps.len();
+        }
+    }
+    printed_hyphen
+}
+
 impl AppliedRunStyle {
     fn descriptor_for(&self, script: ScriptCategory) -> &str {
         self.descriptors.for_script(script)
@@ -59890,6 +61866,140 @@ impl AppliedRunStyle {
             self.control_mark_descriptor()
         }
     }
+}
+
+/// OpenType print records span soft wraps, but never a page break.
+/// A formatting or script change restarts a 256-unit run, while a
+/// physical piece (including a joined paragraph) restarts both counters.
+/// Lengths count UTF-16 code units and never split a surrogate pair.
+struct WindowsPrintRecords {
+    style: ParagraphStyle,
+    page: Option<usize>,
+    opentype: bool,
+    continues: bool,
+    offset: usize,
+    block: usize,
+    record: usize,
+    script: Option<ScriptCategory>,
+}
+
+impl WindowsPrintRecords {
+    fn new(paragraph: &ParagraphStyle) -> Self {
+        let mut style = paragraph.clone();
+        style.windows_print_boundaries.clear();
+        Self {
+            style,
+            page: None,
+            opentype: jade_docx_layout::font_resolver::document_opentype_features_enabled(),
+            continues: false,
+            offset: 0,
+            block: 0,
+            record: 0,
+            script: None,
+        }
+    }
+
+    fn begin_page(&mut self, page: usize, start: usize, continues: bool) {
+        self.page = Some(page);
+        self.continues = continues;
+        self.offset = start;
+        self.block = 0;
+        self.record = 0;
+        self.script = None;
+        self.style.windows_print_boundaries.clear();
+    }
+
+    fn extend(
+        &mut self,
+        paragraph: &ParagraphStyle,
+        text: &str,
+        runs: &[RunStyle],
+        base: usize,
+        end: usize,
+    ) {
+        let start = self.offset.saturating_sub(base);
+        let end = end.saturating_sub(base);
+        let Some(part) = text.get(start..end) else {
+            return;
+        };
+        let mut index = runs.partition_point(|run| run.start < start);
+        let physical = &paragraph.windows_print_boundaries;
+        let mut edge = physical.partition_point(|&offset| offset < start);
+        for (i, ch) in part.char_indices() {
+            let offset = start + i;
+            if self.opentype {
+                while index < runs.len() && runs[index].start <= offset {
+                    let run = &runs[index];
+                    if run.start < run.end
+                        && runs[..index]
+                            .iter()
+                            .rev()
+                            .find(|p| p.start < p.end)
+                            .is_some_and(|p| {
+                                p.properties != run.properties
+                                    || p.revision != run.revision
+                                    || p.hyperlink != run.hyperlink
+                            })
+                    {
+                        self.record = 0;
+                    }
+                    index += 1;
+                }
+                let script = classify_script(&part[i..i + ch.len_utf8()]);
+                if self.script.replace(script).is_some_and(|s| s != script) {
+                    self.record = 0;
+                }
+            }
+            let width = ch.len_utf16();
+            let piece = physical.get(edge) == Some(&offset);
+            edge += usize::from(piece);
+            // With legacy shaping the EMF still splits every 512
+            // units. PDF coalesces those pieces on the final page
+            // of the paragraph, retaining them on preceding pages.
+            if piece || (self.opentype || self.continues) && self.block + width > 512 {
+                self.style.record_windows_print_boundary(base + offset);
+                self.block = 0;
+                self.record = 0;
+            } else if self.opentype && self.record + width > 256 {
+                self.style.record_windows_print_boundary(base + offset);
+                self.record = 0;
+            }
+            self.block += width;
+            self.record += width;
+        }
+        self.offset = base + end;
+    }
+}
+
+/// Word keeps the first physical text-buffer boundary even when it
+/// coalesces adjacent runs of identical formatting. Piece lengths include
+/// paragraph marks and are counted in UTF-16, not layout byte offsets.
+/// This is the opening continuous text story only: later allocations
+/// also depend on the paragraph and character formatting records.
+fn opening_print_record(document: &Document) -> Option<(usize, usize)> {
+    const CAPACITY: usize = 256;
+    let mut used = 0;
+    for (block, element) in document.body.as_ref()?.elements.iter().enumerate() {
+        let paragraph = element.as_paragraph()?;
+        for (index, run) in paragraph.runs.iter().enumerate() {
+            if run.field.is_some() || run.image.is_some() || run.text_box.is_some() {
+                return None;
+            }
+            let count = run.text.encode_utf16().take(CAPACITY).count();
+            // The next run must fit twice in the unused part of the
+            // first block. A split at paragraph start already has its
+            // own text matrix.
+            if used + count * 2 >= CAPACITY {
+                return (index > 0 && count != 0).then_some((block, index));
+            }
+            used += count;
+        }
+        used += 1;
+        if used + 1 >= CAPACITY {
+            break;
+        }
+    }
+    None
 }
 
 /// Pure substitution of the `{PAGE}` / `{NUMPAGES}` / `{SECTION}` /
@@ -60467,9 +62577,9 @@ struct PrefixSkipState {
 /// positionally valid here); returns `None` on any mismatch so the caller falls
 /// back to a normal render. Pure (no renderer state) for unit testing.
 ///
-/// Coordinate conversion is the subtle part: the cache is absolute, the cursor
-/// is page-local, so the restored `current_y`/`last_line_baseline` subtract the
-/// end page offset (using `end_y` directly would double-count the page offset).
+/// Check the absolute anchor, then use the saved page-local cursor. A
+/// round trip through absolute coordinates can move the text of a
+/// subsequent paragraph-relative shape by one floating-point step.
 fn advance_state_from_cached_layout(
     state: PrefixSkipState,
     layout: &ParagraphLayoutResult,
@@ -60489,11 +62599,11 @@ fn advance_state_from_cached_layout(
         return None;
     }
     Some(PrefixSkipState {
-        current_y: layout.end_y - layout.end_page_offset_y,
+        current_y: layout.local_end_y,
         page_offset_y: layout.end_page_offset_y,
         current_page_1idx: layout.end_page + 1,
         column_index: layout.end_column,
-        last_line_baseline: layout.end_last_line_baseline - layout.end_page_offset_y,
+        last_line_baseline: layout.local_end_baseline,
     })
 }
 
@@ -62216,10 +64326,9 @@ mod tests {
             .unwrap()
             .elements;
         elements.pop();
-        const RADIUS: usize = BAND_PARAGRAPH_WINDOW_RADIUS;
-        let first = edited - RADIUS;
-        let full = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(elements, first);
-        let anchored = top_level_paragraph_window::<{ RADIUS * 2 + 1 }>(
+        let first = edited - BAND_WINDOW_BEFORE;
+        let full = top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, first);
+        let anchored = top_level_paragraph_window::<BAND_WINDOW_LEN>(
             &elements[anchor.body_element_index..],
             first - anchor.paragraph_index,
         );
@@ -64310,6 +66419,80 @@ mod tests {
     }
 
     #[test]
+    fn local_text_edit_rehashes_only_the_changed_body_paragraph() {
+        let (mut renderer, _) = recording_renderer();
+        let mut model =
+            WordDocument::from_document(doc_with_paragraph_texts(&["one", "two", "three"]));
+        let options = Options::default();
+        renderer.set_incremental_layout_enabled(true);
+        let document = Rc::clone(model.document.as_ref().unwrap());
+        renderer
+            .render_with_numbering_rc(Rc::clone(&document), &options, None, None, None, None)
+            .unwrap();
+
+        let saved = renderer.local_text_edit_cache();
+        assert!(saved.body_hashes.len() >= 3 && saved.body_hashes[..3].iter().all(Option::is_some));
+        renderer.drop_document_cache();
+        // Hold another reader so the edit also moves every unedited Box.
+        Rc::make_mut(model.document.as_mut().unwrap())
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[1]
+            .as_paragraph_mut()
+            .unwrap()
+            .runs[0]
+            .text
+            .push('!');
+        assert!(!Rc::ptr_eq(&document, model.document.as_ref().unwrap()));
+        renderer.restore_local_text_edit_cache(saved, &model, 1);
+        {
+            let hashes = renderer.body_hashes.borrow();
+            assert!(hashes[0].is_some() && hashes[2].is_some());
+            assert!(hashes[1].is_none());
+        }
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(model.document.as_ref().unwrap()),
+                &options,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        for (index, text) in ["one", "two!", "three"].iter().enumerate() {
+            let p = model.paragraph(index).unwrap();
+            assert_eq!(p.runs[0].text.as_str(), *text);
+            let digest = renderer.compute_paragraph_content_hash(p);
+            let cached = renderer.body_hashes.borrow()[index].unwrap();
+            assert_eq!(cached.content, digest);
+            assert_eq!(
+                renderer.paragraph_render_hash_at(p, &options, Some(digest), Some(index)),
+                renderer.compute_paragraph_render_hash(p, &options, Some(digest))
+            );
+        }
+
+        let first = model.paragraph(0).unwrap();
+        let content = Some(renderer.compute_paragraph_content_hash(first));
+        let plain = renderer.paragraph_render_hash_at(first, &options, content, Some(0));
+        renderer.current_doc_grid_char_spacing_px = Some(5.0);
+        let spaced = renderer.paragraph_render_hash_at(first, &options, content, Some(0));
+        assert_ne!(plain, spaced);
+        assert_eq!(
+            spaced,
+            renderer.compute_paragraph_render_hash(first, &options, content)
+        );
+
+        renderer.invalidate_paragraph_content_hash_cache();
+        let mut note = first.clone();
+        note.runs[0].footnote_reference_ids.push("1".into());
+        let content = Some(renderer.compute_paragraph_content_hash(&note));
+        renderer.paragraph_render_hash_at(&note, &options, content, Some(0));
+        assert!(renderer.body_hashes.borrow().is_empty());
+    }
+
+    #[test]
     fn local_text_edit_cache_avoids_unchanged_document_scans_without_retaining_it() {
         let (mut renderer, _) = recording_renderer();
         let mut model = WordDocument::from_document(doc_with_paragraph_texts(&vec!["plain"; 3000]));
@@ -64606,6 +66789,61 @@ mod tests {
             assert!(renderer.document_has_comment_anchors(model.document.as_ref().unwrap()));
             assert_eq!(renderer.comment_anchor_document_scans.get(), scans + 1);
         }
+    }
+
+    #[test]
+    fn local_text_edit_cache_rechecks_page_anchors_beyond_a_square_wrap() {
+        let mut document = horizontal_wrap_textbox_document(WrapMode::Square);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        elements.push(BodyElement::from_paragraph(band_test_paragraph(vec![
+            band_plain_run(),
+        ])));
+        elements.push(elements[0].clone());
+        let mut model = WordDocument::from_document(document);
+        let (mut renderer, _) = recording_renderer();
+        let doc = model.document.as_ref().unwrap();
+        renderer.last_document = Some(Rc::clone(doc));
+        assert!(renderer.horizontal_float_wrap_cache.get(doc));
+        assert!(
+            renderer
+                .horizontal_float_wrap_cache
+                .no_page_relative_drawings
+        );
+
+        let cache = renderer.local_text_edit_cache();
+        renderer.drop_document_cache();
+        let last = Rc::make_mut(model.document.as_mut().unwrap())
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[2]
+            .as_paragraph_mut()
+            .unwrap();
+        let layout = &mut last.runs[0].text_box.as_mut().unwrap().layout;
+        layout.wrap = WrapMode::TopAndBottom;
+        layout.position_h = Some(ImagePosition {
+            relative_from: Some("margin".into()),
+            offset_px: Some(0.0),
+            align: None,
+        });
+        layout.position_v = layout.position_h.clone();
+        // Text boxes add their own editable surfaces after their hosts.
+        let surface = model.surface_index_for_body(2).unwrap();
+        assert!(float_lookahead::has_page_relative_drawing(
+            model.paragraph(surface).unwrap()
+        ));
+        renderer.restore_local_text_edit_cache(cache, &model, surface);
+        let doc = model.document.as_ref().unwrap();
+        assert!(renderer.horizontal_float_wrap_cache.get(doc));
+        assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+        assert!(
+            !renderer
+                .horizontal_float_wrap_cache
+                .no_page_relative_drawings
+        );
+        let mut fresh = HorizontalFloatWrapCache::default();
+        assert!(fresh.get(doc));
+        assert!(!fresh.no_page_relative_drawings);
     }
 
     #[test]
@@ -69001,8 +71239,14 @@ mod tests {
             let half_width = label.chars().filter(char::is_ascii).count() as f64;
             let full_width = label.chars().filter(|ch| !ch.is_ascii()).count() as f64;
             let tracking = 0.25 * 96.0 / 72.0;
+            // At 10.5pt the regular marker's eleven full cells take 963
+            // printer dots. A balanced marker retains its 87.5-dot design
+            // pitch when calculating the start of the following text.
+            let regular_fit = (963.0 / 11.0 - 87.5) * 96.0 / 600.0;
             assert!(
-                (regular - balanced - 0.25 * half_width + tracking * full_width).abs() < 1e-9,
+                (regular - balanced - 0.25 * half_width + (tracking - regular_fit) * full_width)
+                    .abs()
+                    < 1e-9,
                 "generated label {label}: {regular} {balanced}"
             );
             paragraph_style
@@ -76327,6 +78571,37 @@ mod tests {
             Some("https://example.com/shape")
         );
         assert_eq!(regions[0].target_frame.as_deref(), Some("_top"));
+    }
+
+    #[test]
+    fn page_reference_skips_only_the_break_consumed_at_the_previous_page_foot() {
+        let reference = |first_byte: usize, count: usize| {
+            let mut renderer = test_renderer();
+            let mut line = sample_line();
+            Rc::make_mut(&mut line.fragments)[0].start = first_byte;
+            let text = format!("{PAGE_BREAK_CHAR}{PAGE_BREAK_CHAR}abc");
+            renderer.selection.ensure_paragraph(0);
+            renderer.selection.append_paragraph_text(0, &text);
+            renderer.selection.record_line(0, line);
+            renderer.bookmark_page_breaks.insert(
+                "target".to_string(),
+                BookmarkBreaks {
+                    count,
+                    previous_page: None,
+                },
+            );
+            renderer.bookmark_paragraphs.insert("target".to_string(), 0);
+            let page = renderer.cached_bookmark_page("target", 0);
+            renderer.remember_break_bookmark_pages();
+            renderer.selection.begin_render_incremental(None);
+            assert_eq!(renderer.cached_bookmark_page("target", 0), page);
+            renderer.set_bookmark_paragraphs(HashMap::new());
+            assert!(renderer.bookmark_page_breaks.is_empty());
+            page
+        };
+        assert_eq!(reference(0, 1), Some(2));
+        assert_eq!(reference(1, 1), Some(1));
+        assert_eq!(reference(1, 2), Some(2));
     }
 
     #[test]
@@ -92648,11 +94923,9 @@ mod tests {
         document
     }
 
-    /// Word for Mac 16.118 centres a page number framed as its フッター command
-    /// writes it on the line of the paragraph after it, so the footer is one
-    /// line tall.
+    /// Both Word platforms centre a framed page number on the following line.
     #[test]
-    fn mac_framed_footer_paragraph_shares_the_line_after_it() {
+    fn framed_footer_paragraph_shares_the_line_after_it() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
@@ -92711,13 +94984,8 @@ mod tests {
             let [framed, after] = [0, 1].map(|index| layout.paragraphs()[index].lines[0].clone());
             assert_eq!(layout.paragraphs()[0].lines.len(), 1, "{platform:?}");
             let drop = after.absolute_top - framed.absolute_top;
-            if platform == WordLayoutPlatform::Mac {
-                assert!(drop.abs() < 0.2, "{drop}");
-                assert!(framed.start_x > after.start_x + 50.0);
-            } else {
-                assert!((drop - framed.height).abs() < 0.2, "{drop}");
-                assert_eq!(framed.start_x, after.start_x);
-            }
+            assert!(drop.abs() < 0.2, "{platform:?}: {drop}");
+            assert!(framed.start_x > after.start_x + 50.0, "{platform:?}");
         }
     }
 
@@ -99417,12 +101685,20 @@ mod tests {
         // different to prove live layout wins.
         renderer.rendering_header_footer_story = true;
         assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
-        // In the body Word shows the saved result until fields are updated,
-        // except on a printed page.
+        // Windows also refreshes the main story on opening. Mac keeps
+        // the saved text there until the print pass.
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
         renderer.rendering_header_footer_story = false;
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("99"));
         renderer.spelling_export_mode = true;
         assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
+        set_word_layout_platform(previous);
     }
 
     /// A pass that shows a SECTIONPAGES other than the settled one, without
@@ -100066,6 +102342,7 @@ mod tests {
             false,
             None,
             0.0,
+            0.0,
         );
         assert_eq!(renderer.active_float_exclusions.len(), 1);
         assert_eq!(plan[0].start_x, 250.0);
@@ -100106,6 +102383,7 @@ mod tests {
             true,
             None,
             0.0,
+            0.0,
         );
         assert_eq!(plain[0].width, 400.0);
         let spaced = renderer.plan_paragraph_float_segments(
@@ -100120,6 +102398,7 @@ mod tests {
                 paragraph_bottom: 120.0,
                 space_after: 10.0,
             }),
+            0.0,
             0.0,
         );
         assert_eq!(spaced[0].width, 300.0, "space after overlaps the table");
@@ -100137,6 +102416,7 @@ mod tests {
                 paragraph_bottom: 150.0,
                 space_after: 10.0,
             }),
+            0.0,
             0.0,
         );
         assert_eq!(
@@ -100156,6 +102436,7 @@ mod tests {
                 space_after: 4.0,
             }),
             0.0,
+            0.0,
         );
         assert_eq!(gap[0].width, 400.0, "space after still clears the table");
         renderer.active_float_exclusions[0].is_table = false;
@@ -100171,6 +102452,7 @@ mod tests {
                 paragraph_bottom: 120.0,
                 space_after: 10.0,
             }),
+            0.0,
             0.0,
         );
         assert_eq!(

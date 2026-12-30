@@ -193,6 +193,67 @@ def remove_run_typed_beside_object(root: ET.Element, typed: str) -> bool:
     return False
 
 
+def remove_leading_typed_run(before: ET.Element, after: ET.Element, typed: str) -> bool:
+    """An edit at offset zero can precede a drawing or the start of a field.
+
+    Only the standalone new text may duplicate formatting. Compare the original
+    runs individually so the extra copy cannot hide a lost or restyled run.
+    """
+    def leading_runs(document):
+        paragraph = document.find(f"{WORD}body/{WORD}p")
+        if paragraph is None:
+            return []
+        return [child for child in paragraph if child.tag != WORD + "pPr"]
+
+    def properties(run):
+        prop = run.find(WORD + "rPr")
+        return ET.tostring(prop) if prop is not None else None
+
+    source = leading_runs(before)
+    result = leading_runs(after)
+    if not source or len(result) != len(source) + 1:
+        return False
+    new = result[0]
+    if (new.tag != WORD + "r" or new.attrib or len(new) != 2
+            or new[0].tag != WORD + "rPr" or new[1].tag != WORD + "t"
+            or new[1].attrib or len(new[1]) or new[1].text != typed):
+        return False
+
+    first = source[0]
+    if first.find(WORD + "drawing") is not None:
+        # Inline pictures keep their own run at the front of the source.
+        donor = first
+    elif first.find(f"{WORD}fldChar[@{WORD}fldCharType='begin']") is not None:
+        # A field's cached result and its instruction are not ordinary text.
+        # The insertion takes the properties of the first text after the field.
+        depth = 0
+        for donor in source:
+            marker = donor.find(WORD + "fldChar")
+            if marker is not None:
+                kind = marker.get(WORD + "fldCharType")
+                depth += (kind == "begin") - (kind == "end")
+                if depth < 0:
+                    return False
+            elif depth == 0:
+                if donor.find(WORD + "t") is None:
+                    return False
+                break
+        else:
+            return False
+    else:
+        return False
+
+    if properties(new) != properties(donor):
+        return False
+    for original, exported in zip(source, result[1:]):
+        if (original.tag != WORD + "r" or exported.tag != WORD + "r"
+                or properties(original) != properties(exported)
+                or [child.tag for child in original] != [child.tag for child in exported]):
+            return False
+    after.find(f"{WORD}body/{WORD}p").remove(new)
+    return True
+
+
 def without_new_tracked_insertion(before: bytes, after: bytes, typed: str) -> bytes:
     source = ET.fromstring(before)
     root = ET.fromstring(after)
@@ -365,7 +426,8 @@ def audit(source: Path, exported: Path) -> list[str]:
                 if attribute_sequence(before, attribute) != attribute_sequence(after, attribute):
                     full_export_errors.append(f"changed {attribute} run attributes")
             remove_new_tracked_insertion(before, after, "Z")
-            remove_run_typed_beside_object(after, "Z")
+            if not remove_leading_typed_run(before, after, "Z"):
+                remove_run_typed_beside_object(after, "Z")
             exported_structure = Counter(structural_sequence(after))
             if Counter(structural_sequence(before, source=True)) != exported_structure:
                 # The reader copies run properties when it splits drawing runs
