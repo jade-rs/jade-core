@@ -47,6 +47,9 @@ pub enum PaintOp {
     SetFont(Rc<str>),
     SetTextBaseline(Rc<str>),
     FillText(Rc<str>, f64, f64),
+    /// A scaled face at an unscaled origin. Keep the point coordinates
+    /// until the PDF painter has chosen its page transform.
+    FillScaledScalar(char, f64, f64, f64),
     FillTextWithShapingContext(Rc<str>, Rc<str>, f64, f64),
     FillUprightText(Rc<str>, f64, f64),
     OutlineText(Rc<str>, OutlineText),
@@ -184,6 +187,9 @@ fn replay_layer<P: Painter>(
             PaintOp::SetFont(value) => painter.set_font_rc(value),
             PaintOp::SetTextBaseline(value) => painter.set_text_baseline(value),
             PaintOp::FillText(text, x, y) => painter.fill_text(text, *x, *y)?,
+            PaintOp::FillScaledScalar(ch, x, y, scale) => {
+                painter.fill_scaled_scalar(*ch, *x, *y, *scale)?;
+            }
             PaintOp::FillTextWithShapingContext(text, shaped_text, x, y) => {
                 painter.fill_text_with_shaping_context(text, shaped_text, *x, *y)?;
             }
@@ -429,6 +435,19 @@ impl<P: Painter> Painter for RoutedPainter<P> {
             return Ok(());
         }
         self.inner.fill_text(text, x, y)
+    }
+
+    fn fill_scaled_scalar(
+        &self,
+        scalar: char,
+        x: f64,
+        y: f64,
+        scale_x: f64,
+    ) -> Result<(), Self::Error> {
+        if self.record(|| PaintOp::FillScaledScalar(scalar, x, y, scale_x)) {
+            return Ok(());
+        }
+        self.inner.fill_scaled_scalar(scalar, x, y, scale_x)
     }
 
     fn fill_text_with_shaping_context(
@@ -929,6 +948,22 @@ mod tests {
         assert!(!captured
             .try_fill_glyph_run_batch("ab", &[0.0, 1.0], 0.0)
             .unwrap());
+    }
+
+    #[test]
+    fn captured_scaled_scalar_keeps_its_origin_and_scale_on_replay() {
+        let source = new_sink();
+        let destination = new_sink();
+        let first = RoutedPainter::new(RecordingPainter::new(), Some(source.clone()));
+        let second = RoutedPainter::new(RecordingPainter::new(), Some(destination.clone()));
+        let x = 117.62 * 4.0 / 3.0;
+        let scale = 41.0 / 42.0;
+        first.fill_scaled_scalar('春', x, 90.0, scale).unwrap();
+        replay(&source.borrow(), &second, |_| {}).unwrap();
+        assert_eq!(
+            destination.borrow().as_slice(),
+            &[PaintOp::FillScaledScalar('春', x, 90.0, scale)]
+        );
     }
 
     #[test]
