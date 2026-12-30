@@ -43082,25 +43082,35 @@ impl WordDocument {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
         let original = raw.element(paragraph_id)?;
-        let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
-            raw,
-            &original.children,
-            offset,
-            objects_before,
-            head_runs,
-        );
-        // The tail keeps the original paragraph mark: its section break (see
-        // the model split) and its revision.
-        Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
-        // The split already owns both sets of children. Copy just the
-        // paragraph tag and attributes for the new element.
-        let tail = XmlElement {
-            id: paragraph_id,
-            name: original.name.clone(),
-            attributes: original.attributes.clone(),
-            children: tail_children,
+        // Runs are templates for the later text sync. With no anchors or
+        // wrappers to partition, the head already has the right templates.
+        // Clone only the tail, before changing the original paragraph mark.
+        let (head_children, tail) = if original.children.iter().all(|child| {
+            matches!(child, XmlNode::Element(element) if matches!(element.name.as_str(), "w:r" | "w:pPr"))
+        }) {
+            (None, original.clone())
+        } else {
+            let (head, children) = Self::split_paragraph_anchor_children(
+                raw,
+                &original.children,
+                offset,
+                objects_before,
+                head_runs,
+            );
+            (Some(head), XmlElement {
+                id: paragraph_id,
+                name: original.name.clone(),
+                attributes: original.attributes.clone(),
+                children,
+            })
         };
-        raw.element_mut(paragraph_id)?.children = head_children;
+
+        let head = raw.element_mut(paragraph_id)?;
+        if let Some(children) = head_children {
+            head.children = children;
+        }
+        // The tail keeps the original paragraph mark, its section break and revision.
+        Self::remove_original_mark_properties_from_paragraph_children(&mut head.children);
         let insert_index = path
             .as_slice()
             .last()
@@ -78646,6 +78656,42 @@ mod tests {
         );
         assert!(head.comment_markers.is_empty());
         assert_eq!(tail.comment_markers[0].position, 1);
+    }
+
+    #[test]
+    fn split_plain_run_templates_keeps_the_original_mark_in_the_tail_and_rolls_back() {
+        let mut raw = DocxXmlDocument::parse(concat!(
+            "<w:body><w:p><w:pPr><w:rPr><w:b/><w:ins w:id=\"5\"/></w:rPr>",
+            "<w:sectPr/></w:pPr><w:r><w:t>AB</w:t></w:r>",
+            "<w:r><w:br w:type=\"page\"/><w:t>CD</w:t></w:r></w:p></w:body>",
+        ))
+        .unwrap();
+        let original = raw.to_string().unwrap();
+        let XmlNode::Element(paragraph) = &raw.root().children[0] else {
+            unreachable!();
+        };
+        let id = paragraph.id;
+        raw.begin_edit_journal();
+        let (tail_id, _) = WordDocument::split_paragraph_element(&mut raw, id, 2, 0, None).unwrap();
+        assert_ne!(tail_id, id);
+        let journal = raw.finish_edit_journal().unwrap();
+        let split = raw.to_string().unwrap();
+        let (head, tail) = split.split_once("</w:p>").unwrap();
+        for template in [head, tail] {
+            assert!(template.contains("<w:b/"));
+            assert!(template.contains("<w:br "));
+            assert!(template.contains(">AB</w:t>"));
+            assert!(template.contains(">CD</w:t>"));
+        }
+        for mark in ["<w:sectPr", "<w:ins "] {
+            assert!(!head.contains(mark));
+            assert!(tail.contains(mark));
+        }
+
+        raw.roll_back(journal).unwrap();
+        assert_eq!(raw.to_string().unwrap(), original);
+        assert!(raw.element(id).is_some());
+        assert!(raw.element(tail_id).is_none());
     }
 
     #[test]
