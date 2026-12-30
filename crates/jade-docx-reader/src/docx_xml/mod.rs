@@ -1921,10 +1921,7 @@ impl XmlAttribute {
     /// hanging on whether the optimizer inlines quick-xml's attribute
     /// iterator here. Anything else returns `None` for the checked path.
     fn parse_plain_attributes(raw: &[u8]) -> Option<Vec<Self>> {
-        // Each attribute has an '='. Values may contain it too, so this is
-        // only a bounded capacity hint.
-        let capacity = raw.iter().filter(|&&byte| byte == b'=').count().min(8);
-        let mut attributes = Vec::<Self>::with_capacity(capacity);
+        let mut attributes = Vec::<Self>::new();
         // XML whitespace excludes form feed, unlike trim_ascii_*.
         let mut rest = quick_xml::utils::trim_xml_start(raw);
         while !rest.is_empty() {
@@ -1945,14 +1942,13 @@ impl XmlAttribute {
                 .first()
                 .filter(|&&byte| byte == b'"' || byte == b'\'')?;
             let body = &after[1..];
-            let end = body.iter().position(|&byte| byte == quote)?;
-            let value = &body[..end];
-            if value
+            let end = body
                 .iter()
-                .any(|&byte| matches!(byte, b'&' | b'\t' | b'\r' | b'\n'))
-            {
+                .position(|&byte| byte == quote || matches!(byte, b'&' | b'\t' | b'\r' | b'\n'))?;
+            if body[end] != quote {
                 return None;
             }
+            let value = &body[..end];
             rest = &body[end + 1..];
             // Attributes are separated by whitespace.
             if rest
@@ -1960,6 +1956,13 @@ impl XmlAttribute {
                 .is_some_and(|&byte| !quick_xml::utils::is_whitespace(byte))
             {
                 return None;
+            }
+            if attributes.is_empty() {
+                // A typical run property has zero or one attribute. Count
+                // only the unread suffix for the bounded capacity hint.
+                // An '=' inside a value can overestimate the amount.
+                let more = rest.iter().filter(|&&byte| byte == b'=').count().min(7);
+                attributes = Vec::with_capacity(1 + more);
             }
             attributes.push(Self {
                 name: String::from_utf8(name.to_vec()).ok()?,
@@ -2407,6 +2410,9 @@ pub(crate) mod tests {
         for content in [
             "r",
             r#"r a="x" b='日本語' xmlns:w="urn:word" w:id="&#49;&amp;""#,
+            r#"r w:val="日本語=a=b""#,
+            r#"r w:val='x "quoted"'  "#,
+            r#"r a="x" b="y=z" c="escaped &amp; text""#,
             r#"r a="a=b=c=d=e=f=g=h=i=j" b="" c='日本語=値'"#,
             r#"r a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8" i="9" j="10""#,
             r#"r a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8" a=unquoted"#,
