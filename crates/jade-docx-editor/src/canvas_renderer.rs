@@ -40534,6 +40534,13 @@ where
                 }
                 if let Some(page) = print_page {
                     use jade_docx_layout::windows_print::PrintAlignment;
+                    let spacing = paragraph_style
+                        .east_asian_rules
+                        .character_spacing_control
+                        .as_deref();
+                    let compress = jade_docx_layout::line_wrap::compresses_punctuation(spacing);
+                    // Full-cell hanging uses the explicit East Asian spacing mode.
+                    // A Western comma still takes the justified space-fitting path.
                     let alignment = if wrapped_line.tab_stops.is_empty()
                         && (break_kind == LineBreakKind::ParagraphEnd
                             || (break_kind == LineBreakKind::Soft
@@ -40547,14 +40554,20 @@ where
                             .clusters
                             .iter()
                             .rfind(|c| !c.is_whitespace)
-                            .is_some_and(|c| c.can_hang_line_end)
-                        && jade_docx_layout::line_wrap::compresses_punctuation(
-                            paragraph_style
-                                .east_asian_rules
-                                .character_spacing_control
-                                .as_deref(),
-                        ) {
+                            .is_some_and(|c| {
+                                c.can_hang_line_end
+                                    && (compress
+                                        || (spacing == Some("doNotCompress")
+                                            && matches!(
+                                                c.text.chars().next(),
+                                                Some(
+                                                    '\u{3001}'..='\u{303f}'
+                                                    | '\u{ff01}'..='\u{ff60}',
+                                                )
+                                            )))
+                            }) {
                         PrintAlignment::TerminalStop {
+                            compress,
                             soft_wrap: break_kind == LineBreakKind::Soft,
                             right: jade_docx_layout::windows_print::justified_right_edge_px(
                                 column_origin_x,
@@ -40633,7 +40646,7 @@ where
                         let records = print_records
                             .get_or_insert_with(|| WindowsPrintRecords::new(paragraph_style));
                         if records.page != Some(self.current_page_number) {
-                            let continues = !records.opentype
+                            let continues = !records.modern_records
                                 && {
                                     let mut room = self.effective_body_bottom() - top;
                                     band_starts.iter().enumerate()
@@ -61875,7 +61888,7 @@ impl AppliedRunStyle {
 struct WindowsPrintRecords {
     style: ParagraphStyle,
     page: Option<usize>,
-    opentype: bool,
+    modern_records: bool,
     continues: bool,
     offset: usize,
     block: usize,
@@ -61890,7 +61903,13 @@ impl WindowsPrintRecords {
         Self {
             style,
             page: None,
-            opentype: jade_docx_layout::font_resolver::document_opentype_features_enabled(),
+            // Word 2013 layout restarts the text matrix every 256
+            // UTF-16 units. Overriding enableOpenTypeFeatures changes
+            // shaping, but does not switch the record size.
+            modern_records: paragraph
+                .east_asian_rules
+                .compatibility_mode
+                .is_none_or(|mode| mode >= 15),
             continues: false,
             offset: 0,
             block: 0,
@@ -61927,7 +61946,7 @@ impl WindowsPrintRecords {
         let mut edge = physical.partition_point(|&offset| offset < start);
         for (i, ch) in part.char_indices() {
             let offset = start + i;
-            if self.opentype {
+            if self.modern_records {
                 while index < runs.len() && runs[index].start <= offset {
                     let run = &runs[index];
                     if run.start < run.end
@@ -61953,14 +61972,14 @@ impl WindowsPrintRecords {
             let width = ch.len_utf16();
             let piece = physical.get(edge) == Some(&offset);
             edge += usize::from(piece);
-            // With legacy shaping the EMF still splits every 512
+            // With legacy layout the EMF still splits every 512
             // units. PDF coalesces those pieces on the final page
             // of the paragraph, retaining them on preceding pages.
-            if piece || (self.opentype || self.continues) && self.block + width > 512 {
+            if piece || (self.modern_records || self.continues) && self.block + width > 512 {
                 self.style.record_windows_print_boundary(base + offset);
                 self.block = 0;
                 self.record = 0;
-            } else if self.opentype && self.record + width > 256 {
+            } else if self.modern_records && self.record + width > 256 {
                 self.style.record_windows_print_boundary(base + offset);
                 self.record = 0;
             }
