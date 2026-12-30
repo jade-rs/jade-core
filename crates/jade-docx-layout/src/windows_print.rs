@@ -1754,7 +1754,7 @@ impl PrintPage {
             let ink = if spacing.scale_percent != 0 {
                 // ASCII uses the scaled average width directly. Rounding
                 // half the full cell loses a dot on odd-height faces.
-                if cell == Some(0.5) {
+                if text.is_ascii() || cell == Some(0.5) {
                     ((em.round() * 0.5).round() * horizontal).round()
                 } else {
                     (em.round() * horizontal * (advance / em_px)).round()
