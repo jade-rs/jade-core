@@ -5532,7 +5532,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         (Some(width), true)
     } else {
         (
-            crate::line_metrics::word_mac_substitute_advance_px(
+            crate::line_metrics::word_substitute_advance_px(
                 font_descriptor,
                 grapheme,
                 &style.font_descriptor_latin_hansi,

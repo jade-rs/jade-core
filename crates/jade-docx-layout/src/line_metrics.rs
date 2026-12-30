@@ -5177,18 +5177,24 @@ pub(crate) fn word_circled_number_advance_px(
         .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
 }
 
-/// Word for Mac supplies these advances independently of the substituted face.
+/// These advances are independent of the host's substitute font.
 #[inline]
-pub(crate) fn word_mac_substitute_advance_px(
+pub(crate) fn word_substitute_advance_px(
     font_descriptor: &str,
     grapheme: &str,
     high_ansi_descriptor: &str,
     mac_paragraph: bool,
 ) -> Option<f64> {
-    if word_layout_platform() == WordLayoutPlatform::Mac {
+    let mac = word_layout_platform() == WordLayoutPlatform::Mac;
+    // A Windows PDF may encode a full-width space as a WinAnsi
+    // space, leaving U+3000 out of the embedded subset. Its advance in
+    // MS PGothic is still 170/256 em, the same as on Mac.
+    if mac || grapheme == "　" {
         if let Some(width) = ms_pgothic_advance_px(font_descriptor, grapheme) {
             return Some(width);
         }
+    }
+    if mac {
         if is_emoji_presentation_cluster(grapheme) {
             return emoji_advance_px(font_descriptor);
         }
