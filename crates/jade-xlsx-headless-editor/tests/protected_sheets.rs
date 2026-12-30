@@ -99,3 +99,15 @@ fn formatting_structure_sizes_fills_and_pastes_are_refused_unless_allowed() {
     workbook.insert_rows("Open", 1, 1).unwrap();
     workbook.set_format("Open", "A1", &bold).unwrap();
 }
+
+/// Fitting rows to their content is formatting rows too.
+#[test]
+fn a_protected_sheet_refuses_fitting_its_rows() {
+    let mut workbook = open();
+    let before = workbook.bytes().to_vec();
+    let fitted = std::collections::BTreeMap::from([(0, 30.0)]);
+    protected(workbook.set_fitted_row_sizes("Locked", &fitted));
+    protected(workbook.set_row_sizes_with_default("Locked", 15.0, &fitted, false));
+    assert_eq!(workbook.bytes(), before);
+    workbook.set_fitted_row_sizes("Open", &fitted).unwrap();
+}

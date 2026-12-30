@@ -1,7 +1,8 @@
 //! Laying out only the rows typing changed gives what a full layout gives.
 
 use jade_xlsx_layout::{
-    conditional_format, layout_workbook_sheet, relayout_changes, relayout_rows, LayoutOptions,
+    conditional_format, layout_workbook_sheet, relayout_changes, relayout_changes_keeping,
+    relayout_rows, LayoutOptions,
 };
 use jade_xlsx_reader::conditional_format::{ConditionalFormatting, ConditionalRule, RuleRanking};
 use jade_xlsx_reader::ignored_errors::IgnoredError;
@@ -162,7 +163,7 @@ fn laying_out_a_row_gives_the_whole_layout_whatever_reads_it() {
 #[test]
 fn laying_out_what_differs_gives_the_whole_layout() {
     let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
-    let (mut updated, mut refused) = (0, 0);
+    let (mut updated, mut refused, mut resized) = (0, 0, 0);
     for name in [
         "sample-workbook.xlsx",
         "grid-operations-workbook.xlsx",
@@ -181,7 +182,7 @@ fn laying_out_what_differs_gives_the_whole_layout() {
         }
         for index in 0..old.sheets.len() {
             let count = old.sheets[index].rows.len();
-            for (least, step) in [(0, 0), (100, 1), (100, 2), (0, 3), (100, 4), (100, 5)] {
+            for (least, step) in (0..9).map(|step| (if step % 3 == 0 { 0 } else { 100 }, step)) {
                 let options = LayoutOptions {
                     min_row_count: least,
                     min_column_count: least / 4,
@@ -213,14 +214,136 @@ fn laying_out_what_differs_gives_the_whole_layout() {
                             row.custom_format = true;
                             row.style_index = Some(styles);
                         }
-                        _ => row.height_points = Some(77.0),
+                        5 => row.height_points = Some(77.0),
+                        6 => {
+                            row.height_points = Some(7.3);
+                            row.custom_height = true;
+                        }
+                        7 => row.hidden = !row.hidden,
+                        // Wrapped now, and as high as its lines.
+                        _ => row.cells.iter_mut().for_each(|cell| {
+                            cell.style_index = Some(styles);
+                            cell.value =
+                                CellValue::Text("Many words, one after another ".repeat(9));
+                        }),
                     }
                 }
                 let mut layout = layout_workbook_sheet(&old, index, &options).unwrap();
                 for (from, to) in [(&old, &new), (&new, &old)] {
                     let full = layout_workbook_sheet(to, index, &options).unwrap();
+                    let was = layout.rows.clone();
                     if relayout_changes(&mut layout, from, to, index, &options) {
                         assert!(layout == full, "{name} sheet {index} edit {step}");
+                        updated += 1;
+                        resized += usize::from(layout.rows != was);
+                    } else {
+                        layout = full;
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        updated > 40 && refused > 20 && resized > 20,
+        "{updated} {refused} {resized}"
+    );
+}
+
+/// Formatting whole columns, and taking it back: only their cells are laid
+/// out again, and the layout is what a full one gives.
+#[test]
+fn restyled_columns_give_the_whole_layout() {
+    let options = LayoutOptions::default();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let (mut updated, mut refused, mut restored) = (0, 0, 0);
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+        "charts-workbook.xlsx",
+        "objects-workbook.xlsx",
+        "pivot-style-compat.xlsx",
+    ] {
+        let mut before = read_xlsx(&std::fs::read(format!("{directory}/{name}")).unwrap()).unwrap();
+        // Bold, wrapped, centred across and struck through.
+        let plain = before.styles.cell_formats.len() as u32;
+        for change in 0..4 {
+            let mut format = before
+                .styles
+                .cell_formats
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let mut font = before.styles.fonts.first().cloned().unwrap_or_default();
+            match change {
+                0 => font.bold = true,
+                1 => format.alignment.wrap_text = true,
+                2 => {
+                    format.alignment.horizontal =
+                        jade_xlsx_reader::HorizontalAlignment::CenterContinuous
+                }
+                _ => font.strike = true,
+            }
+            format.font_index = Some(before.styles.fonts.len() as u32);
+            format.apply_font = Some(true);
+            before.styles.fonts.push(font);
+            before.styles.cell_formats.push(format);
+        }
+        for index in 0..before.sheets.len() {
+            for (column, change) in (0..8).flat_map(|column| (0..4).map(move |c| (column, c))) {
+                let mut after = before.clone();
+                let sheet = &mut after.sheets[index];
+                let style = Some(plain + change);
+                for cell in sheet.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    if cell.reference.column == column {
+                        cell.style_index = style;
+                    }
+                }
+                // The column's own format, as formatting a whole one gives it.
+                match sheet
+                    .columns
+                    .iter_mut()
+                    .find(|span| (span.first..=span.last).contains(&column))
+                {
+                    Some(span) if span.first == span.last => span.style_index = style,
+                    Some(_) => {}
+                    None => sheet.columns.push(jade_xlsx_reader::ColumnSpan {
+                        first: column,
+                        last: column,
+                        width_chars: None,
+                        custom_width: false,
+                        hidden: false,
+                        style_index: style,
+                    }),
+                }
+                let mut layout = layout_workbook_sheet(&before, index, &options).unwrap();
+                let (first, mut displaced) = (layout.clone(), None);
+                relayout_changes_keeping(
+                    &mut layout,
+                    &before,
+                    &after,
+                    index,
+                    &options,
+                    &mut displaced,
+                );
+                if let Some(mut kept) = displaced {
+                    // Back and forward again without laying anything out.
+                    let second = layout.clone();
+                    for expected in [&first, &second, &first] {
+                        kept.swap(&mut layout);
+                        assert!(
+                            &layout == expected,
+                            "{name} {index} column {column} {change}"
+                        );
+                        restored += 1;
+                    }
+                }
+                layout = first;
+                for (from, to) in [(&before, &after), (&after, &before)] {
+                    let full = layout_workbook_sheet(to, index, &options).unwrap();
+                    if relayout_changes(&mut layout, from, to, index, &options) {
+                        assert!(layout == full, "{name} {index} column {column} {change}");
                         updated += 1;
                     } else {
                         layout = full;
@@ -230,5 +353,6 @@ fn laying_out_what_differs_gives_the_whole_layout() {
             }
         }
     }
-    assert!(updated > 40 && refused > 20, "{updated} {refused}");
+    assert!(updated > 60 && refused > 20, "{updated} {refused}");
+    assert!(restored > 60, "{restored}");
 }
