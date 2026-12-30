@@ -39410,7 +39410,10 @@ where
                             && exact_line_baseline_share.is_some()
                             && (leading_page_breaks != 0
                                 || (self.current_page_number, self.column_index) != entry_flow
-                                || spacing_before == 0.0)
+                                // A zero gap inside the page can instead be
+                                // the overlap with the preceding after-space.
+                                // Its rounding already belongs to that line.
+                                || (spacing_before == 0.0 && self.at_page_body_top()))
                         {
                             requested_before
                         } else if line_index == 0
