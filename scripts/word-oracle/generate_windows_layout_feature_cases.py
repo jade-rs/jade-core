@@ -5530,6 +5530,34 @@ def automatic_before_print_cases():
         yield f'sweep-{line}', document('ＭＳ 明朝', 20, line, 720, 44, 0, 2)
 
 
+def print_vertical_anchor_cases():
+    """Check absolute baselines and the interaction between Western and East Asian runs."""
+    def document(font, east, size, line, align, text, rule):
+        fmt = (f'<w:rFonts w:ascii="{font}" w:eastAsia="{east}" w:hAnsi="{font}" w:cs="{font}"/>'
+               f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>')
+        settings = ('<w:defaultTabStop w:val="720"/><w:compat><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+        page = section(size='<w:pgSz w:w="11906" w:h="30500"/>',
+                       margins='<w:pgMar w:top="720" w:right="1080" w:bottom="1080" w:left="1080"/>')
+        pr = (f'<w:spacing w:before="0" w:after="0" w:line="{line}" w:lineRule="{rule}"/>'
+              f'<w:textAlignment w:val="{align}"/><w:rPr>{fmt}</w:rPr>')
+        return package(para(run(text, fmt), pr) * 48, page, settings=settings)
+
+    for family, font, east, text in (
+        ('ms', 'ＭＳ 明朝', 'ＭＳ 明朝', '四季'),
+        ('yu', 'Times New Roman', '游明朝', '四季'),
+        ('ca', 'Cambria', 'Cambria', 'Jade'),
+        ('tn', 'Times New Roman', 'Times New Roman', 'Jade'),
+        ('ym', 'Times New Roman', '游明朝', '春Jade夏'),
+    ):
+        for size, line, rule in ((24, 240, 'auto'), (21, 240, 'auto'),
+                                 (24, 280, 'auto'), (24, 480, 'exact')):
+            for align in ('baseline', 'top', 'center', 'bottom'):
+                name = f'{family}-{size}-{line}-{align}'
+                yield name, document(font, east, size, line, align, text, rule)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5775,6 +5803,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-vertical-anchor': ('print-vertical-anchor-', print_vertical_anchor_cases),
     'feature-print-automatic-before': ('print-automatic-before-', automatic_before_print_cases),
     'feature-print-hanging-space': ('print-hanging-space-', hanging_space_print_cases),
     'feature-print-hanging-mark': ('print-hanging-mark-', hanging_mark_print_cases),
