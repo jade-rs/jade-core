@@ -7,6 +7,8 @@
 mod common;
 #[path = "native_document/embedded_fonts.rs"]
 mod embedded_fonts;
+#[path = "native_document/face_line_box.rs"]
+mod face_line_box;
 #[path = "native_document/substitute_line_box.rs"]
 mod substitute_line_box;
 

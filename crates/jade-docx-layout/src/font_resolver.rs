@@ -26,6 +26,8 @@ thread_local! {
     /// [`set_host_font_fallbacks`].
     static HOST_FONT_FALLBACKS: RefCell<Vec<HostFontFallback>> =
         const { RefCell::new(Vec::new()) };
+    /// See [`set_host_face_line_boxes`].
+    static HOST_FACE_LINE_BOXES: RefCell<Rc<FaceLineBoxes>> = RefCell::default();
     /// See [`set_document_opentype_features_enabled`].
     static DOCUMENT_OPENTYPE_FEATURES: Cell<bool> = const { Cell::new(true) };
     static FONT_ENVIRONMENT_VERSION: Cell<u64> = const { Cell::new(0) };
@@ -245,6 +247,65 @@ pub fn set_host_font_families(families: Option<Vec<String>>) {
         RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
         RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
     }
+}
+
+/// The `hhea` line box of one face, in em. Word for Mac sets the line gap above
+/// the glyphs, so `ascent` includes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceLineBox {
+    pub weight: u16,
+    pub italic: bool,
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+/// Line boxes of a host's faces, by lowercased family name.
+pub type FaceLineBoxes = FxHashMap<String, Vec<FaceLineBox>>;
+
+/// Installs the line boxes of the faces the host has loaded. Word for Mac sizes
+/// a line from the face itself, so these serve the families that
+/// [`crate::line_metrics`] has no measured box for.
+pub fn set_host_face_line_boxes(boxes: Rc<FaceLineBoxes>) {
+    let changed = HOST_FACE_LINE_BOXES.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let changed = !Rc::ptr_eq(&registry, &boxes) && *registry != boxes;
+        *registry = boxes;
+        changed
+    });
+    if changed {
+        bump_font_environment_version();
+        RESOLVED_FONT_FAMILIES_CACHE.with(|cache| cache.borrow_mut().clear());
+        RESOLVED_RUN_STYLE_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
+}
+
+/// Whether `key` is one of CSS's generic names. The host answers to them; Word
+/// does not.
+fn is_css_generic_family(key: &str) -> bool {
+    matches!(key, "serif" | "sans-serif" | "monospace")
+}
+
+/// The host's line box for `family`, from the face its shaping measurer picks:
+/// the nearest weight, with a matching slant worth 100.
+pub(crate) fn host_face_line_box(family: &str, bold: bool, italic: bool) -> Option<FaceLineBox> {
+    HOST_FACE_LINE_BOXES.with(|registry| {
+        let registry = registry.borrow();
+        if registry.is_empty() {
+            return None;
+        }
+        let key = normalize_font_identifier(family);
+        if is_css_generic_family(&key) {
+            return None;
+        }
+        let faces = registry.get(&key)?;
+        let weight = if bold { 700 } else { 400 };
+        faces
+            .iter()
+            .min_by_key(|face| {
+                i32::from(face.weight.abs_diff(weight)) - 100 * i32::from(face.italic == italic)
+            })
+            .copied()
+    })
 }
 
 /// Fallback CSS font stack for Latin script.
@@ -1053,8 +1114,7 @@ fn word_mac_substitute_family(requested: &str, east_asia: bool) -> Option<String
             | "游明朝体 ミディアム"
     );
     let key = normalize_font_identifier(requested);
-    // The host answers to CSS's generic names; Word does not.
-    let installed = !matches!(key.as_str(), "serif" | "sans-serif" | "monospace")
+    let installed = !is_css_generic_family(&key)
         && HOST_FONT_FAMILIES.with(|registry| {
             registry
                 .borrow()
