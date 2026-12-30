@@ -21456,6 +21456,10 @@ fn detach_remaining_split_latin_word(
             || is_latin_word_grapheme(&cluster.text)
             || is_ascii_digit_grapheme(&cluster.text)
             || (windows_latin_wrap && is_ascii_closing_punctuation(&cluster.text))
+            // A non-hanging closing bracket starts the same word repair
+            // even when the document enables East Asian line breaks.
+            || (windows_left_to_right && cluster.forbid_line_start
+                && matches!(cluster.text.as_str(), ")" | "]" | "}"))
     }) {
         return 0.0;
     }
@@ -40427,6 +40431,32 @@ mod tests {
             Some("Hello World ")
         );
         assert_eq!(infos.get(1).map(|line| line.text.as_str()), Some("Hello"));
+    }
+
+    #[test]
+    fn windows_width_repair_keeps_a_closing_bracket_with_the_latin_word() {
+        let ctx = TestContext::new(10.0);
+        let mut style = japanese_paragraph(|rules| rules.compatibility_mode = Some(15));
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        for word in ["(Evergreen)", "[Evergreen]", "{Evergreen}"] {
+            let text = format!("Valley {word}");
+            let mut lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &style, 0, 300.0)
+                    .unwrap();
+            // The completed-run measurement overflows by the closing
+            // bracket alone. Repair it before kinsoku moves just one letter.
+            let line = &mut lines[0];
+            let mut detached = vec![detach_trailing_cluster(line).unwrap()];
+            assert!(detached[0].0.forbid_line_start);
+            detach_remaining_split_latin_word(line, &mut detached, false, true, None);
+            assert_eq!(collect_line_infos(&lines)[0].text, "Valley ");
+            let moved: String = detached
+                .iter()
+                .rev()
+                .map(|(c, _)| c.text.as_str())
+                .collect();
+            assert_eq!(moved, word);
+        }
     }
 
     #[test]
