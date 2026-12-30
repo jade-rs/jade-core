@@ -247,6 +247,31 @@ fn alignment_offset(share: f64, east_asian: bool, ascent: i32, descent: i32) -> 
     }
 }
 
+// A Windows host can lack the Japanese supplemental fonts. For these
+// faces GDI rounds the two design metrics independently at the printer
+// size (verified at 8 through 239 pixels per em). Keep the installed
+// face authoritative, and use the existing Word metrics only on a miss.
+fn mincho_alignment(family: &str, em: u32) -> Option<AlignmentMetrics> {
+    if !matches!(
+        family,
+        "MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "ＭＳ明朝" | "Yu Mincho" | "游明朝" | "YuMincho"
+    ) {
+        return None;
+    }
+    let (above, below, units) = crate::line_metrics::word_east_asian_font_vertical_units(family)?;
+    let units_per_em = f64::from(units);
+    let device = |v: f32| (f64::from(v) * f64::from(em) / units_per_em).round() as i32;
+    Some(AlignmentMetrics {
+        units_per_em,
+        ascent: above as i32,
+        descent: below as i32,
+        // The East Asian line box already includes its own leading.
+        external_leading: 0,
+        hinted_ascent: device(above),
+        hinted_descent: device(below),
+    })
+}
+
 /// Return the geometry of a top-, center- or bottom-aligned font.
 pub fn aligned_font(
     descriptor: &str,
@@ -257,7 +282,8 @@ pub fn aligned_font(
     let family = windows_metric_family(family.trim_matches(['\'', '"']));
     let (bold, italic) = font_descriptor_style(descriptor);
     let em = f64::from(points) * 96.0 / 72.0;
-    let metrics = measure(family, bold, italic, (em * DOTS_PER_PX).round() as u32)?;
+    let dots = (em * DOTS_PER_PX).round() as u32;
+    let metrics = measure(family, bold, italic, dots).or_else(|| mincho_alignment(family, dots))?;
     let scale = em / metrics.units_per_em;
     let east = crate::line_metrics::word_east_asian_font_vertical_metrics_px(descriptor);
     let offset = alignment_offset(share, east.is_some(), metrics.ascent, metrics.descent);
@@ -3897,6 +3923,38 @@ mod tests {
             }),
             481
         );
+    }
+
+    #[test]
+    fn missing_mincho_faces_keep_the_installed_print_anchors() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // Design and device pairs from GetTextMetricsW on the capture PC.
+        for (face, design, small, large) in [
+            ("ＭＳ 明朝", (220, 36), (76, 12), (86, 14)),
+            ("MS Mincho", (220, 36), (76, 12), (86, 14)),
+            ("游明朝", (2038, 598), (88, 26), (100, 29)),
+            ("Yu Mincho", (2038, 598), (88, 26), (100, 29)),
+        ] {
+            for (size, dots, hinted) in [("10.5", 88, small), ("12", 100, large)] {
+                let m = mincho_alignment(face, dots).unwrap();
+                assert_eq!((m.ascent, m.descent), design);
+                assert_eq!((m.hinted_ascent, m.hinted_descent), hinted);
+                for share in [0.0, 0.5, 1.0] {
+                    let descriptor = format!("{size}pt '{face}', serif");
+                    let f = aligned_font(&descriptor, share, |_, _, _, _| None).unwrap();
+                    assert_eq!(
+                        f.offset_dots,
+                        alignment_offset(share, true, hinted.0, hinted.1)
+                    );
+                }
+            }
+        }
+        assert!(aligned_font("12pt 'Unknown Face'", 0.5, |_, _, _, _| None).is_none());
+        set_word_layout_platform(previous);
     }
 
     #[test]
