@@ -2110,15 +2110,29 @@ impl PrintPage {
                     && advances
                         .iter()
                         .all(|a| a.script_gap == 0.0 && (a.pdf_width == 1000.0 || a.word_space));
+                // A soft wrap can leave a full-width stop inside the measure.
+                // Share positive slack in integer layout units before rounding
+                // to dots, just as for an ordinary justified line. Rounding the
+                // mean gap instead biases every half-dot tie in one direction.
+                let expanded_stop = soft_wrap
+                    && !bracket_first
+                    && changed > 0
+                    && changed + 1 == advances.len()
+                    && (start_px + width_px - right).abs() < 0.002
+                    && advances[..changed]
+                        .iter()
+                        .all(|a| a.gap > 0.0 && a.pdf_width == 1000.0);
                 let expanded = if fixed_cells
                     && !legacy
-                    && first.spacing.balanced
-                    && (grid_line
-                        || !first.spacing.auto_digits && !advances.iter().any(|a| a.word_space))
+                    && (expanded_stop
+                        || first.spacing.balanced
+                            && (grid_line
+                                || !first.spacing.auto_digits
+                                    && !advances.iter().any(|a| a.word_space)))
                 {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    let end = if grid_line && soft_wrap {
+                    let end = if expanded_stop || grid_line && soft_wrap {
                         CellEnd::WrappedStop
                     } else {
                         CellEnd::Stop
@@ -2421,6 +2435,7 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
             0.0
         };
     let tc = significant(f64::from(spacing), 3);
+    let horizontal_em = height * horizontal;
     let mut nominal = 0.0_f32;
     let mut measured = 0.0_f32;
     for (i, advance) in advances.iter().enumerate() {
@@ -2431,7 +2446,15 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
         // Adding their difference instead changes when a correction
         // first reaches the three-thousandths threshold.
         nominal += (advance.pdf_width / 1000.0) as f32;
-        measured += (points(interval(next - dot)) / horizontal - spacing) / height;
+        let distance = points(interval(next - dot));
+        // Without Tc the PDF exporter normalizes by the horizontal em
+        // in one step. Unscaling first changes a half-unit TJ correction
+        // at 80% (81 printer dots on a 12 pt face).
+        measured += if spacing == 0.0 {
+            distance / horizontal_em
+        } else {
+            (distance / horizontal - spacing) / height
+        };
         let debt = nominal - measured;
         x += (advance.pdf_width as f32 * 0.001 * size + tc) * matrix;
         if debt.abs() >= 0.003 {
