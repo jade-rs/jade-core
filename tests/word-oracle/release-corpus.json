@@ -129418,6 +129418,118 @@
     {
       "fixture": "word-windows-feature-print-japanese-symbol-ui-15-1-1",
       "docx_sha256": "f6f8cfa0d88075b462ed8dc96c15201aa295b5d3cb7e4528534a60b3ca807589"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-c-8820",
+      "docx_sha256": "6d6f762962b3e887259382d66fea3402b6c8e9c460f8848812f94c54898b447d"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-c-8844",
+      "docx_sha256": "82983794bbcd91ad236ee8f2a642206288c9b1a58c5182a1494d9b060895e993"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-c-8870",
+      "docx_sha256": "5c6c5f525fda4397423f99c5bab74a45d5dde021a76b31100895676f01db5853"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-c-8925",
+      "docx_sha256": "04379ab3dde5f40f5ff7653106df6df424176c1fa6e4083f1e4f9f84347501e5"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-c-8940",
+      "docx_sha256": "132850a41ac345d5991182536fdbdb709b968a7125258c6c904d654e17d7fd43"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-c-8995",
+      "docx_sha256": "fceadad12d15442b5b32698891bb4a0471aeaca28aa6248d6982e7e65115d571"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-d-8820",
+      "docx_sha256": "786a7865e671a7160647f6aec6276365ec14d9d060f33b3980f64fc6f761ce2a"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-d-8844",
+      "docx_sha256": "a9cffd0ec593bcb08b32dfdc32643b63307ed063ebe2841de7ca9be938b7399c"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-d-8870",
+      "docx_sha256": "82c6764de244f73db57669554ffec23ec342b291ea9947a4b1230355e1c45f58"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-d-8925",
+      "docx_sha256": "0c10ce4f3802ecf069e99a9f574cc0a319ea7be9a22c257e8f76ccd38e4e2bec"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-d-8940",
+      "docx_sha256": "e112e651276c13cf28913685994382b367adf535a1cbc69b0b1781e86bd1881f"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-14-d-8995",
+      "docx_sha256": "f92dcafad6adbbe8d76faa6f7050af9ce075d2149899dbfb2c99f2b0280c3f3d"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-c-8820",
+      "docx_sha256": "3d0eb8fa52a9ee81cb5ea12072ede43c334159b52a779c4f311e6bcebf850b02"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-c-8844",
+      "docx_sha256": "6447fbc92eb071cc5f90848373aac69466dba660275d7036192bb03e86b0e3f6"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-c-8870",
+      "docx_sha256": "4e881a0e70fbb54d86ab3472bc5aebcbdce7a6db302d275c77bc997003926549"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-c-8925",
+      "docx_sha256": "9d965692cab0cbedec5da81aadc438c98bc3bff3287115e2f1d312cca3f7f4b4"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-c-8940",
+      "docx_sha256": "f1087932fbca8cd24f03fc34470d40c0cc7c8d7302aca69f5f5870d9ba80364f"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-c-8995",
+      "docx_sha256": "3dd0e188b570e0c06bcbbf5b2c46e4e913bb3e8021f34c97a4b39c4fc7a326c7"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-d-8820",
+      "docx_sha256": "a3b0f7a28b8b976a2e2b0a22e35e31df18c79b346fd35823ed30721a4ca8b91a"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-d-8844",
+      "docx_sha256": "63edc37310fff9ed4e86eb58e45dcb34dd58b529fc7293dbd0130f4fb7513c37"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-d-8870",
+      "docx_sha256": "5f6a982d02bf78086a2d263432da724150dc2e5f709f8083955f059343b04e00"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-d-8925",
+      "docx_sha256": "f74965171d133b6c5304bbe977de930a5ce00df88e3d5f6324b3526c300911d5"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-d-8940",
+      "docx_sha256": "8d2b6aa5214df5f0bdde84e395a803999ec52639bfa964efe42c24c032543528"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-mark-15-d-8995",
+      "docx_sha256": "4e3ccf8b994c3feac62018e0dd18bc67341de05c4665a9f27e4f70cb68321b4b"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-space-14-c-21",
+      "docx_sha256": "5ea0d4786387e5b9da02f923c6cc33cdf9640c05699d007e0f39c78975ceffd0"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-space-14-d-21",
+      "docx_sha256": "0269e8e1909e2b7817a52bbbd67728c834f05ccff0993cb1a5ca205c2e87f974"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-space-15-c-21",
+      "docx_sha256": "72c2859dcbe2a1c70fb47d77fed8962000137fb1ef812335a71a194091dd73b9"
+    },
+    {
+      "fixture": "word-windows-feature-print-hanging-space-15-d-21",
+      "docx_sha256": "f9ba6b0ce9155357795ef1f7a81a4506d24345292810be81ad4dc278622d7517"
     }
   ]
 }

@@ -13070,6 +13070,46 @@ CAPTURES = {
             'print-japanese-symbol-ui-15-1-1',
         },
     ),
+    'feature-print-hanging-mark': (
+        'feature-print-hanging-mark',
+        'c85a9e2f79217e7be32cedafe12f8efe6d43f02bce0ff613df540eba93586d90',
+        {
+            'print-hanging-mark-14-c-8820',
+            'print-hanging-mark-14-c-8844',
+            'print-hanging-mark-14-c-8870',
+            'print-hanging-mark-14-c-8925',
+            'print-hanging-mark-14-c-8940',
+            'print-hanging-mark-14-c-8995',
+            'print-hanging-mark-14-d-8820',
+            'print-hanging-mark-14-d-8844',
+            'print-hanging-mark-14-d-8870',
+            'print-hanging-mark-14-d-8925',
+            'print-hanging-mark-14-d-8940',
+            'print-hanging-mark-14-d-8995',
+            'print-hanging-mark-15-c-8820',
+            'print-hanging-mark-15-c-8844',
+            'print-hanging-mark-15-c-8870',
+            'print-hanging-mark-15-c-8925',
+            'print-hanging-mark-15-c-8940',
+            'print-hanging-mark-15-c-8995',
+            'print-hanging-mark-15-d-8820',
+            'print-hanging-mark-15-d-8844',
+            'print-hanging-mark-15-d-8870',
+            'print-hanging-mark-15-d-8925',
+            'print-hanging-mark-15-d-8940',
+            'print-hanging-mark-15-d-8995',
+        },
+    ),
+    'feature-print-hanging-space': (
+        'feature-print-hanging-space',
+        'd2bd615a2d95a5bad20979f95079a8fcd5e3bd0771be5ff221ce45224722da48',
+        {
+            'print-hanging-space-14-c-21',
+            'print-hanging-space-14-d-21',
+            'print-hanging-space-15-c-21',
+            'print-hanging-space-15-d-21',
+        },
+    ),
 }
 
 
@@ -13102,6 +13142,8 @@ REVISION_VIEWS = {
 
 
 EXACT_PDF_COHORTS = {
+    'feature-print-hanging-space',
+    'feature-print-hanging-mark',
     'feature-print-japanese-symbol',
     'feature-print-table-mark',
     'feature-print-hidden-row',

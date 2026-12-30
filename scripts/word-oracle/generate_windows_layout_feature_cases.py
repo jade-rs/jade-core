@@ -5437,6 +5437,59 @@ def japanese_symbol_spacing_cases():
                 yield f'{key}-{mode}-{b}-{auto}', doc(face, mode, b, auto, symfont)
 
 
+def hanging_mark_print_cases():
+    # The final mark may hang past the right indent even without
+    # compression. Keep both the comma and closing-bracket controls.
+    fmt = ('<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="ＭＳ ゴシック" w:cs="Calibri"/>'
+           '<w:sz w:val="21"/><w:szCs w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    page = section(size='<w:pgSz w:w="11906" w:h="31680"/>',
+                   margins='<w:pgMar w:top="720" w:left="1200" w:right="1200" w:bottom="720" '
+                           'w:header="360" w:footer="360" w:gutter="0"/>')
+    for width in (8820, 8844, 8870, 8925, 8940, 8995):
+        props = ('<w:widowControl w:val="0"/><w:adjustRightInd w:val="0"/><w:snapToGrid w:val="0"/>'
+                 f'<w:spacing w:line="300" w:lineRule="exact"/><w:ind w:right="{9506 - width}"/>'
+                 f'<w:jc w:val="both"/><w:rPr>{fmt}</w:rPr>')
+        body = ''.join(
+            para(run('春夏秋冬山海空' * 6 + mark + space + tail, fmt), props)
+            for mark in ('。', '、', '）', '秋', '．')
+            for space in ('', ' ', '  ', '　')
+            for tail in ('冬山川', '')
+        )
+        for mode in (14, 15):
+            for spacing in ('compressPunctuation', 'doNotCompress'):
+                settings = ('<w:defaultTabStop w:val="720"/>'
+                            f'<w:characterSpacingControl w:val="{spacing}"/><w:compat><w:useFELayout/>'
+                            '<w:compatSetting w:name="compatibilityMode" '
+                            f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+                yield f'{mode}-{spacing[0]}-{width}', package(body, page, settings=settings)
+
+
+def hanging_space_print_cases():
+    # Sweep both sides of the half-cell and full-cell limits. A soft wrap
+    # and an identical paragraph end can round differently in Word 2010.
+    fmt = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:hint="eastAsia"/>'
+           '<w:sz w:val="21"/><w:szCs w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    page = section(size='<w:pgSz w:w="14800" w:h="31680"/>',
+                   margins='<w:pgMar w:top="720" w:left="1200" w:right="1200" w:bottom="720" '
+                           'w:header="360" w:footer="360" w:gutter="0"/>')
+    body = ''
+    for count in (8, 12, 21, 23, 31, 35, 41, 42, 43, 46):
+        for delta in (-1, 0, 1, 42, 105, 106, 147, 189, 209):
+            width = 210 * count + delta
+            props = ('<w:widowControl w:val="0"/><w:adjustRightInd w:val="0"/><w:snapToGrid w:val="0"/>'
+                     f'<w:spacing w:line="320" w:lineRule="exact"/><w:ind w:right="{12400 - width}"/>'
+                     f'<w:jc w:val="both"/><w:rPr>{fmt}</w:rPr>')
+            for space, tail in (('', '冬川'), ('', ''), (' ', '冬川'), ('  ', ''), ('　', '')):
+                body += para(run(('春夏秋冬山海空' * 7)[:count] + '、' + space + tail, fmt), props)
+    for mode in (14, 15):
+        for spacing in ('compressPunctuation', 'doNotCompress'):
+            settings = ('<w:defaultTabStop w:val="720"/>'
+                        f'<w:characterSpacingControl w:val="{spacing}"/><w:compat><w:useFELayout/>'
+                        '<w:compatSetting w:name="compatibilityMode" '
+                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            yield f'{mode}-{spacing[0]}-21', package(body, page, settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5682,6 +5735,8 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-hanging-space': ('print-hanging-space-', hanging_space_print_cases),
+    'feature-print-hanging-mark': ('print-hanging-mark-', hanging_mark_print_cases),
     'feature-print-japanese-symbol': ('print-japanese-symbol-', japanese_symbol_spacing_cases),
     'feature-print-table-mark': ('print-table-mark-', blank_table_marker_cases),
     'feature-print-hidden-row': ('print-hidden-row-', hidden_row_cases),
