@@ -51427,7 +51427,8 @@ where
         {
             return Ok(());
         }
-        if text_style.outline
+        if text_style.text_scale_x != 1.0
+            || text_style.outline
             || text_style.shadow
             || text_style.emboss
             || text_style.imprint
@@ -51459,73 +51460,52 @@ where
             self.reset_fill_style_state();
             return result;
         }
-        let text_scale_x = text_style.text_scale_x;
         context.set_text_baseline("alphabetic");
-        // Hoist the scale check out of the per-glyph loop.  The vast majority
-        // of runs use text_scale_x == 1.0, so we avoid branching and the
-        // expensive save/translate/scale/restore calls per glyph.
-        if (text_scale_x - 1.0).abs() > f64::EPSILON {
-            self.record_glyph_fallback_run(glyph_steps.len() as u64);
-            for step in glyph_steps {
-                self.set_font_if_changed_rc(
-                    context,
-                    resolved_style.descriptor_for_slot(step.font_slot),
-                );
-                let draw_x = x + step.x_offset;
-                context.save();
-                context.translate(draw_x, y)?;
-                context.scale(text_scale_x, 1.0)?;
-                context.fill_text(step.text(segment_text), 0.0, 0.0)?;
-                context.restore();
-            }
-        } else {
-            if resolved_style.joins_characters
-                || resolved_style.has_font_features
-                || crate::draw_command::executor::text_has_arabic(segment_text)
-            {
-                let characters: Vec<crate::draw_command::executor::PlacedCharacter<'_>> =
-                    glyph_steps
-                        .iter()
-                        .map(|step| crate::draw_command::executor::PlacedCharacter {
-                            start: step.text_start as usize,
-                            end: step.text_end as usize,
-                            font: resolved_style.descriptor_for_slot(step.font_slot).as_ref(),
-                            x_offset: step.x_offset,
-                        })
-                        .collect();
-                if crate::draw_command::executor::try_fill_featured_text(
-                    context,
-                    segment_text,
-                    x,
-                    y,
-                    &characters,
-                    &mut |context, font| {
-                        self.set_font_if_changed(context, font);
-                    },
-                )? {
-                    self.record_glyph_batch_run(glyph_steps.len() as u64);
-                    return Ok(());
-                }
-            }
-            if self.try_draw_planned_text_batch(
+        if resolved_style.joins_characters
+            || resolved_style.has_font_features
+            || crate::draw_command::executor::text_has_arabic(segment_text)
+        {
+            let characters: Vec<crate::draw_command::executor::PlacedCharacter<'_>> = glyph_steps
+                .iter()
+                .map(|step| crate::draw_command::executor::PlacedCharacter {
+                    start: step.text_start as usize,
+                    end: step.text_end as usize,
+                    font: resolved_style.descriptor_for_slot(step.font_slot).as_ref(),
+                    x_offset: step.x_offset,
+                })
+                .collect();
+            if crate::draw_command::executor::try_fill_featured_text(
                 context,
+                segment_text,
                 x,
                 y,
-                segment_text,
-                resolved_style,
-                glyph_steps,
+                &characters,
+                &mut |context, font| {
+                    self.set_font_if_changed(context, font);
+                },
             )? {
                 self.record_glyph_batch_run(glyph_steps.len() as u64);
                 return Ok(());
             }
-            self.record_glyph_fallback_run(glyph_steps.len() as u64);
-            for step in glyph_steps {
-                self.set_font_if_changed_rc(
-                    context,
-                    resolved_style.descriptor_for_slot(step.font_slot),
-                );
-                context.fill_text(step.text(segment_text), x + step.x_offset, y)?;
-            }
+        }
+        if self.try_draw_planned_text_batch(
+            context,
+            x,
+            y,
+            segment_text,
+            resolved_style,
+            glyph_steps,
+        )? {
+            self.record_glyph_batch_run(glyph_steps.len() as u64);
+            return Ok(());
+        }
+        self.record_glyph_fallback_run(glyph_steps.len() as u64);
+        for step in glyph_steps {
+            self.set_font_if_changed_rc(
+                context,
+                resolved_style.descriptor_for_slot(step.font_slot),
+            );
+            context.fill_text(step.text(segment_text), x + step.x_offset, y)?;
         }
         Ok(())
     }
