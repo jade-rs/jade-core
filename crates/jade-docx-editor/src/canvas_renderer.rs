@@ -51444,6 +51444,18 @@ where
                 segment_text,
                 text_style,
             )
+            // A scaled fixed face must take the same printer path on
+            // fresh paint as on replay. Scaling the canvas per glyph
+            // would round the translated origin in pixels.
+            || (text_style.text_scale_x != 1.0
+                && context.text_output_dpi().is_some()
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && glyph_steps.iter().all(|step| {
+                    jade_docx_layout::line_metrics::uses_windows_fixed_cell_scale(
+                        resolved_style.descriptor_for_slot(step.font_slot),
+                    )
+                }))
         {
             // Use the same precomputed glyph positions and effect executor as
             // cache replay; a fresh/export paint must retain character effects.
