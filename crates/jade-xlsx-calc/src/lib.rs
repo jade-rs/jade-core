@@ -203,9 +203,10 @@ pub struct Session {
     /// reads as a date of the current year, in any formula; every time zone
     /// starts its year on a quarter.
     quarter: i64,
-    /// What [`Session::put_back`] left for the next evaluation: the values
-    /// to set, and the formulas whose cached values were replaced.
-    put_back: (Vec<(usize, CellRef, CellValue)>, Vec<(usize, CellRef)>),
+    /// The values [`Session::put_back`] left for the next evaluation to set.
+    values_put_back: Vec<(usize, CellRef, CellValue)>,
+    /// The formulas whose cached values were replaced with them.
+    formulas_put_back: Vec<(usize, CellRef)>,
 }
 
 impl Session {
@@ -219,8 +220,8 @@ impl Session {
         values: impl IntoIterator<Item = (usize, CellRef, CellValue)>,
         formulas: impl IntoIterator<Item = (usize, CellRef)>,
     ) {
-        self.put_back.0.extend(values);
-        self.put_back.1.extend(formulas);
+        self.values_put_back.extend(values);
+        self.formulas_put_back.extend(formulas);
     }
 }
 
@@ -277,7 +278,8 @@ pub fn reevaluate(
     if session.time_zone != time_zone {
         return Ok(None);
     }
-    let (mut values, put_back) = std::mem::take(&mut session.put_back);
+    let mut values = std::mem::take(&mut session.values_put_back);
+    let put_back = std::mem::take(&mut session.formulas_put_back);
     values.extend_from_slice(typed);
     let typed = values.as_slice();
     let instant = ironcalc_base::get_milliseconds_since_epoch();
@@ -673,7 +675,8 @@ fn evaluate_at_instant(
         reads: None,
         settled: free_of_artifacts(&outcome.cells),
         quarter: quarter_of(ironcalc_base::get_milliseconds_since_epoch()),
-        put_back: Default::default(),
+        values_put_back: Vec::new(),
+        formulas_put_back: Vec::new(),
     });
     Ok((outcome, session))
 }

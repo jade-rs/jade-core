@@ -403,7 +403,7 @@ impl TypedReversal {
     }
 
     /// What brings back the model as `workbook` holds it now, before this
-    /// is applied: `after` is the package this one restores.
+    /// is applied; `after` is the package this one leads to.
     fn inverse(&self, workbook: &Workbook, after: Vec<jade_opc::EntryFingerprint>) -> Self {
         Self {
             after,
@@ -1432,7 +1432,7 @@ impl HeadlessWorkbook {
         let left = std::mem::replace(&mut self.source, target.bytes.clone());
         // Typing changed values only: what each sheet protects is as it was.
         self.carry_sheet_states(&left_print, &target_print);
-        let inverse = reversal.inverse(&self.workbook, left_print.clone());
+        let inverse = reversal.inverse(&self.workbook, target_print.clone());
         reversal.apply(&mut self.workbook);
         // The engine's model follows, unless a formula was typed over: it is
         // then still in step with the package left, should that come back.

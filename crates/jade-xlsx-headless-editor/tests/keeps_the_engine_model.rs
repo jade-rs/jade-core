@@ -117,9 +117,14 @@ fn typing_is_taken_back_in_place() {
     assert_eq!(number(&book, "H20"), 1.0);
     assert_eq!(number(&book, "I20"), 2.0);
 
+    // Reapplied in place too: a view is told the cells, not to start over.
+    book.take_typed_changes();
     assert!(book.redo().unwrap());
+    let cells = book.take_typed_changes().expect("redone in place");
+    assert_eq!(cells.len(), 2, "the value and its formula: {cells:?}");
     assert_eq!(number(&book, "I20"), 10.0);
     assert!(book.redo().unwrap());
+    assert!(book.take_typed_changes().is_some());
     assert_eq!(book.cell(SHEET, "Z900").unwrap().display, "new");
     assert!(book.undo().unwrap());
     assert!(book.undo().unwrap());
