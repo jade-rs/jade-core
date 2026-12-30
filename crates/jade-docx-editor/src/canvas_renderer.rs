@@ -5182,6 +5182,31 @@ struct LineNumberState {
     section: usize,
 }
 
+// Keep the layout temporaries off the stack when a cached paragraph
+// can be replayed. Only a miss needs to carry these inputs into layout.
+struct ParagraphLayoutStart {
+    tracked_item: Option<TrackedListItem>,
+    loses_its_list: bool,
+    note_resume_from: usize,
+    layout_cache_start_last_line_baseline_abs: f64,
+    cache_start_y: f64,
+    cache_spacing_after_input: f64,
+    cache_line_number_state: Option<LineNumberState>,
+    cache_start_page: usize,
+    cache_start_page_offset_y: f64,
+    cache_start_column: usize,
+    windows_shading_continuation: bool,
+    border_box_continues_from_previous: bool,
+    border_box_continues: bool,
+    windows_grouped_border: bool,
+    windows_open_bottom: bool,
+    wraps_future_table: bool,
+    print_run: Option<usize>,
+    cache_eligible: bool,
+    layout_content_hash: Option<ContentHash>,
+    cache_render_hash: Option<ContentHash>,
+}
+
 #[derive(Clone, Debug)]
 struct CachedParagraphRender {
     windows_shading_continuation: bool,
@@ -26277,14 +26302,9 @@ where
                             cache_start_y + entry.height() + BAND_ABOVE_SLACK <= plan.local_top
                         }))
         });
-        let mut column_x = self.current_column_x();
-        let mut column_width = self.current_column_width();
-        let mut column_right = column_x + column_width;
-        let mut x = column_x;
         let word_platform = jade_docx_layout::line_metrics::word_layout_platform();
         let windows_word =
             word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-        let paragraph_offset = 0usize;
         let current_direction = self.current_text_direction;
         // Word shades the whole grid pitch after a matching adjacent shaded
         // paragraph. The initial paragraph alone leaves its leading unpainted.
@@ -27624,6 +27644,89 @@ where
                 }
             }
         }
+
+        self.layout_uncached_paragraph(
+            paragraph,
+            options,
+            numbering_part,
+            numbering_counter,
+            deleted_numbering_offsets,
+            paragraph_index,
+            body_element_index,
+            section_index,
+            ParagraphLayoutStart {
+                tracked_item,
+                loses_its_list,
+                note_resume_from,
+                layout_cache_start_last_line_baseline_abs,
+                cache_start_y,
+                cache_spacing_after_input,
+                cache_line_number_state,
+                cache_start_page,
+                cache_start_page_offset_y,
+                cache_start_column,
+                windows_shading_continuation,
+                border_box_continues_from_previous,
+                border_box_continues,
+                windows_grouped_border,
+                windows_open_bottom,
+                wraps_future_table,
+                print_run,
+                cache_eligible,
+                layout_content_hash,
+                cache_render_hash,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_uncached_paragraph(
+        &mut self,
+        paragraph: &Paragraph,
+        options: &Options,
+        numbering_part: Option<&NumberingPart>,
+        numbering_counter: &mut NumberingCounter,
+        deleted_numbering_offsets: &mut RevisionNumberingOffsets,
+        paragraph_index: usize,
+        body_element_index: usize,
+        section_index: usize,
+        start: ParagraphLayoutStart,
+    ) -> Result<(), JsValue> {
+        let ParagraphLayoutStart {
+            tracked_item,
+            loses_its_list,
+            note_resume_from,
+            layout_cache_start_last_line_baseline_abs,
+            cache_start_y,
+            cache_spacing_after_input,
+            cache_line_number_state,
+            cache_start_page,
+            cache_start_page_offset_y,
+            cache_start_column,
+            windows_shading_continuation,
+            border_box_continues_from_previous,
+            border_box_continues,
+            windows_grouped_border,
+            windows_open_bottom,
+            wraps_future_table,
+            print_run,
+            cache_eligible,
+            layout_content_hash,
+            cache_render_hash,
+        } = start;
+        let mut column_x = self.current_column_x();
+        let mut column_width = self.current_column_width();
+        let mut column_right = column_x + column_width;
+        let mut x = column_x;
+        let paragraph_offset = 0usize;
+        let previous_body_element = body_element_index.checked_sub(1);
+        let paragraph_box_borders = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.borders.as_ref());
+        let current_direction = self.current_text_direction;
+        let word_platform = jade_docx_layout::line_metrics::word_layout_platform();
+        let continuing_note_paragraph = note_resume_from > 0;
 
         // Capture the pre-layout counters only when a new cache entry is possible.
         let cache_numbering_state = cache_render_hash.and_then(|_| {
