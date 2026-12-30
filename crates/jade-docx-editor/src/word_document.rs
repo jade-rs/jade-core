@@ -38406,6 +38406,13 @@ impl WordDocument {
         }
     }
 
+    /// [`Self::surface_body_element`] of paragraph surface `index`.
+    pub(crate) fn containing_body_index(&self, index: usize) -> Option<usize> {
+        self.paragraph_surfaces
+            .get(index)
+            .and_then(Self::surface_body_element)
+    }
+
     /// The top-level body element that holds a surface, a text box counting
     /// with the paragraph it hangs from; `None` for a note.
     fn surface_body_element(surface: &ParagraphSurface) -> Option<usize> {
