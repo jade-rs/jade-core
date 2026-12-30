@@ -1,0 +1,2 @@
+# Proptest replays these saved cases before generating new table edits.
+cc 8e5c49cf3a0aff28b06c6187febff482b1ff1702df5da3d9718270611217b2cb # shrinks to ops = [ TextToTable { p: 30, n: 1, }, TextToTable { p: 46, n: 3, }, InsertTable { p: 5, rows: 1, columns: 1, }, TextToTable { p: 0, n: 1, }, TextToTable { p: 0, n: 1, }, InsertTable { p: 0, rows: 1, columns: 1, }, ]
