@@ -2110,15 +2110,29 @@ impl PrintPage {
                     && advances
                         .iter()
                         .all(|a| a.script_gap == 0.0 && (a.pdf_width == 1000.0 || a.word_space));
+                // A soft wrap can leave a full-width stop inside the measure.
+                // Share positive slack in integer layout units before rounding
+                // to dots, just as for an ordinary justified line. Rounding the
+                // mean gap instead biases every half-dot tie in one direction.
+                let expanded_stop = soft_wrap
+                    && !bracket_first
+                    && changed > 0
+                    && changed + 1 == advances.len()
+                    && (start_px + width_px - right).abs() < 0.002
+                    && advances[..changed]
+                        .iter()
+                        .all(|a| a.gap > 0.0 && a.pdf_width == 1000.0);
                 let expanded = if fixed_cells
                     && !legacy
-                    && first.spacing.balanced
-                    && (grid_line
-                        || !first.spacing.auto_digits && !advances.iter().any(|a| a.word_space))
+                    && (expanded_stop
+                        || first.spacing.balanced
+                            && (grid_line
+                                || !first.spacing.auto_digits
+                                    && !advances.iter().any(|a| a.word_space)))
                 {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    let end = if grid_line && soft_wrap {
+                    let end = if expanded_stop || grid_line && soft_wrap {
                         CellEnd::WrappedStop
                     } else {
                         CellEnd::Stop
