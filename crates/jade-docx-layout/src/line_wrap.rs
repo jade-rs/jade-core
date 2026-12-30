@@ -19972,6 +19972,11 @@ fn repair_moved_tab(
     available: f64,
 ) {
     if style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+        // Only a soft wrap can have moved a prefix across this boundary.
+        // The original cursor excludes fractional printer corrections,
+        // whereas the painted cluster widths below include them.
+        || index == 0
+        || lines[index - 1].break_kind != LineBreakKind::Soft
         || style.bidi
         || style.in_table_cell
         || !style.tab_stops.is_empty()

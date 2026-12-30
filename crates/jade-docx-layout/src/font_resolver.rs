@@ -1674,8 +1674,8 @@ pub struct ResolvedRunStyle {
     /// On first opening a document, Word hints a missing Latin
     /// family's replacement before applying the pair adjustment.
     pub windows_substituted_ascii: bool,
-    /// `text_scale_x` fits the run to a `w:fitText` width: it is applied as
-    /// it is, where a `w:w` scale selects a face of a whole average width.
+    /// The scale fits a target width (`w:fitText` or stacked characters).
+    /// It can be a whole percentage by coincidence, but is not a `w:w` request.
     pub fits_text_width: bool,
     windows_hangul_font: Option<Rc<ScriptFallbackFont>>,
     /// Whether the descriptors ask for ligatures or contextual alternates
@@ -1710,7 +1710,13 @@ pub enum LatinEastAsiaFace {
 impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
-        self.fits_text_width = properties.is_some_and(|props| props.fit_text.is_some());
+        self.fits_text_width = properties.is_some_and(|props| {
+            props.fit_text.is_some()
+                || props
+                    .east_asian_layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.combine)
+        });
         self.windows_substituted_ascii = crate::line_metrics::word_layout_platform()
             == crate::line_metrics::WordLayoutPlatform::Windows
             && self.enable_pair_kerning
