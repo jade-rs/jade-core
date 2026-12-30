@@ -1717,7 +1717,13 @@ impl PrintPage {
                         g.spacing.pair_kerning
                             && crate::line_wrap::punctuation_pair_shares_blank(text, g.text)
                     }),
-                plain_symbol: plain_symbol || (!kerned && (symbol || bracket)),
+                // A bracket in a face without Latin GPOS still shares the
+                // adjacent expansion with a Japanese cell, even if the run
+                // requests pair kerning. Its legacy kern table cannot
+                // create a separate OpenType positioning run.
+                plain_symbol: plain_symbol
+                    || (!kerned && (symbol || bracket))
+                    || (bracket && native.is_some_and(|m| !m.has_latin_positioning)),
                 word_space: text == " ",
                 balanced_sequence,
                 kerned_space: kerned && text == " ",
