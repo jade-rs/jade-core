@@ -7001,6 +7001,9 @@ where
     current_fill_color: RefCell<Option<Rc<str>>>,
     /// Reusable buffers for the direct canvas text batch path.
     text_batch_scratch: RefCell<TextBatchScratch>,
+    /// Empty outside paragraph layout. Reusing its capacity avoids allocating
+    /// a fresh run list on each paragraph during pagination and editing.
+    paragraph_run_scratch: Vec<RunStyle>,
     /// Render-pass-only glyph plans. Reset at render entry; arena-backed values
     /// must never escape into selection or paragraph caches.
     render_pass_arena: Rc<RefCell<Bump>>,
@@ -13625,6 +13628,7 @@ where
             current_font: RefCell::new(None),
             current_fill_color: RefCell::new(None),
             text_batch_scratch: RefCell::new(TextBatchScratch::default()),
+            paragraph_run_scratch: Vec::new(),
             render_pass_arena: Rc::new(RefCell::new(Bump::new())),
             text_measure_cache: RefCell::new(if measurement_parent.is_some() {
                 // The measurer swaps in the parent's cache before using it.
@@ -28739,7 +28743,8 @@ where
         paragraph_style.first_line_indent += numbering_first_line_offset;
         let mut layout_text = String::new();
         let mut debug_text: Option<String> = None;
-        let mut run_styles = Vec::new();
+        // Nested layout (e.g. a text box) needs its own list while this one is live.
+        let mut run_styles = std::mem::take(&mut self.paragraph_run_scratch);
         let mut line_height_neutral_ranges = Vec::new();
         let mut current_pos = 0usize;
         let initial_first_line_indent = paragraph_style.first_line_indent;
@@ -33048,6 +33053,13 @@ where
                     .is_some_and(|section| body_element_index + 1 < section.end))
         {
             self.force_page_break()?;
+        }
+
+        // Drop all references to the paragraph before retaining the buffer.
+        // Keep a single large paste from pinning its peak allocation.
+        if run_styles.capacity() <= 64 * 1024 / std::mem::size_of::<RunStyle>() {
+            run_styles.clear();
+            self.paragraph_run_scratch = run_styles;
         }
         Ok(())
     }
