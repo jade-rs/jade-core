@@ -71,11 +71,23 @@ fn a_style_character_spacing_sets_the_glyphs_closer() {
     let natural = article_glyph_starts(&unstyled);
     assert_eq!(tight.len(), 7);
     assert_eq!(natural.len(), 7);
-    // Every advance inside `Article` loses the style's 1pt (4/3 px).
+    // Giving the run the same spacing directly must produce identical origins.
+    let direct = common::with_document(&unstyled, |xml| {
+        let end = xml
+            .find("</w:rPr><w:t>Article1</w:t>")
+            .expect("the first Article run");
+        format!("{}{SPACING}{}", &xml[..end], &xml[end..])
+    });
+    assert_eq!(tight, article_glyph_starts(&direct));
+
+    // One point is 8 1/3 printer dots. Word 16.0.19127.20936 prints this
+    // word in Arial with advance reductions of 8, 8, 9, 8, 9, 8 dots.
+    // A substitute face can place the extra dots on other glyphs.
+    const DOT: f64 = 96.0 / 600.0;
     for index in 1..tight.len() {
         let tightened = (natural[index] - natural[index - 1]) - (tight[index] - tight[index - 1]);
         assert!(
-            (tightened - 4.0 / 3.0).abs() < 0.01,
+            (tightened - 8.0 * DOT).abs() < 0.01 || (tightened - 9.0 * DOT).abs() < 0.01,
             "advance {index} tightened by {tightened}px: {tight:?} against {natural:?}"
         );
     }
