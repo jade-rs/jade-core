@@ -1856,6 +1856,20 @@ pub fn relayout_changes(
     index: usize,
     options: &LayoutOptions,
 ) -> bool {
+    relayout_changes_keeping(layout, old, new, index, options, &mut None)
+}
+
+/// [`relayout_changes`], leaving in `displaced` what turns the layout back
+/// into the one it was, where that is had for nothing: when only formats
+/// differ.
+pub fn relayout_changes_keeping(
+    layout: &mut SheetLayout,
+    old: &jade_xlsx_reader::Workbook,
+    new: &jade_xlsx_reader::Workbook,
+    index: usize,
+    options: &LayoutOptions,
+    displaced: &mut Option<DisplacedLayout>,
+) -> bool {
     let (Some(was), Some(is)) = (old.sheets.get(index), new.sheets.get(index)) else {
         return false;
     };
@@ -1896,8 +1910,34 @@ pub fn relayout_changes(
     was_empty == is_empty
         && was.rich_text == is.rich_text
         && was.phonetic_readings == is.phonetic_readings
-        && RestyledCells::between(was, is, &new.styles)
-            .is_some_and(|cells| relayout_restyled(layout, new, index, options, &cells))
+        && RestyledCells::between(was, is, &new.styles).is_some_and(|cells| {
+            *displaced = relayout_restyled(layout, new, index, options, &cells);
+            displaced.is_some()
+        })
+}
+
+/// What an edit replaced in a layout: some of its cells, and all that is not
+/// a cell.
+#[derive(Debug, Clone)]
+pub struct DisplacedLayout(SheetLayout);
+
+impl DisplacedLayout {
+    /// Turns `layout`, which this was displaced from, back into what it was,
+    /// and this into what turns it forward again.
+    pub fn swap(&mut self, layout: &mut SheetLayout) {
+        let mut kept = self.0.cells.iter_mut().peekable();
+        for cell in &mut layout.cells {
+            if let Some(other) = kept.next_if(|other| other.reference == cell.reference) {
+                std::mem::swap(cell, other);
+            }
+        }
+        debug_assert!(kept.next().is_none(), "each cell has its place");
+        std::mem::swap(&mut self.0, layout);
+        // The cells were exchanged one by one, and where they are stays.
+        std::mem::swap(&mut self.0.cells, &mut layout.cells);
+        std::mem::swap(&mut self.0.cell_index, &mut layout.cell_index);
+        std::mem::swap(&mut self.0.rule_outcomes, &mut layout.rule_outcomes);
+    }
 }
 
 /// The cells that differ between two sheets when all that does is formats.
@@ -1984,19 +2024,19 @@ impl RestyledCells {
 }
 
 /// Lays out again only `cells`, whose formats changed, and everything that is
-/// not a cell. `false`, leaving `layout` alone, when one of them has a say in
-/// its row's height, before or after.
+/// not a cell, and returns what they replaced. `None`, leaving `layout` alone,
+/// when one of them has a say in its row's height, before or after.
 fn relayout_restyled(
     layout: &mut SheetLayout,
     workbook: &jade_xlsx_reader::Workbook,
     index: usize,
     options: &LayoutOptions,
     cells: &RestyledCells,
-) -> bool {
+) -> Option<DisplacedLayout> {
     let (sheet, styles) = (&workbook.sheets[index], &workbook.styles);
     let several_lines = |cell: &PlacedCell| cell.lines.len() > 1 && cells.contains(cell.reference);
     if !layout.cell_index.describes(&layout.cells) || layout.cells.iter().any(several_lines) {
-        return false;
+        return None;
     }
     let conditional = conditional_format::ConditionalStyles::new(sheet, styles);
     let (mut fresh, computed) = layout_sheet_on_axes(
@@ -2013,12 +2053,8 @@ fn relayout_restyled(
         || fresh.rows != layout.rows
         || fresh.cells.iter().any(several_lines)
     {
-        return false;
+        return None;
     }
-    let mut placed = std::mem::take(&mut fresh.cells)
-        .into_iter()
-        .filter(|cell| cells.contains(cell.reference))
-        .peekable();
     let known = layout
         .cells
         .iter()
@@ -2027,19 +2063,12 @@ fn relayout_restyled(
         .map(|cell| cell.reference)
         .eq(cells.cells.iter().copied())
     {
-        return false;
+        return None;
     }
-    for cell in &mut layout.cells {
-        if let Some(new) = placed.next_if(|new| new.reference == cell.reference) {
-            *cell = new;
-        }
-    }
-    debug_assert!(placed.next().is_none(), "each cell has its place");
-    fresh.cells = std::mem::take(&mut layout.cells);
-    fresh.cell_index = std::mem::take(&mut layout.cell_index);
-    fresh.rule_outcomes = std::mem::take(&mut layout.rule_outcomes);
-    *layout = fresh;
-    true
+    fresh.cells.retain(|cell| cells.contains(cell.reference));
+    let mut displaced = DisplacedLayout(fresh);
+    displaced.swap(layout);
+    Some(displaced)
 }
 
 /// Whether every style index both tables have means the same in each: an edit
