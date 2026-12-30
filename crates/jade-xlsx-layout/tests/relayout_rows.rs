@@ -356,3 +356,89 @@ fn restyled_columns_give_the_whole_layout() {
     assert!(updated > 60 && refused > 20, "{updated} {refused}");
     assert!(restored > 60, "{restored}");
 }
+
+/// Changing column widths, and taking that back: only what the widths place
+/// is laid out again, and the layout is what a full one gives.
+#[test]
+fn resized_columns_give_the_whole_layout() {
+    let options = LayoutOptions::default();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let (mut updated, mut refused) = (0, 0);
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+        "objects-workbook.xlsx",
+        "pivot-style-compat.xlsx",
+    ] {
+        let before = read_xlsx(&std::fs::read(format!("{directory}/{name}")).unwrap()).unwrap();
+        for index in 0..before.sheets.len() {
+            for (column, width) in (0..8).flat_map(|at| [0.5, 3.0, 40.0].map(|width| (at, width))) {
+                let mut after = before.clone();
+                let columns = &mut after.sheets[index].columns;
+                match columns
+                    .iter_mut()
+                    .find(|span| (span.first..=span.last).contains(&column))
+                {
+                    Some(span) => span.width_chars = Some(width),
+                    None => columns.push(jade_xlsx_reader::ColumnSpan {
+                        first: column,
+                        last: column,
+                        width_chars: Some(width),
+                        custom_width: true,
+                        hidden: false,
+                        style_index: None,
+                    }),
+                }
+                columns.sort_by_key(|span| span.first);
+                let label = format!("{name} {index} column {column} width {width}");
+                let first = layout_workbook_sheet(&before, index, &options).unwrap();
+                let full = layout_workbook_sheet(&after, index, &options).unwrap();
+                let (mut layout, mut displaced) = (first.clone(), None);
+                if !relayout_changes_keeping(
+                    &mut layout,
+                    &before,
+                    &after,
+                    index,
+                    &options,
+                    &mut displaced,
+                ) {
+                    assert!(layout == first, "left alone: {label}");
+                    refused += 1;
+                    continue;
+                }
+                assert!(layout == full, "{label}");
+                let mut kept = displaced.expect("what the widths replaced");
+                for expected in [&first, &full] {
+                    kept.swap(&mut layout);
+                    assert!(&layout == expected, "back and forward: {label}");
+                }
+                updated += 1;
+            }
+        }
+    }
+    assert!(updated > 60, "{updated} updated, {refused} refused");
+}
+
+#[test]
+fn a_note_is_placed_without_laying_out_the_cells() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../public/fixtures/sample-workbook.xlsx"
+    );
+    let before = read_xlsx(&std::fs::read(path).unwrap()).unwrap();
+    let options = LayoutOptions::default();
+    let mut after = before.clone();
+    after.sheets[0]
+        .comments
+        .push(jade_xlsx_reader::model::CellComment {
+            reference: CellRef::parse("C4").unwrap(),
+            author: Some("me".into()),
+            text: "hi".into(),
+        });
+    let mut layout = layout_workbook_sheet(&before, 0, &options).unwrap();
+    for (from, to) in [(&before, &after), (&after, &before)] {
+        assert!(relayout_changes(&mut layout, from, to, 0, &options));
+        assert!(layout == layout_workbook_sheet(to, 0, &options).unwrap());
+    }
+}
