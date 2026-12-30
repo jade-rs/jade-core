@@ -10,7 +10,8 @@ const SIZE_PX: f64 = 20.0 * 96.0 / 72.0;
 /// An `hhea` box in quarters of an em: ascent, descent and line gap.
 type HheaBox = [i32; 3];
 const TWO_EM: HheaBox = [5, -2, 1];
-const THREE_EM: HheaBox = [7, -3, 2];
+/// `TWO_EM` with 0.75em more line gap.
+const WIDE_GAP: HheaBox = [5, -2, 4];
 
 /// A copy of the probe font with the given `hhea` box.
 fn probe_font(name: &str, [ascent, descent, gap]: HheaBox) -> PathBuf {
@@ -71,8 +72,8 @@ fn line_pitch(platform: WordLayoutPlatform, family: &str, line: u32, hhea: HheaB
 fn a_line_is_as_tall_as_its_own_face_says_on_mac() {
     let single = line_pitch(WordLayoutPlatform::Mac, FAMILY, 240, TWO_EM);
     assert!((single - 2.0 * SIZE_PX).abs() < 0.1, "{single}");
-    let taller = line_pitch(WordLayoutPlatform::Mac, FAMILY, 240, THREE_EM);
-    assert!((taller - 3.0 * SIZE_PX).abs() < 0.1, "{taller}");
+    let wide_gap = line_pitch(WordLayoutPlatform::Mac, FAMILY, 240, WIDE_GAP);
+    assert!((wide_gap - 2.75 * SIZE_PX).abs() < 0.1, "{wide_gap}");
     let one_and_a_half = line_pitch(WordLayoutPlatform::Mac, FAMILY, 360, TWO_EM);
     assert!(
         (one_and_a_half - 3.0 * SIZE_PX).abs() < 0.1,
@@ -81,16 +82,16 @@ fn a_line_is_as_tall_as_its_own_face_says_on_mac() {
 }
 
 #[test]
-fn a_face_does_not_change_the_line_of_an_unknown_family_on_windows() {
-    let [two, three] =
-        [TWO_EM, THREE_EM].map(|hhea| line_pitch(WordLayoutPlatform::Windows, FAMILY, 240, hhea));
-    assert_eq!(two, three);
+fn a_line_leaves_out_the_line_gap_of_an_unknown_family_on_windows() {
+    let [narrow, wide] =
+        [TWO_EM, WIDE_GAP].map(|hhea| line_pitch(WordLayoutPlatform::Windows, FAMILY, 240, hhea));
+    assert_eq!(narrow, wide);
 }
 
-/// Word has no face named `sans-serif`, so the host's does not size the line.
+/// Word has no face named `sans-serif`, so the host's line gap is left out.
 #[test]
-fn a_face_standing_for_a_generic_name_does_not_size_the_line_on_mac() {
-    let [two, three] =
-        [TWO_EM, THREE_EM].map(|hhea| line_pitch(WordLayoutPlatform::Mac, "sans-serif", 240, hhea));
-    assert_eq!(two, three);
+fn a_line_leaves_out_the_line_gap_of_a_generic_name_on_mac() {
+    let [narrow, wide] =
+        [TWO_EM, WIDE_GAP].map(|hhea| line_pitch(WordLayoutPlatform::Mac, "sans-serif", 240, hhea));
+    assert_eq!(narrow, wide);
 }
