@@ -2513,13 +2513,18 @@ fn fit_mixed_cells(
         i > 0
             && i + 1 < line.len()
             && line[i].mixed_blank == MixedBlank::Centered
-            && line[i - 1].blank_sides == [0, 1]
-            && line[i].blank_sides == [1, 0]
+            && !line[i - 1].shared_blank
+            && line[i - 1].blank_sides[1] == 1
+            && line[i].blank_sides[0] == 1
     };
     let has_cut = |line: &[Advance], i: usize| {
         let a = &line[i];
         a.gap < -1e-5 && !a.shared_blank && (a.blank_sides != [0, 1] || !centered(line, i + 1))
     };
+    // A stop and an opening mark at the same boundary can each give
+    // up half a cell. The second cut belongs to the following glyph,
+    // even when the first cut belongs to a centered mark.
+    let leading_pair = |a: &Advance| a.blank_sides[0] != 0 && a.blank_sides[1] == 2;
     let can_recover = |a: &Advance, i: usize, len: usize| match a.mixed_blank {
         MixedBlank::None => false,
         MixedBlank::Trailing => true,
@@ -2534,8 +2539,8 @@ fn fit_mixed_cells(
         if !(a.word_space || terminal && i + 1 == advances.len()) {
             if a.shared_blank {
                 shared += 1;
-            } else {
-                marks += usize::from(has_cut(advances, i));
+            } else if has_cut(advances, i) {
+                marks += 1 + usize::from(leading_pair(a));
             }
             uncut += usize::from(can_recover(a, i, advances.len()));
         }
@@ -2722,6 +2727,13 @@ fn fit_mixed_cells(
                 if leading {
                     a.leading_dots -= cut.round();
                 }
+            }
+            if !recover_blanks && leading_pair(&advances[i]) {
+                let cut = cuts.take(blank_cut, marks) as f64 * DESIGN_UNIT;
+                let next = advances.get_mut(i + 1)?;
+                next.design -= cut;
+                next.device -= cut.round();
+                next.leading_dots -= cut.round();
             }
         }
     }
