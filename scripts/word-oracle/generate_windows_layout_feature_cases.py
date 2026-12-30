@@ -5490,6 +5490,46 @@ def hanging_space_print_cases():
             yield f'{mode}-{spacing[0]}-21', package(body, page, settings=settings)
 
 
+def automatic_before_print_cases():
+    """Measure the origin before each paragraph and the visible gap separately."""
+    def document(font, size, line, margin, before, after, kind=0):
+        fmt = (f'<w:rFonts w:ascii="{font}" w:eastAsia="{font}" w:hAnsi="{font}" w:cs="{font}"/>'
+               f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>')
+        style = ('<w:style w:type="paragraph" w:styleId="Line"><w:name w:val="Line"/>'
+                 '<w:basedOn w:val="Normal"/>'
+                 f'<w:pPr><w:spacing w:before="{before}" w:after="{after}"/></w:pPr></w:style>')
+        settings = ('<w:defaultTabStop w:val="720"/><w:compat><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+        page = section(size='<w:pgSz w:w="11906" w:h="25500"/>',
+                       margins=f'<w:pgMar w:top="{margin}" w:right="1080" w:bottom="1080" w:left="1080"/>')
+        text = '春夏秋冬' if font == 'ＭＳ 明朝' else 'Jade type'
+        body = ''
+        for index in range(54):
+            # Explicit spacing, the same spacing inherited from Line, and
+            # a sweep across the preceding paragraph's trailing gap.
+            gap = (before + index * 7) % 83 if kind == 2 else before
+            ref = '<w:pStyle w:val="Line"/>' if kind == 1 else ''
+            spaces = '' if ref else f' w:before="{gap}" w:after="{after}"'
+            pr = (f'{ref}<w:spacing{spaces} w:line="{line}" w:lineRule="auto"/>'
+                  f'<w:rPr>{fmt}</w:rPr>')
+            body += para(run(text, fmt), pr)
+        return package(body, page, settings=settings, styles=style)
+
+    gaps = ((0, 0, 0), (44, 0, 0), (44, 0, 1), (0, 44, 0), (44, 44, 0),
+            (34, 51, 0), (61, 23, 0), (44, 0, 2), (44, 32, 2))
+    for family, font, size, line in (
+        ('ms', 'ＭＳ 明朝', 20, 280),
+        ('ca', 'Cambria', 20, 259),
+        ('cal', 'Cambria', 22, 240),
+    ):
+        for index, gap in enumerate(gaps):
+            for margin in (720, 723):
+                yield f'{family}-{index}-{margin}', document(font, size, line, margin, *gap)
+    for line in (240, 250, 259, 276, 280, 288, 300, 312, 360, 480):
+        yield f'sweep-{line}', document('ＭＳ 明朝', 20, line, 720, 44, 0, 2)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5735,6 +5775,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-automatic-before': ('print-automatic-before-', automatic_before_print_cases),
     'feature-print-hanging-space': ('print-hanging-space-', hanging_space_print_cases),
     'feature-print-hanging-mark': ('print-hanging-mark-', hanging_mark_print_cases),
     'feature-print-japanese-symbol': ('print-japanese-symbol-', japanese_symbol_spacing_cases),
