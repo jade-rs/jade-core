@@ -3309,11 +3309,16 @@ fn fit_inner_blanks(
         .any(|a| a.blank_sides.contains(&1));
     let divisor = if quarters { 1 } else { 2 };
     let shares = |weight: u8| usize::from(weight) / divisor;
-    let blanks: usize = advances[..inner_count]
+    let (trailing, leading) = advances[..inner_count]
         .iter()
         .filter(|a| removable(a) == 0.0 && a.gap < -1e-5)
-        .map(|a| shares(a.blank_sides[0]) + shares(a.blank_sides[1]))
-        .sum();
+        .fold((0, 0), |(after, before), a| {
+            (
+                after + shares(a.blank_sides[0]),
+                before + shares(a.blank_sides[1]),
+            )
+        });
+    let blanks = trailing + leading;
     if (blanks == 0 && overflow > 0.0) || overflow < 0.0 || terminal && overflow <= half {
         return None;
     }
@@ -3328,6 +3333,17 @@ fn fit_inner_blanks(
     }
     let total = overflow as usize;
     let mut parts = GapShares::new(legacy);
+    // In modern layout, Word compresses leading half-cell blanks (opening
+    // brackets) in reading order, then trailing blanks (stops and closing
+    // brackets). Keep separate cursors so the cuts still apply in one pass.
+    // A single 1/4096 pt unit can change the printed dot after a comma.
+    let leading_first = !legacy && !quarters && leading != 0 && trailing != 0;
+    let mut opening = GapShares::new(false);
+    if leading_first {
+        for _ in 0..leading {
+            parts.take(total, blanks);
+        }
+    }
     // In legacy layout the remainder is assigned to punctuation
     // marks first. A centred mark splits that share between its
     // two sides, leaving an odd layout unit on the trailing side.
@@ -3359,7 +3375,9 @@ fn fit_inner_blanks(
             if weight == 0 {
                 continue;
             }
-            let take: usize = if paired {
+            let take: usize = if leading_first && side == 1 {
+                opening.take(total, blanks)
+            } else if paired {
                 if weight == 2 {
                     parts.take(total, blanks / 2)
                 } else if side == 1 {
