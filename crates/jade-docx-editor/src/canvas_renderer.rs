@@ -57086,8 +57086,15 @@ where
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac)
                 && self.column_layout.count() <= 1
             {
-                let (left, width) = anchor_column
-                    .unwrap_or_else(|| (self.current_column_x(), self.current_column_width()));
+                // Windows may look ahead from a full-width paragraph into a
+                // continuous section. Its picture can be anchored in the second
+                // column but still cover the text being laid out in the first section.
+                let current = || (self.current_column_x(), self.current_column_width());
+                let (left, width) = if windows_layout {
+                    current()
+                } else {
+                    anchor_column.unwrap_or_else(current)
+                };
                 if !Self::fixed_wrap_intersects_column(
                     (box_left - distance_left, box_right + distance_right),
                     left,
@@ -102319,6 +102326,43 @@ mod tests {
             "Windows {windows}"
         );
         set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_top_bottom_wrap_uses_the_outgoing_column_when_looking_ahead() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        let mut renderer = test_renderer();
+        renderer.column_layout = ColumnLayout::single(640.0, 80.0);
+        let layout = RunImageLayout {
+            kind: RunImageKind::Floating,
+            wrap: WrapMode::TopAndBottom,
+            ..RunImageLayout::default()
+        };
+        let overlaps = |x| {
+            renderer
+                .floating_wrap_exclusion_for_transform(
+                    FloatingObjectKind::Image,
+                    &layout,
+                    FloatingObjectTransform {
+                        x,
+                        y: 96.0,
+                        width: 56.0,
+                        height: 56.0,
+                        rotation_deg: 0.0,
+                    },
+                    Some((424.0, 296.0)),
+                )
+                .is_some()
+        };
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let inside = overlaps(138.0);
+        let outside = overlaps(800.0);
+        set_word_layout_platform(previous);
+        assert!(inside);
+        assert!(!outside);
     }
 
     #[test]
