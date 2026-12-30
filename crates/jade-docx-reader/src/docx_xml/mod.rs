@@ -1921,6 +1921,22 @@ impl XmlAttribute {
     /// hanging on whether the optimizer inlines quick-xml's attribute
     /// iterator here. Anything else returns `None` for the checked path.
     fn parse_plain_attributes(raw: &[u8]) -> Option<Vec<Self>> {
+        // Many run and paragraph properties consist of a single w:val.
+        // A second attribute would put another quote inside this slice.
+        if let Some(value) = raw
+            .strip_prefix(b" w:val=\"")
+            .and_then(|v| v.strip_suffix(b"\""))
+        {
+            if !value
+                .iter()
+                .any(|&b| matches!(b, b'"' | b'&' | b'\t' | b'\r' | b'\n'))
+            {
+                return Some(vec![Self {
+                    name: "w:val".to_owned(),
+                    value: std::str::from_utf8(value).ok()?.to_owned(),
+                }]);
+            }
+        }
         let mut attributes = Vec::<Self>::new();
         // XML whitespace excludes form feed, unlike trim_ascii_*.
         let mut rest = quick_xml::utils::trim_xml_start(raw);
@@ -2157,6 +2173,10 @@ pub(crate) mod tests {
             "<a/>",
             "<a   />",
             r#"<w:t xml:space="preserve"/>"#,
+            r#"<w:b w:val=""/>"#,
+            r#"<w:sz w:val="21"/>"#,
+            r#"<w:rStyle w:val="日本語=A"/>"#,
+            r#"<w:u w:val="single" w:color="002345"/>"#,
             r#"<a x="1" y='two' z = "=3" />"#,
             "<a x=\"\u{5b57}\" y=\"\"/>",
             "<a\n\tx=\"1\"\r\n y=\"2\"/>",
@@ -2175,6 +2195,9 @@ pub(crate) mod tests {
         // valueless names all take the checked path.
         for tag in [
             r#"<a x="&amp;"/>"#,
+            r#"<w:b w:val="1" w:val="0"/>"#,
+            r#"<w:rStyle w:val="x&amp;y"/>"#,
+            "<w:rStyle w:val=\"a\tb\"/>",
             "<a x=\"1\n2\"/>",
             r#"<a x="1" x="2"/>"#,
             "<a x=1/>",
