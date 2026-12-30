@@ -143,6 +143,12 @@ pub trait WordSession {
         commands: Vec<HeadlessCommand>,
         keep_selection: bool,
     ) -> Result<(), String>;
+    /// [`Self::apply_commands`] as the last thing the action does: when it
+    /// fails, the action fails with it. A session that can put the document
+    /// back as a whole then does not keep how to take back each command.
+    fn apply_final_commands(&mut self, commands: Vec<HeadlessCommand>) -> Result<(), String> {
+        self.apply_commands(commands, false)
+    }
     /// Executes a command the shell built itself — a picture with its bytes,
     /// a header edit — as one undo step, and repaints the whole document.
     fn execute_command(

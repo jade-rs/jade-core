@@ -932,6 +932,12 @@ pub fn apply_text_edit(
         }
     }
 
+    if start < end && !insert.is_empty() && replace_inside_run(runs, start, end, insert) {
+        unmark_range(runs, start, start + insert.len(), zero_width);
+        normalize_break_runs(runs);
+        return;
+    }
+
     let inserts_into_existing_text = start == end
         && !insert.is_empty()
         && matches!(
@@ -1016,6 +1022,34 @@ pub fn apply_text_edit(
     }
 
     normalize_break_runs(runs);
+}
+
+/// Replaces `start..end` when text of the same run stays on both sides of it
+/// and every run is plain text: the new text then belongs to that run, and no
+/// run has to be copied, dropped or compared. Returns whether it did.
+fn replace_inside_run(runs: &mut [Run], start: usize, end: usize, insert: &str) -> bool {
+    if runs
+        .iter()
+        .any(|run| run.text.is_empty() || run.field.is_some() || ruby_of(run).is_some())
+    {
+        return false;
+    }
+    let mut run_start = 0;
+    for run in runs {
+        let run_end = run_start + run.text.len();
+        if start < run_end {
+            if start == run_start || end >= run_end || !run_can_seed_text_style(run) {
+                return false;
+            }
+            let from = clamp_to_char_boundary(&run.text, start - run_start);
+            let to = clamp_to_char_boundary(&run.text, end - run_start);
+            run.replace_text_range(from..to, "");
+            run.replace_text_range(from..from, insert);
+            return true;
+        }
+        run_start = run_end;
+    }
+    false
 }
 
 /// Takes the revision off the text in `start..end`, cutting runs there.
@@ -2384,6 +2418,38 @@ mod tests {
                 assert_eq!(run.text_node_id, source.text_node_id);
             }
         }
+    }
+
+    /// Text replaced inside a run stays in it, with its XML nodes and format;
+    /// inside somebody's tracked insertion it becomes text of its own.
+    #[test]
+    fn apply_text_edit_inside_a_run_keeps_its_source_nodes() {
+        let mut run = styled_run("ABCD", 1);
+        run.node_id = Some(XmlNodeId::new(10));
+        run.text_node_id = Some(XmlNodeId::new(11));
+        let mut runs = vec![styled_run("<", 0), run.clone(), styled_run(">", 2)];
+        apply_text_edit(&mut runs, 2, 4, "xyz", &ZeroWidthRuns::default());
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[1].text, "AxyzD");
+        assert_eq!(runs[1].properties, run.properties);
+        assert_eq!(runs[1].node_id, run.node_id);
+        assert_eq!(runs[1].text_node_id, run.text_node_id);
+
+        run.revision = Some(crate::document::RevisionMark {
+            kind: RevisionKind::Inserted,
+            id: Some("42".into()),
+            author: None,
+            date: None,
+            date_utc: None,
+            insertion: None,
+        });
+        let mut runs = vec![run];
+        apply_text_edit(&mut runs, 1, 3, "x", &ZeroWidthRuns::default());
+        let texts: Vec<_> = runs
+            .iter()
+            .map(|run| (run.text.as_str(), run.revision.is_some()))
+            .collect();
+        assert_eq!(texts, [("A", true), ("x", false), ("D", true)]);
     }
 
     #[test]
