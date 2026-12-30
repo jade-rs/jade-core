@@ -3367,6 +3367,20 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                         trailing = (trailing + extra).max(0.0);
                     }
                 }
+                // Latin auto-spacing belongs to the final letter. A digit's
+                // equivalent trailing gap is stored on the following CJK
+                // glyph, so it is resolved with the previous advance below.
+                if trailing > 0.0
+                    && text_scale_x != 1.0
+                    && style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                    && style.doc_grid_char_space_px.is_none()
+                    && grapheme.is_ascii()
+                    && (trailing - measured_glyph_width * 0.5).abs() < 1e-5
+                    && font_descriptor
+                        .is_some_and(crate::line_metrics::uses_windows_fixed_cell_scale)
+                {
+                    trailing = adjusted_glyph_width * 0.5;
+                }
                 // Word for Mac leaves a 3.5pt gap after 14pt kanji before
                 // 18pt Arial in table-minimum-line-cjk-mac.
                 if leading > 0.0
@@ -5930,7 +5944,13 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                     && p.oracle_advance_px_by_text_offset.is_none()
                     && p.doc_grid_char_space_px.is_none()
             })
-            && state.prev_font_descriptor_hash == Some(font_descriptor_hash)
+            && state.prev_font_descriptor_hash.is_some_and(|prev| {
+                // A boundary changes the font slot even when both slots
+                // request the same fixed face.
+                prev == font_descriptor_hash
+                    || prev == style.font_descriptor_latin_ascii_hash
+                    || prev == style.font_descriptor_east_asia_hash
+            })
             && crate::line_metrics::uses_windows_fixed_cell_scale(font_descriptor)
         {
             if let (Some(raw), Some(width)) =
