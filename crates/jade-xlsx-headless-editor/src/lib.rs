@@ -2554,11 +2554,10 @@ impl HeadlessWorkbook {
     /// Replaces whole parts — one undo step, no recalculation, since no
     /// cell changed.
     fn replace_parts(&mut self, parts: Vec<(String, String)>) -> Result<()> {
-        let written = jade_xlsx_writer::write_xlsx_with_parts(&self.source, None, &[], &parts)?;
-        self.adopt_written(&written)?;
-        let before = std::mem::replace(&mut self.source, written);
-        self.remember(before);
-        Ok(())
+        self.packing_quickly(|book| {
+            let written = jade_xlsx_writer::write_xlsx_with_parts(&book.source, None, &[], &parts)?;
+            book.replace_source(written)
+        })
     }
 
     /// Changes the sheet's page header and footer: each section given is
@@ -2880,9 +2879,11 @@ impl HeadlessWorkbook {
             )?;
         }
         package.replace(&part_name, xml.into_bytes());
-        let written = package.write()?;
-        // Hidden detail changes what SUBTOTAL and AGGREGATE see.
-        self.commit_axis_sizes(written)?;
+        self.packing_quickly(|book| {
+            let written = package.write()?;
+            // Hidden detail changes what SUBTOTAL and AGGREGATE see.
+            book.commit_axis_sizes(written)
+        })?;
         Ok(true)
     }
 
@@ -2982,7 +2983,13 @@ impl HeadlessWorkbook {
     /// Makes an edited package the workbook — one undo step, no
     /// recalculation, since no cell changed.
     fn replace_package(&mut self, package: jade_opc::OpcPackage) -> Result<()> {
-        let written = package.write()?;
+        self.packing_quickly(|book| {
+            let written = package.write()?;
+            book.replace_source(written)
+        })
+    }
+
+    fn replace_source(&mut self, written: Vec<u8>) -> Result<()> {
         self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
