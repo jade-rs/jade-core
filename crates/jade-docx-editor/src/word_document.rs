@@ -42217,11 +42217,16 @@ impl WordDocument {
         for surface in &mut self.paragraph_surfaces[suffix..] {
             Self::bump_surface_path_after_insert(surface, prefix, insert_index);
         }
-        let replacement = original_text_boxes
-            .into_iter()
-            .chain(std::iter::once(ParagraphSurface::Body { path: new_path }))
-            .chain(new_text_boxes);
-        drop(self.paragraph_surfaces.splice(start..suffix, replacement));
+        let tail = ParagraphSurface::Body { path: new_path };
+        if removed == 0 && added == 1 {
+            self.paragraph_surfaces.insert(start, tail);
+        } else {
+            let replacement = original_text_boxes
+                .into_iter()
+                .chain(std::iter::once(tail))
+                .chain(new_text_boxes);
+            drop(self.paragraph_surfaces.splice(start..suffix, replacement));
+        }
 
         // The replacement range previously held only text-box surfaces. Keep
         // the body prefix and rebase the ordinals' surface indices after it.
@@ -42251,10 +42256,9 @@ impl WordDocument {
     }
 
     fn bump_path_after_insert(path: &mut [PathEntry], prefix: &[PathEntry], insert_index: usize) {
-        if path.len() <= prefix.len() {
-            return;
-        }
-        if !path.iter().take(prefix.len()).eq(prefix.iter()) {
+        // Top-level paragraphs share the empty prefix. Nested splits must
+        // only move paths belonging to the same table cell.
+        if !prefix.is_empty() && !path.starts_with(prefix) {
             return;
         }
         if let Some(PathEntry::Element(idx)) = path.get_mut(prefix.len()) {
@@ -42610,7 +42614,11 @@ impl WordDocument {
     }
 
     pub(crate) fn rebuild_section_ranges(document: &mut Document) {
-        document.sections = Self::section_ranges(document);
+        Self::fill_section_ranges(
+            document.body.as_ref(),
+            document.default_section.as_ref(),
+            &mut document.sections,
+        );
         document.sync_page_settings_with_first_section();
     }
 
@@ -42648,82 +42656,58 @@ impl WordDocument {
         true
     }
 
+    #[cfg(any(test, debug_assertions))]
     fn section_ranges(document: &Document) -> Vec<SectionRange> {
-        let Some(body) = document.body.as_ref() else {
-            return Vec::new();
+        let mut sections = Vec::new();
+        Self::fill_section_ranges(
+            document.body.as_ref(),
+            document.default_section.as_ref(),
+            &mut sections,
+        );
+        sections
+    }
+
+    fn fill_section_ranges(
+        body: Option<&Body>,
+        default_section: Option<&SectionProperties>,
+        sections: &mut Vec<SectionRange>,
+    ) {
+        // Insert and undo often rebuild the same ranges. Keep their storage,
+        // and clone each section's properties only into its final range.
+        sections.clear();
+        let Some(body) = body else {
+            return;
         };
 
-        if body.elements.is_empty() {
-            return Vec::new();
+        let mut start = 0;
+        for (index, element) in body.elements.iter().enumerate() {
+            let BodyElement::Paragraph(paragraph) = element else {
+                continue;
+            };
+            let Some(section) = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.section.as_ref())
+            else {
+                continue;
+            };
+            let end = index + 1;
+            sections.push(SectionRange {
+                start,
+                end,
+                properties: Some(section.clone()),
+            });
+            start = end;
         }
 
-        struct TempSection {
-            start: usize,
-            end: usize,
-            props: Option<SectionProperties>,
-        }
-
-        let mut segments: Vec<TempSection> = Vec::new();
-        let mut start_idx = 0usize;
-
-        for (idx, element) in body.elements.iter().enumerate() {
-            if let BodyElement::Paragraph(paragraph) = element {
-                if let Some(section_props) = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.section.clone())
-                {
-                    segments.push(TempSection {
-                        start: start_idx,
-                        end: idx + 1,
-                        props: Some(section_props),
-                    });
-                    start_idx = idx + 1;
-                }
-            }
-        }
-
-        if start_idx < body.elements.len() {
-            segments.push(TempSection {
-                start: start_idx,
+        // Only an unterminated tail takes the body-level w:sectPr.
+        if start < body.elements.len() {
+            sections.push(SectionRange {
+                start,
                 end: body.elements.len(),
-                props: None,
+                properties: default_section.cloned(),
             });
         }
-
-        if segments.is_empty() {
-            segments.push(TempSection {
-                start: 0,
-                end: body.elements.len(),
-                props: None,
-            });
-        }
-
-        let mut section_ranges: Vec<SectionRange> = vec![SectionRange::default(); segments.len()];
-        let mut next_props = document.default_section.clone();
-
-        for index in (0..segments.len()).rev() {
-            let segment = &segments[index];
-            let mut effective_props = match &segment.props {
-                Some(props) => {
-                    next_props = Some(props.clone());
-                    Some(props.clone())
-                }
-                None => next_props.clone(),
-            };
-
-            if effective_props.is_none() {
-                effective_props = next_props.clone();
-            }
-
-            section_ranges[index] = SectionRange {
-                start: segment.start,
-                end: segment.end,
-                properties: effective_props,
-            };
-        }
-
-        section_ranges
     }
 
     /// Splits the run sequence at `offset`, returning the trailing runs while
@@ -71994,6 +71978,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rebuild_section_ranges_keeps_explicit_ends_and_replaces_only_the_tail() {
+        let paragraph = |name: Option<&str>| {
+            BodyElement::Paragraph(Box::new(Paragraph {
+                runs: Vec::new(),
+                properties: name.map(|name| ParagraphProperties {
+                    section: Some(SectionProperties {
+                        header_reference: Some(name.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                node_id: None,
+                comment_ranges: Vec::new(),
+                comment_markers: Vec::new(),
+            }))
+        };
+        let mut document = Document {
+            body: Some(Body {
+                elements: vec![
+                    paragraph(None),
+                    paragraph(Some("a")),
+                    paragraph(Some("b")),
+                    paragraph(None),
+                ],
+            }),
+            default_section: Some(SectionProperties {
+                header_reference: Some("body".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fn ranges(document: &mut Document) -> Vec<(usize, usize, Option<&str>)> {
+            WordDocument::rebuild_section_ranges(document);
+            document
+                .sections
+                .iter()
+                .map(|s| {
+                    (
+                        s.start,
+                        s.end,
+                        s.properties
+                            .as_ref()
+                            .and_then(|p| p.header_reference.as_deref()),
+                    )
+                })
+                .collect()
+        }
+        assert_eq!(
+            ranges(&mut document),
+            [(0, 2, Some("a")), (2, 3, Some("b")), (3, 4, Some("body"))]
+        );
+        document.body.as_mut().unwrap().elements.truncate(3);
+        assert_eq!(
+            ranges(&mut document),
+            [(0, 2, Some("a")), (2, 3, Some("b"))]
+        );
+        document.body.as_mut().unwrap().elements.clear();
+        assert!(ranges(&mut document).is_empty());
+        document.body = None;
+        assert!(ranges(&mut document).is_empty());
     }
 
     /// The final section range mirrors the body-level `w:sectPr`. A toggle
