@@ -2211,6 +2211,7 @@ impl HeadlessWorkbook {
                         &self.calculation_time_zone,
                         &manual,
                         &typed,
+                        charts,
                     )
                 }) {
                     kept = Some((outcome, session));
@@ -2219,19 +2220,17 @@ impl HeadlessWorkbook {
         }
         let (outcome, session) = match kept {
             Some((outcome, session)) => {
-                debug_assert_eq!(
-                    Some(&outcome.cells),
-                    jade_xlsx_calc::evaluate_with_manual_filter_rows(
-                        &self.workbook,
-                        &self.calculation_time_zone,
-                        &manual,
-                    )
-                    .ok()
-                    .as_ref()
-                    .map(|fresh| &fresh.cells),
+                debug_assert!(
+                    self.answers_as_a_fresh_model(&outcome, &manual),
                     "the kept model answers as a model built afresh"
                 );
-                (outcome, Some(session))
+                (
+                    jade_xlsx_calc::Recalculated {
+                        cells: outcome.cells,
+                        ..Default::default()
+                    },
+                    Some(session),
+                )
             }
             None if !calculates => (
                 jade_xlsx_calc::Recalculated {
@@ -2396,6 +2395,35 @@ impl HeadlessWorkbook {
         }
         self.source_time_zone = self.calculation_time_zone.clone();
         Ok(true)
+    }
+
+    /// Whether the kept model's answer is what evaluating the workbook from
+    /// its cells gives, the formulas it left alone holding their values.
+    fn answers_as_a_fresh_model(
+        &self,
+        outcome: &jade_xlsx_calc::Reevaluated,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> bool {
+        let Ok(fresh) = jade_xlsx_calc::evaluate_with_manual_filter_rows(
+            &self.workbook,
+            &self.calculation_time_zone,
+            manual,
+        ) else {
+            return false;
+        };
+        if outcome.every {
+            return outcome.cells == fresh.cells;
+        }
+        let mut again = outcome.cells.iter().peekable();
+        let same = fresh.cells.iter().all(|cell| {
+            let found = again
+                .next_if(|found| (found.sheet, found.reference) == (cell.sheet, cell.reference));
+            match found {
+                Some(found) => found == cell,
+                None => self.cached_value(cell.sheet, cell.reference) == cell.value,
+            }
+        });
+        same && again.next().is_none()
     }
 
     /// The cells the last write changed when it was typing — the values typed
