@@ -13303,6 +13303,7 @@ PDF_FONT_GROUPS = {
     'feature-print-font-list',
     'feature-print-font-rounding',
     'feature-print-grid-cells',
+    'feature-print-japanese-symbol',
     'feature-print-literal-number',
     'feature-print-missing-font',
     'feature-print-multiple',
