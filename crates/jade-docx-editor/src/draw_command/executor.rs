@@ -2156,19 +2156,6 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
     let Some(first_font) = fonts.get(first_font_index as usize) else {
         return Ok(false);
     };
-    let run_text = source.text;
-    // The buffer stores UTF-8 bytes, not glyphs: a BMP character needs up to
-    // three bytes. Use the source length as a bounded estimate so dense CJK
-    // runs do not repeatedly grow, without reserving an entire large source
-    // string when this batch references only a few glyphs.
-    let text_capacity = run_text
-        .len()
-        .clamp(glyphs.len(), glyphs.len().saturating_mul(3));
-    // Cached runs normally reference consecutive characters. Borrow that source
-    // span until a gap, repetition or reordering requires a concatenated copy.
-    let text_start = first_glyph.text_start as usize;
-    let mut text_end = text_start;
-    let mut copied_text: Option<String> = None;
     // Runs up to 64 glyphs use a stack buffer. Longer runs keep the
     // same exact positions in a heap buffer rather than truncating the batch.
     const LOCAL_CAPACITY: usize = 64;
@@ -2182,14 +2169,37 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
         heap_positions = vec![MaybeUninit::<f64>::uninit(); glyphs.len()];
         &mut heap_positions[..]
     };
-    let mut suffix_start = glyphs.len();
-    let stride = source.bmp_stride;
     if source.simple_bmp {
+        // The cache owns this command and has already checked that one
+        // font covers the whole string in source order. The painter can
+        // still decline the batch and use the ordinary glyph fallback.
         for (glyph, position) in glyphs.iter().zip(x_positions.iter_mut()) {
             position.write(x + glyph.x_offset);
         }
-        text_end = run_text.len();
-    } else if stride != 0
+        // SAFETY: the slice has exactly glyphs.len() slots and the loop
+        // writes every slot before the painter borrows it.
+        let positions = unsafe {
+            std::slice::from_raw_parts(x_positions.as_ptr().cast::<f64>(), x_positions.len())
+        };
+        font_state.set_font_rc_if_changed(context, first_font);
+        return context.try_fill_glyph_run_batch(source.text, positions, y);
+    }
+    let run_text = source.text;
+    // The buffer stores UTF-8 bytes, not glyphs: a BMP character needs up to
+    // three bytes. Use the source length as a bounded estimate so dense CJK
+    // runs do not repeatedly grow, without reserving an entire large source
+    // string when this batch references only a few glyphs.
+    let text_capacity = run_text
+        .len()
+        .clamp(glyphs.len(), glyphs.len().saturating_mul(3));
+    // Cached runs normally reference consecutive characters. Borrow that source
+    // span until a gap, repetition or reordering requires a concatenated copy.
+    let text_start = first_glyph.text_start as usize;
+    let mut text_end = text_start;
+    let mut copied_text: Option<String> = None;
+    let mut suffix_start = glyphs.len();
+    let stride = source.bmp_stride;
+    if stride != 0
         && fonts.len() == 1
         && text_start == 0
         && glyphs.len() * stride == run_text.len()
@@ -3128,6 +3138,8 @@ mod tests {
             two_fonts,
             run("日\u{200b}本a", "12pt serif"),
             run("abc", "12pt serif"),
+            run(&"空".repeat(64), "12pt serif"),
+            run(&"春A".repeat(33), "12pt serif"),
         ];
         commands.resize(35, run("abcdef", "12pt serif"));
         let saved = CachedDrawCommands::from(commands);
