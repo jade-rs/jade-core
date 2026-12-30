@@ -19899,12 +19899,29 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     Ok(width)
 }
 
+/// Keep the original break (and its formatting) after any text that
+/// spills onto a new line, including a hard break or manual page break.
+fn insert_wrap_continuation(lines: &mut Vec<WrappedLine>, index: usize) {
+    let line = &mut lines[index];
+    let tail = WrappedLine {
+        segments: Vec::new(),
+        break_kind: std::mem::replace(&mut line.break_kind, LineBreakKind::Soft),
+        break_range: line.break_range.take(),
+        break_properties: line.break_properties.take(),
+        leaders: Vec::new(),
+        tab_stops: Vec::new(),
+        clusters: Vec::new(),
+        hyphen: None,
+    };
+    lines.insert(index + 1, tail);
+}
+
 /// A soft wrap can move text in front of an already measured tab. Find
 /// the next default stop from the new cursor. When the first word no
 /// longer fits, Word wraps the tab with that word, including when the
 /// first pass has already split it between two lines.
 fn repair_moved_tab(
-    lines: &mut [WrappedLine],
+    lines: &mut Vec<WrappedLine>,
     style: &ParagraphStyle,
     base_x: f64,
     index: usize,
@@ -19939,25 +19956,34 @@ fn repair_moved_tab(
         return;
     }
     let (target, _, _) = find_next_tab_stop(style, base_x, cursor, &[]);
-    if at != 0 && line.break_kind == LineBreakKind::Soft {
-        if let Some(next) = rest.first_mut().filter(|l| l.tab_stops.is_empty()) {
-            let first: f64 = line.clusters[at + 1..]
-                .iter()
-                .chain(&next.clusters)
-                .take_while(|c| {
-                    c.kind == InlineClusterKind::Grapheme
-                        && !c.ends_word
-                        && c.text.chars().all(windows_tab_word_character)
-                })
-                .map(|c| c.width)
-                .sum();
-            if first > 0.0 && target + first > origin + available + WRAP_FIT_TOLERANCE_PX {
-                let split = line.segments.partition_point(|s| s.start < tab.end_offset);
-                next.clusters.splice(..0, line.clusters.drain(at..));
-                next.segments.splice(..0, line.segments.drain(split..));
-                next.tab_stops.insert(0, line.tab_stops.pop().unwrap());
-                return;
+    if at != 0 {
+        let soft = line.break_kind == LineBreakKind::Soft && !rest.is_empty();
+        let continuation = rest.first().filter(|_| soft);
+        let first: f64 = line.clusters[at + 1..]
+            .iter()
+            .chain(continuation.into_iter().flat_map(|l| &l.clusters))
+            .take_while(|c| {
+                c.kind == InlineClusterKind::Grapheme
+                    && !c.ends_word
+                    && c.text.chars().all(windows_tab_word_character)
+            })
+            .map(|c| c.width)
+            .sum();
+        if first > 0.0
+            && target + first > origin + available + WRAP_FIT_TOLERANCE_PX
+            && continuation.is_none_or(|l| l.tab_stops.is_empty())
+        {
+            let split = line.segments.partition_point(|s| s.start < tab.end_offset);
+            tab.start_x = cursor;
+            if !soft {
+                insert_wrap_continuation(lines, index);
             }
+            let (head, tail) = lines.split_at_mut(index + 1);
+            let (line, next) = (&mut head[index], &mut tail[0]);
+            next.clusters.splice(..0, line.clusters.drain(at..));
+            next.segments.splice(..0, line.segments.drain(split..));
+            next.tab_stops = std::mem::take(&mut line.tab_stops);
+            return;
         }
     }
     let advance = target - cursor;
@@ -20059,24 +20085,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
         let line_available = base_available + column_shift.width_change;
         let line_base_x = column.start + column_shift.x_shift;
         let available = paragraph_style.available_width_for_line(line_available, line_index);
-        let mut ends_frame = match lines[line_index].break_kind {
-            LineBreakKind::Page | LineBreakKind::Column => {
-                !paragraph_style.manual_break_columns.is_empty()
-            }
-            // Text before a manual break cannot run on into the line after it.
-            LineBreakKind::Hard(_) => windows_left_to_right,
-            _ => false,
-        };
         let effective_available = (available - WRAP_SAFETY_PX).max(1.0);
-        if character_borders {
-            apply_character_border_inline_spacing(&mut lines[line_index]);
-        }
-        lines[line_index].reconcile_windows_float_tabs(
-            ctx,
-            paragraph_style,
-            column.start,
-            line_index,
-        )?;
         if !lines[line_index].tab_stops.is_empty() {
             repair_moved_tab(
                 lines,
@@ -20086,6 +20095,23 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                 effective_available,
             );
         }
+        let mut ends_frame = match lines[line_index].break_kind {
+            LineBreakKind::Page | LineBreakKind::Column => {
+                !paragraph_style.manual_break_columns.is_empty()
+            }
+            // Text before a manual break cannot run on into the line after it.
+            LineBreakKind::Hard(_) => windows_left_to_right,
+            _ => false,
+        };
+        if character_borders {
+            apply_character_border_inline_spacing(&mut lines[line_index]);
+        }
+        lines[line_index].reconcile_windows_float_tabs(
+            ctx,
+            paragraph_style,
+            column.start,
+            line_index,
+        )?;
         let effective_available = tab_fit_width(
             &lines[line_index].tab_stops,
             paragraph_style.line_base_x(line_base_x, line_index)
@@ -20552,24 +20578,8 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                 {
                     break;
                 }
-                let old_break_kind = lines[line_index].break_kind;
-                let old_break_range = lines[line_index].break_range.take();
-                let old_break_properties = lines[line_index].break_properties.take();
-                lines[line_index].break_kind = LineBreakKind::Soft;
+                insert_wrap_continuation(lines, line_index);
                 ends_frame = false;
-                lines.insert(
-                    line_index + 1,
-                    WrappedLine {
-                        segments: Vec::new(),
-                        break_kind: old_break_kind,
-                        break_range: old_break_range,
-                        break_properties: old_break_properties,
-                        leaders: Vec::new(),
-                        tab_stops: Vec::new(),
-                        clusters: Vec::new(),
-                        hyphen: None,
-                    },
-                );
             }
             let current = &mut lines[line_index];
             let Some((cluster, segment)) = detach_trailing_cluster(current) else {
@@ -36690,6 +36700,42 @@ mod tests {
     /// line and a tab follows. The tab goes to the default stop at 360pt
     /// and "delta lambda sigma" stays on the line, though the eight words
     /// after the tab would fit the next line together.
+    #[test]
+    fn soft_wrap_keeps_the_tab_after_a_prepended_word() {
+        let ctx = TestContext::new(10.0);
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            east_asian_rules: EastAsianLineBreakingRules {
+                compatibility_mode: Some(15),
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        let text = "prefix\tword";
+        let mut lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 100.0).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].tab_stops[0].end_x, 48.0);
+
+        // Model the width repair that brings the preceding word down.
+        // Equal run properties on both sides must not hide the tab.
+        let mut moved = Vec::new();
+        while let Some(pair) = detach_trailing_cluster(&mut lines[0]) {
+            moved.push(pair);
+        }
+        prepend_detached_clusters_to_line(&mut lines[1], &mut moved);
+        repair_moved_tab(&mut lines, &paragraph, 0.0, 1, 200.0);
+        let line = &lines[1];
+        assert_eq!(line.segments.len(), 2);
+        assert_eq!(line.segments[0].text, "prefix");
+        assert_eq!(line.segments[0].leading_width, 0.0);
+        assert_eq!(line.segments[1].start, 7);
+        assert_eq!(line.segments[1].leading_width, 36.0);
+        assert_eq!(line.clusters[6].width, 36.0);
+        assert_eq!(line.tab_stops[0].start_x, 60.0);
+        assert_eq!(line.tab_stops[0].end_x, 96.0);
+    }
+
     #[test]
     fn windows_default_tab_keeps_the_words_that_fit_after_it() {
         let ctx = TestContext::new(10.0);
