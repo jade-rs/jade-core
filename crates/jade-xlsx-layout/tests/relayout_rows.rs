@@ -248,3 +248,70 @@ fn laying_out_what_differs_gives_the_whole_layout() {
         "{updated} {refused} {resized}"
     );
 }
+
+/// Formatting whole columns, and taking it back: only their cells are laid
+/// out again, and the layout is what a full one gives.
+#[test]
+fn restyled_columns_give_the_whole_layout() {
+    let options = LayoutOptions::default();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let (mut updated, mut refused) = (0, 0);
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+        "charts-workbook.xlsx",
+        "objects-workbook.xlsx",
+        "pivot-style-compat.xlsx",
+    ] {
+        let mut before = read_xlsx(&std::fs::read(format!("{directory}/{name}")).unwrap()).unwrap();
+        // One of each: bold, wrapped, centred across, struck through and big.
+        let plain = before.styles.cell_formats.len() as u32;
+        for change in 0..4 {
+            let mut format = before.styles.cell_formats[0].clone();
+            let mut font = before.styles.fonts[0].clone();
+            match change {
+                0 => font.bold = true,
+                1 => format.alignment.wrap_text = true,
+                2 => {
+                    format.alignment.horizontal =
+                        jade_xlsx_reader::HorizontalAlignment::CenterContinuous
+                }
+                _ => font.strike = true,
+            }
+            format.font_id = Some(before.styles.fonts.len() as u32);
+            format.apply_font = Some(true);
+            before.styles.fonts.push(font);
+            before.styles.cell_formats.push(format);
+        }
+        for index in 0..before.sheets.len() {
+            for (column, change) in (0..8).flat_map(|column| (0..4).map(move |c| (column, c))) {
+                let mut after = before.clone();
+                let sheet = &mut after.sheets[index];
+                let style = Some(plain + change);
+                for cell in sheet.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    if cell.reference.column == column {
+                        cell.style_index = style;
+                    }
+                }
+                for span in &mut sheet.columns {
+                    if (span.first..=span.last).contains(&column) && span.first == span.last {
+                        span.style_index = style;
+                    }
+                }
+                let mut layout = layout_workbook_sheet(&before, index, &options).unwrap();
+                for (from, to) in [(&before, &after), (&after, &before)] {
+                    let full = layout_workbook_sheet(to, index, &options).unwrap();
+                    if relayout_changes(&mut layout, from, to, index, &options) {
+                        assert!(layout == full, "{name} {index} column {column} {change}");
+                        updated += 1;
+                    } else {
+                        layout = full;
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(updated > 60 && refused > 20, "{updated} {refused}");
+}
