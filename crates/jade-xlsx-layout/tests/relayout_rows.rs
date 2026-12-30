@@ -265,11 +265,16 @@ fn restyled_columns_give_the_whole_layout() {
         "pivot-style-compat.xlsx",
     ] {
         let mut before = read_xlsx(&std::fs::read(format!("{directory}/{name}")).unwrap()).unwrap();
-        // One of each: bold, wrapped, centred across, struck through and big.
+        // Bold, wrapped, centred across and struck through.
         let plain = before.styles.cell_formats.len() as u32;
         for change in 0..4 {
-            let mut format = before.styles.cell_formats[0].clone();
-            let mut font = before.styles.fonts[0].clone();
+            let mut format = before
+                .styles
+                .cell_formats
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let mut font = before.styles.fonts.first().cloned().unwrap_or_default();
             match change {
                 0 => font.bold = true,
                 1 => format.alignment.wrap_text = true,
@@ -279,7 +284,7 @@ fn restyled_columns_give_the_whole_layout() {
                 }
                 _ => font.strike = true,
             }
-            format.font_id = Some(before.styles.fonts.len() as u32);
+            format.font_index = Some(before.styles.fonts.len() as u32);
             format.apply_font = Some(true);
             before.styles.fonts.push(font);
             before.styles.cell_formats.push(format);
