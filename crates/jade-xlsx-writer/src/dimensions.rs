@@ -427,6 +427,10 @@ fn patch_rows(
                                 )?,
                             });
                         }
+                        // The rows after the last one sized stay as they are.
+                        if pending.is_empty() {
+                            break;
+                        }
                         if !empty {
                             reader.read_to_end(QName(&name))?;
                         }
