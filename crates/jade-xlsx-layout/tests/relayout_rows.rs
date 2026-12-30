@@ -162,7 +162,7 @@ fn laying_out_a_row_gives_the_whole_layout_whatever_reads_it() {
 #[test]
 fn laying_out_what_differs_gives_the_whole_layout() {
     let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
-    let (mut updated, mut refused) = (0, 0);
+    let (mut updated, mut refused, mut resized) = (0, 0, 0);
     for name in [
         "sample-workbook.xlsx",
         "grid-operations-workbook.xlsx",
@@ -181,7 +181,7 @@ fn laying_out_what_differs_gives_the_whole_layout() {
         }
         for index in 0..old.sheets.len() {
             let count = old.sheets[index].rows.len();
-            for (least, step) in [(0, 0), (100, 1), (100, 2), (0, 3), (100, 4), (100, 5)] {
+            for (least, step) in (0..9).map(|step| (if step % 3 == 0 { 0 } else { 100 }, step)) {
                 let options = LayoutOptions {
                     min_row_count: least,
                     min_column_count: least / 4,
@@ -213,15 +213,28 @@ fn laying_out_what_differs_gives_the_whole_layout() {
                             row.custom_format = true;
                             row.style_index = Some(styles);
                         }
-                        _ => row.height_points = Some(77.0),
+                        5 => row.height_points = Some(77.0),
+                        6 => {
+                            row.height_points = Some(7.3);
+                            row.custom_height = true;
+                        }
+                        7 => row.hidden = !row.hidden,
+                        // Wrapped now, and as high as its lines.
+                        _ => row.cells.iter_mut().for_each(|cell| {
+                            cell.style_index = Some(styles);
+                            cell.value =
+                                CellValue::Text("Many words, one after another ".repeat(9));
+                        }),
                     }
                 }
                 let mut layout = layout_workbook_sheet(&old, index, &options).unwrap();
                 for (from, to) in [(&old, &new), (&new, &old)] {
                     let full = layout_workbook_sheet(to, index, &options).unwrap();
+                    let was = layout.rows.clone();
                     if relayout_changes(&mut layout, from, to, index, &options) {
                         assert!(layout == full, "{name} sheet {index} edit {step}");
                         updated += 1;
+                        resized += usize::from(layout.rows != was);
                     } else {
                         layout = full;
                         refused += 1;
@@ -230,5 +243,8 @@ fn laying_out_what_differs_gives_the_whole_layout() {
             }
         }
     }
-    assert!(updated > 40 && refused > 20, "{updated} {refused}");
+    assert!(
+        updated > 40 && refused > 20 && resized > 20,
+        "{updated} {refused} {resized}"
+    );
 }

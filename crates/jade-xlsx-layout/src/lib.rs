@@ -1971,9 +1971,9 @@ fn differing_keys<T: PartialEq>(
 /// the formulas reading it. The rows' cells are placed afresh, from a sheet
 /// holding only those rows, on the layout's own columns and rows, and take
 /// the place of theirs; the rest stays. `false`, leaving `layout` alone,
-/// when that would not give what a full layout gives — a row's height
-/// changing, or a merge through those rows — and the caller lays the sheet
-/// out in full. What reads values across rows is brought up to date with
+/// when that would not give what a full layout gives — a merge through those
+/// rows, or a height changing above what is not simply moved with its row —
+/// and the caller lays the sheet out in full. What reads values across rows is brought up to date with
 /// them: drawings, sparklines, and conditional formats that do, whose cells
 /// count among `rows` where they come out otherwise.
 pub fn relayout_rows(
@@ -2041,14 +2041,13 @@ pub fn relayout_rows(
     {
         return false;
     }
-    let sparklines = sparkline::place(sheet, Some(workbook), &layout.columns, &layout.rows);
     let conditional =
         conditional.unwrap_or_else(|| conditional_format::ConditionalStyles::new(sheet, styles));
     if !rows.is_empty() && !replace_rows(layout, workbook, sheet, options, rows, &conditional) {
         return false;
     }
     layout.shapes = shapes;
-    layout.sparklines = sparklines;
+    layout.sparklines = sparkline::place(sheet, Some(workbook), &layout.columns, &layout.rows);
     if let Some((blank_rules, outcomes)) = decided {
         layout.blank_conditional_rules = blank_rules;
         layout.rule_outcomes = outcomes;
@@ -2082,12 +2081,21 @@ fn replace_rows(
         return false;
     };
     if columns != layout.columns
-        || rows.iter().any(|&row| {
-            let (now, was) = (&row_axis[row as usize], &layout.rows[row as usize]);
-            now.size != was.size || now.hidden != was.hidden
-        })
+        || rows
+            .iter()
+            .any(|&row| row_axis[row as usize].hidden != layout.rows[row as usize].hidden)
     {
         return false;
+    }
+    let sizes: BTreeMap<u32, f64> = rows
+        .iter()
+        .map(|&row| (row, row_axis[row as usize].size))
+        .filter(|(row, size)| *size != layout.rows[*row as usize].size)
+        .collect();
+    if !sizes.is_empty() {
+        // The rows' own cells are then placed on the axis as it is now.
+        return resize_rows(layout, sheet, &sizes)
+            && replace_rows(layout, workbook, sheet, &options, rows, conditional);
     }
     // The rows' new cells go where theirs were: the cells of a layout run in
     // row order, then (after the first step back) its blank merged ranges.
@@ -2133,6 +2141,52 @@ fn replace_rows(
     cells.extend(fresh);
     layout.cells = cells;
     layout.cell_index = CellIndex::new(&layout.cells, &layout.rows);
+    true
+}
+
+/// Gives the rows in `sizes` those heights and moves what is below with its
+/// row. `false`, leaving `layout` alone, with anything placed otherwise than
+/// by its row's offset: drawings, which can also reach past the last row,
+/// and bars and icons, which are fitted to whole pixels.
+fn resize_rows(layout: &mut SheetLayout, sheet: &Sheet, sizes: &BTreeMap<u32, f64>) -> bool {
+    let Some((&first, _)) = sizes.first_key_value() else {
+        return true;
+    };
+    if !sheet.shapes.is_empty()
+        || !layout.shapes.is_empty()
+        || layout
+            .cells
+            .iter()
+            .any(|cell| cell.data_bar.is_some() || cell.icon.is_some())
+    {
+        return false;
+    }
+    let mut offset = layout.rows[first as usize].offset;
+    for row in &mut layout.rows[first as usize..] {
+        row.offset = offset;
+        row.size = sizes.get(&row.index).copied().unwrap_or(row.size);
+        offset += row.size;
+    }
+    layout.content_height = offset;
+    for cell in &mut layout.cells {
+        let last = cell.merge.map_or(cell.reference.row, |merge| merge.end.row);
+        if last < first {
+            continue;
+        }
+        let merge = cell.merge.as_ref();
+        if let Some(rect) = merged_rect(cell.reference, merge, &layout.columns, &layout.rows) {
+            cell.rect = rect;
+            if let Some(clip) = &mut cell.text_clip {
+                (clip.y, clip.height) = (rect.y, rect.height);
+            }
+        }
+    }
+    layout.filter_buttons = filter_button::place(
+        filter_button::definitions(sheet),
+        &layout.columns,
+        &layout.rows,
+    );
+    layout.notes = place_notes(sheet, &layout.columns, &layout.rows);
     true
 }
 

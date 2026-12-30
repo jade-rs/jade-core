@@ -269,7 +269,15 @@ pub fn auto_fit_rows(
     last: u32,
     options: &LayoutOptions,
 ) -> BTreeMap<u32, f32> {
-    let fit = measure_fitted_rows(sheet, styles, first, last, options);
+    // The rows there are; the others take the default.
+    let rows = sheet
+        .rows
+        .iter()
+        .map(|row| row.index)
+        .filter(|row| (first..=last).contains(row))
+        .collect();
+    let fit = auto_fit_listed_rows(sheet, styles, &rows, options)
+        .unwrap_or_else(|| measure_fitted_rows(sheet, styles, first, last, options));
     (first..=last)
         .map(|row| {
             (

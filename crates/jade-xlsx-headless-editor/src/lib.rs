@@ -965,13 +965,16 @@ impl HeadlessWorkbook {
         if sizes.is_empty() {
             return Ok(());
         }
-        let written = jade_xlsx_writer::dimensions::set_fitted_row_sizes(
-            &self.source,
-            &self.workbook,
-            sheet,
-            sizes,
-        )?;
-        self.commit_axis_sizes(written)
+        self.guard_axis_format(self.sheet_index(sheet)?, Axis::Rows)?;
+        self.packing_quickly(|book| {
+            let written = jade_xlsx_writer::dimensions::set_fitted_row_sizes(
+                &book.source,
+                &book.workbook,
+                sheet,
+                sizes,
+            )?;
+            book.commit_axis_sizes(written)
+        })
     }
 
     /// Applies a default and sparse row exceptions as one undo transaction.
@@ -982,15 +985,18 @@ impl HeadlessWorkbook {
         overrides: &BTreeMap<u32, f32>,
         custom_height: bool,
     ) -> Result<()> {
-        let written = jade_xlsx_writer::dimensions::set_row_sizes_with_default(
-            &self.source,
-            &self.workbook,
-            sheet,
-            default,
-            overrides,
-            custom_height,
-        )?;
-        self.commit_axis_sizes(written)
+        self.guard_axis_format(self.sheet_index(sheet)?, Axis::Rows)?;
+        self.packing_quickly(|book| {
+            let written = jade_xlsx_writer::dimensions::set_row_sizes_with_default(
+                &book.source,
+                &book.workbook,
+                sheet,
+                default,
+                overrides,
+                custom_height,
+            )?;
+            book.commit_axis_sizes(written)
+        })
     }
 
     pub fn set_axis_size(
@@ -1016,14 +1022,16 @@ impl HeadlessWorkbook {
             .into());
         }
         if axis == Axis::Rows && first == 0 && last == limit - 1 {
-            let written = jade_xlsx_writer::dimensions::set_all_row_sizes(
-                &self.source,
-                &self.workbook,
-                sheet,
-                size,
-            )?;
-            let state = self.filter_state_for_all_row_sizes(sheet, size);
-            return self.commit_axis_sizes_with_filter_state(written, Some(state));
+            return self.packing_quickly(|book| {
+                let written = jade_xlsx_writer::dimensions::set_all_row_sizes(
+                    &book.source,
+                    &book.workbook,
+                    sheet,
+                    size,
+                )?;
+                let state = book.filter_state_for_all_row_sizes(sheet, size);
+                book.commit_axis_sizes_with_filter_state(written, Some(state))
+            });
         }
         if (last - first + 1) as usize > jade_xlsx_writer::dimensions::AXIS_SIZE_LIMIT {
             return Err(jade_xlsx_writer::WriteError::AxisFormatLimit {
