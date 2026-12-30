@@ -442,3 +442,102 @@ fn a_note_is_placed_without_laying_out_the_cells() {
         assert!(layout == layout_workbook_sheet(to, 0, &options).unwrap());
     }
 }
+
+/// Putting a filter on a list or a table, choosing in it, and taking it off:
+/// only the rows with its buttons are laid out again.
+#[test]
+fn changed_filters_give_the_whole_layout() {
+    use jade_xlsx_reader::auto_filter::{AutoFilter, FilterColumn, FilterCriterion};
+    let options = LayoutOptions::default();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let filter_on = |reference: CellRange, chosen: bool| AutoFilter {
+        reference: Some(reference),
+        columns: chosen
+            .then(|| FilterColumn {
+                column_id: 0,
+                hidden_button: false,
+                show_button: true,
+                criterion: Some(FilterCriterion {
+                    kind: "filters".into(),
+                    attributes: Default::default(),
+                    children: Vec::new(),
+                }),
+            })
+            .into_iter()
+            .collect(),
+        issues: Vec::new(),
+    };
+    let (mut updated, mut refused, mut of_tables) = (0, 0, 0);
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+        "objects-workbook.xlsx",
+        "filtered-subtotal-workbook.xlsx",
+        "clipboard-workbook.xlsx",
+    ] {
+        let mut plain = read_xlsx(&std::fs::read(format!("{directory}/{name}")).unwrap()).unwrap();
+        for sheet in &mut plain.sheets {
+            sheet.auto_filter = None;
+            sheet.filter_mode = None;
+        }
+        for index in 0..plain.sheets.len() {
+            let mut books = vec![plain.clone()];
+            for (row, columns, chosen) in [(0, 2, false), (0, 2, true), (1, 4, true), (3, 1, false)]
+            {
+                let mut book = plain.clone();
+                let range = CellRange {
+                    start: CellRef::new(0, row),
+                    end: CellRef::new(columns, row + 6),
+                };
+                book.sheets[index].auto_filter = Some(filter_on(range, chosen));
+                book.sheets[index].filter_mode = chosen.then_some(true);
+                // The name the list is kept under comes with it.
+                book.defined_names.push(jade_xlsx_reader::DefinedName {
+                    name: "_xlnm._FilterDatabase".into(),
+                    formula: "A1:C7".into(),
+                    local_sheet_index: Some(index),
+                    hidden: true,
+                });
+                books.push(book);
+            }
+            let tables = plain.sheets[index].tables.len();
+            if tables > 0 {
+                let mut book = plain.clone();
+                for table in &mut book.sheets[index].tables {
+                    table.auto_filter = table.filter.is_none();
+                    table.filter = match table.filter {
+                        Some(_) => None,
+                        None => Some(filter_on(table.reference, true)),
+                    };
+                }
+                books.push(book);
+            }
+            // A choice hides rows.
+            let mut book = books[2].clone();
+            if let Some(row) = book.sheets[index].rows.get_mut(2) {
+                row.hidden = true;
+            }
+            books.push(book);
+            let layouts: Vec<_> = books
+                .iter()
+                .map(|book| layout_workbook_sheet(book, index, &options).unwrap())
+                .collect();
+            for from in 0..books.len() {
+                for to in (0..books.len()).filter(|to| *to != from) {
+                    let mut layout = layouts[from].clone();
+                    if relayout_changes(&mut layout, &books[from], &books[to], index, &options) {
+                        assert!(layout == layouts[to], "{name} {index} from {from} to {to}");
+                        updated += 1;
+                        of_tables += usize::from(tables > 0 && (from == 5 || to == 5));
+                    } else {
+                        assert!(layout == layouts[from], "left alone: {name} {index}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(updated > 60, "{updated} updated, {refused} refused");
+    assert!(of_tables > 0, "a table's filter changed");
+}
