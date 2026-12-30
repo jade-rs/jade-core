@@ -1214,7 +1214,15 @@ fn word_windows_substitute_family(name: &str, east_asia: bool) -> Option<String>
                 return Some(alternate);
             }
         }
-        let face = if east_asia && substitute != "Yu Gothic" {
+        // Both legacy Japanese Gothic names resolve to the MS Gothic
+        // face in Windows Word. Yu Gothic gives the ideographic space a
+        // different advance when single and double byte widths balance.
+        let face = if east_asia
+            && matches!(name.trim(), "ｺﾞｼｯｸ" | "ゴシック")
+            && available.contains("ms gothic")
+        {
+            "MS Gothic"
+        } else if east_asia && substitute != "Yu Gothic" {
             "MS Mincho"
         } else {
             substitute
@@ -3169,6 +3177,41 @@ mod tests {
                 styles[1].font_descriptor_east_asia
             );
         }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_gothic_names_select_ms_gothic_after_document_alternates() {
+        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
+
+        let previous = crate::line_metrics::word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        set_host_font_families(Some(vec![
+            "MS Gothic".into(),
+            "Yu Gothic".into(),
+            "MS Mincho".into(),
+        ]));
+        for name in ["ｺﾞｼｯｸ", "ゴシック"] {
+            let props = RunProperties {
+                fonts: Some(RunFonts {
+                    east_asia: Some(name.into()),
+                    ..RunFonts::default()
+                }),
+                east_asia_language: Some("ja-JP".into()),
+                ..RunProperties::default()
+            };
+            let family = || resolve_font_families(Some(&props));
+            assert!(family().east_asia_stack().starts_with("'MS Gothic'"));
+            set_document_font_alt_names([(name.to_owned(), vec!["MS Mincho".into()])]);
+            assert!(family().east_asia_stack().starts_with("'MS Mincho'"));
+            set_document_font_alt_names(std::iter::empty());
+        }
+        set_host_font_families(Some(vec!["Yu Gothic".into()]));
+        assert_eq!(
+            word_windows_substitute_family("ゴシック", true).as_deref(),
+            Some("Yu Gothic")
+        );
+        set_host_font_families(None);
         set_word_layout_platform(previous);
     }
 
