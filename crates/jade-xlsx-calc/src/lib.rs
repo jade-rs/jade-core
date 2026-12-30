@@ -203,6 +203,25 @@ pub struct Session {
     /// reads as a date of the current year, in any formula; every time zone
     /// starts its year on a quarter.
     quarter: i64,
+    /// What [`Session::put_back`] left for the next evaluation: the values
+    /// to set, and the formulas whose cached values were replaced.
+    put_back: (Vec<(usize, CellRef, CellValue)>, Vec<(usize, CellRef)>),
+}
+
+impl Session {
+    /// Notes that the workbook went back to holding `values`, and other
+    /// cached values in `formulas`, as Undo and Redo of typing have it. The
+    /// next [`reevaluate`] sets the values along with those typed, and
+    /// answers for the formulas whether or not anything reaches them. None of
+    /// the cells may hold a formula before or after.
+    pub fn put_back(
+        &mut self,
+        values: impl IntoIterator<Item = (usize, CellRef, CellValue)>,
+        formulas: impl IntoIterator<Item = (usize, CellRef)>,
+    ) {
+        self.put_back.0.extend(values);
+        self.put_back.1.extend(formulas);
+    }
 }
 
 fn quarter_of(instant: i64) -> i64 {
@@ -258,6 +277,9 @@ pub fn reevaluate(
     if session.time_zone != time_zone {
         return Ok(None);
     }
+    let (mut values, put_back) = std::mem::take(&mut session.put_back);
+    values.extend_from_slice(typed);
+    let typed = values.as_slice();
     let instant = ironcalc_base::get_milliseconds_since_epoch();
     let system = match workbook.date_system {
         DateSystem::Nineteen00 => EngineDateSystem::Excel1900,
@@ -298,17 +320,34 @@ pub fn reevaluate(
                 ironcalc_base::clock::with_milliseconds(instant, evaluate)
             };
             if let Some(affected) = affected {
-                let cells = affected
+                let mut found: Vec<(usize, CellRef)> = affected
                     .into_iter()
                     .map(|cell| {
+                        let at = CellRef::new(cell.column as u32 - 1, cell.row as u32 - 1);
+                        (cell.sheet as usize, at)
+                    })
+                    .collect();
+                if !put_back.is_empty() {
+                    // One typed over since holds a value, not an answer.
+                    found.extend(put_back.into_iter().filter(|(sheet, at)| {
+                        workbook.sheets[*sheet]
+                            .cell_at(*at)
+                            .is_some_and(|cell| cell.formula.is_some())
+                    }));
+                    found.sort_unstable_by_key(|(sheet, at)| (*sheet, at.row, at.column));
+                    found.dedup();
+                }
+                let cells = found
+                    .into_iter()
+                    .map(|(sheet, reference)| {
                         Ok(ComputedCell {
-                            sheet: cell.sheet as usize,
-                            reference: CellRef::new(cell.column as u32 - 1, cell.row as u32 - 1),
+                            sheet,
+                            reference,
                             value: read_cell_value(
                                 &session.model,
-                                cell.sheet,
-                                cell.row,
-                                cell.column,
+                                sheet as u32,
+                                reference.row as i32 + 1,
+                                reference.column as i32 + 1,
                             )?,
                         })
                     })
@@ -634,6 +673,7 @@ fn evaluate_at_instant(
         reads: None,
         settled: free_of_artifacts(&outcome.cells),
         quarter: quarter_of(ironcalc_base::get_milliseconds_since_epoch()),
+        put_back: Default::default(),
     });
     Ok((outcome, session))
 }
