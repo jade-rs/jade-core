@@ -303,7 +303,25 @@ pub fn write_docx_preserving_archive(
     overrides: &HashMap<String, Vec<u8>>,
     removed: &HashSet<String>,
 ) -> Result<Vec<u8>, DocxWriteError> {
+    write_docx_preserving_archive_with_parts(source, &HashMap::new(), overrides, removed)
+}
+
+/// Reuse the original parts when checking the markup compatibility of
+/// untouched Word XML. The loader already inflated and validated them.
+///
+/// `original` must contain the unedited bytes from `source`. Put all edits
+/// in `overrides` or `removed` as for [`write_docx_preserving_archive`].
+/// If the parts are unavailable, the writer reads the archive directly.
+pub fn write_docx_preserving_archive_with_parts(
+    source: &[u8],
+    original: &HashMap<String, Vec<u8>>,
+    overrides: &HashMap<String, Vec<u8>>,
+    removed: &HashSet<String>,
+) -> Result<Vec<u8>, DocxWriteError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(source))?;
+    // If a name occurs twice, the map may refer to a different entry
+    // from the one the ZIP reader selects by name.
+    let originals = (original.len() == archive.len()).then_some(original);
     let mut keys = archive
         .file_names()
         .map(|name| name.map(|name| name.into_owned()))
@@ -350,11 +368,16 @@ pub fn write_docx_preserving_archive(
             continue;
         }
         if is_wordprocessing_xml_part(&key) {
-            let mut data = Vec::new();
-            archive.by_name(&key)?.read_to_end(&mut data)?;
-            if repair_markup_compatibility_root_tag(&data).is_some() {
+            let mut inflated = Vec::new();
+            let data = if let Some(bytes) = originals.and_then(|parts| parts.get(&key)) {
+                bytes
+            } else {
+                archive.by_name(&key)?.read_to_end(&mut inflated)?;
+                &inflated
+            };
+            if repair_markup_compatibility_root_tag(data).is_some() {
                 writer.start_file(&key, options)?;
-                write_part(&mut writer, &key, &data)?;
+                write_part(&mut writer, &key, data)?;
                 continue;
             }
         }

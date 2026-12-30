@@ -14170,8 +14170,9 @@ impl WordDocument {
         }
 
         Ok(if let Some(source) = self.source_archive.as_deref() {
-            jade_docx_writer::write_docx_preserving_archive(
+            jade_docx_writer::write_docx_preserving_archive_with_parts(
                 source,
+                &package.files,
                 &overrides,
                 &self.removed_parts,
             )?
