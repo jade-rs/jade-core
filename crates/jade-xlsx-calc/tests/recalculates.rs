@@ -343,9 +343,15 @@ fn parsed_formula_source_spelling_survives_cache_and_kept_recalculation() {
         "UTC",
         &manual,
         &[(0, CellRef::new(0, 0), CellValue::Number(4.0))],
+        true,
     )
     .unwrap()
     .unwrap();
+    assert!(result.every);
+    let result = jade_xlsx_calc::Recalculated {
+        cells: result.cells,
+        ..Default::default()
+    };
     assert_eq!(computed(&result, 0, "B1"), Some(&CellValue::Number(7.0)));
     assert_eq!(
         computed(&result, 0, "C1"),
