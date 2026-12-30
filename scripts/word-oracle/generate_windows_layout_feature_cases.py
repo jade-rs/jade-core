@@ -5682,6 +5682,99 @@ def print_kinsoku_ending_cases():
                 yield f'{group}-{label}-{width}', package(body, page, settings=settings)
 
 
+def print_cell_punctuation_cases():
+    """Use identical punctuation at a paragraph edge in a cell and in body text."""
+    page = section(size='<w:pgSz w:w="11906" w:h="17920"/>',
+                   margins='<w:pgMar w:top="1418" w:right="1701" w:bottom="1134" w:left="1701"/>')
+    flags = ('balanceSingleByteDoubleByteWidth', 'lineWrapLikeWord6', 'usePrinterMetrics',
+             'useWord97LineBreakRules', 'doNotUseEastAsianBreakRules', 'useFELayout',
+             'useAltKinsokuLineBreakRules')
+    widths = (3880, 3900, 3910, 3950, 3980, 3999, 4000, 4001,
+              4020, 4050, 4099, 4100, 4101, 4120, 4150, 4158)
+
+    def document(mask, mode, face, mark, cell, overflow='auto'):
+        fonts = (f'<w:rFonts w:ascii="Times New Roman" w:eastAsia="{face}" '
+                 'w:hAnsi="Times New Roman" w:cs="Times New Roman" w:hint="eastAsia"/>'
+                 '<w:sz w:val="20"/><w:szCs w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        enabled = ''.join(f'<w:{flag}/>' for i, flag in enumerate(flags) if mask & (1 << i))
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                    f'<w:compat>{enabled}<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        text = '春夏秋冬天気山桜の季節風の空の光と雲の山' + mark + '春夏秋冬雪山の桜'
+        option = '' if overflow == 'auto' else f'<w:overflowPunct w:val="{overflow}"/>'
+        body = ''
+        for width in widths:
+            right = (4356 - 198 if cell else 8504) - width
+            pr = ('<w:spacing w:before="0" w:after="0" w:line="340" w:lineRule="exact"/>'
+                  f'{option}<w:ind w:right="{right}"/><w:jc w:val="both"/>'
+                  f'<w:textAlignment w:val="baseline"/><w:rPr>{fonts}</w:rPr>')
+            body += para(run(text, fonts), pr)
+        if cell:
+            body = ('<w:tbl><w:tblPr><w:tblW w:w="8707" w:type="dxa"/><w:tblInd w:w="1" w:type="dxa"/>'
+                    '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="99" w:type="dxa"/>'
+                    '<w:right w:w="99" w:type="dxa"/></w:tblCellMar></w:tblPr>'
+                    '<w:tblGrid><w:gridCol w:w="4351"/><w:gridCol w:w="4356"/></w:tblGrid>'
+                    '<w:tr><w:tc><w:tcPr><w:tcW w:w="4351" w:type="dxa"/></w:tcPr><w:p/></w:tc>'
+                    '<w:tc><w:tcPr><w:tcW w:w="4356" w:type="dxa"/></w:tcPr>'
+                    + body + '</w:tc></w:tr></w:tbl>' + para(''))
+        return package(body, page, settings=settings)
+
+    marks = (('comma', '、'), ('quote', '」'), ('stop', '。'), ('ordinary', '風'))
+    for key, face in (('hg', 'HG丸ｺﾞｼｯｸM-PRO'), ('ms', 'ＭＳ 明朝')):
+        for label, mask, mode in (('legacy', 127, 11), ('modern', 127, 15), ('std', 32, 15), ('base', 0, 11)):
+            for kind in ('table', 'body'):
+                for tag, mark in marks:
+                    yield f'{key}-{label}-{kind}-{tag}', document(mask, mode, face, mark, kind == 'table')
+    for label, mode, mask in (('first', 11, 0), ('legacy', 11, 127), ('wrap6', 11, 2),
+                              ('all14', 14, 127), ('all15', 15, 127), ('new', 15, 0), ('minus', 11, 125)):
+        for option in ('auto', '0', '1'):
+            if option == 'auto' and label in ('first', 'legacy', 'all15'):
+                continue  # The MS Mincho cases above already cover these.
+            for tag, mark in marks[:2]:
+                yield f'{label}-{option}-{tag}', document(mask, mode, 'ＭＳ 明朝', mark, True, option)
+
+
+def print_gothic_spacing_cases():
+    """Keep the alias, a known Gothic face and Mincho on the same spacing grid."""
+    page = section(size='<w:pgSz w:w="11906" w:h="16838"/>',
+                   margins='<w:pgMar w:top="851" w:right="851" w:bottom="851" w:left="1474"/>')
+    pr = ('<w:snapToGrid w:val="0"/><w:spacing w:after="0" w:line="400" w:lineRule="exact"/>'
+          '<w:ind w:left="720" w:hanging="766"/><w:jc w:val="left"/>')
+
+    def fonts(east, latin):
+        return f'<w:rFonts w:ascii="{latin}" w:eastAsia="{east}" w:hAnsi="{latin}" w:hint="eastAsia"/>'
+
+    def document(east, balanced, kern, size, mid):
+        settings = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+                    + ('<w:balanceSingleByteDoubleByteWidth/>' if balanced else '')
+                    + '<w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                      'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+        props = (f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>'
+                 + ('<w:kern w:val="2"/>' if kern else '')
+                 + '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        body = ''
+        for track in (3, 0, 1, 2, 4, 5, 6, -1, -2, -3):
+            fmt = props + f'<w:spacing w:val="{track}"/>'
+            prefix = fonts('ＭＳ ゴシック', 'ＭＳ ゴシック') + fmt
+            middle = fonts(east, 'Times New Roman') + fmt
+            suffix = fonts('ＭＳ 明朝', 'Times New Roman') + fmt
+            for count in (4, 3, 6):
+                text = (run('第１２号山森'[:count], prefix) + run(mid, middle)
+                        + run('春夏秋冬の海と空に咲く桜の森の景色を歩く道', suffix))
+                body += para(text, pr)
+        return package(body, page, settings=settings)
+
+    for key, east in (('go', 'ＭＳ ゴシック'), ('mi', 'ＭＳ 明朝'), ('old', 'ｺﾞｼｯｸ'), ('prop', 'ＭＳ Ｐゴシック')):
+        for balanced in (0, 1):
+            for kern in (0, 1):
+                for size in (18, 20, 21):
+                    yield f'{key}-{balanced}-{kern}-{size}', document(east, balanced, kern, size, '　')
+    for key, east in (('half', 'ｺﾞｼｯｸ'), ('full', 'ゴシック'), ('go', 'ＭＳ ゴシック')):
+        for kind, text in (('kanji', '山空海春夏秋冬森'), ('mixed', '空星桜、１２３雪春')):
+            for size in (18, 21):
+                yield f'{key}-{kind}-{size}', document(east, True, True, size, text)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5927,6 +6020,8 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-gothic-spacing': ('print-gothic-spacing-', print_gothic_spacing_cases),
+    'feature-print-cell-punctuation': ('print-cell-punctuation-', print_cell_punctuation_cases),
     'feature-print-kinsoku-ending': ('print-kinsoku-ending-', print_kinsoku_ending_cases),
     'feature-print-terminal-bracket': ('print-terminal-bracket-', print_terminal_bracket_cases),
     'feature-print-moved-tab': ('print-moved-tab-', print_moved_tab_cases),

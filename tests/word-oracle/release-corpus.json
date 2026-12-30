@@ -130898,6 +130898,646 @@
     {
       "fixture": "word-windows-feature-print-kinsoku-ending-plain-std-8690",
       "docx_sha256": "c4dbdf5cd0e1803eff0fd1352056243c60ae4ae69fae9823f863bde596a6063d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all14-0-comma",
+      "docx_sha256": "1a7658d7f060bd0942455f27bc67605cc3bace85a03ceabef39ebbc930146e9a"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all14-0-quote",
+      "docx_sha256": "fa98b99afaf25ed458cb7c5cecf53b83f16903c6a3aba5db0ce80933f35857b3"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all14-1-comma",
+      "docx_sha256": "e6f73536052687c57166ecd2b2fd404fcc1f6190386ffd4ff6bc91d0cceef2e0"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all14-1-quote",
+      "docx_sha256": "fe849f43751f1fed2d7f124e09b3754a5582b42b40d916fd0f4e8fbd2a4655f7"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all14-auto-comma",
+      "docx_sha256": "1f1eddfd738cdbdf5548bb63270313c0a16ae842ccbed70981a1a53764fbb126"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all14-auto-quote",
+      "docx_sha256": "bd88abd8ccb1022c178d61f54d4c5e14e1edef3973cd55cb3774a48352ce22a6"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all15-0-comma",
+      "docx_sha256": "8f0158b3c3f2ae9d9100f764e9eb4f3278f542326410292124f2c4eec1ea42eb"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all15-0-quote",
+      "docx_sha256": "27999ffa2c3363e966101dcff67566609147b6973e0be85e7a38a93d53622e05"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all15-1-comma",
+      "docx_sha256": "3f6986ce95f390713e0a423a883c42759dab5dd64a02e59f58f0a2a1895239a1"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-all15-1-quote",
+      "docx_sha256": "6fa463228cc071af7924e7509a5e2ee63a9751e3df30727192640c90ece2a748"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-first-0-comma",
+      "docx_sha256": "2d472993c06bfe54fab77abf852ab4aa644679064c9c9f019092fc5e69733a94"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-first-0-quote",
+      "docx_sha256": "ff22774ebee9c84f595dbb241b9a70ace206a7bafc98847ea7a72e5087ee9daa"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-first-1-comma",
+      "docx_sha256": "e33e85f930b21b066a47accbeb89bf9cab4db831306581cab8c0ea1c929fb111"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-first-1-quote",
+      "docx_sha256": "14ef27c91363c83cdbdb678fd7d167c4b3f2cf897e7c037e9185f060ab671622"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-body-comma",
+      "docx_sha256": "4703d7220de95d7660fa207d9ebeb733c9b3e0227d3b26393493ebc257212d7d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-body-ordinary",
+      "docx_sha256": "c61156d6b96bca296135f077ed8081b6d7f48ba48a3b882f8c8bb38e476832e6"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-body-quote",
+      "docx_sha256": "d0fecb97d7602ee1e04ff03f59ad9188dc3f0a5e67ae94340b58b2ac2c998566"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-body-stop",
+      "docx_sha256": "44338a09193ca9caa1e69e6bf67602477fa2c66c673a8283a42b8908c603e192"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-table-comma",
+      "docx_sha256": "00528a876924b06ef81b9e182581a6404a1a01b5bba48b0ee1da8484a11b7654"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-table-ordinary",
+      "docx_sha256": "61ad0ce7edc39ed3b71a514aa66fd687fb9a48008365d3ab07a06b3f3dbbf502"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-table-quote",
+      "docx_sha256": "69af2780fea585041ee0977fce8a14542fed8b7207c6ae5913b9fca4f9843b0c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-base-table-stop",
+      "docx_sha256": "17a3a08f003d61514ed2fc88d1dca3769883ad5d692564b8698feabc6dfbe389"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-body-comma",
+      "docx_sha256": "23b402dcd7138f0c0878cfaa16526474291b4f5c717f7d09bd59cb1e03c007f1"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-body-ordinary",
+      "docx_sha256": "e52d3d3f793b6fad7061ae40cabb003b4901b6ef8a8e14e5587877769260e8e9"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-body-quote",
+      "docx_sha256": "d6eb6eddc4fcb63c11b43dc47a70a797d5f9577544dcc87ee5e641311eb27fba"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-body-stop",
+      "docx_sha256": "0c0583a5cb72faa5f65436e3767325376e31e11b3838fa0885686f9a14f46daf"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-table-comma",
+      "docx_sha256": "7ea3f376a4a04b1429d10b56c505b187bc78e192df8da01c5cd424e9fd33665a"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-table-ordinary",
+      "docx_sha256": "d327947ccbbe32ddf8b80fbba98a4ed53ec4dd0153047254ac7f1bab206c5b15"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-table-quote",
+      "docx_sha256": "74996f81d4a644630320d9c86362ec436d894d0d08b5acf0505a759ceb3b5279"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-legacy-table-stop",
+      "docx_sha256": "6dbe4f6af77f4931871452545118957243d32bc343013b4b76f9b67756a91216"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-body-comma",
+      "docx_sha256": "5f3fb73b12751b300cf29785c5ebc04749939086e60e8a8e8631677087be1e6e"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-body-ordinary",
+      "docx_sha256": "5248a03f9ec79b311cea167458c640b712cd9efb2c6d883cfba14439dc5d402e"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-body-quote",
+      "docx_sha256": "65fbad0f46d4132e2d12bf4c7eab9bfffa4185fd200fc59a02952c55d6b9fb3d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-body-stop",
+      "docx_sha256": "d154ef197da959d9791ddc7aaa54e481f0a898ac790ea88b72e529b7f1d968d2"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-table-comma",
+      "docx_sha256": "92a2a0a3a0ba9405315b51a8bf998b5ce3e81c34f8daf7eead287a9961f7fc2c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-table-ordinary",
+      "docx_sha256": "218f2be01add2471dfe57f2f5ee0d4920947ecf57e1bf0053d39e6a43c33d0f8"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-table-quote",
+      "docx_sha256": "8215f7813049e1127f09fbd22e234b2d9cfcb1cc5d22f16389777222e32febd5"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-modern-table-stop",
+      "docx_sha256": "d35bc24571d36fca62f13bcbd1071f71ead827d1943678931243a4520832cf5e"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-body-comma",
+      "docx_sha256": "74347634bf573ecd2069267268f52e0d2b69274fbb1936523646cd81e6fa8d53"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-body-ordinary",
+      "docx_sha256": "584078977f34c32927f076e7406076ec5b5a789106e318ab164567200a0e0e09"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-body-quote",
+      "docx_sha256": "04d87ac739153ea8d0bb4191e68ec286aa1e77a0aa61da3e39893e4232095e73"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-body-stop",
+      "docx_sha256": "71149c2cc1bac23a5ff8256ed41c0b016806dec94221aab33e939b9a389a594b"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-table-comma",
+      "docx_sha256": "b5eab89d991921cd56afa3397bc72a68403e66bd84515c34eabb3a62afae49ad"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-table-ordinary",
+      "docx_sha256": "ba734ca0d2bd6e60cce352c7fd94d9cbd899d1675733cbd338be47e644ed091b"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-table-quote",
+      "docx_sha256": "0acd8aafc31ebfe0d79ee50ffa3e06e618399e234302d376a4e1c2eb287c9e68"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-hg-std-table-stop",
+      "docx_sha256": "c7187ed375f26413318e44900ebdd2fe68d801a2f8824645465a2054b2d06e31"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-legacy-0-comma",
+      "docx_sha256": "6eee3780eda0b9b2378863f1eb8490e8f0d2655c2b154d5fe6f1f40d7acd8400"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-legacy-0-quote",
+      "docx_sha256": "cd51af32fd4b2c394f4bf0f934cecfd664864763be7ebccd5be0966ca5d84430"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-legacy-1-comma",
+      "docx_sha256": "fa4616869a26868f40e56a46f3bf1a23470e71c5982ae23a54f4c101abd55aee"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-legacy-1-quote",
+      "docx_sha256": "8475c940f860b73fd2d31887d98d3b5be78acbfee764ce61ffb71b4fc6bf841c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-minus-0-comma",
+      "docx_sha256": "c7bccdb53b88496ae141b798275b2708e0603de8bf4f73c7525c3431de73342c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-minus-0-quote",
+      "docx_sha256": "4c958d245ad40e8136ae9e87fef1a0b1b843e187a3dd698511b25acb11d35d27"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-minus-1-comma",
+      "docx_sha256": "cfad534779b4f3d984cd8d0251858cc309d0b2b31646d87a2d173a4d65325eaa"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-minus-1-quote",
+      "docx_sha256": "c5acc624c5f5fac71d131957320efb4ffec05ca7024ab386c24a19c3098d7fe9"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-minus-auto-comma",
+      "docx_sha256": "889f012e47ae38bc318b33be45f4f19cb712b399ccab8027f3545b99554e8f19"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-minus-auto-quote",
+      "docx_sha256": "0a135f3cc2bab2f294b8c45c1a9189a900c569dd1c378878d1ee9bd82b2e63b2"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-body-comma",
+      "docx_sha256": "de0311bb61bcb143cb0493886a5950cadee6e383792ef134643937918cc8e119"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-body-ordinary",
+      "docx_sha256": "541d5d76eda978c7b34b8490d610a91aa19fedf10fa5d90b4644fb646aac92a0"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-body-quote",
+      "docx_sha256": "8271ee760dfb7bfdf205dc5bba9acb828363f608e556af0383d997ea36d792a1"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-body-stop",
+      "docx_sha256": "9ec85ed88ba3db21772bd5ce94adeed23edead973597312a198345341a9e5fad"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-table-comma",
+      "docx_sha256": "c3749b951db684e313761ad2bee8e227b4a83597df9eadb810707ac108880e1c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-table-ordinary",
+      "docx_sha256": "8677a3c8453be1cd0486ce91764803d8197f1392b739f0bf03ea655d48f4671b"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-table-quote",
+      "docx_sha256": "10c61ced29d4066cd6ef65d22f2465f547fee096fae4cb6373cc32959fb4f9de"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-base-table-stop",
+      "docx_sha256": "d76f3a58ea2c5e15326cefb929dbf4f78556d412c6dde260f903711777f6bace"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-body-comma",
+      "docx_sha256": "61eeca6440318586558aa7e0c01199476a227543f0d2a39f8c32f1530518588b"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-body-ordinary",
+      "docx_sha256": "b03832088f9e333e5e8c0c890f16d1b079c31443770963eeeff7d2182279e975"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-body-quote",
+      "docx_sha256": "5a8310fb364ddbf6f3ff5d8ed2832241f5a2b25dfb11b26672b71d0a414de01d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-body-stop",
+      "docx_sha256": "379b0c8b517db53bbfb4b954f6d151101b2df689c3d79a05f13a5bcef251e79d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-table-comma",
+      "docx_sha256": "1579b0a5c850f08eb7ca214ccf853e54dae967cc95802f96fe27c8f3cf1a9fbb"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-table-ordinary",
+      "docx_sha256": "34e330c655b11b2e88661e36215eb024657ea2e5c58f61a2bffbee105fabdf16"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-table-quote",
+      "docx_sha256": "78d09563d867c665d954772770005b86dde9a4de34ee9cea653a264d735c9a79"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-legacy-table-stop",
+      "docx_sha256": "66ca4b49c5646d27591caf2f43a7b5ab87e0a231d00e3e8e020f24b91fd7b343"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-body-comma",
+      "docx_sha256": "c1f73aeda303eac1f1b6ab2b3904f8a89acc432fa00eefac32f3c4c9d21f8924"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-body-ordinary",
+      "docx_sha256": "8bc88d4d8c67941656314c034da3724a3418104880b4d971961fa46b56a59034"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-body-quote",
+      "docx_sha256": "489ddc21e0738fd23bf8401f13bc10d619c7412db175aac1be8f9f09fe151374"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-body-stop",
+      "docx_sha256": "d30cb643454f97f24c2f6afb567b67af0a3ed757d635007698037c5196ff4a17"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-table-comma",
+      "docx_sha256": "ce98df5157129f867407a8a006bd086013919ea2192ff202741593a4a8ac1291"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-table-ordinary",
+      "docx_sha256": "c3d757a102cf654fd16bad242fadcb2313ece1266d11655d0d7ed7244f211c48"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-table-quote",
+      "docx_sha256": "6effb7041bd3ffe146c5917ce3e987c101efba65cd83374c7454c78e3fddc9f8"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-modern-table-stop",
+      "docx_sha256": "eb38407914acb0dcb8bb143f7d405fd0a65719497d0661d2bdbd695128cc8853"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-body-comma",
+      "docx_sha256": "fe593cddd6516a013ebabac799029d9ee062b2ef62984df6983601abc98b050d"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-body-ordinary",
+      "docx_sha256": "b20e7c802bb9817594653cf075a9080c12911a552fdeb2f269a962ada13e3c13"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-body-quote",
+      "docx_sha256": "a98bc65ade122dce3a008b43b22f9898bf6b3e8235144d4a4a47773497d7660c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-body-stop",
+      "docx_sha256": "39f0b625eb2483d953a80c3fefd795d1bf497f28aca7a1cebc7f9a228c7ad91c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-table-comma",
+      "docx_sha256": "8ee1fc9bf3ad4292b1be61e91130e3a862aaccee7f2ccf82d6205f167a5167c1"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-table-ordinary",
+      "docx_sha256": "e62871531a8d8eefa9a739a1d85b98ee13f399e8352dc85029fe2a84d8e61226"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-table-quote",
+      "docx_sha256": "06e5edcc8cfe27a16ede85fe920f97fbae06c213462a89e6f85296a43c121739"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-ms-std-table-stop",
+      "docx_sha256": "d7dd902dcc27e59a42291099ab6ca40b6ae269245da7c3ceb5fbda8fe5757140"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-new-0-comma",
+      "docx_sha256": "c8bdccc4362fcf64c3b4a65000f73b32fdc6c2cb79ca216e2250c918206b2080"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-new-0-quote",
+      "docx_sha256": "0b12d9b355c6d801b3bba1fff6fb5f1cc695b680a06ecc57a98f3efd1666231c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-new-1-comma",
+      "docx_sha256": "08774dfb2db930962efc1c2683b60fd8701cac053c37bdd197b3736d1990f54c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-new-1-quote",
+      "docx_sha256": "8cb6e8cca57ab73e5980e0bb208edfe67815b62173d886187e10f4978e5ac303"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-new-auto-comma",
+      "docx_sha256": "bc2ebb4a669f7beae39d4005bfa7e0d73b5a7b4f6345d1d8b56018802dad2e21"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-new-auto-quote",
+      "docx_sha256": "4b0500695f8dc083f4321466797c00a2752db9ba1e6e32a38f8cd06b79c2777e"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-wrap6-0-comma",
+      "docx_sha256": "18ae807404c3a1c73485eafb0e0cc7a00fe93e7f7cb6ffdc16e26ce3e602e5ce"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-wrap6-0-quote",
+      "docx_sha256": "fba6562831ed07792ed337427937e832bae2868f4d617296b1dde4980c05f619"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-wrap6-1-comma",
+      "docx_sha256": "ff1ab2fb2ccbd8c6a3d843de5c5918bcf5178d4bf8c395ac6543d1d392a1673e"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-wrap6-1-quote",
+      "docx_sha256": "b49a69ee3e5190960f8d17b79df9c5f89e26f3822efa7819ee08d61ccee9ad71"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-wrap6-auto-comma",
+      "docx_sha256": "2e7c0a7f644192aeca240ca21086ac330ecc44669437a8549d543f745449c24c"
+    },
+    {
+      "fixture": "word-windows-feature-print-cell-punctuation-wrap6-auto-quote",
+      "docx_sha256": "4b3002632888daed5de5cf13f7d8ef119bc28de6d7b806b1b9986bf2ec6d90e0"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-full-kanji-18",
+      "docx_sha256": "fda1f0e5f359874d203492ae43761b01a178ac31ef51337a79159025605e24ae"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-full-kanji-21",
+      "docx_sha256": "baa0eebe9cd68eb6722a19fc601d27b7d68c9e7de319c2a36bdbc2ae77e99bc4"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-full-mixed-18",
+      "docx_sha256": "491fef3d35534bc27e206da17a68a94f0da2e837a6916c4830f712f81a8f6173"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-full-mixed-21",
+      "docx_sha256": "0bc357361c138e94f006b420a50e30f49d5fc3614b75f2eb730e8dc374b987ba"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-0-0-18",
+      "docx_sha256": "0171daf2a33f15372a375cb2ce6ffb27436518226485e62413c38ef3c1e42eed"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-0-0-20",
+      "docx_sha256": "ac774b847f51cf4e02a4a9392cfe4c9b72f88e9c31f2c4d828ae39dddb915c05"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-0-0-21",
+      "docx_sha256": "87f44acec18129a056d9522b88434feff2ed428bb9a2310d11c8282a5d50b274"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-0-1-18",
+      "docx_sha256": "bfb3fec7e723a25f63bb664a5ddeb90e73f10190119cdc661ab7374c628ac3c6"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-0-1-20",
+      "docx_sha256": "e334f95946d894f0e74794d631c3074d32d880444d9bd62b55041dde71ae3224"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-0-1-21",
+      "docx_sha256": "058ad2043d73c50048af8fa337a5fc04120d6c5a3114dbd0435e9105bbf11a1d"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-1-0-18",
+      "docx_sha256": "91482cb90a45d5f0246ebf9d23010a238c04d130d296ba4cf564f57123738418"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-1-0-20",
+      "docx_sha256": "7f70cd756e745141c1ec1facd12d91b681d95657130a53ef4ebb36e28ea7811b"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-1-0-21",
+      "docx_sha256": "fb6164c04ba6b845e8134e7af8065729e18be400ba9c32e3ab0af40c3e9fc904"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-1-1-18",
+      "docx_sha256": "68c846670fbf629c18f71ef7fb248d033e0f32a2356dfb6e5d9903431b9e2ecc"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-1-1-20",
+      "docx_sha256": "80ad47c5f377eb91dd0a132d05d57d551946ad0c832b51145c7b1355db2ec38e"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-1-1-21",
+      "docx_sha256": "560436cba51571d21783617aab022c14fea2c99ad672c76b52875e5bc12d5a47"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-kanji-18",
+      "docx_sha256": "5ea868131d83d47a19490eafbd2f4dae5bc2a83bdb2b176a3015cb71c2067792"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-kanji-21",
+      "docx_sha256": "3c2c6c52241273b443fd20d459239af0c495f712850cbb33f06300604103b6cd"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-mixed-18",
+      "docx_sha256": "3170af4997265c4df955e1b580629671c923f27ba318f325d56aada68ddec4e8"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-go-mixed-21",
+      "docx_sha256": "c5483412937c436b93ebf8a7e2c5a0afef3dfc43035eefd60b6189a0fc630640"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-half-kanji-18",
+      "docx_sha256": "d6a9df507a3fd2b93a1bab0288d97449c7a01cb772aae1c506dfcb5a79c23341"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-half-kanji-21",
+      "docx_sha256": "69514b5c408f372000483b1fa51efaf79ba36cb88dab05093497f7d411618518"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-half-mixed-18",
+      "docx_sha256": "1b209e62a4d6e0cb04ce39b2beac330bc8fde7f5d0f26a35ece376a1915dd797"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-half-mixed-21",
+      "docx_sha256": "442d1bfaed15cb8dd56cf13cadb70d564da94dc281fc4f60d46b5e2bcd2e2048"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-0-0-18",
+      "docx_sha256": "afdd8ad924b5663a5c83e9ce766b2fef6dbd8b1ac0a819d508cbbf3096b8318e"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-0-0-20",
+      "docx_sha256": "ac32d8679fd809ba9e6446434f0fbcf4ed96afd4a5a085a1f86b911af365afbf"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-0-0-21",
+      "docx_sha256": "803c50ab4549fd490fcc4a6376e7299c23f71f4a063cc9d0bbc80384adc02cc4"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-0-1-18",
+      "docx_sha256": "d8e0d315eb1fa344e17a4be0faa72f4e2dd38d21ecf8031011702d7cf89df9fc"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-0-1-20",
+      "docx_sha256": "aa4bf230ecbf6a1be764bc53edb554a2c593523e349eb8481022a722da49dbc1"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-0-1-21",
+      "docx_sha256": "7d74c566bdb5356757333c8f25d3c13648c4fbcb7717cb2eb724440a3239a283"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-1-0-18",
+      "docx_sha256": "6bdfa11094856ac3e84a373db447cf2ecd1d1364cd8aa32560f589b5d7922e36"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-1-0-20",
+      "docx_sha256": "8e90413923bf476423582ebed91a140aa4102b813062ecff0416ca3d067c9573"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-1-0-21",
+      "docx_sha256": "e977a7bbd47a973b8584c45e9d9cf69a717b5275027511589afcc4ad6f6a7e4a"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-1-1-18",
+      "docx_sha256": "5986ed1ee9ad8caaa967f259cebe5830b79e9005370d7248648d6b0c089f1e3f"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-1-1-20",
+      "docx_sha256": "467a78bd953664fafc46932897b9b003f04e135cc375503438562ed1e66f3c87"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-mi-1-1-21",
+      "docx_sha256": "993c7ddb9f33fcdf4c8c1e72ab7e3d83908f184cf68c55edffbf48aa13b6135c"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-0-0-18",
+      "docx_sha256": "b35c4f239912f8e99a300e3a049101044266521ab3f62744d72bd1f52effea4d"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-0-0-20",
+      "docx_sha256": "ccaf2d4d1ba9ed23b371493774ccd463fe64faf15d4a97939845eaa5f5cb63d1"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-0-0-21",
+      "docx_sha256": "e8eee98dd8f0f9684f857df08fa2c574cc6d51df1e210c4d503856bcee481ac2"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-0-1-18",
+      "docx_sha256": "79b278d67e421f2b8e3f0d32280d4c6c967ac5b3d295ce5bbaefd5ea272c13ce"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-0-1-20",
+      "docx_sha256": "f9bd6e5f47e1720003b506ee012dc2ca234ae7478172f8554d7693eed90ba775"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-0-1-21",
+      "docx_sha256": "4059b6c5d435fd6d7424ee68a561effbfeeb564fdfb70f78787b255dfc803285"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-1-0-18",
+      "docx_sha256": "bf54e74341143b1d138fc02ef6c0aa1024e45db732e5555b4640d0927f6a1d61"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-1-0-20",
+      "docx_sha256": "971f8760fb682c94de0445c7c4b61c93803d76524b5d56238aa4bb6a015dceb1"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-1-0-21",
+      "docx_sha256": "ba86621653facfce6e1779e1ceaa71f61d5f8650789a5a2d195b8f2c5ebf250e"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-1-1-18",
+      "docx_sha256": "15cd2c87d6f083686d4a293c50f6eb01096e02100ff5f603ce1d40e57b826c6d"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-1-1-20",
+      "docx_sha256": "0a37afb667c2cc1b13f8ce7a290b16d049766568f31c8d5332514e9b836368fa"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-old-1-1-21",
+      "docx_sha256": "beda55ebba76aa87707f1cd4d35e0632f3f2285cfdb9e3a5555bcfb868a42f09"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-0-0-18",
+      "docx_sha256": "5965934140ebe6a295093a3bb8c05ababd2b89129d2f5fcf19040322062d91ee"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-0-0-20",
+      "docx_sha256": "9cf431d470d21fdf762904516105c699b184119e0e7f7ba10c5499b8dab7e6aa"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-0-0-21",
+      "docx_sha256": "6adc6ef241230a788bb98b2a3ce40777d8b444e7424491838efe3e172c77bd97"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-0-1-18",
+      "docx_sha256": "84d9b891dea5648cbe3f6ae70fc3984cff4c69bf5eec0675aabc5a90da56a10c"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-0-1-20",
+      "docx_sha256": "fc49affd1bdc2c7ccf0293f128d0bc52a7a7a30b4e373eed4bf207c690bea6f5"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-0-1-21",
+      "docx_sha256": "155c6dd0fd0449adaf93db1bc6d80eccda6e50d2531890b48368cea7f40245d5"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-1-0-18",
+      "docx_sha256": "6b2caa0272b55b396ab9db29e4fe11e2caa6a1a246a45c7c936c62f3f9ff097b"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-1-0-20",
+      "docx_sha256": "6ea2639cea5cb84a596f733cfde8b0f23e0b8b6ed96e20e8e1201e58e260568f"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-1-0-21",
+      "docx_sha256": "675e2027ac72134f763c9e1c453599d3b3befb4fb356421aad6016f8b74328e7"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-1-1-18",
+      "docx_sha256": "ab2e111f8457bb2c388e612bfd099abeed457b68f96a9abf6a3923151e96dc5e"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-1-1-20",
+      "docx_sha256": "1eee471e5acd7225e0161f6eb699024db35117bb88377f3dc17a5089e613c78e"
+    },
+    {
+      "fixture": "word-windows-feature-print-gothic-spacing-prop-1-1-21",
+      "docx_sha256": "4498c692d9f30a904d4827f108d4d31f0aca76cbd718985208c95fd989aad4d4"
     }
   ]
 }
