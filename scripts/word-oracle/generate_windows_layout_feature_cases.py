@@ -5558,6 +5558,61 @@ def print_vertical_anchor_cases():
                 yield name, document(font, east, size, line, align, text, rule)
 
 
+def print_moved_tab_cases():
+    """Recompute a default tab after a word moves between numbered lines."""
+    def fmt(size, bold=False):
+        return ('<w:rFonts w:ascii="Cambria" w:eastAsia="Cambria" w:hAnsi="Cambria" w:cs="Cambria"/>'
+                + ('<w:b/>' if bold else '') + f'<w:kern w:val="2"/><w:sz w:val="{size}"/>'
+                f'<w:szCs w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+
+    def document(kind, width, split):
+        settings = ('<w:defaultTabStop w:val="840"/><w:compat><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+        page = section(size=f'<w:pgSz w:w="{width + 1440}" w:h="29400"/>',
+                       margins='<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>')
+        indent = (333, 680, 240)[kind]
+        normal, bold, small = fmt(22), fmt(22, True), fmt(18)
+        nums = ('<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">'
+                '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>'
+                f'<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="{indent}"/></w:pPr>'
+                f'<w:rPr>{normal}</w:rPr></w:lvl></w:abstractNum>'
+                '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>')
+        pr = ('<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+              '<w:spacing w:before="0" w:after="0" w:line="264" w:lineRule="auto"/>'
+              f'<w:ind w:firstLine="{0 if kind == 1 else 680}"/><w:jc w:val="left"/>'
+              f'<w:rPr>{normal}</w:rPr>')
+
+        def tabbed(text, props):
+            if split:
+                return f'<w:r><w:rPr>{props}</w:rPr><w:tab/></w:r>' + run(text, props)
+            return run(text, props).replace('<w:t ', '<w:tab/><w:t ')
+
+        def row(i):
+            # Vary the distance to the next stop in two-glyph steps, including
+            # the case where a closing parenthesis is the first glyph to overflow.
+            if kind == 0:
+                return (run('California by riverside', normal) + run(' ' + '.' * 139 + ' ', small)
+                        + run('5 ', normal) + run('Blue ', bold) + run('(Wildflower) ', normal)
+                        + run('Northern region ', bold) + run(' ' + '.' * (91 + 2 * i) + ' ', small)
+                        + run('3 Valley ', bold) + run('(Evergreen)', normal) + run(' Jade', bold)
+                        + tabbed('Blueberries', bold) + run(' ' + '.' * 88, small) + run('32', bold))
+            if kind == 1:
+                return (run('Valley Mountain', normal) + run(' ' + '.' * (149 + 2 * i) + ' ', small)
+                        + run('4 2.3 ', normal) + tabbed('Sunflowers by silver rivers', normal)
+                        + run('.' * 61 + ' ', small) + run('7', normal))
+            return (run('Elm ' * (2 + i) + '(Green) Park', normal) + tabbed('Flowers in May', normal)
+                    + run(' ' + '.' * 31, small) + run('32', normal))
+
+        return package(''.join(para(row(i), pr) for i in range(25)), page,
+                       settings=settings, numbering=nums)
+
+    for kind in range(3):
+        for width in (8650, 9140, 9630, 9720, 9767, 9870):
+            for split in (0, 1):
+                yield f'k{kind}-{width}-{split}', document(kind, width, split)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5803,6 +5858,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-moved-tab': ('print-moved-tab-', print_moved_tab_cases),
     'feature-print-vertical-anchor': ('print-vertical-anchor-', print_vertical_anchor_cases),
     'feature-print-automatic-before': ('print-automatic-before-', automatic_before_print_cases),
     'feature-print-hanging-space': ('print-hanging-space-', hanging_space_print_cases),
