@@ -6255,12 +6255,12 @@ pub fn resolve_effective_snap_to_grid(
     if let Some(value) = paragraph_snap_to_grid {
         if value
             && word_layout_platform() == WordLayoutPlatform::Windows
-            && doc_grid.is_some()
             && !doc_grid_has_active_line_grid(doc_grid)
             && !doc_grid_has_active_char_grid(doc_grid)
         {
-            // Explicit snap opts into an enabled grid. It cannot turn
-            // saved pitches on in an otherwise ungridded section.
+            // Explicit snap only opts into an enabled grid. A missing
+            // grid must use the same font height for widow control as
+            // for placement, just like an inactive grid with saved pitches.
             return false;
         }
         return value;
@@ -8488,6 +8488,31 @@ mod tests {
             assert!(!doc_grid_has_active_line_grid(Some(&grid)));
             assert!(!doc_grid_has_active_char_grid(Some(&grid)));
         }
+    }
+
+    #[test]
+    fn windows_explicit_snap_needs_a_section_grid() {
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for default in [false, true] {
+            assert!(!resolve_effective_snap_to_grid(Some(true), default, None));
+            let active = DocGrid {
+                grid_type: Some("lines".into()),
+                line_pitch: Some(18.0),
+                char_space: None,
+            };
+            assert!(resolve_effective_snap_to_grid(
+                Some(true),
+                default,
+                Some(&active)
+            ));
+            assert!(!resolve_effective_snap_to_grid(
+                Some(false),
+                default,
+                Some(&active)
+            ));
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]
