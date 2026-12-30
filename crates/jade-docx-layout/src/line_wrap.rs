@@ -1634,23 +1634,14 @@ impl ParagraphStyle {
             && self.east_asian_rules.word_wrap == Some(false)
     }
 
-    /// Returns whether the paragraph enables Word's single-character
-    /// East-Asian punctuation overflow behavior.
-    ///
-    /// OOXML defines an omitted `w:overflowPunct` as enabled, so only an
-    /// explicit false disables it. Eligibility of an individual character is
-    /// still decided by `word_overflow_punctuation_set`; this method must
-    /// not be widened into a general "all closing punctuation may hang" rule.
+    /// Word keeps the whole mark inside a table cell even with an
+    /// explicit `w:overflowPunct`. A compressible mark can still give up
+    /// its trailing blank. In body text the run language selects the set
+    /// of marks that may hang when overflow is enabled or omitted.
     pub fn allows_hanging_punctuation(&self) -> bool {
-        // ECMA-376 §17.3.1.21: omitting `w:overflowPunct` is equivalent to
-        // enabling it. Only an explicit false disables hanging punctuation.
         self.kinsoku_enabled()
+            && !self.in_table_cell
             && self.east_asian_rules.overflow_punctuation != Some(false)
-            // Word for Mac 16 hangs nothing in a table cell: `と、` goes down
-            // together in layouts 12, 14 and 15, justified or not, whatever
-            // the cell margins, where body text hangs the comma.
-            && !(self.in_table_cell
-                && self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac)
     }
 
     /// Whether Word for Windows may hang a line's last mark past the right
@@ -1661,18 +1652,21 @@ impl ParagraphStyle {
     /// its punctuation weighs the mark with it ([`windows_squeeze_admits`]).
     pub fn hangs_windows_justified_marks(&self) -> bool {
         self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !self.in_table_cell
             && !self.bidi
             && !windows_punctuation_squeeze_enabled(self)
             && self.east_asian_rules.overflow_punctuation != Some(false)
             && matches!(self.alignment.trim(), "both" | "justify" | "distribute")
     }
 
+    /// In a table cell as in a paragraph with overflow disabled,
     /// Windows Word takes the trailing blank first when a mark cannot
     /// hang whole. In older alternative kinsoku this also covers the
     /// brackets that normally hang, leaving commas and stops unchanged.
     pub fn takes_bracket_blank_first(&self, mark: &str) -> bool {
         punctuation_blank_after(mark)
-            && (self.east_asian_rules.overflow_punctuation == Some(false)
+            && (self.in_table_cell
+                || self.east_asian_rules.overflow_punctuation == Some(false)
                 || matches!(mark, "〕" | "〉" | "》")
                 || self.east_asian_rules.alternative_kinsoku
                     && is_before_word_2013_layout(self)
@@ -16936,8 +16930,8 @@ fn windows_squeeze_admits(
     } else {
         0.0
     };
-    // In the alternative kinsoku table an end bracket may give up
-    // only its trailing blank. Word 6 wrapping reserves that blank too.
+    // A cell or a restricted kinsoku mark can give up only its trailing
+    // blank. Word 6 wrapping reserves that blank too.
     let reserve = if budget.final_blank > 0.0 && style.takes_bracket_blank_first(candidate.text) {
         budget.whole_hang
             + if style.east_asian_rules.wraps_like_word_6 && is_before_word_2013_layout(style) {
@@ -41614,6 +41608,41 @@ mod tests {
         assert!(fits(&style));
         style.east_asian_rules.wraps_like_word_6 = true;
         assert!(!fits(&style));
+    }
+
+    #[test]
+    fn windows_table_cell_keeps_punctuation_inside_the_cell() {
+        let font = "7.50pt 'MS Mincho', serif";
+        let mut ctx = TestContext::new(10.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let text = "春夏秋冬天気山桜の季節風の空の光と雲の山、春夏秋冬雪山の桜";
+        let mut run = make_run(text);
+        run.properties = Some(Rc::new(RunProperties {
+            east_asia_language: Some("ja-JP".into()),
+            ..RunProperties::default()
+        }));
+        let first = |style: &ParagraphStyle, width| {
+            wrap_text_into_lines(&ctx, text, std::slice::from_ref(&run), 0.0, style, 0, width)
+                .unwrap()[0]
+                .clusters
+                .len()
+        };
+        for mode in [11, 14, 15] {
+            let mut style = japanese_paragraph(|rules| {
+                rules.character_spacing_control = Some("compressPunctuation".into());
+                rules.compatibility_mode = Some(mode);
+                rules.overflow_punctuation = Some(true);
+            });
+            style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+            style.alignment = "both".into();
+            assert_eq!(first(&style, 201.0), 21);
+            style.in_table_cell = true;
+            assert_eq!(first(&style, 201.0), 19);
+            assert_eq!(first(&style, 206.0), 21);
+            style.east_asian_rules.wraps_like_word_6 = true;
+            assert_eq!(first(&style, 206.0), if mode < 15 { 19 } else { 21 });
+            assert_eq!(first(&style, 211.0), 21);
+        }
     }
 
     #[test]
