@@ -61576,7 +61576,13 @@ impl PreparedSegment<'_, '_> {
     fn supports_print_positions(&self) -> bool {
         !self.glyph_steps.is_empty()
             && self.glyph_steps.len() == self.fragment.glyphs.len()
-            && self.style.text_scale_x == 1.0
+            && (self.style.text_scale_x == 1.0
+                || !self.style.resolved.fits_text_width
+                    && self.glyph_steps.iter().all(|step| {
+                        jade_docx_layout::line_metrics::uses_windows_fixed_cell_scale(
+                            self.style.resolved.descriptor_for_slot(step.font_slot),
+                        )
+                    }))
             && !self.style.small_caps_reduced
             && (self.style.baseline_shift_px == 0.0
                 || self.style.baseline_shift_px == self.style.script_shift_px
@@ -61620,6 +61626,7 @@ fn windows_print_glyphs<'a>(
             style.resolved.joins_characters || text.contains(['\u{3099}', '\u{309a}']),
             style.resolved.enable_pair_kerning,
         )
+        .with_character_scale(style.text_scale_x)
         .with_substituted_ascii(style.resolved.windows_substituted_ascii)
         .with_word_space_justification(style.resolved.has_same_requested_times_east_asia())
         .with_latin_east_asia(

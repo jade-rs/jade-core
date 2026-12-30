@@ -1674,6 +1674,9 @@ pub(crate) fn word_windows_scaled_advance_px(
     if (scale * 100.0 - percent).abs() > 1e-4 || !advance_px.is_finite() {
         return None;
     }
+    if uses_windows_fixed_cell_scale(descriptor) {
+        return Some(advance_px * fixed_cell_scale(percent));
+    }
     let average = word_windows_average_width_units(descriptor)?;
     let em_px = font_em_px(descriptor)?;
     let width = (average * percent / 100.0 + 1e-9).floor();
@@ -1686,6 +1689,28 @@ pub(crate) fn word_windows_scaled_advance_px(
         units = units.round();
     }
     Some((units * width / average + 0.5 + 1e-9).floor() * em_px / UNITS_PER_EM)
+}
+
+/// Word for Windows uses 128 design units per fixed cell for these faces.
+/// The printer separately scales the average width in whole device dots.
+pub fn uses_windows_fixed_cell_scale(descriptor: &str) -> bool {
+    split_font_descriptor(descriptor).is_some_and(|(_, family)| {
+        matches!(
+            family.trim_matches(['\'', '"']),
+            "ＭＳ 明朝"
+                | "MS 明朝"
+                | "MS Mincho"
+                | "ＭＳ明朝"
+                | "ＭＳ ゴシック"
+                | "MS ゴシック"
+                | "MS Gothic"
+                | "ＭＳゴシック"
+        )
+    })
+}
+
+pub(crate) fn fixed_cell_scale(percent: f64) -> f64 {
+    (percent * 128.0 / 100.0).floor() / 128.0
 }
 
 /// Whether the requested face is MS PMincho, MS PGothic or Meiryo UI, which
@@ -7083,6 +7108,11 @@ mod tests {
         }
         // A fitted width is not a whole percentage; an unknown face keeps
         // the exact scale.
+        for face in ["12.00pt 'MS Mincho'", "12.00pt 'ＭＳ ゴシック'"] {
+            assert_eq!(units(face, 2048.0, 99.0), Some(2016.0));
+            assert_eq!(units(face, 1024.0, 119.0), Some(1216.0));
+            assert_eq!(units(face, 2048.0, 99.01), None);
+        }
         assert_eq!(units(times, 1024.0, 49.995), None);
         assert_eq!(units("12.00pt Unknown Face", 1024.0, 50.0), None);
     }

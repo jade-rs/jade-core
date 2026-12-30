@@ -403,6 +403,8 @@ pub struct PrintGlyph<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrintSpacing {
     starts_field: bool,
+    /// Zero is the default, unscaled run.
+    scale_percent: u16,
     tracking_px: f64,
     legacy: bool,
     auto_latin: bool,
@@ -466,6 +468,13 @@ impl PrintSpacing {
     /// changing the physical face or the Unicode script of the glyph.
     pub fn with_east_asian_hint(mut self, enabled: bool) -> Self {
         self.east_asian_hint = enabled;
+        self
+    }
+
+    pub fn with_character_scale(mut self, scale: f64) -> Self {
+        if scale != 1.0 {
+            self.scale_percent = (scale * 100.0).round() as u16;
+        }
         self
     }
 
@@ -1485,7 +1494,29 @@ impl PrintPage {
             // Windows measures fixed cells at the printer's average width
             // during wrapping. Realize the type and the extra gap separately
             // when a line spreads, or when a punctuation blank contracts.
-            let mut delta = actual - advance - correction - kern_px;
+            let mut device_em = em.round();
+            let mut design_advance = advance;
+            let mut design_correction = correction;
+            if spacing.scale_percent != 0 {
+                let percent = f64::from(spacing.scale_percent);
+                let factor = crate::line_metrics::fixed_cell_scale(percent);
+                let average = (device_em * 0.5).round();
+                let width = (average * percent / 100.0).floor();
+                if !fixed || bold || width < 1.0 {
+                    return None;
+                }
+                // At 10 pt the 83-dot face has a 42-dot average. At 99% the
+                // new average is 41, so the device em is 83 * 41 / 42 even
+                // though the design advances by 126 / 128 of the em.
+                device_em *= width / average;
+                design_advance *= factor;
+                design_correction *= factor;
+            }
+            let mut delta = actual - design_advance - design_correction - kern_px;
+            if spacing.scale_percent != 0 && (delta - em_px * 0.25).abs() < 1e-5 {
+                // The inter-script space belongs to the preceding cell.
+                delta *= crate::line_metrics::fixed_cell_scale(f64::from(spacing.scale_percent));
+            }
             let simulated = text.is_ascii()
                 && matches!(
                     ascii,
@@ -1679,7 +1710,7 @@ impl PrintPage {
             );
             let kana_kern = leading_kern + if gap_before_next { 0.0 } else { kana_kern };
             let tracking = units(spacing.tracking_px) / UNITS_PER_PX;
-            let design = ((advance + tracking * tracking_cells + design_grid_px + kern_px)
+            let design = ((design_advance + tracking * tracking_cells + design_grid_px + kern_px)
                 * DOTS_PER_PX
                 + blank_padding
                 + script_gap
@@ -1696,7 +1727,9 @@ impl PrintPage {
                         || !m.has_latin_positioning
                         || !crate::font_resolver::document_opentype_features_enabled()
                 });
-            let ink = if simulated {
+            let ink = if spacing.scale_percent != 0 {
+                (device_em * (advance / em_px)).round()
+            } else if simulated {
                 native.map_or_else(
                     || ((advance / em_px - 1.0 / 2048.0) * em.round()).round(),
                     |m| m.advance_dots,
@@ -1776,7 +1809,7 @@ impl PrintPage {
                 .map(f64::from)
                 .unwrap_or_else(|| ((width_em * 64000.0).round() / 64.0).round());
             advances.push(Advance {
-                em: em.round(),
+                em: device_em,
                 design,
                 device,
                 script_gap,
@@ -3343,6 +3376,33 @@ mod tests {
             portrait.device(15840, 12240),
             (7016.0, 9921.0, 297.0, 420.0)
         );
+    }
+
+    #[test]
+    fn scaled_mincho_runs_share_a_device_face_but_keep_different_design_advances() {
+        // Windows Word 16.0.19127.20936, 600 dpi. Both runs request a
+        // 41-dot average width. Their design pitches are 125 and 126 units.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        for (scale, units, expected) in [
+            (0.98, 125.0, [0, 81, 162, 244, 325, 406, 488, 569]),
+            (0.99, 126.0, [0, 82, 164, 246, 328, 410, 492, 574]),
+        ] {
+            let pitch = (10.0 / 0.75) * units / 128.0;
+            let glyphs = (0..8).map(|i| PrintGlyph {
+                text: "春",
+                offset_px: f64::from(i) * pitch,
+                descriptor: "10pt 'MS Mincho'",
+                starts_run: i == 0,
+                spacing: PrintSpacing::default().with_character_scale(scale),
+            });
+            let origins = page
+                .glyph_origins(0.0, 8.0 * pitch, PrintAlignment::Start, glyphs)
+                .unwrap();
+            assert_eq!(origins.len(), expected.len());
+            for (x, dot) in origins.iter().zip(expected) {
+                assert_eq!((x * DOTS_PER_PX).round() as i32, dot);
+            }
+        }
     }
 
     #[test]
