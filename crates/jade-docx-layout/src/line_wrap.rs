@@ -946,13 +946,10 @@ fn char_set_contains(set: &str, character: char) -> bool {
     ) && set.chars().any(|candidate| candidate == character)
 }
 
+#[inline]
 fn single_char(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    Some(first)
+    let first = text.chars().next()?;
+    (text.len() == first.len_utf8()).then_some(first)
 }
 
 /// MS-OE376 §2.1.56で定義される、`w:overflowPunct`の言語別固定テーブル。
@@ -1743,6 +1740,24 @@ impl ParagraphStyle {
         }
         !self.east_asian_rules.no_line_break_after_replaces_default
             && single_char(text).is_some_and(crate::word_kinsoku::forbids_line_end)
+    }
+
+    #[inline]
+    fn forbidden_line_edges(&self, text: &str) -> (bool, bool) {
+        if !self.kinsoku_enabled() {
+            return (false, false);
+        }
+        let rules = &self.east_asian_rules;
+        if rules.no_line_break_before.is_empty()
+            && rules.no_line_break_after.is_empty()
+            && !rules.no_line_break_before_replaces_default
+            && !rules.no_line_break_after_replaces_default
+        {
+            return single_char(text).map_or((false, false), |c| {
+                crate::word_kinsoku::forbidden_edges(c, rules.strict_first_and_last_chars)
+            });
+        }
+        (self.forbids_line_start(text), self.forbids_line_end(text))
     }
 
     /// 分割禁止: Word does not break between the two halves of `――` or `……`.
@@ -15093,14 +15108,15 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             }
 
             buffer.push_str(grapheme);
+            let (forbid_start, forbid_end) = paragraph_style.forbidden_line_edges(metric_grapheme);
             let mut cluster = InlineCluster::grapheme_with_layout(
                 grapheme_start_abs,
                 grapheme_end_abs,
                 glyph_total_width,
                 grapheme,
                 is_whitespace,
-                paragraph_style.forbids_line_start(metric_grapheme),
-                paragraph_style.forbids_line_end(metric_grapheme)
+                forbid_start,
+                forbid_end
                     || (windows_latin_opening_punctuation && is_ascii_opening_bracket(grapheme))
                     || paragraph_style.forbids_break_between(metric_grapheme, next_grapheme),
                 cluster_layout,

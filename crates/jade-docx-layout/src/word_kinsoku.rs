@@ -24,47 +24,58 @@ pub const STRICT_NO_LINE_START: &str = "!%),.:;?]}¢°’”‰′″℃、。�
 /// 行末禁則文字, both levels.
 pub const NO_LINE_END: &str = "$([\\{£¥‘“〈《「『【〔＄（［｛｢￡￥";
 
-/// The characters of `set`, sorted, built once: line wrapping asks for
-/// every character of every line, and scanning the list as a string each
-/// time showed up as a sixth of a keystroke.
-fn sorted(set: &'static str, cell: &'static std::sync::OnceLock<Vec<char>>) -> &'static [char] {
-    cell.get_or_init(|| {
-        let mut chars: Vec<char> = set.chars().collect();
-        chars.sort_unstable();
-        chars.dedup();
-        chars
+// Each scalar in Word's tables belongs to one of five 256-code-point
+// blocks. Index both line edges together so the wrap loop can classify
+// a kana or a punctuation mark with one lookup.
+const START: u8 = 1;
+const STRICT: u8 = 2;
+const END: u8 = 4;
+
+#[inline]
+fn index(c: char) -> Option<usize> {
+    let value = c as usize;
+    Some(match value {
+        0x3000..=0x30ff => value - 0x3000,
+        0x0000..=0x00ff => value + 0x100,
+        0xff00..=0xffff => value - 0xff00 + 0x200,
+        0x2000..=0x21ff => value - 0x2000 + 0x300,
+        _ => return None,
     })
 }
 
-/// Spaces, letters, digits and ideographs are in none of the sets: the common case,
-/// answered before any lookup.
-fn never_listed(c: char) -> bool {
-    c == ' ' || c.is_ascii_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+#[inline]
+pub(crate) fn forbidden_edges(c: char, strict: bool) -> (bool, bool) {
+    static EDGES: std::sync::LazyLock<[u8; 0x500]> = std::sync::LazyLock::new(|| {
+        let mut edges = [0; 0x500];
+        for (set, flag) in [
+            (STANDARD_NO_LINE_START, START | STRICT),
+            (STRICT_ADDED_NO_LINE_START, STRICT),
+            (NO_LINE_END, END),
+        ] {
+            for ch in set.chars() {
+                edges[index(ch).expect("unmapped kinsoku block")] |= flag;
+            }
+        }
+        edges
+    });
+    let Some(i) = index(c) else {
+        return (false, false);
+    };
+    let flags = EDGES[i];
+    let start = if strict { STRICT } else { START };
+    (flags & start != 0, flags & END != 0)
 }
 
-/// Whether `c` may not start a line at the 標準 (`strict == false`) or
-/// 高レベル level.
+/// Whether `c` may not start a line at the 標準 or 高レベル level.
+#[inline]
 pub fn forbids_line_start(c: char, strict: bool) -> bool {
-    static STANDARD: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    static STRICT_ADDED: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    if never_listed(c) {
-        return false;
-    }
-    sorted(STANDARD_NO_LINE_START, &STANDARD)
-        .binary_search(&c)
-        .is_ok()
-        || strict
-            && sorted(STRICT_ADDED_NO_LINE_START, &STRICT_ADDED)
-                .binary_search(&c)
-                .is_ok()
+    forbidden_edges(c, strict).0
 }
 
 /// Whether `c` may not end a line.
+#[inline]
 pub fn forbids_line_end(c: char) -> bool {
-    static SET: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    // Nor are kana listed here.
-    let common = never_listed(c) || ('\u{3041}'..='\u{30FA}').contains(&c);
-    !common && sorted(NO_LINE_END, &SET).binary_search(&c).is_ok()
+    forbidden_edges(c, false).1
 }
 
 /// JIS X 4051's inseparable characters (分離禁止文字, cl-08): dashes,
