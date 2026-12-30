@@ -1105,7 +1105,46 @@ impl CachedDrawCommands {
             return execute_commands_with_font_state(context, &commands, font_state);
         }
         let mut mask = self.simple_runs;
-        for command in commands.iter() {
+        let mut rest = commands.as_ref();
+        while let Some((command, tail)) = rest.split_first() {
+            // A plain clipped line is self-contained. The clip and restore
+            // invalidate the tracker, so nothing can reuse the temporary
+            // font and color between those two commands.
+            if mask & 4 != 0
+                && matches!(command, DrawCommand::Save)
+                && context.text_output_dpi().is_none()
+            {
+                if let [DrawCommand::Save, DrawCommand::ClipRect {
+                    x: left,
+                    y: top,
+                    width,
+                    height,
+                }, DrawCommand::TextRun {
+                    text,
+                    x,
+                    y,
+                    style,
+                    fonts,
+                    glyphs,
+                }, DrawCommand::Restore, remaining @ ..] = rest
+                {
+                    context.save();
+                    context.begin_path();
+                    context.rect(*left, *top, *width, *height);
+                    context.clip();
+                    font_state.invalidate();
+                    context.set_fill_style_str(&style.fill_color);
+                    context.set_text_baseline("alphabetic");
+                    context.set_font_rc(&fonts[0]);
+                    let result = replay_simple_glyphs(context, text, *x, *y, glyphs);
+                    context.restore();
+                    result?;
+                    mask >>= 4;
+                    rest = remaining;
+                    continue;
+                }
+            }
+            rest = tail;
             let simple = mask & 1 != 0;
             mask >>= 1;
             match command {
@@ -3141,6 +3180,37 @@ mod tests {
             fonts.push(Rc::from("12pt sans-serif"));
             glyphs[1].font_index = 1;
         }
+        let clip = |command: DrawCommand| {
+            [
+                DrawCommand::Save,
+                DrawCommand::ClipRect {
+                    x: 2.0,
+                    y: 4.0,
+                    width: 56.0,
+                    height: 18.0,
+                },
+                command,
+                DrawCommand::Restore,
+            ]
+        };
+        let mut lines = Vec::new();
+        lines.push(run("lead", "12pt serif"));
+        lines.extend(clip(run("AあBえ", "12pt serif")));
+        lines.extend(clip(run("看板", "14pt sans-serif")));
+        lines.extend(clip(run("emoji😀", "14pt sans-serif")));
+        lines.extend(clip(two_fonts.clone()));
+        for _ in 0..5 {
+            lines.extend(clip(run("同じ文字列", "13pt serif")));
+        }
+        lines.push(run("tail", "13pt serif"));
+        let saved = CachedDrawCommands::from(lines);
+        let fast = RecordingPainter::new();
+        let direct = RecordingPainter::new();
+        saved
+            .replay(&fast, &mut FontStateTracker::new(), false)
+            .unwrap();
+        execute_commands(&direct, saved.unfiltered()).unwrap();
+        assert_eq!(fast.ops(), direct.ops());
         let mut commands = vec![
             simple,
             reordered,
