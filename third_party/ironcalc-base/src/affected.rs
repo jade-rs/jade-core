@@ -8,10 +8,7 @@
 //! for formats or hidden rows — is evaluated every time.
 use crate::{
     dependencies::ReadArea,
-    expressions::{
-        parser::Node,
-        types::CellReferenceIndex,
-    },
+    expressions::{parser::Node, types::CellReferenceIndex},
     functions::Function,
     model::{CellState, Model, ParsedDefinedName},
     types::Cell,
