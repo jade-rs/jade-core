@@ -39377,6 +39377,21 @@ where
                 top,
                 self.current_y,
             ));
+            let print_alignment = alignment_share.and_then(|share| {
+                if has_inline_object
+                    || paragraph_style.word_platform
+                        != jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    || !(exact_text_alignment
+                        || paragraph_style.word_grid_line_sizing.is_none()
+                            && multiple.is_some_and(|m| m >= 1.0)
+                            && minimum_spacing.is_none())
+                {
+                    return None;
+                }
+                text_alignment::PrintedAlignment::measure(&prepared_segments, |descriptor| {
+                    self.host.windows_aligned_font(descriptor, share)
+                })
+            });
             let print_drawing_line = has_inline_object
                 && (flexible_word_line.is_some() || single_spacing)
                 && alignment_share.is_none()
@@ -39390,6 +39405,7 @@ where
                 && !self.pageless_mode()
                 && !paragraph_style.bidi
                 && (print_drawing_line
+                    || print_alignment.is_some()
                     || (!has_inline_object
                         && (!uses_word_alignment_anchor
                             || (flexible_word_line.is_some()
@@ -39460,7 +39476,13 @@ where
             // Inline drawings use the unrounded line geometry. Applying
             // printer rounding twice can enlarge the raster by a pixel.
             let layout_baseline = top + top_leading - min_top_offset;
-            let baseline = printed_line.map_or(layout_baseline, |(page, line)| page.baseline(line));
+            let baseline = match (printed_line, print_alignment) {
+                (Some((page, line)), Some(alignment)) => {
+                    alignment.place(&mut prepared_segments, page, line)
+                }
+                (Some((page, line)), None) => page.baseline(line),
+                (None, _) => layout_baseline,
+            };
             let absolute_top = self.page_offset_y + top;
             let (paint_top, paint_bottom) = if uses_word_alignment_anchor {
                 let text_bounds = prepared_segments.iter().map(|prepared| {

@@ -190,6 +190,73 @@ pub struct DeviceGlyph {
 /// The optional second scalar selects the font's pair adjustment.
 pub type DeviceMetrics = fn(&str, bool, bool, u32, char, Option<char>) -> Option<DeviceGlyph>;
 
+/// Windows measures one font twice for w:textAlignment. Its design
+/// box sets the line anchor. The hinted box at the realized printer
+/// size sets the offset of that font's ink from the anchor.
+#[derive(Clone, Copy, Debug)]
+pub struct AlignmentMetrics {
+    pub units_per_em: f64,
+    pub ascent: i32,
+    pub descent: i32,
+    pub external_leading: i32,
+    pub hinted_ascent: i32,
+    pub hinted_descent: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AlignedFont {
+    pub above_px: f64,
+    pub below_px: f64,
+    pub offset_dots: i32,
+}
+
+fn alignment_offset(share: f64, east_asian: bool, ascent: i32, descent: i32) -> i32 {
+    if share == 0.0 {
+        ascent - 1
+    } else if share == 0.5 {
+        (ascent - descent + 1).div_euclid(2)
+    } else {
+        // Windows Word 16.0.19127 uses 497 thousandths of the
+        // Western descent, not half of it. For example, the 509-dot
+        // descent of a large Cambria face yields a 253-dot offset.
+        let factor = if east_asian { 750 } else { 497 };
+        -((descent * factor + 500) / 1000)
+    }
+}
+
+/// Return the geometry of a top-, center- or bottom-aligned font.
+pub fn aligned_font(
+    descriptor: &str,
+    share: f64,
+    measure: fn(&str, bool, bool, u32) -> Option<AlignmentMetrics>,
+) -> Option<AlignedFont> {
+    let (points, family) = split_font_descriptor(descriptor)?;
+    let family = windows_metric_family(family.trim_matches(['\'', '"']));
+    let (bold, italic) = font_descriptor_style(descriptor);
+    let em = f64::from(points) * 96.0 / 72.0;
+    let metrics = measure(family, bold, italic, (em * DOTS_PER_PX).round() as u32)?;
+    let scale = em / metrics.units_per_em;
+    let east = crate::line_metrics::word_east_asian_font_vertical_metrics_px(descriptor);
+    let offset = alignment_offset(share, east.is_some(), metrics.ascent, metrics.descent);
+    let (above, below) = east.unwrap_or_else(|| {
+        let leading = crate::line_metrics::external_leading(metrics.external_leading);
+        (
+            f64::from(metrics.ascent + leading) * scale,
+            f64::from(metrics.descent) * scale,
+        )
+    });
+    Some(AlignedFont {
+        above_px: above - f64::from(offset) * scale,
+        below_px: below + f64::from(offset) * scale,
+        offset_dots: alignment_offset(
+            share,
+            east.is_some(),
+            metrics.hinted_ascent,
+            metrics.hinted_descent,
+        ),
+    })
+}
+
 /// How a Word section maps logical pages onto printer paper. Two-up
 /// printing doubles the sheet along the page stacking direction. It
 /// never changes the logical coordinates used by the editor.
@@ -596,6 +663,18 @@ impl PrintPage {
 
     /// A script is displaced in printer dots before the page transform.
     pub fn shifted_baseline(self, line: PrintLine, shift_px: f64) -> f64 {
+        self.y
+            .px(Self::line_dot::<false>(line) + dots(units(shift_px)), true)
+    }
+
+    /// The aligned runs share a device anchor. Add the hinted offset
+    /// before projecting back to page coordinates, even for vector PDF.
+    pub fn aligned_baselines(self, line: PrintLine) -> impl Fn(i32) -> f64 {
+        let dot = Self::line_dot::<true>(line);
+        move |offset| self.y.px(dot + f64::from(offset), true)
+    }
+
+    fn line_dot<const ALIGNED: bool>(line: PrintLine) -> f64 {
         let PrintLine {
             top_px,
             before_px,
@@ -622,7 +701,7 @@ impl PrintPage {
         let ascent = ascent_px * DOTS_PER_PX;
         let descent = descent_px * DOTS_PER_PX;
         let leading = (leading_px - minimum_extra_px) * DOTS_PER_PX;
-        let y = if exact {
+        if exact {
             // The baseline is four fifths of the pitch. Word rounds
             // the two sides and the paragraph spaces independently,
             // returning at most one dot to the ascent when the local
@@ -654,7 +733,19 @@ impl PrintPage {
             } else {
                 (height - height.round()).max(0.0)
             };
-            let descent = (below - overflow / 2.0).round();
+            let descent = if ALIGNED {
+                // If the two sides meet at a half-dot, the upper side
+                // gets the odd dot. Compute twice the lower extent so
+                // the two terms cancel exactly at a centered anchor.
+                let below_twice = if overflow > 0.0 {
+                    height.round() + (descent - ascent)
+                } else {
+                    2.0 * below
+                };
+                ((below_twice - 1.0) * 0.5).ceil()
+            } else {
+                (below - overflow / 2.0).round()
+            };
             if after > 0.0 {
                 // After-spacing belongs to the final line. It can
                 // absorb a dot of overflow without moving its ascent.
@@ -685,8 +776,7 @@ impl PrintPage {
             start + ((band + ascent.round() - descent.round()) / 2.0).round()
         } else {
             dots(top + units(leading_px + ascent_px))
-        };
-        self.y.px(y + dots(units(shift_px)), true)
+        }
     }
 
     /// A leader has already been fitted to its tab stop on whole device
@@ -3474,6 +3564,26 @@ mod tests {
             }),
             481
         );
+    }
+
+    #[test]
+    fn text_alignment_uses_the_device_box_of_each_run() {
+        // Word 16.0.19127.20936 on an exact line at 600 dpi.
+        // The same offset rules apply to the font's design box.
+        for (east, ascent, descent, offsets) in [
+            (false, 95, 22, [94, 37, -11]),
+            (false, 90, 24, [89, 33, -12]),
+            (true, 86, 14, [85, 36, -11]),
+            (true, 100, 29, [99, 36, -22]),
+            (false, 1946, 455, [1945, 746, -226]),
+            (true, 2038, 598, [2037, 720, -449]),
+        ] {
+            assert_eq!(
+                [0.0, 0.5, 1.0].map(|share| alignment_offset(share, east, ascent, descent)),
+                offsets
+            );
+        }
+        assert_eq!(alignment_offset(1.0, false, 2174, 509), -253);
     }
 
     #[test]

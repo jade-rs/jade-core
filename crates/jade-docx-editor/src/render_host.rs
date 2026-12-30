@@ -85,6 +85,15 @@ pub trait CanvasRenderHost {
     /// printer device for vector export.
     fn set_windows_print_sheet(&mut self, _sheet: jade_docx_layout::windows_print::PrintSheet) {}
 
+    /// Font offsets for an explicitly aligned Windows print line.
+    fn windows_aligned_font(
+        &self,
+        _descriptor: &str,
+        _share: f64,
+    ) -> Option<jade_docx_layout::windows_print::AlignedFont> {
+        None
+    }
+
     /// Optional Windows reference printer. Unlike raster density this is
     /// fixed for a document, including when zooming or replaying a page.
     /// Hosts without a reference device work entirely in logical pixels.

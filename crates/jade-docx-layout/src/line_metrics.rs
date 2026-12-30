@@ -459,7 +459,7 @@ pub fn set_document_external_leading(
 }
 
 /// A face's external leading in this document.
-fn external_leading<T: Default>(units: T) -> T {
+pub(crate) fn external_leading<T: Default>(units: T) -> T {
     if DOCUMENT_DROPS_EXTERNAL_LEADING.with(std::cell::Cell::get) {
         T::default()
     } else {
