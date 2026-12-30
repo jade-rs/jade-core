@@ -5613,6 +5613,75 @@ def print_moved_tab_cases():
                 yield f'k{kind}-{width}-{split}', document(kind, width, split)
 
 
+def print_terminal_bracket_cases():
+    """Vary the shortage at a closing bracket from one twip to half a cell."""
+    settings = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+                '<w:balanceSingleByteDoubleByteWidth/><w:lineWrapLikeWord6/>'
+                '<w:usePrinterMetrics/><w:useWord97LineBreakRules/><w:doNotUseEastAsianBreakRules/>'
+                '<w:useFELayout/><w:useAltKinsokuLineBreakRules/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="11"/></w:compat>')
+    prefix = '春夏秋冬、海原、野山、青空、「雪山」森の川'
+    text = prefix + '風' * (42 - len(prefix)) + '」山桜春空'
+    for size in (*range(14, 29), 30, 32, 33, 36, 40):
+        page = section(size=f'<w:pgSz w:w="{size * 430 + 3402}" w:h="24000"/>',
+                       margins='<w:pgMar w:top="1418" w:right="1701" w:bottom="1134" w:left="1701"/>')
+        fmt = ('<w:rFonts w:ascii="Times New Roman" w:eastAsia="ＭＳ 明朝" w:hAnsi="Times New Roman" '
+               'w:cs="Times New Roman" w:hint="eastAsia"/>'
+               f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        for side in ('both', 'left'):
+            body = ''
+            for gap in (1, 5, 9, 14, 18, 21, 24, 29, 36, 41, 48, 53, 57, 66, 69, 74, 81, 89, 93, 99):
+                cut = max(1, round(gap * size / 20))
+                pr = ('<w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="exact"/>'
+                      f'<w:ind w:right="{cut}"/><w:jc w:val="{side}"/><w:textAlignment w:val="baseline"/>'
+                      f'<w:rPr>{fmt}</w:rPr>')
+                body += para(run(text, fmt), pr)
+            yield f'ms-{size}-{side}', package(body, page, settings=settings)
+
+
+def print_kinsoku_ending_cases():
+    """Test the last two possible break positions with and without earlier punctuation."""
+    fmt = ('<w:rFonts w:ascii="Times New Roman" w:eastAsia="ＭＳ 明朝" w:hAnsi="Times New Roman" '
+           'w:cs="Times New Roman" w:hint="eastAsia"/><w:sz w:val="20"/><w:szCs w:val="20"/>'
+           '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    flags = ('balanceSingleByteDoubleByteWidth', 'lineWrapLikeWord6', 'usePrinterMetrics',
+             'useWord97LineBreakRules', 'doNotUseEastAsianBreakRules', 'useFELayout',
+             'useAltKinsokuLineBreakRules')
+    common = (('old', 127, 11, True), ('disabled', 127, 11, False), ('base', 0, 11, True),
+              ('std', 127, 15, True), ('modern', 127, 15, False), ('simple', 33, 11, True))
+    legacy = (('alt', 64, 11, True), ('alt6', 66, 11, True), ('six', 2, 11, True),
+              ('off6', 2, 11, False), ('off', 0, 11, False), ('offalt', 64, 11, False),
+              ('full', 127, 14, True), ('std', 127, 15, True))
+    for group, cases, widths in (
+        ('mixed', common, (8543, 8585, 8650, 8690, 8715)),
+        ('plain', common, (8410, 8450, 8490, 8510, 8543, 8650, 8690)),
+        ('legacy', legacy, (8410, 8500, 8525, 8543, 8599)),
+        ('fixed', common, (8410, 8543)),
+    ):
+        spacing = 'doNotCompress' if group == 'fixed' else 'compressPunctuation'
+        lead = '春夏秋冬、海原、野山、青空、「雪山」森の川' if group == 'mixed' else '春夏秋冬海原野山青空雪山森の川'
+        for label, mask, mode, overflow in cases:
+            enabled = ''.join(f'<w:{flag}/>' for i, flag in enumerate(flags) if mask & (1 << i))
+            settings = (f'<w:characterSpacingControl w:val="{spacing}"/><w:compat>{enabled}'
+                        '<w:compatSetting w:name="compatibilityMode" '
+                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            pr = ('<w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="exact"/>'
+                  + ('' if overflow else '<w:overflowPunct w:val="0"/>')
+                  + f'<w:jc w:val="both"/><w:textAlignment w:val="baseline"/><w:rPr>{fmt}</w:rPr>')
+            body = ''
+            for mark in '）］｝」』】〕〉》、，。．':
+                for count in (43, 44):
+                    text = lead + '風' * (count - len(lead) - 1) + mark + '春夏秋冬森山川空海雪'
+                    body += para(run(text, fmt), pr)
+            for width in widths:
+                if group == 'legacy' and label == 'std' and width in (8410, 8543):
+                    continue  # Already covered by the plain group.
+                page = section(size=f'<w:pgSz w:w="{width + 3402}" w:h="24000"/>',
+                               margins='<w:pgMar w:top="1418" w:right="1701" w:bottom="1134" w:left="1701"/>')
+                yield f'{group}-{label}-{width}', package(body, page, settings=settings)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -5858,6 +5927,8 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-kinsoku-ending': ('print-kinsoku-ending-', print_kinsoku_ending_cases),
+    'feature-print-terminal-bracket': ('print-terminal-bracket-', print_terminal_bracket_cases),
     'feature-print-moved-tab': ('print-moved-tab-', print_moved_tab_cases),
     'feature-print-vertical-anchor': ('print-vertical-anchor-', print_vertical_anchor_cases),
     'feature-print-automatic-before': ('print-automatic-before-', automatic_before_print_cases),
