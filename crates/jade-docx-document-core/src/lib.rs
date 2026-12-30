@@ -102,6 +102,21 @@ pub(crate) fn windows_nested_resize_grid(
     None
 }
 
+// Without a font resolver, reserve half and full cells at the TOC style's
+// point size. The built-in Japanese TOC styles use a 10.5 pt character.
+pub(crate) fn windows_toc_label_width_twips(
+    style: Option<&document::RunProperties>,
+    _east_asia: Option<&str>,
+    label: &str,
+) -> i64 {
+    let em = style.and_then(|r| r.font_size).unwrap_or(10.5);
+    let half_cells: usize = label
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum();
+    (half_cells as f64 * f64::from(em) * 10.0).round() as i64
+}
+
 // The document core stays layout-free: fontTable substitutes are parsed into
 // `WordDocument::font_table_part` here, and the editor installs them into the
 // font resolver at its own boundary.

@@ -224,6 +224,86 @@ pub fn hyphenation_points(word: &str, language: Option<&str>) -> Vec<usize> {
     language.patterns().points(word)
 }
 
+/// US English dictionary entries where the Word for Windows proofing
+/// engine differs from the TeX patterns. Each list gives the permitted
+/// break offsets, measured by sweeping the space left on the line.
+const WORD_WINDOWS_US_ENGLISH: &[(&str, &[usize])] = &[
+    ("adipiscing", &[6]),
+    ("aliqua", &[2, 3]),
+    ("aliquam", &[2, 3]),
+    ("aliquip", &[2, 3]),
+    ("automatic", &[2, 4, 7]),
+    ("commodo", &[3, 5]),
+    ("complicated", &[3, 6, 9]),
+    ("consectetur", &[3, 6, 8]),
+    ("culpa", &[3]),
+    ("cupidatat", &[2]),
+    ("database", &[2, 4]),
+    ("deserunt", &[4]),
+    ("dolor", &[3]),
+    ("dolore", &[]),
+    ("eiusmod", &[2, 4]),
+    ("elephant", &[2, 3]),
+    ("excepteur", &[2]),
+    ("exercitation", &[2, 4, 6, 8]),
+    ("generally", &[3, 5, 7]),
+    ("history", &[3, 5]),
+    ("hyphenation", &[2, 6, 7]),
+    ("incididunt", &[2]),
+    ("information", &[2, 5]),
+    ("international", &[2, 5, 7, 11]),
+    ("internationalization", &[2, 5, 7, 11, 13, 14, 16]),
+    ("interoperability", &[2, 7, 9, 10, 13]),
+    ("laborum", &[2, 4]),
+    ("lorem", &[2]),
+    ("maintenance", &[6]),
+    ("marker", &[4]),
+    ("minim", &[3]),
+    ("mollit", &[]),
+    ("nostrud", &[]),
+    ("opportunity", &[2, 5, 9]),
+    ("organization", &[2, 5, 6, 8]),
+    ("paragraph", &[3, 4]),
+    ("pariatur", &[4, 5]),
+    ("policy", &[3, 4]),
+    ("processing", &[3]),
+    ("protected", &[3, 7]),
+    ("quantity", &[4, 6]),
+    ("reprehenderit", &[3, 5, 11]),
+    ("reproducibility", &[2, 5, 8, 9, 12]),
+    ("ullamcorper", &[2]),
+    ("velit", &[2]),
+    ("viverra", &[2, 5]),
+    ("voluptate", &[2, 5]),
+];
+
+pub(crate) fn word_windows_hyphenation_points(
+    word: &str,
+    language: Option<&str>,
+    legacy: bool,
+) -> Vec<usize> {
+    // An untagged run has no selected Windows proofing dictionary. Keep
+    // the language-neutral fallback used by hyphenation_points for it.
+    if word.is_ascii()
+        && language.is_some_and(|tag| !tag.trim().is_empty())
+        && Language::of(language) == Some(Language::AmericanEnglish)
+    {
+        if let Some((_, points)) = WORD_WINDOWS_US_ENGLISH
+            .iter()
+            .find(|(entry, _)| word.eq_ignore_ascii_case(entry))
+        {
+            // Word 2013 and newer keep at least three letters on the
+            // following line. Legacy layout accepts a two-letter tail.
+            return points
+                .iter()
+                .copied()
+                .filter(|&p| legacy || p + 3 <= word.len())
+                .collect();
+        }
+    }
+    hyphenation_points(word, language)
+}
+
 /// Word for Mac's US English proofing dictionary differs from TeX at these
 /// breaks, measured in Word: the points it lacks and those it adds.
 const WORD_MAC_US_ENGLISH: &[(&str, &[usize], &[usize])] = &[
@@ -255,6 +335,14 @@ pub(crate) fn word_mac_hyphenation_points(word: &str, language: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_proofing_overrides_require_a_language() {
+        let points = |tag| word_windows_hyphenation_points("hyphenation", tag, false);
+        assert_eq!(points(Some("en-US")), [2, 6, 7]);
+        assert_eq!(points(None), [2, 6]);
+        assert_eq!(points(Some(" ")), points(None));
+    }
 
     fn hyphenated(word: &str, language: Option<&str>) -> String {
         let points = hyphenation_points(word, language);

@@ -120,6 +120,45 @@ class CorpusAuditTests(unittest.TestCase):
             audit.structural_sequence(audit.without_run_typed_beside_object(typed, "Z")),
         )
 
+    def test_typed_prefix_must_preserve_every_original_run(self) -> None:
+        def document(runs: str):
+            return audit.ET.fromstring(
+                f'<w:document xmlns:w="{audit.WORD[1:-1]}"><w:body><w:p>'
+                f'{runs}</w:p></w:body></w:document>'
+            )
+
+        bold = "<w:rPr><w:b/></w:rPr>"
+        italic = "<w:rPr><w:i/></w:rPr>"
+        picture = f"<w:r>{italic}<w:drawing/></w:r>"
+        begin = f'<w:r>{italic}<w:fldChar w:fldCharType="begin"/></w:r>'
+        end = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        result = f"<w:r>{italic}<w:t>4</w:t></w:r>"
+        text = f"<w:r>{bold}<w:t>body</w:t></w:r>"
+        for prefix, donor, other in (
+            (picture, italic, bold),
+            (begin + result + end, bold, italic),
+            (begin + begin + result + end + result + end, bold, italic),
+        ):
+            original = prefix + text
+            source = document(original)
+            typed = f"<w:r>{donor}<w:t>Z</w:t></w:r>"
+            exported = document(typed + original)
+            self.assertTrue(audit.remove_leading_typed_run(source, exported, "Z"))
+            self.assertEqual(audit.ET.tostring(exported), audit.ET.tostring(source))
+            for wrong in (
+                typed.replace(donor, other) + original,
+                typed.replace("Z", "ZZ") + original,
+                typed.replace("<w:t>", "<w:br/><w:t>") + original,
+                typed + prefix + text.replace(bold, italic),
+                typed + original.replace(italic, "", 1),
+                typed + text,
+                typed + typed + original,
+                original + typed,
+            ):
+                self.assertFalse(audit.remove_leading_typed_run(source, document(wrong), "Z"))
+        for plain in (text, begin + result, begin + end):
+            self.assertFalse(audit.remove_leading_typed_run(document(plain), document(typed + plain), "Z"))
+
     def test_text_typed_after_an_anchored_box_leads_the_body_text(self) -> None:
         def document(typed: str, box_text: str = "Box") -> bytes:
             return (

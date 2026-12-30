@@ -36,7 +36,8 @@ mod what_if;
 pub use what_if::{what_if, WhatIf};
 
 use ironcalc_base::cell::CellValue as EngineValue;
-use ironcalc_base::Model;
+use ironcalc_base::expressions::types::CellReferenceIndex;
+use ironcalc_base::{FormulaReads, Model};
 use jade_xlsx_reader::{CellRef, CellValue, DateSystem, Workbook};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -193,6 +194,55 @@ pub struct Session {
     model: Model<'static>,
     projected: Vec<(usize, CellRef)>,
     time_zone: String,
+    /// What the formulas read, once typing has asked for it.
+    reads: Option<FormulaReads>,
+    /// Whether the last evaluation settled every formula for good, so that
+    /// the next one only has to look at what the typed values reach.
+    settled: bool,
+    /// The quarter of an hour of the last evaluation. Text such as "1/2"
+    /// reads as a date of the current year, in any formula; every time zone
+    /// starts its year on a quarter.
+    quarter: i64,
+    /// The values [`Session::put_back`] left for the next evaluation to set.
+    values_put_back: Vec<(usize, CellRef, CellValue)>,
+    /// The formulas whose cached values were replaced with them.
+    formulas_put_back: Vec<(usize, CellRef)>,
+}
+
+impl Session {
+    /// Notes that the workbook went back to holding `values`, and other
+    /// cached values in `formulas`, as Undo and Redo of typing have it. The
+    /// next [`reevaluate`] sets the values along with those typed, and
+    /// answers for the formulas whether or not anything reaches them. None of
+    /// the cells may hold a formula before or after.
+    pub fn put_back(
+        &mut self,
+        values: impl IntoIterator<Item = (usize, CellRef, CellValue)>,
+        formulas: impl IntoIterator<Item = (usize, CellRef)>,
+    ) {
+        self.values_put_back.extend(values);
+        self.formulas_put_back.extend(formulas);
+    }
+}
+
+fn quarter_of(instant: i64) -> i64 {
+    instant.div_euclid(15 * 60 * 1000)
+}
+
+/// Whether no formula shows what the engine says for a function it does not
+/// know. Whether one stands is judged against the workbook each time.
+fn free_of_artifacts(cells: &[ComputedCell]) -> bool {
+    !cells.iter().any(|cell| is_engine_artifact(&cell.value))
+}
+
+/// What [`reevaluate`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reevaluated {
+    /// The formula cells evaluated again, in sheet order. One left out holds
+    /// the value it had.
+    pub cells: Vec<ComputedCell>,
+    /// Whether that is every formula.
+    pub every: bool,
 }
 
 /// [`evaluate_with_manual_filter_rows`], keeping the model when the
@@ -211,7 +261,9 @@ pub fn evaluate_keeping(
 /// Evaluates `workbook` again in the model `session` kept, with the plain
 /// values in `typed` set in it first. `workbook` must be the one the
 /// session evaluated with those values typed into it, and nothing else
-/// changed. `None` when the answer cannot come from the kept model — another
+/// changed. Only the formulas the values reach are evaluated where that is
+/// known to give the same; `every` asks for the value of each formula all
+/// the same. `None` when the answer cannot come from the kept model — another
 /// time zone, or a formula now answered with an engine artifact or spilling
 /// — and a full evaluation has to give it.
 pub fn reevaluate(
@@ -220,55 +272,147 @@ pub fn reevaluate(
     time_zone: &str,
     manual: &std::collections::BTreeMap<String, HashSet<u32>>,
     typed: &[(usize, CellRef, CellValue)],
-) -> Result<Option<Recalculated>> {
+    every: bool,
+) -> Result<Option<Reevaluated>> {
+    use ironcalc_base::date_system::{with_date_system, DateSystem as EngineDateSystem};
     if session.time_zone != time_zone {
         return Ok(None);
     }
+    let mut values = std::mem::take(&mut session.values_put_back);
+    let put_back = std::mem::take(&mut session.formulas_put_back);
+    values.extend_from_slice(typed);
+    let typed = values.as_slice();
     let instant = ironcalc_base::get_milliseconds_since_epoch();
-    with_workbook_scopes(workbook, manual, instant, || {
-        use ironcalc_base::date_system::{with_date_system, DateSystem as EngineDateSystem};
-        let system = match workbook.date_system {
-            DateSystem::Nineteen00 => EngineDateSystem::Excel1900,
-            DateSystem::Nineteen04 => EngineDateSystem::Excel1904,
-        };
-        with_date_system(system, || {
-            for (sheet, reference, value) in typed {
-                if value.is_empty() {
-                    // `set_literal` leaves a cell without a value unset, which
-                    // here still holds the value cleared.
-                    let cell = ironcalc_base::expressions::types::Area {
-                        sheet: *sheet as u32,
-                        row: reference.row as i32 + 1,
-                        column: reference.column as i32 + 1,
-                        width: 1,
-                        height: 1,
-                    };
-                    if session.model.range_clear_contents(&cell).is_err() {
-                        return Ok(None);
-                    }
-                    continue;
+    let system = match workbook.date_system {
+        DateSystem::Nineteen00 => EngineDateSystem::Excel1900,
+        DateSystem::Nineteen04 => EngineDateSystem::Excel1904,
+    };
+    // An error the engine has no value for is set as a formula giving it.
+    let values_only = typed
+        .iter()
+        .all(|(_, _, value)| !matches!(value, CellValue::Error(_)));
+    let same_time = quarter_of(instant) == session.quarter;
+    session.quarter = quarter_of(instant);
+    if !values_only {
+        session.reads = None;
+    } else if session.settled && session.reads.is_none() {
+        session.reads = session.model.formula_reads();
+    }
+    let set = with_date_system(system, || set_typed(&mut session.model, typed));
+    if !set {
+        return Ok(None);
+    }
+    if values_only && same_time && session.settled {
+        if let Some(reads) = &session.reads {
+            let changed: Vec<CellReferenceIndex> = typed
+                .iter()
+                .map(|(sheet, at, _)| CellReferenceIndex {
+                    sheet: *sheet as u32,
+                    row: at.row as i32 + 1,
+                    column: at.column as i32 + 1,
+                })
+                .collect();
+            let model = &mut session.model;
+            let evaluate = || with_date_system(system, || model.evaluate_affected(reads, &changed));
+            // Hidden rows, formats and furigana matter only to formulas that
+            // are evaluated every time.
+            let affected = if reads.has_unconditional() {
+                with_workbook_scopes(workbook, manual, instant, evaluate)
+            } else {
+                ironcalc_base::clock::with_milliseconds(instant, evaluate)
+            };
+            if let Some(affected) = affected {
+                let mut found: Vec<(usize, CellRef)> = affected
+                    .into_iter()
+                    .map(|cell| {
+                        let at = CellRef::new(cell.column as u32 - 1, cell.row as u32 - 1);
+                        (cell.sheet as usize, at)
+                    })
+                    .collect();
+                if !put_back.is_empty() {
+                    // One typed over since holds a value, not an answer.
+                    found.extend(put_back.into_iter().filter(|(sheet, at)| {
+                        workbook.sheets[*sheet]
+                            .cell_at(*at)
+                            .is_some_and(|cell| cell.formula.is_some())
+                    }));
+                    found.sort_unstable_by_key(|(sheet, at)| (*sheet, at.row, at.column));
+                    found.dedup();
                 }
-                set_literal(
-                    &mut session.model,
-                    *sheet as u32,
-                    reference.row as i32 + 1,
-                    reference.column as i32 + 1,
-                    value,
-                );
+                let cells = found
+                    .into_iter()
+                    .map(|(sheet, reference)| {
+                        Ok(ComputedCell {
+                            sheet,
+                            reference,
+                            value: read_cell_value(
+                                &session.model,
+                                sheet as u32,
+                                reference.row as i32 + 1,
+                                reference.column as i32 + 1,
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if free_of_artifacts(&cells) {
+                    if !every {
+                        return Ok(Some(Reevaluated {
+                            cells,
+                            every: false,
+                        }));
+                    }
+                    let round = read_back(&session.model, workbook, &session.projected)?;
+                    return Ok(Some(Reevaluated {
+                        cells: round.cells,
+                        every: true,
+                    }));
+                }
             }
+        }
+    }
+    with_workbook_scopes(workbook, manual, instant, || {
+        with_date_system(system, || {
             session.model.evaluate();
             let round = read_back(&session.model, workbook, &session.projected)?;
             if !round.disqualified.is_empty() || !round.spills.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(Recalculated {
+            session.settled = free_of_artifacts(&round.cells);
+            Ok(Some(Reevaluated {
                 cells: round.cells,
-                skipped: Vec::new(),
-                spills: Vec::new(),
-                dependencies: None,
+                every: true,
             }))
         })
     })
+}
+
+/// Puts the typed values in the model; `false` when it cannot.
+fn set_typed(model: &mut Model<'_>, typed: &[(usize, CellRef, CellValue)]) -> bool {
+    for (sheet, reference, value) in typed {
+        if value.is_empty() {
+            // `set_literal` leaves a cell without a value unset, which here
+            // still holds the value cleared.
+            let cell = ironcalc_base::expressions::types::Area {
+                sheet: *sheet as u32,
+                row: reference.row as i32 + 1,
+                column: reference.column as i32 + 1,
+                width: 1,
+                height: 1,
+            };
+            if model.range_clear_contents(&cell).is_err() {
+                return false;
+            }
+            continue;
+        }
+        set_literal(
+            model,
+            *sheet as u32,
+            reference.row as i32 + 1,
+            reference.column as i32 + 1,
+            value,
+        );
+    }
+    true
 }
 
 /// The time zone as the `'static` string a kept model holds: one copy per
@@ -528,6 +672,11 @@ fn evaluate_at_instant(
         model,
         projected,
         time_zone: time_zone.to_string(),
+        reads: None,
+        settled: free_of_artifacts(&outcome.cells),
+        quarter: quarter_of(ironcalc_base::get_milliseconds_since_epoch()),
+        values_put_back: Vec::new(),
+        formulas_put_back: Vec::new(),
     });
     Ok((outcome, session))
 }

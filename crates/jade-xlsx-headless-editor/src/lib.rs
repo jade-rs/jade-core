@@ -375,20 +375,17 @@ impl TypedReversal {
         }
         for typed in self.cells.iter().rev() {
             let sheet = &mut sheets[typed.sheet];
-            if let Ok(row) = sheet
+            if let Some(cell) = &typed.cell {
+                *cell_entry(sheet, typed.at) = cell.clone();
+            } else if let Ok(row) = sheet
                 .rows
                 .binary_search_by_key(&typed.at.row, |row| row.index)
             {
                 let cells = &mut sheet.rows[row].cells;
-                let found =
-                    cells.binary_search_by_key(&typed.at.column, |cell| cell.reference.column);
-                match (&typed.cell, found) {
-                    (Some(cell), Ok(found)) => cells[found] = cell.clone(),
-                    (Some(cell), Err(position)) => cells.insert(position, cell.clone()),
-                    (None, Ok(found)) => {
-                        cells.remove(found);
-                    }
-                    (None, Err(_)) => {}
+                if let Ok(found) =
+                    cells.binary_search_by_key(&typed.at.column, |cell| cell.reference.column)
+                {
+                    cells.remove(found);
                 }
                 if !typed.row_existed && cells.is_empty() {
                     sheet.rows.remove(row);
@@ -402,6 +399,30 @@ impl TypedReversal {
                 Some(reading) => sheet.phonetic_readings.insert(typed.at, reading.clone()),
                 None => sheet.phonetic_readings.remove(&typed.at),
             };
+        }
+    }
+
+    /// What brings back the model as `workbook` holds it now, before this
+    /// is applied; `after` is the package this one leads to.
+    fn inverse(&self, workbook: &Workbook, after: Vec<jade_opc::EntryFingerprint>) -> Self {
+        Self {
+            after,
+            cells: self
+                .cells
+                .iter()
+                .map(|typed| TypedCell::of(&workbook.sheets[typed.sheet], typed.sheet, typed.at))
+                .collect(),
+            formulas: self
+                .formulas
+                .iter()
+                .filter_map(|(sheet, at, _)| {
+                    let cell = workbook.sheets[*sheet].cell_at(*at)?;
+                    Some((*sheet, *at, cell.value.clone()))
+                })
+                .collect(),
+            full_calculation_on_load: workbook.full_calculation_on_load,
+            calculation: self.calculation,
+            styles: self.styles.as_ref().map(|_| workbook.styles.clone()),
         }
     }
 
@@ -1359,34 +1380,84 @@ impl HeadlessWorkbook {
     }
 
     /// Takes back the last write in place when it was typing the model took
-    /// in place, in the time zone and calculation settings still in force:
-    /// the bytes swapped back and the cells it overwrote put back, rather
-    /// than the package read again. `false`, changing nothing, otherwise.
+    /// in place (see [`Self::swap_typing`]). `false`, changing nothing,
+    /// otherwise.
     fn undo_typing(&mut self) -> Result<bool> {
         let Some(previous) = self.history.last().cloned() else {
             return Ok(false);
         };
-        let Some(reversal) = previous.typed.as_ref().filter(|reversal| {
-            previous.time_zone == self.calculation_time_zone
+        let Some(current) = self.swap_typing(&previous)? else {
+            return Ok(false);
+        };
+        self.history.pop();
+        self.future.push(std::sync::Arc::new(current));
+        Ok(true)
+    }
+
+    /// Reapplies in place typing that [`Self::undo_typing`] took back.
+    fn redo_typing(&mut self) -> Result<bool> {
+        let Some(next) = self.future.last().cloned() else {
+            return Ok(false);
+        };
+        let Some(current) = self.swap_typing(&next)? else {
+            return Ok(false);
+        };
+        self.future.pop();
+        self.history.push(std::sync::Arc::new(current));
+        Ok(true)
+    }
+
+    /// Goes to `target`, one typing write away, in the time zone and
+    /// calculation settings still in force: the bytes swapped and the cells
+    /// that differ put in the model, rather than the package read again.
+    /// Gives the snapshot that leads back; `None`, changing nothing, when
+    /// more than that sets the two apart.
+    fn swap_typing(&mut self, target: &HistorySnapshot) -> Result<Option<HistorySnapshot>> {
+        let Some(reversal) = target.typed.as_ref().filter(|reversal| {
+            target.time_zone == self.calculation_time_zone
                 && reversal.calculation
                     == (
                         self.workbook.calculation_mode,
                         self.workbook.calculate_on_save,
                     )
         }) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let after_print = jade_opc::package_fingerprint(&self.source)?;
-        if after_print != reversal.after {
-            return Ok(false);
+        let left_print = jade_opc::package_fingerprint(&self.source)?;
+        if left_print != reversal.after {
+            return Ok(None);
         }
-        // Validate both packages before changing the source or history.
-        let before_print = jade_opc::package_fingerprint(&previous.bytes)?;
-        self.history.pop();
-        let after = std::mem::replace(&mut self.source, previous.bytes.clone());
+        // Validate both packages before changing the source or the model.
+        let target_print = jade_opc::package_fingerprint(&target.bytes)?;
+        let left = std::mem::replace(&mut self.source, target.bytes.clone());
         // Typing changed values only: what each sheet protects is as it was.
-        self.carry_sheet_states(&after_print, &before_print);
+        self.carry_sheet_states(&left_print, &target_print);
+        let inverse = reversal.inverse(&self.workbook, target_print.clone());
         reversal.apply(&mut self.workbook);
+        // The engine's model follows, unless a formula was typed over: it is
+        // then still in step with the package left, should that come back.
+        let holds_formula = |typed: &TypedCell| {
+            typed
+                .cell
+                .as_ref()
+                .is_some_and(|cell| cell.formula.is_some())
+        };
+        if let Some((print, session)) = &mut self.calc_session {
+            if *print == left_print
+                && !reversal.cells.iter().any(holds_formula)
+                && !inverse.cells.iter().any(holds_formula)
+            {
+                session.put_back(
+                    reversal.cells.iter().map(|typed| {
+                        let cell = typed.cell.as_ref();
+                        let value = cell.map_or(CellValue::Empty, |cell| cell.value.clone());
+                        (typed.sheet, typed.at, value)
+                    }),
+                    reversal.formulas.iter().map(|(sheet, at, _)| (*sheet, *at)),
+                );
+                print.clone_from(&target_print);
+            }
+        }
         // The view lays out again only the rows of the cells put back.
         let mut cells: Vec<(usize, CellRef)> = reversal
             .cells
@@ -1395,33 +1466,35 @@ impl HeadlessWorkbook {
             .collect();
         cells.extend(reversal.formulas.iter().map(|(sheet, at, _)| (*sheet, *at)));
         self.typed_changes = Some(TypedChanges {
-            before: after_print,
-            after: before_print,
+            before: left_print,
+            after: target_print,
             cells,
         });
         debug_assert_eq!(
             Some(&self.workbook),
             jade_xlsx_reader::read_xlsx(&self.source).ok().as_ref(),
-            "typing taken back in place reads as the package it restores"
+            "typing taken back or reapplied in place reads as the package it gives"
         );
         let current = HistorySnapshot {
-            bytes: after,
-            time_zone: std::mem::replace(&mut self.source_time_zone, previous.time_zone.clone()),
+            bytes: left,
+            time_zone: std::mem::replace(&mut self.source_time_zone, target.time_zone.clone()),
             filter_row_state: std::mem::replace(
                 &mut self.filter_row_state,
-                previous.filter_row_state.clone(),
+                target.filter_row_state.clone(),
             ),
-            typed: None,
+            typed: Some(inverse),
         };
-        self.future.push(std::sync::Arc::new(current));
         self.prune_range_grants();
         self.automatic_height_base = None;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
-        Ok(true)
+        Ok(Some(current))
     }
 
     /// Reapplies the last undone write. Returns `false` when there is none.
     pub fn redo(&mut self) -> Result<bool> {
+        if self.redo_typing()? {
+            return Ok(true);
+        }
         let Some(next) = self.future.last().cloned() else {
             return Ok(false);
         };
@@ -2211,6 +2284,7 @@ impl HeadlessWorkbook {
                         &self.calculation_time_zone,
                         &manual,
                         &typed,
+                        charts,
                     )
                 }) {
                     kept = Some((outcome, session));
@@ -2219,19 +2293,17 @@ impl HeadlessWorkbook {
         }
         let (outcome, session) = match kept {
             Some((outcome, session)) => {
-                debug_assert_eq!(
-                    Some(&outcome.cells),
-                    jade_xlsx_calc::evaluate_with_manual_filter_rows(
-                        &self.workbook,
-                        &self.calculation_time_zone,
-                        &manual,
-                    )
-                    .ok()
-                    .as_ref()
-                    .map(|fresh| &fresh.cells),
+                debug_assert!(
+                    self.answers_as_a_fresh_model(&outcome, &manual),
                     "the kept model answers as a model built afresh"
                 );
-                (outcome, Some(session))
+                (
+                    jade_xlsx_calc::Recalculated {
+                        cells: outcome.cells,
+                        ..Default::default()
+                    },
+                    Some(session),
+                )
             }
             None if !calculates => (
                 jade_xlsx_calc::Recalculated {
@@ -2396,6 +2468,35 @@ impl HeadlessWorkbook {
         }
         self.source_time_zone = self.calculation_time_zone.clone();
         Ok(true)
+    }
+
+    /// Whether the kept model's answer is what evaluating the workbook from
+    /// its cells gives, the formulas it left alone holding their values.
+    fn answers_as_a_fresh_model(
+        &self,
+        outcome: &jade_xlsx_calc::Reevaluated,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> bool {
+        let Ok(fresh) = jade_xlsx_calc::evaluate_with_manual_filter_rows(
+            &self.workbook,
+            &self.calculation_time_zone,
+            manual,
+        ) else {
+            return false;
+        };
+        if outcome.every {
+            return outcome.cells == fresh.cells;
+        }
+        let mut again = outcome.cells.iter().peekable();
+        let same = fresh.cells.iter().all(|cell| {
+            let found = again
+                .next_if(|found| (found.sheet, found.reference) == (cell.sheet, cell.reference));
+            match found {
+                Some(found) => found == cell,
+                None => self.cached_value(cell.sheet, cell.reference) == cell.value,
+            }
+        });
+        same && again.next().is_none()
     }
 
     /// The cells the last write changed when it was typing — the values typed

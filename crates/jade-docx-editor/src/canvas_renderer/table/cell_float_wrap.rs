@@ -176,7 +176,8 @@ impl CellFloatWrap {
             table,
             1,
         )?;
-        let y = compute_floating_table_y(0.0, 0.0, 0.0, 0.0, layout.height, table)?;
+        // A paragraph-relative displacement is independent of page parity.
+        let y = compute_floating_table_y(0.0, 0.0, 0.0, 0.0, layout.height, table, None, 1)?;
         let bounds = floating_table_text_exclusion(
             table,
             FloatingTableFrame {

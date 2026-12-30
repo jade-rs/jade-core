@@ -243,6 +243,31 @@ impl FontLibrary {
         })
     }
 
+    /// Resolve an Office or application font already selected from the
+    /// Windows inventory. A printer lookup must not scan the host a second time.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn indexed_face(family: &str, bold: bool, italic: bool) -> Option<FontFace> {
+        let library = Self::system_cache().get()?;
+        let weight = if bold { 700 } else { 400 };
+        library
+            .faces_for([family])
+            .0
+            .into_iter()
+            .filter(|face| face.italic == italic && (face.weight >= 600) == bold)
+            .min_by_key(|face| face.weight.abs_diff(weight))
+    }
+
+    /// Initialize a dedicated renderer process with a private font inventory.
+    /// Resolving DOCX aliases and opening printer faces must consult the same
+    /// index. Never replace an existing inventory or install fonts on the host.
+    pub fn initialize_for_process(self) -> Result<&'static Self, &'static str> {
+        let inventory = Self::system_cache();
+        inventory
+            .set(self)
+            .map_err(|_| "font inventory already initialized for this layout platform")?;
+        inventory.get().ok_or("font inventory not initialized")
+    }
+
     /// The faces in `directories` only.
     pub fn in_directories(directories: &[PathBuf]) -> Self {
         let mut database = fontdb::Database::new();
@@ -612,6 +637,16 @@ fn word_families_with_fallbacks(names: PackageFontNames) -> BTreeSet<String> {
         &mut families,
     );
     for name in &named {
+        if jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && !FontLibrary::system().has(name)
+        {
+            if let Some(face) =
+                jade_docx_layout::font_resolver::windows_implicit_font_substitute(name)
+            {
+                families.insert(face.to_string());
+            }
+        }
         let name: Rc<str> = Rc::from(name.as_str());
         for language in [None, Some("ja-JP")] {
             let properties = RunProperties {

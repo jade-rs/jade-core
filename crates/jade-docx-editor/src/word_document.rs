@@ -3048,7 +3048,9 @@ impl WordDocument {
     /// Edits through the headless API, the command executor and story
     /// replacement build the tree first; [`Self::export_docx`] before it
     /// writes the document as loaded. A document whose first paint depends
-    /// on the tree (a legacy check box, an HTML altChunk) gets it here.
+    /// on the tree (a legacy check box, an HTML altChunk, or a dirty
+    /// Windows table of contents) gets it here. Unlike the editing loader,
+    /// this refreshes unlocked dirty tables of contents for first paint.
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(data_len = data.len())))]
     pub async fn load_for_initial_render(
         data: &[u8],
@@ -3067,11 +3069,15 @@ impl WordDocument {
 
     /// The parser for stories that are laid out under `settings`.
     fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
+        // The Windows printer also starts a fresh text matrix at both
+        // edges of the result in documents that retain automatic spacing.
         DocumentParser::new().marking_field_results(
-            jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
-                &settings.compat,
-                settings.compatibility_mode,
-            ),
+            word_layout_platform() == WordLayoutPlatform::Windows
+                || jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
+                    &settings.compat,
+                    settings.compatibility_mode,
+                ),
         )
     }
 
@@ -3136,6 +3142,7 @@ impl WordDocument {
         document.load_part(&doc_target)?;
         document.document_part = document.parts.get(&doc_target).cloned();
 
+        let mut refresh_contents = false;
         // Parse the document XML if loaded
         if let Some(doc_part) = document.document_part.clone() {
             // Text that names a theme colour takes it from the theme, as Word
@@ -3170,7 +3177,11 @@ impl WordDocument {
                 reading_theme.as_ref(),
                 &reading_settings.color_scheme_mapping,
             );
-            let parser = Self::story_parser(&reading_settings);
+            let windows_first_paint = !parse_roundtrip_xml
+                && jade_docx_reader::word_platform::word_layout_platform()
+                    == jade_docx_reader::word_platform::WordLayoutPlatform::Windows;
+            let parser = Self::story_parser(&reading_settings)
+                .formatting_windows_counters(windows_first_paint);
             // When the raw tree is needed, one tokenization feeds both the
             // layout model and the lossless tree patched on save. Initial
             // rendering can defer building that tree until the first edit.
@@ -3179,8 +3190,17 @@ impl WordDocument {
             // document with them builds the tree now: a legacy check box draws
             // its box from a result only the tree supplies, and an HTML
             // altChunk inserts paragraphs that a later attach would misalign.
-            let parse_roundtrip_xml =
-                parse_roundtrip_xml || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
+            // A dirty TOC can span paragraphs inside a content control. The
+            // field markers, lock and XML insertion point live in the tree.
+            // Full round-trip loads also run inside edits that deliberately
+            // write a dirty field. Refreshing there would overwrite an edit
+            // and invalidate its bookmark, comment and selection offsets.
+            refresh_contents = windows_first_paint
+                && doc_part.content.contains("dirty")
+                && doc_part.content.contains("instrText");
+            let parse_roundtrip_xml = parse_roundtrip_xml
+                || refresh_contents
+                || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
             let mut parsed_doc = if parse_roundtrip_xml {
                 let (parsed_doc, raw_document) =
                     parser.parse_normalized_document_xml_with_raw_tree(&doc_part.content)?;
@@ -3570,12 +3590,12 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
-            if jade_docx_reader::word_platform::word_layout_platform()
-                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
-            {
-                let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
-                if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
-                    let margins = jade_docx_reader::web_settings::div_left_margins(web_settings);
+            if let (Some(web_settings), Some(body)) = (
+                document.loaded_related_part(RelationshipTypes::WebSettings),
+                parsed_doc.body.as_mut(),
+            ) {
+                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
+                if !margins.is_empty() {
                     Self::apply_web_div_margins(&mut body.elements, &margins);
                 }
             }
@@ -3643,6 +3663,9 @@ impl WordDocument {
         }
 
         document.rebuild_paragraph_surfaces();
+        if refresh_contents {
+            document.refresh_dirty_tables_of_contents();
+        }
         document.refresh_revision_counter();
         if options.record_changes_enabled()
             || document.saved_change_tracking_enabled()
@@ -3752,15 +3775,23 @@ impl WordDocument {
             })
     }
 
-    /// Word for Mac 16.118 moves a paragraph with a `w:divId` right by its
-    /// `div`'s left margin, on top of the paragraph's own indent.
-    fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
+    /// Word on Windows and Mac adds the enclosing HTML divisions'
+    /// margins to the paragraph's own indents in print layout.
+    fn apply_web_div_margins(
+        elements: &mut [BodyElement],
+        margins: &HashMap<String, jade_docx_reader::web_settings::DivMargins>,
+    ) {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
                     if let Some(props) = paragraph.properties.as_mut() {
-                        if let Some(left) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
-                            props.div_left_margin = *left;
+                        if let Some(div) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
+                            props.div_left_margin = div.left;
+                            if jade_docx_reader::word_platform::word_layout_platform()
+                                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+                            {
+                                props.div_right_margin = div.right;
+                            }
                         }
                     }
                 }
@@ -4290,6 +4321,7 @@ impl WordDocument {
                         &mut counter,
                         referenced.contains(&index).then_some(index),
                         &mut labels,
+                        false,
                     );
                 }
             }
@@ -4336,14 +4368,15 @@ impl WordDocument {
     }
 
     /// Advances the list counters through `element` in document order and
-    /// records the label when this top-level paragraph is referenced and its
-    /// level text names only its own level.
+    /// records the label of a selected top-level paragraph. A TOC includes
+    /// ancestor numbers. A numbered REF is limited to its own level.
     fn count_list_labels(
         element: &BodyElement,
         numbering: &NumberingPart,
         counter: &mut NumberingCounter,
         top_level_index: Option<usize>,
         labels: &mut HashMap<usize, String>,
+        include_ancestors: bool,
     ) {
         match element {
             BodyElement::Paragraph(paragraph) => {
@@ -4375,7 +4408,7 @@ impl WordDocument {
                     text.match_indices('%')
                         .all(|(at, _)| text[at..].starts_with(&own))
                 });
-                if own_level_only {
+                if include_ancestors || own_level_only {
                     // The number without the level's suffix (space or tab).
                     let label = numbering.format_number(num_id, level, counter);
                     labels.insert(index, label.trim_end().to_string());
@@ -4388,7 +4421,14 @@ impl WordDocument {
                     .flat_map(|row| row.cells.iter())
                     .flat_map(|cell| cell.blocks.iter())
                 {
-                    Self::count_list_labels(block, numbering, counter, None, labels);
+                    Self::count_list_labels(
+                        block,
+                        numbering,
+                        counter,
+                        None,
+                        labels,
+                        include_ancestors,
+                    );
                 }
             }
             BodyElement::Math(_) => {}
@@ -4995,19 +5035,19 @@ impl WordDocument {
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
             let mut keeps_style_indent = false;
-            if jade_docx_reader::word_platform::word_layout_platform()
+            let numbering = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.numbering.as_ref());
+            if numbering.is_some_and(|n| n.id.as_deref() == Some("0")) {
+                // Explicitly cancelling numbering also cancels the style's
+                // left and first-line indent on both platforms. The paragraph's
+                // own indent and any style tab stops still apply.
+                style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
+            } else if jade_docx_reader::word_platform::word_layout_platform()
                 == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
             {
-                let numbering = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.numbering.as_ref());
-                if numbering.is_some_and(|numbering| numbering.id.as_deref() == Some("0")) {
-                    // Taking the numbering off a paragraph takes away the
-                    // style's left and first-line indent too, whether or not
-                    // the style numbers its paragraphs.
-                    style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
-                } else if let Some(numbering) = numbering {
+                if let Some(numbering) = numbering {
                     keeps_style_indent =
                         numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
                 } else if let Some((own, indent)) =
@@ -5773,14 +5813,15 @@ impl WordDocument {
     /// numbering at edit time, as a load resolves it. `direct_indent` is the
     /// paragraph's own `w:ind`. A numbered paragraph takes the level's
     /// left/hanging indent wherever its own leaves a group unset (the
-    /// style-filled values are dropped), and a paragraph that lost its
-    /// numbering takes the style's again. Word inherits per group: a direct
+    /// style-filled values are dropped). Removing the property restores
+    /// inheritance, but an explicit zero still suppresses it. Word inherits
+    /// per group: a direct
     /// `w:firstLine` alone kept the style's left indent in place of the
     /// level's, so the list drew at the style's indent until reopened.
     pub(crate) fn apply_numbering_indent_precedence(
         &mut self,
         paragraph_index: usize,
-        numbered: bool,
+        has_numbering_override: bool,
         direct_indent: Option<Indent>,
     ) {
         let style_indent = {
@@ -5810,18 +5851,50 @@ impl WordDocument {
             return;
         };
         let props = paragraph.properties.get_or_insert_with(Default::default);
-        let fallback = if numbered {
+        let fallback = if has_numbering_override {
             style_indent.as_ref().map(Self::right_indent_only)
         } else {
             style_indent
         };
         props.indent = match (direct_indent, fallback) {
             (Some(mut direct), Some(fallback)) => {
-                Self::fill_missing_indent_groups(&mut direct, &fallback);
+                Self::fill_missing_style_indent(&mut direct, &fallback);
                 Some(direct)
             }
             (direct, fallback) => direct.or(fallback),
         };
+    }
+
+    fn fill_missing_style_indent(target: &mut Indent, fallback: &Indent) {
+        // Windows Word cascades the character units separately from
+        // the twip values. A paragraph can repeat w:left and w:hanging
+        // in twips while retaining the style's w:leftChars. An authored
+        // character value, including zero, replaces the inherited unit.
+        if jade_docx_reader::word_platform::word_layout_platform()
+            == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+        {
+            if (target.left.is_some() || target.start.is_some())
+                && target.left_chars.is_none()
+                && target.start_chars.is_none()
+            {
+                target.left_chars = fallback.left_chars.filter(|&v| v != 0);
+                target.start_chars = fallback.start_chars.filter(|&v| v != 0);
+            }
+            if (target.hanging.is_some() || target.first_line.is_some())
+                && target.hanging_chars.is_none()
+                && target.first_line_chars.is_none()
+            {
+                target.hanging_chars = fallback.hanging_chars.filter(|&v| v != 0);
+                target.first_line_chars = fallback.first_line_chars.filter(|&v| v != 0);
+            } else if target.hanging_chars == Some(0)
+                && target.hanging.is_none()
+                && target.first_line.is_none()
+            {
+                target.hanging = fallback.hanging;
+                target.first_line = fallback.first_line;
+            }
+        }
+        Self::fill_missing_indent_groups(target, fallback);
     }
 
     fn fill_missing_indent_groups(target: &mut Indent, fallback: &Indent) {
@@ -5914,7 +5987,7 @@ impl WordDocument {
                         &Self::right_indent_only(fallback_indent),
                     );
                 } else {
-                    Self::fill_missing_indent_groups(target_indent, fallback_indent);
+                    Self::fill_missing_style_indent(target_indent, fallback_indent);
                 }
             }
             _ => {}
@@ -18095,6 +18168,7 @@ impl WordDocument {
             paragraph.runs.extend(tail);
             run_index
         };
+        self.apply_run_font_defaults_at(paragraph_index);
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
         self.rebuild_paragraph_surfaces();
         Ok(inserted_run_index)
@@ -18273,6 +18347,9 @@ impl WordDocument {
             run_index
         };
 
+        // An empty paragraph has no neighbouring run to copy. Resolve the
+        // drawing font as on load, keeping inherited formatting out of rPr.
+        self.apply_run_font_defaults_at(paragraph_index);
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
         self.rebuild_paragraph_surfaces();
         Ok(inserted_run_index)
@@ -27572,19 +27649,89 @@ impl WordDocument {
             .into_iter()
             .nth(index)
             .ok_or_else(|| "no table of contents found to update".to_string())?;
-        if self.validate_field_block(&block)? {
+        self.update_table_of_contents_block(&block, false)
+    }
+
+    /// Windows Word refreshes a dirty TOC on open, even if the saved
+    /// result already has text. A dirty nested PAGEREF is independent.
+    fn refresh_dirty_tables_of_contents(&mut self) {
+        let blocks = self.tables_of_contents();
+        if blocks.is_empty() || self.document_protection().is_some_and(|p| p.enforced) {
+            return;
+        }
+        // In reverse order an inserted entry cannot move an earlier block.
+        for block in blocks.iter().rev() {
+            let Some(raw) = self.raw_document.as_ref() else {
+                return;
+            };
+            let Some(first) = self
+                .paragraph(block.start)
+                .and_then(|p| p.node_id)
+                .and_then(|id| raw.element(id))
+            else {
+                continue;
+            };
+            let mut begin = None;
+            Self::visit_field_markers(first, &mut |marker| {
+                if let FieldMarker::Begin(id, locked) = marker {
+                    begin.get_or_insert((id, locked));
+                }
+            });
+            let Some((id, false)) = begin else { continue };
+            let dirty = raw.element(id).is_some_and(|element| {
+                element.attributes.iter().any(|attr| {
+                    attr.name == "w:dirty" && matches!(attr.value.as_str(), "1" | "true" | "on")
+                })
+            });
+            if !dirty
+                || self
+                    .edit_refusal(
+                        TextPosition::new(block.start, 0),
+                        TextPosition::new(block.end, self.rendered_paragraph_len(block.end)),
+                        true,
+                    )
+                    .is_some()
+            {
+                continue;
+            }
+            // A regeneration can fail after removing the saved result.
+            // Fall back to it atomically, including bookmarks and node IDs.
+            if let Some(snapshot) = self.snapshot() {
+                if self.update_table_of_contents_block(block, true).is_err() {
+                    self.restore_snapshot(snapshot);
+                }
+            }
+        }
+    }
+
+    fn update_table_of_contents_block(
+        &mut self,
+        block: &FieldBlock,
+        on_open: bool,
+    ) -> Result<usize, String> {
+        if self.validate_field_block(block)? {
             return Err("the table of contents is locked".to_string());
         }
         let options = crate::document::parse_toc_switches(&block.instruction);
-        let leader = self.toc_leader(&block);
+        let leader = self.toc_leader(block);
         Self::validate_toc_input(&options, &leader)?;
-        self.replace_field_block_content(&block, |document, start, location, tab_twips| {
+        self.replace_field_block_content(block, |document, start, location, tab_twips| {
+            // The generated page-number tab is half a point inside the
+            // right margin (9350 twips for a 6.5-inch text column).
+            let tab_twips = if on_open {
+                (tab_twips - 10).max(0)
+            } else {
+                tab_twips
+            };
             document.generate_and_insert_toc_at(
                 start,
                 &options,
                 &leader,
                 Some(location),
-                Some(&block.instruction),
+                Some(TocRefresh {
+                    instruction: &block.instruction,
+                    on_open,
+                }),
                 Some(tab_twips),
             )
         })
@@ -27700,7 +27847,7 @@ impl WordDocument {
         options: &TocOptions,
         leader: &str,
         location: Option<(XmlNodeId, usize)>,
-        original_instruction: Option<&str>,
+        refresh: Option<TocRefresh<'_>>,
         tab_twips: Option<i64>,
     ) -> Result<usize, String> {
         Self::validate_toc_input(options, leader)?;
@@ -27786,8 +27933,8 @@ impl WordDocument {
         }
         // Updating the result does not edit the field's code. Keep switches
         // that TocOptions does not model, including general format switches.
-        if let Some(original) = original_instruction {
-            toc_instruction = original.to_string();
+        if let Some(original) = refresh {
+            toc_instruction = original.instruction.to_string();
         }
         // Word does not fail when a generated table of contents collects no
         // headings — it inserts the field with the placeholder result
@@ -27828,24 +27975,38 @@ impl WordDocument {
 
         let tab_pos_twips =
             tab_twips.unwrap_or_else(|| self.field_tab_position_twips_at(body_insert_index));
-        let tab_pos_pt = tab_pos_twips as f32 / 20.0;
 
-        // Build the model paragraphs and the matching raw <w:p> XML fragment.
-        let entry_count = entries.len();
-        let mut model_paragraphs: Vec<Paragraph> = Vec::with_capacity(entry_count);
+        // Word puts the closing field run on a line of its own when it
+        // refreshes a TOC on open. This line contributes to pagination and
+        // bookmark offsets, but is not itself an entry.
+        let separate_end = refresh.is_some_and(|r| r.on_open);
+        let numbered = if options.caption_label.is_none()
+            && !options.use_toc_entry_fields
+            && jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+        {
+            self.numbered_toc_headings(&entries)
+        } else {
+            HashMap::new()
+        };
+        let paragraph_count = entries.len() + usize::from(separate_end);
         let mut xml = String::from(
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
         );
         for (index, entry) in entries.iter().enumerate() {
             let is_first = index == 0;
-            let is_last = index + 1 == entry_count;
+            let is_last = index + 1 == paragraph_count;
             let bookmark = entry.bookmark.as_deref().unwrap_or("_Toc0");
             let hide_page_number =
                 entry.hide_page_number || options.hides_page_number_at_level(entry.level);
             let paragraph_style = if options.caption_label.is_some() {
                 "TableofFigures".to_string()
             } else {
-                format!("TOC{}", entry.level)
+                self.styles_part
+                    .as_ref()
+                    .and_then(|styles| styles.toc_paragraph_style_id(entry.level))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("TOC{}", entry.level))
             };
             // `TOC \\s IDENTIFIER` prefixes the page number with the latest
             // matching SEQ result at the source paragraph. Keep that prefix in
@@ -27861,19 +28022,6 @@ impl WordDocument {
                         format!("{}{}", value, sequence.separator.as_deref().unwrap_or("-"))
                     })
             });
-            model_paragraphs.push(Self::build_toc_entry_paragraph(
-                entry,
-                bookmark,
-                tab_pos_pt,
-                TocEntryModelOptions {
-                    leader,
-                    hide_page_number,
-                    hyperlinks: options.hyperlinks,
-                    page_number_separator: page_number_separator.as_deref(),
-                    sequence_page_prefix: sequence_page_prefix.as_deref(),
-                    paragraph_style: &paragraph_style,
-                },
-            ));
             xml.push_str(&Self::build_toc_entry_xml(
                 entry,
                 bookmark,
@@ -27888,15 +28036,19 @@ impl WordDocument {
                     page_number_separator: page_number_separator.as_deref(),
                     sequence_page_prefix: sequence_page_prefix.as_deref(),
                     paragraph_style: &paragraph_style,
+                    heading_number: numbered.get(&entry.paragraph),
                 },
             ));
+        }
+        if separate_end {
+            xml.push_str(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
         }
         xml.push_str("</w:body></w:document>");
         let model_paragraphs = self.read_generated_paragraphs(&xml)?;
 
         // Parse the fragment and lift the generated <w:p> nodes.
         let raw_paragraphs = Self::parse_body_paragraph_nodes(&xml)?;
-        if raw_paragraphs.len() != entry_count || model_paragraphs.len() != entry_count {
+        if raw_paragraphs.len() != paragraph_count || model_paragraphs.len() != paragraph_count {
             return Err("failed to build table-of-contents XML".to_string());
         }
 
@@ -27914,14 +28066,13 @@ impl WordDocument {
                 body.elements
                     .insert(insert_at + offset, BodyElement::from_paragraph(paragraph));
             }
-            // The bookmarks after the contents — the headings' among them —
-            // move down with their paragraphs.
+            // The bookmarks after the contents move down with their paragraphs.
             for bookmark in &mut document.bookmarks {
                 if bookmark.start_paragraph >= insert_at {
-                    bookmark.start_paragraph += entry_count;
+                    bookmark.start_paragraph += paragraph_count;
                 }
                 if bookmark.end_paragraph >= insert_at {
-                    bookmark.end_paragraph += entry_count;
+                    bookmark.end_paragraph += paragraph_count;
                 }
             }
         }
@@ -27935,7 +28086,7 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
-        Ok(entry_count)
+        Ok(entries.len())
     }
 
     /// Inserts a `TOC` field whose only result is the placeholder line
@@ -28075,75 +28226,115 @@ impl WordDocument {
         }
     }
 
-    /// Builds the model paragraph for a single TOC entry: heading text, the
-    /// default tab or `\p` separator, and a `PAGEREF` page-number run. When
-    /// enabled, all three pieces carry the entry hyperlink.
-    fn build_toc_entry_paragraph(
-        entry: &TocEntry,
-        bookmark: &str,
-        tab_pos_pt: f32,
-        options: TocEntryModelOptions,
-    ) -> Paragraph {
-        let hyperlink = options.hyperlinks.then(|| RunHyperlink {
-            anchor: Some(bookmark.to_string()),
-            ..RunHyperlink::default()
-        });
-        let mut text_run = blank_run(&entry.text);
-        text_run.hyperlink = hyperlink.clone();
-        let mut runs = vec![text_run];
-        let mut tabs = Vec::new();
-        if !options.hide_page_number {
-            let mut separator_run = blank_run(options.page_number_separator.unwrap_or("\t"));
-            separator_run.hyperlink = hyperlink.clone();
-            let sequence_run = options.sequence_page_prefix.map(|prefix| {
-                let mut run = blank_run(prefix);
-                run.hyperlink = hyperlink.clone();
-                run
-            });
-            let mut page_run = blank_run("");
-            page_run.field = Some(RunField {
-                word_mac_body_result: None,
-                kind: RunFieldKind::PageRef {
-                    name: bookmark.to_string(),
-                    hyperlink: options.hyperlinks,
-                    relative_position: false,
-                },
-                cached_text: Some("1".to_string()),
-                source_field_id: None,
-                resolved_value: None,
-            });
-            page_run.hyperlink = hyperlink;
-            runs.push(separator_run);
-            if let Some(sequence_run) = sequence_run {
-                runs.push(sequence_run);
-            }
-            runs.push(page_run);
-            // A custom `\p` separator replaces the complete default tab
-            // presentation, including its right alignment and dot leader.
-            if options.page_number_separator.is_none() {
-                tabs.push(TabStop {
-                    kind: Some("right".to_string()),
-                    position: Some(tab_pos_pt),
-                    leader: Some(options.leader.to_string()),
+    /// Walk all lists in document order, including items outside the
+    /// TOC. Only headings acquire a number in their generated text.
+    fn numbered_toc_headings(&self, entries: &[TocEntry]) -> HashMap<usize, TocHeadingNumber> {
+        let mut result = HashMap::new();
+        let Some(doc) = self.document.as_ref() else {
+            return result;
+        };
+        let (Some(body), Some(numbering)) = (&doc.body, self.numbering_part.as_ref()) else {
+            return result;
+        };
+        let wanted: HashSet<_> = entries.iter().map(|e| e.paragraph).collect();
+        let mut counter = NumberingCounter::new();
+        let mut labels = HashMap::new();
+        for (i, element) in body.elements.iter().enumerate() {
+            Self::count_list_labels(
+                element,
+                numbering,
+                &mut counter,
+                wanted.contains(&i).then_some(i),
+                &mut labels,
+                true,
+            );
+        }
+        if labels.is_empty() {
+            return result;
+        }
+        // The built-in TOC styles progress by one Japanese character.
+        // A document can replace the stops, including with zero indents.
+        const STEP: i64 = 210;
+        let styles = self.styles_part.as_ref();
+        let levels: Vec<_> = (1_u8..=9)
+            .map(|level| {
+                let indent = styles.and_then(|s| s.toc_level_indent(level));
+                let left = indent.as_ref().map_or(i64::from(level - 1) * STEP, |i| {
+                    (i.physical_left(false).unwrap_or_default() * 20.0).round() as i64
                 });
-            }
+                let chars = indent
+                    .and_then(|i| i.physical_left_chars(false))
+                    .map(|chars| i64::from(chars) * STEP / 100);
+                (left, chars)
+            })
+            .collect();
+        for entry in entries {
+            let index = entry.paragraph;
+            let Some(label) = labels.remove(&index).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(props) = body
+                .elements
+                .get(index)
+                .and_then(BodyElement::as_paragraph)
+                .and_then(|p| p.properties.as_ref())
+                .and_then(|p| p.numbering.as_ref())
+            else {
+                continue;
+            };
+            let info = props
+                .list_id()
+                .and_then(|id| numbering.get_level_info(id, props.level?));
+            let Some(info) = info else { continue };
+            let Some(&(left, chars)) = levels.get(usize::from(entry.level.saturating_sub(1)))
+            else {
+                continue;
+            };
+            let fonts = info.run_props.as_ref().and_then(|r| r.fonts.clone());
+            let tab = if info.suffix.as_deref().is_none_or(|s| s == "tab") {
+                let declared = styles
+                    .and_then(|s| s.resolve_run_properties(s.toc_paragraph_style_id(entry.level)?));
+                let east_asia = fonts
+                    .as_ref()
+                    .and_then(|f| f.east_asia.as_deref())
+                    .or_else(|| declared.as_ref()?.fonts.as_ref()?.east_asia.as_deref());
+                let style = styles.and_then(|s| {
+                    let label_style = fonts.clone().map(|f| RunProperties {
+                        fonts: Some(f),
+                        ..Default::default()
+                    });
+                    s.resolve_effective_run_properties(
+                        s.toc_paragraph_style_id(entry.level),
+                        label_style.as_ref(),
+                    )
+                });
+                let width = crate::windows_toc_label_width_twips(style.as_ref(), east_asia, &label);
+                let edge = chars.unwrap_or(left) + width + STEP;
+                Some(
+                    levels
+                        .iter()
+                        .map(|&(pos, _)| pos)
+                        .filter(|&pos| pos > edge)
+                        .min()
+                        .unwrap_or_else(|| (edge / STEP + 1) * STEP),
+                )
+            } else {
+                None
+            };
+            result.insert(
+                index,
+                TocHeadingNumber {
+                    label,
+                    fonts,
+                    tab,
+                    left: chars,
+                },
+            );
         }
-        Paragraph {
-            runs,
-            properties: Some(ParagraphProperties {
-                style: Some(options.paragraph_style.into()),
-                tabs,
-                ..ParagraphProperties::default()
-            }),
-            node_id: None,
-            comment_ranges: Vec::new(),
-            comment_markers: Vec::new(),
-        }
+        result
     }
 
-    /// Builds the raw `<w:p>` XML for a single TOC entry. The first entry opens
-    /// the `TOC` field (begin/instr/separate) and the last closes it (end), so
-    /// the generated block round-trips as a recognizable TOC field.
+    /// Build the entry's result and its share of the enclosing field.
     fn build_toc_entry_xml(
         entry: &TocEntry,
         bookmark: &str,
@@ -28152,7 +28343,36 @@ impl WordDocument {
         field_options: TocEntryFieldOptions,
     ) -> String {
         let bm = xml_escape_attr(bookmark);
-        let text_runs = toc_entry_text_runs_xml(&entry.text);
+        let mut text_runs = String::new();
+        let mut indent = String::new();
+        let mut stops = String::new();
+        if let Some(number) = field_options.heading_number {
+            // List typography belongs to the label. The tab and heading
+            // text use the TOC paragraph's own font slots.
+            text_runs.push_str("<w:r>");
+            if let Some(fonts) = number.fonts.as_ref().filter(|f| !f.is_empty()) {
+                text_runs.push_str("<w:rPr><w:rFonts");
+                for (name, value) in Self::run_font_attributes(fonts) {
+                    if let Some(value) = value {
+                        text_runs.push_str(&format!(r#" {name}="{}""#, xml_escape_attr(value)));
+                    }
+                }
+                text_runs.push_str("/></w:rPr>");
+            }
+            text_runs.push_str("<w:t xml:space=\"preserve\">");
+            text_runs.push_str(&xml_escape_text(&number.label));
+            text_runs.push_str("</w:t></w:r>");
+            if let Some(left) = number.left {
+                indent = format!(r#"<w:ind w:left="{left}"/>"#);
+            }
+            if let Some(pos) = number.tab {
+                stops = format!(r#"<w:tab w:val="left" w:pos="{pos}"/>"#);
+                text_runs.push_str("<w:r><w:tab/></w:r>");
+            } else {
+                text_runs.push_str("<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+            }
+        }
+        text_runs.push_str(&toc_entry_text_runs_xml(&entry.text));
         let field_begin = if field_options.is_first {
             format!(
                 "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
@@ -28168,15 +28388,16 @@ impl WordDocument {
         } else {
             String::new()
         };
-        let tabs = if field_options.hide_page_number
-            || field_options.page_number_separator.is_some()
-        {
+        if !field_options.hide_page_number && field_options.page_number_separator.is_none() {
+            stops.push_str(&format!(
+                "<w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{tab_pos_twips}\"/>",
+                field_options.leader
+            ));
+        }
+        let tabs = if stops.is_empty() {
             String::new()
         } else {
-            format!(
-                "<w:tabs><w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{tab_pos_twips}\"/></w:tabs>",
-                field_options.leader
-            )
+            format!("<w:tabs>{stops}</w:tabs>")
         };
         let page_number = if field_options.hide_page_number {
             String::new()
@@ -28217,7 +28438,7 @@ impl WordDocument {
         };
         format!(
             "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>\
-             {tabs}</w:pPr>\
+             {tabs}{indent}</w:pPr>\
              {begin}\
              {entry_contents}\
              {end}</w:p>",
@@ -40426,7 +40647,19 @@ impl WordDocument {
     }
 
     pub fn remove_paragraph_at(&mut self, index: usize) -> bool {
-        let surface = match self.paragraph_surfaces.get(index).cloned() {
+        self.remove_paragraph_at_impl(index, true)
+    }
+
+    /// Remove a split-off body paragraph while its edit journal still
+    /// owns the corresponding XML insertion. Rolling back that insertion
+    /// will remove the element and restore all the original node bindings.
+    pub(crate) fn remove_body_paragraph_before_xml_rollback(&mut self, index: usize) -> bool {
+        debug_assert!(self.is_body_paragraph_surface(index));
+        self.remove_paragraph_at_impl(index, false)
+    }
+
+    fn remove_paragraph_at_impl(&mut self, index: usize, update_body_xml: bool) -> bool {
+        let surface = match self.paragraph_surfaces.get(index) {
             Some(surface) => surface,
             None => return false,
         };
@@ -40463,14 +40696,14 @@ impl WordDocument {
                         removed_top_level = Some(*body_index);
                     }
                 }
-                let Some(doc) = self.document_mut() else {
+                let Some(doc) = self.document.as_mut().map(Rc::make_mut) else {
                     return false;
                 };
                 let Some(body) = doc.body.as_mut() else {
                     return false;
                 };
                 let previous_body_len = body.elements.len();
-                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, &path);
+                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, path);
                 // An ordinary paragraph shifts the existing ranges. If a
                 // section break or the last block of a section went away,
                 // derive the new sections and their inherited properties.
@@ -40481,7 +40714,7 @@ impl WordDocument {
                 {
                     Self::rebuild_section_ranges(doc);
                 }
-                if let Some(node_id) = removed_id {
+                if let Some(node_id) = removed_id.filter(|_| update_body_xml) {
                     if let Some(raw) = self.raw_document.as_mut() {
                         if let Some(node_path) = raw.path(node_id) {
                             // `remove_node` already rebuilds the node index
@@ -40503,13 +40736,13 @@ impl WordDocument {
                 // model alone lost it on screen and saved it, so joining two
                 // paragraphs wrote the second one's text twice.
                 let element_ids = self.text_box_paragraph_element_ids(index);
-                let Some(doc) = self.document_mut() else {
+                let Some(doc) = self.document.as_mut().map(Rc::make_mut) else {
                     return false;
                 };
-                let Some(text_box) = Self::locate_text_box_mut(doc, &host_path, run_index) else {
+                let Some(text_box) = Self::locate_text_box_mut(doc, host_path, *run_index) else {
                     return false;
                 };
-                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, &block_path);
+                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, block_path);
                 if removed.is_some() {
                     Self::refresh_text_box_text(text_box);
                 }
@@ -40527,6 +40760,9 @@ impl WordDocument {
                 note_id,
                 path,
             } => {
+                // Editing the note's XML also mutates the surface index.
+                // Only note removal needs a path that outlives the borrow.
+                let (kind, note_id, path) = (*kind, note_id.clone(), path.clone());
                 let Some((ordinal, count)) = self.document.as_ref().and_then(|doc| {
                     let note = kind.notes(doc).get(&note_id)?;
                     let ordinal = Self::paragraph_ordinal_for_path(&note.body, &path)?;
@@ -42875,7 +43111,7 @@ impl WordDocument {
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
-        let mut original = raw.element(paragraph_id).cloned()?;
+        let original = raw.element(paragraph_id)?;
         let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
             raw,
             &original.children,
@@ -42886,29 +43122,35 @@ impl WordDocument {
         // The tail keeps the original paragraph mark: its section break (see
         // the model split) and its revision.
         Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
-        if let Some(source) = raw.element_mut(paragraph_id) {
-            source.children = head_children;
-        }
-        original.children = tail_children;
-        let tail = original.clone();
+        // The split already owns both sets of children. Copy just the
+        // paragraph tag and attributes for the new element.
+        let tail = XmlElement {
+            id: paragraph_id,
+            name: original.name.clone(),
+            attributes: original.attributes.clone(),
+            children: tail_children,
+        };
+        raw.element_mut(paragraph_id)?.children = head_children;
         let insert_index = path
             .as_slice()
             .last()
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
+        let mut copies = HashMap::new();
         let new_node_id = raw
-            .insert_node(parent_id, insert_index, XmlNode::Element(original))
+            .insert_node_with_ids(
+                parent_id,
+                insert_index,
+                XmlNode::Element(tail),
+                |source, copy| {
+                    copies.insert(source, copy);
+                },
+            )
             .ok()
             .flatten()?;
         if let Some(element) = raw.element_mut(new_node_id) {
             Self::refresh_paragraph_identity(element);
-        }
-        // Insertion gives the copy fresh ids and leaves its shape alone, so
-        // walking both in step pairs every element with its copy.
-        let mut copies = HashMap::new();
-        if let Some(copy) = raw.element(new_node_id) {
-            Self::pair_copied_element_ids(&tail, copy, &mut copies);
         }
         Some((new_node_id, SplitTailCopies { copies }))
     }
@@ -42921,19 +43163,6 @@ impl WordDocument {
                 .iter()
                 .find_map(|child| Self::find_element_node(child, id)),
             _ => None,
-        }
-    }
-
-    fn pair_copied_element_ids(
-        original: &XmlElement,
-        copy: &XmlElement,
-        pairs: &mut HashMap<XmlNodeId, XmlNodeId>,
-    ) {
-        pairs.insert(original.id, copy.id);
-        for (original, copy) in original.children.iter().zip(&copy.children) {
-            if let (XmlNode::Element(original), XmlNode::Element(copy)) = (original, copy) {
-                Self::pair_copied_element_ids(original, copy, pairs);
-            }
         }
     }
 
@@ -48475,6 +48704,25 @@ impl WordDocument {
         }
     }
 
+    fn run_font_attributes(fonts: &RunFonts) -> [(&'static str, Option<&str>); 9] {
+        let hint = fonts.hint.as_ref().map(|hint| match hint {
+            FontHint::Default => "default",
+            FontHint::EastAsia => "eastAsia",
+            FontHint::Complex => "cs",
+        });
+        [
+            ("w:ascii", fonts.ascii.as_deref()),
+            ("w:hAnsi", fonts.h_ansi.as_deref()),
+            ("w:eastAsia", fonts.east_asia.as_deref()),
+            ("w:cs", fonts.complex.as_deref()),
+            ("w:asciiTheme", fonts.ascii_theme.as_deref()),
+            ("w:hAnsiTheme", fonts.h_ansi_theme.as_deref()),
+            ("w:eastAsiaTheme", fonts.east_asia_theme.as_deref()),
+            ("w:cstheme", fonts.complex_theme.as_deref()),
+            ("w:hint", hint),
+        ]
+    }
+
     fn upsert_run_fonts_child(
         doc: &mut DocxXmlDocument,
         element: &mut XmlElement,
@@ -48485,22 +48733,7 @@ impl WordDocument {
             return;
         }
 
-        let hint = fonts.hint.as_ref().map(|hint| match hint {
-            FontHint::Default => "default",
-            FontHint::EastAsia => "eastAsia",
-            FontHint::Complex => "cs",
-        });
-        let values = [
-            ("w:ascii", fonts.ascii.as_deref()),
-            ("w:hAnsi", fonts.h_ansi.as_deref()),
-            ("w:eastAsia", fonts.east_asia.as_deref()),
-            ("w:cs", fonts.complex.as_deref()),
-            ("w:asciiTheme", fonts.ascii_theme.as_deref()),
-            ("w:hAnsiTheme", fonts.h_ansi_theme.as_deref()),
-            ("w:eastAsiaTheme", fonts.east_asia_theme.as_deref()),
-            ("w:cstheme", fonts.complex_theme.as_deref()),
-            ("w:hint", hint),
-        ];
+        let values = Self::run_font_attributes(fonts);
         let attribute_count = values.iter().filter(|(_, value)| value.is_some()).count();
         if attribute_count == 0 {
             Self::remove_run_property_child(element, "w:rFonts");
@@ -50801,6 +51034,7 @@ impl WordDocument {
                 symbols,
                 source_alternate: None,
                 in_field_result: false,
+                starts_print_record: false,
             })
         });
         Some((combined, pieces.len()))
@@ -53410,17 +53644,21 @@ fn collect_max_revision_id(element: &XmlElement) -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct TocEntryModelOptions<'a> {
-    leader: &'a str,
-    hide_page_number: bool,
-    hyperlinks: bool,
-    page_number_separator: Option<&'a str>,
-    sequence_page_prefix: Option<&'a str>,
-    paragraph_style: &'a str,
+struct TocRefresh<'a> {
+    instruction: &'a str,
+    on_open: bool,
+}
+
+struct TocHeadingNumber {
+    label: String,
+    fonts: Option<RunFonts>,
+    tab: Option<i64>,
+    left: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
 struct TocEntryFieldOptions<'a> {
+    heading_number: Option<&'a TocHeadingNumber>,
     leader: &'a str,
     is_first: bool,
     is_last: bool,
@@ -55987,6 +56225,7 @@ mod tests {
             9000,
             r#"TOC \o "1-3" \p "&""#,
             TocEntryFieldOptions {
+                heading_number: None,
                 leader: "dot",
                 is_first: true,
                 is_last: true,
@@ -56023,6 +56262,7 @@ mod tests {
             9000,
             r#"TOC \o "1-3" \w \x"#,
             TocEntryFieldOptions {
+                heading_number: None,
                 leader: "dot",
                 is_first: true,
                 is_last: true,

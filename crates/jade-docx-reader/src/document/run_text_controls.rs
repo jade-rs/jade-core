@@ -42,6 +42,10 @@ pub struct RunTextControls {
     /// ([`crate::parser::DocumentParser::marking_field_results`]), for layout.
     #[serde(skip)]
     pub in_field_result: bool,
+    /// The insertion or formatting session changed since the preceding
+    /// text run. Word restarts its PDF text positioning at this boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starts_print_record: bool,
 }
 
 /// A glyph whose Word symbol font and code are part of the source markup.
@@ -98,6 +102,7 @@ impl RunTextControls {
             && self.symbols.is_empty()
             && self.source_alternate.is_none()
             && !self.in_field_result
+            && !self.starts_print_record
     }
 
     /// Whether the controls hold only [`Self::in_field_result`], which says
@@ -113,6 +118,12 @@ impl RunTextControls {
 }
 
 impl Run {
+    pub fn starts_print_record(&self) -> bool {
+        self.text_controls
+            .as_ref()
+            .is_some_and(|c| c.starts_print_record)
+    }
+
     /// See [`RunTextControls::in_field_result`].
     pub fn is_in_field_result(&self) -> bool {
         self.text_controls
@@ -437,6 +448,7 @@ impl Run {
                 symbols,
                 source_alternate: controls.source_alternate,
                 in_field_result: controls.in_field_result,
+                starts_print_record: controls.starts_print_record,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
         }
@@ -544,6 +556,9 @@ impl Run {
                     .collect(),
                 source_alternate: controls.source_alternate,
                 in_field_result: controls.in_field_result,
+                starts_print_record: controls.starts_print_record
+                    && range.start == 0
+                    && !range.is_empty(),
             };
             (!controls.is_empty()).then(|| Box::new(controls))
         });

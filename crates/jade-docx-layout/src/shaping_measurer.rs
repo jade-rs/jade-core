@@ -531,6 +531,8 @@ impl ShapingMeasurer {
             && (face.family.eq_ignore_ascii_case("Aptos")
                 || face.family.eq_ignore_ascii_case("Aptos Display")
                 || face.family.eq_ignore_ascii_case("Arial")
+                || face.family.eq_ignore_ascii_case("Calibri")
+                || face.family.eq_ignore_ascii_case("Cambria")
                 || face.family.eq_ignore_ascii_case("Times New Roman")
                 || face.family.eq_ignore_ascii_case("Courier New"))
         {
@@ -1114,7 +1116,7 @@ mod tests {
         let normal12 = measurer.measure_text("AV", "12pt 'Noto Sans JP'").unwrap();
         let fallback14 = measurer.measure_text("AV", "14pt Aptos").unwrap();
         assert!((fallback14 / normal12 - 18.66 / 16.0).abs() < 1e-12);
-        for family in ["Aptos", "Aptos Display", "Arial"] {
+        for family in ["Aptos", "Aptos Display", "Arial", "Cambria", "Calibri"] {
             measurer
                 .register_font_path(
                     family,
@@ -1134,7 +1136,7 @@ mod tests {
         }
         let normal14 = measurer.measure_text("AV", "14pt 'Noto Sans JP'").unwrap();
         assert!((normal14 - fallback14).abs() < 1e-12);
-        for family in ["aptos", "APTOS DISPLAY", "ARIAL"] {
+        for family in ["aptos", "APTOS DISPLAY", "ARIAL", "cambria", "CALIBRI"] {
             let mut registered =
                 ShapingMeasurer::with_options(12.0, ShapingOptions::CHROMIUM_PARITY);
             registered

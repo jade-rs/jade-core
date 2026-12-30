@@ -54,6 +54,7 @@ pub use crate::constants::COLUMN_WIDTH_FACTOR;
 pub use crate::constants::ROW_HEIGHT_FACTOR;
 
 mod actions;
+mod affected;
 mod arithmetic;
 mod cast;
 mod conditional_formatting;
@@ -74,6 +75,8 @@ mod test;
 
 #[cfg(any(test, feature = "mock_time"))]
 pub mod mock_time;
+
+pub use affected::FormulaReads;
 
 mod anchored_formula;
 pub use anchored_formula::{AnchoredColumns, AnchoredFormula, AnchoredReads, AnchoredValue};

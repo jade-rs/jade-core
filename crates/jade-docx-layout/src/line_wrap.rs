@@ -118,9 +118,42 @@ fn is_mac_latin_line_2013(style: &ParagraphStyle, clusters: &[InlineCluster]) ->
 fn justified_word_space_shrink_ratio(style: &ParagraphStyle, clusters: &[InlineCluster]) -> f64 {
     let legacy = is_before_word_2013_layout(style);
     if style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac {
-        // Before compatibility mode 15 Word for Windows only widens the
-        // spaces of a justified line.
-        return if legacy {
+        // Balanced half cells in a Japanese
+        // line also keep their full advance during contraction. The
+        // punctuation still gives up its blanks independently.
+        let balanced = style.balances_half_width_cells()
+            && windows_line_squeeze_enabled(style)
+            && clusters.iter().any(|c| {
+                c.layout
+                    .as_ref()
+                    .is_some_and(|l| l.script == ScriptCategory::EastAsia)
+                    && !c.is_whitespace
+            });
+        if legacy
+            && !style.balances_half_width_cells()
+            && windows_punctuation_squeeze_enabled(style)
+            && clusters
+                .iter()
+                .any(|c| is_non_whitespace_east_asian_grapheme(&c.text))
+        {
+            // In a pre-2013 mixed line a proportional space can contract
+            // to half of its face's average width. A narrower space, such
+            // as Calibri's, keeps its own advance.
+            let mut total = 0.0;
+            let mut room = 0.0;
+            for cluster in clusters.iter().filter(|c| is_shrinkable_word_space(c)) {
+                total += cluster.width;
+                let average = cluster
+                    .layout
+                    .as_ref()
+                    .map_or(0.0, |l| f64::from(l.space_average_width));
+                if average > 0.0 {
+                    room += (cluster.width - average * 0.5).max(0.0);
+                }
+            }
+            return if total > 0.0 { room / total } else { 0.0 };
+        }
+        return if legacy || balanced {
             0.0
         } else {
             JUSTIFIED_WORD_SPACE_SHRINK_RATIO
@@ -397,9 +430,13 @@ pub struct ParagraphStyle {
     /// and of those Word for Mac balances although no East Asian neighbour
     /// asks for it: a paragraph's first character and spaces beside a field.
     pub inline_note_separator_offsets: Vec<usize>,
-    /// Layout-text ranges, in order, whose characters take no auto spacing on
-    /// either side ([`jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space`]).
+    /// Ordered field-result ranges. Word 97 line breaking before mode 15
+    /// suppresses automatic spacing on both sides. The Windows printer
+    /// also needs the boundaries when the spacing is retained.
     pub unspaced_field_results: Vec<std::ops::Range<usize>>,
+    /// UTF-8 offsets where a hidden revision or paragraph mark separates
+    /// two visible print records. These do not break the line or its pitch.
+    pub windows_print_boundaries: Vec<usize>,
     pub east_asian_advance_scale: f64,
     /// Whether glyphs set in a face Word's metrics are known for take Word's
     /// line box ascent/descent (`line_metrics::word_font_vertical_metrics_px`)
@@ -593,6 +630,7 @@ impl Default for ParagraphStyle {
             windows_note_separator_uses_font_average: false,
             inline_note_separator_offsets: Vec::new(),
             unspaced_field_results: Vec::new(),
+            windows_print_boundaries: Vec::new(),
             east_asian_advance_scale: 1.0,
             word_east_asian_font_line_box: false,
             word_minimum_cell_line_height_px: None,
@@ -666,9 +704,41 @@ fn positional_tab_target(
 }
 
 impl ParagraphStyle {
+    /// In pre-2013 documents Word 97 line breaking keeps a synthesized
+    /// bold Japanese glyph on its regular design cell.
+    pub fn keeps_regular_cjk_cell(&self) -> bool {
+        self.east_asian_rules.word97_line_breaks
+            && (self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                || is_before_word_2013_layout(self))
+    }
+
     /// Whether character spacing follows each half of a full-width character.
     fn tracks_full_width_twice(&self) -> bool {
         !self.doc_grid_snap_to_chars && self.balances_half_width_cells()
+    }
+
+    fn tracks_last_full_cell(&self, grapheme: &str) -> bool {
+        self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && self.oracle_advance_px_by_text_offset.is_none()
+            && crate::line_metrics::windows_double_grid_interval(grapheme)
+    }
+
+    fn windows_tracking_intervals(
+        &self,
+        grapheme: &str,
+        prev: Option<&str>,
+        next: Option<&str>,
+        hint: bool,
+        full_face: bool,
+    ) -> f64 {
+        if self.tracks_full_width_twice()
+            && (full_face && crate::line_metrics::windows_double_grid_interval(grapheme)
+                || grapheme == " " && windows_balances_blank(prev, next, false, hint))
+        {
+            2.0
+        } else {
+            1.0
+        }
     }
 
     /// What the character grid and the tracking add to the auto spacing beside
@@ -692,7 +762,7 @@ impl ParagraphStyle {
 
     /// Whether a half-width character counts as half of a full-width one: it
     /// takes half of the grid's character space and half the tracking.
-    fn balances_half_width_cells(&self) -> bool {
+    pub(crate) fn balances_half_width_cells(&self) -> bool {
         self.east_asian_rules.balance_single_byte_double_byte_width
             || self.doc_grid_balanced_numbering_marker
     }
@@ -715,31 +785,27 @@ impl ParagraphStyle {
         self.leading_page_breaks.max(self.break_lines_before_first)
     }
 
-    /// Generated numbering retains grid and boundary spacing, but Word does
-    /// not widen its ASCII digits/symbols with the body's balanced-SBCS rule.
+    /// Both platforms omit automatic spacing inside a generated label.
+    /// Windows also excludes the label from balanced single-byte widening.
     pub fn for_numbering_marker(&self, label: &str) -> Cow<'_, Self> {
-        // Word for Mac leaves a generated label's East Asian text and digits
-        // unspaced: `第1条` is 2.5em wide, where the same typed text takes 3em.
-        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-            if label.is_ascii() {
-                return Cow::Borrowed(self);
-            }
-            let mut marker = self.clone();
-            marker.east_asian_rules.auto_space_de = Some(false);
-            marker.east_asian_rules.auto_space_dn = Some(false);
-            return Cow::Owned(marker);
-        }
-        if !self.enable_line_break_rules
-            || !self.east_asian_rules.balance_single_byte_double_byte_width
-            || !crate::line_metrics::word_widens_balanced_single_byte_glyphs(self.word_platform)
-        {
+        let balanced = self.enable_line_break_rules
+            && self.east_asian_rules.balance_single_byte_double_byte_width
+            && crate::line_metrics::word_widens_balanced_single_byte_glyphs(self.word_platform);
+        let ascii = label.is_ascii();
+        if ascii && !balanced {
             return Cow::Borrowed(self);
         }
         let mut marker = self.clone();
-        marker
-            .east_asian_rules
-            .balance_single_byte_double_byte_width = false;
-        marker.doc_grid_balanced_numbering_marker = true;
+        if !ascii {
+            marker.east_asian_rules.auto_space_de = Some(false);
+            marker.east_asian_rules.auto_space_dn = Some(false);
+        }
+        if balanced {
+            marker
+                .east_asian_rules
+                .balance_single_byte_double_byte_width = false;
+            marker.doc_grid_balanced_numbering_marker = true;
+        }
         Cow::Owned(marker)
     }
 
@@ -1019,12 +1085,45 @@ impl ParagraphStyle {
     /// Whether the characters on either side of layout offset `boundary` have
     /// no auto spacing between them because one is in a field result.
     pub fn omits_auto_space_at(&self, boundary: usize) -> bool {
+        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && (!self.east_asian_rules.word97_line_breaks
+                || self
+                    .east_asian_rules
+                    .compatibility_mode
+                    .is_some_and(|mode| mode >= 15))
+        {
+            return false;
+        }
+        self.field_result_touching(boundary).is_some()
+    }
+
+    pub fn is_field_result_edge(&self, boundary: usize) -> bool {
+        self.field_result_touching(boundary)
+            .is_some_and(|range| boundary == range.start || boundary == range.end)
+    }
+
+    pub fn record_windows_print_boundary(&mut self, offset: usize) {
+        if self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && offset > 0
+            && self.windows_print_boundaries.last() != Some(&offset)
+        {
+            self.windows_print_boundaries.push(offset);
+        }
+    }
+
+    pub fn starts_print_record(&self, offset: usize) -> bool {
+        (!self.unspaced_field_results.is_empty() && self.is_field_result_edge(offset))
+            || (!self.windows_print_boundaries.is_empty()
+                && self.windows_print_boundaries.binary_search(&offset).is_ok())
+    }
+
+    fn field_result_touching(&self, boundary: usize) -> Option<&std::ops::Range<usize>> {
         let next = self
             .unspaced_field_results
             .partition_point(|range| range.end < boundary);
         self.unspaced_field_results
             .get(next)
-            .is_some_and(|range| range.start <= boundary)
+            .filter(|range| range.start <= boundary)
     }
 
     /// Rebase text-relative wrap inputs after some lines have been placed.
@@ -1065,6 +1164,10 @@ impl ParagraphStyle {
             range.start = range.start.saturating_sub(consumed_bytes);
             range.end = range.end.saturating_sub(consumed_bytes);
             range.start < range.end
+        });
+        style.windows_print_boundaries.retain_mut(|offset| {
+            *offset = offset.saturating_sub(consumed_bytes);
+            *offset != 0
         });
         style.break_clears.retain_mut(|(offset, _)| {
             let Some(local) = offset.checked_sub(consumed_bytes) else {
@@ -1144,7 +1247,7 @@ impl ParagraphStyle {
     /// 16.0.19127.20936 and Word for Mac 16.118 do so only when that stop is the
     /// paragraph's single custom one: a second stop of any kind, even a bar,
     /// turns it off.
-    fn cell_decimal_stop_px(&self) -> Option<f64> {
+    pub fn cell_decimal_stop_px(&self) -> Option<f64> {
         if !self.in_table_cell {
             return None;
         }
@@ -1361,7 +1464,7 @@ impl ParagraphStyle {
 
     fn uses_legacy_windows_tab_stops(&self) -> bool {
         self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-            && matches!(self.east_asian_rules.compatibility_mode, Some(12 | 14))
+            && matches!(self.east_asian_rules.compatibility_mode, Some(11 | 12 | 14))
             && !self.bidi
             && self
                 .positional_tabs
@@ -1506,12 +1609,23 @@ impl ParagraphStyle {
     }
 
     pub fn allows_mid_word_break(&self) -> bool {
-        if !self.enable_line_break_rules {
+        if !self.enable_line_break_rules
+            || self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        {
             return true;
         }
         // Word-compatible default: missing `w:wordWrap` behaves like ON
         // (mid-word wrapping is allowed). Only explicit false disables it.
         self.east_asian_rules.word_wrap != Some(false)
+    }
+
+    // Windows Word with explicit w:wordWrap="0" fills a line up
+    // to the character limit, even when an earlier word break exists.
+    // Missing and enabled values both prefer the word boundary.
+    pub fn windows_character_wrap(&self) -> bool {
+        self.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !self.bidi
+            && self.east_asian_rules.word_wrap == Some(false)
     }
 
     /// Word for Mac counts a line's trailing spaces towards its width only
@@ -1552,7 +1666,6 @@ impl ParagraphStyle {
             && !self.bidi
             && !windows_punctuation_squeeze_enabled(self)
             && self.east_asian_rules.overflow_punctuation != Some(false)
-            && self.float_line_segments.is_empty()
             && matches!(self.alignment.trim(), "both" | "justify" | "distribute")
     }
 
@@ -1726,9 +1839,9 @@ pub struct EastAsianLineBreakingRules {
     pub balance_single_byte_double_byte_width: bool,
     pub auto_space_de: Option<bool>,
     pub auto_space_dn: Option<bool>,
-    /// Word for Mac 16 adds no auto spacing in a document whose default
-    /// `w:lang/@w:val` is Japanese or Chinese, not even where a paragraph
-    /// turns `w:autoSpaceDE` on. A style's or run's language changes nothing.
+    /// A Japanese or Chinese default `w:lang/@w:val` suppresses inter-script
+    /// gaps, even with explicit paragraph auto-spacing. Windows Word also
+    /// does this for Korean. A run's language does not change this setting.
     pub no_auto_space: bool,
     pub character_spacing_control: Option<String>,
     pub no_line_break_before: Vec<String>,
@@ -1817,11 +1930,12 @@ impl EastAsianLineBreakingRules {
         rules.no_auto_space = document
             .default_language
             .as_deref()
-            .and_then(|language| language.get(..2))
+            .and_then(|language| language.split(['-', '_']).next())
             .is_some_and(|language| {
                 matches!(language.to_ascii_lowercase().as_str(), "ja" | "zh")
-                    && crate::line_metrics::word_layout_platform()
-                        == crate::line_metrics::WordLayoutPlatform::Mac
+                    || (language.eq_ignore_ascii_case("ko")
+                        && crate::line_metrics::word_layout_platform()
+                            == crate::line_metrics::WordLayoutPlatform::Windows)
             });
         if rules.no_auto_space {
             rules.auto_space_de = Some(false);
@@ -2271,7 +2385,10 @@ fn uses_requested_ascii_width(context: &GraphemeAdvanceContext<'_>) -> bool {
                 })))
 }
 
-#[inline]
+// The wrap loop constructs the advance context for this single
+// production call. Let the unspaced path consume its fields in place
+// instead of copying the whole context across the call boundary.
+#[inline(always)]
 fn compute_resolved_grapheme_advance(
     context: GraphemeAdvanceContext<'_>,
     style: &ResolvedRunStyle,
@@ -2331,7 +2448,84 @@ fn compute_resolved_grapheme_advance(
     } else {
         None
     };
+    if let Some(advance) = unspaced_windows_advance(&context, requested_ascii_width, style) {
+        return advance;
+    }
     compute_grapheme_advance_with_ascii_width(context, requested_ascii_width, Some(style))
+}
+
+/// Ordinary Windows text needs only the measured width and pair adjustment.
+/// Keep the grid, punctuation, and script-boundary paths out of the inner
+/// loop when they cannot contribute anything to the result.
+#[inline]
+fn unspaced_windows_advance(
+    context: &GraphemeAdvanceContext<'_>,
+    requested_ascii_width: Option<f64>,
+    style: &ResolvedRunStyle,
+) -> Option<GraphemeAdvance> {
+    let paragraph = context.paragraph_style?;
+    if paragraph.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+        || context.text_scale_x != 1.0
+        || context.extra_spacing != 0.0
+        || context.measured_width_is_oracle
+        || (context.snap_to_grid
+            && (context.snap_cell_width.is_some() || paragraph.doc_grid_char_space_px.is_some()))
+        || context.prev_grapheme.is_some_and(is_ascii_digit_grapheme)
+    {
+        return None;
+    }
+    match context.script {
+        ScriptCategory::EastAsia => {
+            if context.grapheme == "…"
+                || is_ascii_digit_grapheme(context.grapheme)
+                || (context.is_line_start && paragraph.applies_top_line_punctuation_half_width())
+            {
+                return None;
+            }
+            // As in the full path, both the FE scale and mid-line
+            // compression leave measured Windows faces at their natural
+            // width. Test the cached face once for both adjustments.
+            if (paragraph.east_asian_advance_scale > 1.0
+                || paragraph.enable_line_break_rules
+                    && compresses_punctuation(
+                        paragraph
+                            .east_asian_rules
+                            .character_spacing_control
+                            .as_deref(),
+                    ))
+                && !context.font_descriptor.is_some_and(|descriptor| {
+                    style.fixed_cjk_em_px(descriptor).is_some()
+                        || style.is_proportional_japanese_face(descriptor)
+                })
+            {
+                return None;
+            }
+        }
+        ScriptCategory::Latin => {
+            if !matches!(context.grapheme.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
+                || context.prev_grapheme.is_some_and(|s| s.len() > 1)
+                || context.next_grapheme.is_some_and(|s| s.len() > 1)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let glyph_width = adjusted_glyph_advance_width(
+        context.script,
+        requested_ascii_width.unwrap_or(context.measured_glyph_width),
+        1.0,
+    );
+    let width = glyph_width.max(0.0);
+    Some(GraphemeAdvance {
+        glyph_width,
+        adjusted_glyph_width: width,
+        core_advance: width,
+        glyph_box_width: width,
+        kerning_adjustment: context.kerning_adjustment,
+        total_advance: (context.kerning_adjustment + width).max(0.0),
+        ..GraphemeAdvance::default()
+    })
 }
 
 #[inline]
@@ -2378,6 +2572,24 @@ fn automatic_note_separator_width_px(
 /// The text an inline object stands for in a paragraph.
 const INLINE_OBJECT_TEXT: &str = "\u{fffc}";
 
+/// A leading blank, a string of blanks or a blank beside Japanese
+/// text takes the balanced interval. A single Latin word space does not.
+pub(crate) fn windows_balances_blank(
+    prev: Option<&str>,
+    next: Option<&str>,
+    follows_object: bool,
+    east_asian_hint: bool,
+) -> bool {
+    (prev.is_none() && next.is_some() && !follows_object)
+        || prev.into_iter().chain(next).any(|text| {
+            text == " "
+                || (classify_script(text) == ScriptCategory::EastAsia && text != INLINE_OBJECT_TEXT)
+                // Circled numbers and other shared symbols leave the
+                // Latin slot only when w:hint selects the East Asian face.
+                || east_asian_hint && crate::line_metrics::windows_double_grid_interval(text)
+        })
+}
+
 /// The advance of an ASCII space with a full-width neighbour
 /// ([`crate::line_metrics::word_balanced_space_advance_px`]): an East Asian
 /// character, an inline object or another space on either side.
@@ -2393,6 +2605,26 @@ fn balanced_space_width_px(
     if grapheme != " " {
         return None;
     }
+    let paragraph = paragraph_style?;
+    if !paragraph
+        .east_asian_rules
+        .balance_single_byte_double_byte_width
+    {
+        return None;
+    }
+    if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+        // Windows balances the entire sequence (including leading spaces)
+        // even when the two visible neighbours are both Latin. A single
+        // interior space between Latin characters keeps its normal advance.
+        return windows_balances_blank(
+            prev_grapheme,
+            next_grapheme,
+            follows_inline_object,
+            beside_east_asian_face,
+        )
+        .then(|| crate::line_metrics::word_balanced_space_advance_px(font_descriptor))
+        .flatten();
+    }
     let widens = |neighbour: &str| {
         neighbour == " "
             || neighbour == INLINE_OBJECT_TEXT
@@ -2405,22 +2637,6 @@ fn balanced_space_width_px(
         && !beside_east_asian_face
         && (prev_grapheme.is_none()
             || (!prev_grapheme.is_some_and(widens) && !next_grapheme.is_some_and(widens)))
-    {
-        return None;
-    }
-    let paragraph = paragraph_style?;
-    if !paragraph
-        .east_asian_rules
-        .balance_single_byte_double_byte_width
-    {
-        return None;
-    }
-    // This helper handles CJK spacing in Windows Word. The inline object
-    // policy uses the proportional cell in requested_space_width_px.
-    if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-        && !prev_grapheme.into_iter().chain(next_grapheme).any(|text| {
-            classify_script(text) == ScriptCategory::EastAsia && text != INLINE_OBJECT_TEXT
-        })
     {
         return None;
     }
@@ -2478,7 +2694,7 @@ fn windows_balanced_latin_trailing_gap(
     let family = family.trim().trim_matches(['\'', '"']);
     let family = crate::line_metrics::windows_metric_family(family);
     match family {
-        "Arial" if windows_balanced_distinct_script_face(style) => {
+        "Arial" | "Century" if windows_balanced_distinct_script_face(style) => {
             if let Some(metrics) =
                 crate::line_metrics::word_windows_latin_auto_space_metrics(descriptor, true)
             {
@@ -2583,7 +2799,10 @@ fn beside_hinted_symbol(
     let mac = paragraph.is_some_and(|paragraph| {
         paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
     });
-    if !mac || state.prev_grapheme.is_none() {
+    if !mac {
+        return style.font_hint == Some(FontHint::EastAsia);
+    }
+    if state.prev_grapheme.is_none() {
         return false;
     }
     let east_asian = style.font_descriptor_east_asia_hash;
@@ -2611,6 +2830,23 @@ fn requested_space_width_px(
     next: Option<&str>,
     descriptor: &str,
 ) -> Option<f64> {
+    // With balanced widths, Word uses half the *emboldened full cell*
+    // even at a line edge or beside a digit. A digit itself still gets
+    // the full synthetic increment on top of its half-em outline.
+    if paragraph.is_some_and(|p| {
+        p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && p.balances_half_width_cells()
+            && !p.doc_grid_snap_to_chars
+            && p.oracle_advance_px_by_text_offset.is_none()
+    }) {
+        if let Some(em) = style.monospace_em_px(descriptor) {
+            let extra =
+                crate::line_metrics::word_windows_cjk_synthetic_bold_extra_advance_px(descriptor);
+            if extra > 0.0 {
+                return Some((em + extra) * 0.5);
+            }
+        }
+    }
     let beside_object = state.follows_inline_object
         || (state.prev_grapheme.is_some() && next == Some(INLINE_OBJECT_TEXT));
     if beside_object
@@ -2639,6 +2875,22 @@ fn requested_space_width_px(
             next,
         ) {
             return Some(width);
+        }
+    }
+    // In a balanced series each blank uses a full average Latin
+    // character when the East Asian slot also requests a Latin font.
+    if (state.prev_grapheme.as_deref() == Some(" ") || next == Some(" "))
+        && paragraph.is_some_and(|p| {
+            p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                && p.balances_half_width_cells()
+        })
+        && (style.uses_requested_latin_east_asia_fallback()
+            || style.requested_latin_east_asia_face().is_some())
+    {
+        if let Some(average) =
+            crate::line_metrics::word_windows_average_character_width_px(descriptor)
+        {
+            return Some(average);
         }
     }
     if let Some(face) = style.requested_latin_east_asia_face() {
@@ -2702,6 +2954,7 @@ fn mac_latin_east_asia_space(
 fn windows_balanced_space_pair(
     paragraph: Option<&ParagraphStyle>,
     descriptor: &str,
+    hinted: bool,
     previous_previous: Option<&str>,
     previous: Option<&str>,
     current: &str,
@@ -2714,7 +2967,7 @@ fn windows_balanced_space_pair(
         return false;
     };
     current == " "
-        && balanced_space_width_px(" ", Some(style), previous, false, false, next, descriptor)
+        && balanced_space_width_px(" ", Some(style), previous, false, hinted, next, descriptor)
             .is_some()
         || previous == Some(" ")
             && balanced_space_width_px(
@@ -2722,7 +2975,7 @@ fn windows_balanced_space_pair(
                 Some(style),
                 previous_previous,
                 false,
-                false,
+                hinted,
                 Some(current),
                 descriptor,
             )
@@ -2825,28 +3078,48 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     } else {
         None
     };
-    // Word for Mac 16 also gives a whole cell to a circled number and to any
-    // glyph that is an em wide in a fixed East Asian face.
+    // Circled numbers and full cells of a fixed East Asian face consume
+    // both intervals of a balanced grid even when their script is Western.
+    // Mac measures the glyph. Windows uses the face's cell classification.
     let mac = paragraph_style
         .is_some_and(|style| style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac);
-    let mac_full_width_symbol = || {
-        mac && !grapheme.is_ascii()
-            && (matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
-                || font_descriptor
-                    .and_then(crate::line_metrics::word_fixed_east_asian_em_px)
-                    .is_some_and(|em| {
+    let full_width_symbol = || {
+        !grapheme.is_ascii()
+            && font_descriptor
+                .and_then(crate::line_metrics::cached_word_fixed_east_asian_em_px)
+                .is_some_and(|em| {
+                    if mac {
                         measured_glyph_width >= em - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
-                    }))
+                    } else {
+                        crate::line_metrics::windows_double_grid_interval(grapheme)
+                    }
+                })
     };
-    // Half-width katakana counts as half-width text in Word for Mac 16.114.
-    let mac_half_width_kana = mac
-        && matches!(
-            grapheme.as_bytes(),
-            [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
-        );
-    let full_grid_cell = script == ScriptCategory::EastAsia && !mac_half_width_kana
-        || (observed_unicode_width.is_some() && grapheme == "…")
-        || mac_full_width_symbol();
+    // With balanced widths both Word platforms give half-width katakana
+    // and their spacing voicing marks half the grid adjustment.
+    let half_width_kana = matches!(
+        grapheme.as_bytes(),
+        [0xef, 0xbd, 0xa1..=0xbf] | [0xef, 0xbe, 0x80..=0x9f]
+    );
+    // A proportional face follows the Japanese grid class, including
+    // kana whose outline happens to occupy the full em.
+    let full_grid_cell = || {
+        let narrow_kana = !mac
+            && crate::line_metrics::windows_proportional_single_interval(grapheme)
+            && paragraph_style
+                .is_some_and(|style| style.east_asian_rules.balance_single_byte_double_byte_width)
+            && font_descriptor.is_some_and(|descriptor| {
+                resolved_style.map_or_else(
+                    || crate::line_metrics::is_proportional_japanese_face(descriptor),
+                    |style| style.is_proportional_japanese_face(descriptor),
+                )
+            });
+        !narrow_kana
+            && (script == ScriptCategory::EastAsia && !half_width_kana
+                || mac && matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3])
+                || (observed_unicode_width.is_some() && grapheme == "…")
+                || full_width_symbol())
+    };
     let glyph_width = if measured_width_is_oracle {
         measured_glyph_width
     } else {
@@ -2886,24 +3159,32 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
         };
         scaled.unwrap_or_else(|| adjusted_glyph_advance_width(script, unscaled, text_scale_x))
     };
-    // Windows Word's fixed Japanese faces retain full cells. The old
-    // heuristic 1% expansion / 18% punctuation reduction changes both the
-    // pair positions and wrap points in the live Windows Word PDF probes.
-    let windows_fixed_cjk = script == ScriptCategory::EastAsia
-        && paragraph_style
-            .is_some_and(|p| p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows)
-        && font_descriptor.is_some_and(|descriptor| {
-            resolved_style
-                .map_or_else(
-                    || crate::line_metrics::cached_word_fixed_east_asian_em_px(descriptor),
-                    |style| style.fixed_cjk_em_px(descriptor),
-                )
-                .is_some()
-        });
+    // The measured Windows faces already include their punctuation
+    // widths. compressPunctuation keeps the same natural advances for
+    // fixed cells and for proportional kana in MS PGothic, MS PMincho
+    // and Meiryo UI. Only the fit of an overfull line can change them.
+    let windows_measured_cjk = || {
+        script == ScriptCategory::EastAsia
+            && paragraph_style.is_some_and(|p| {
+                p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            })
+            && font_descriptor.is_some_and(|descriptor| {
+                resolved_style
+                    .map_or_else(
+                        || crate::line_metrics::cached_word_fixed_east_asian_em_px(descriptor),
+                        |style| style.fixed_cjk_em_px(descriptor),
+                    )
+                    .is_some()
+                    || resolved_style.map_or_else(
+                        || crate::line_metrics::is_proportional_japanese_face(descriptor),
+                        |style| style.is_proportional_japanese_face(descriptor),
+                    )
+            })
+    };
     let glyph_width = if !measured_width_is_oracle
-        && !windows_fixed_cjk
         && script == ScriptCategory::EastAsia
         && paragraph_style.is_some_and(|style| style.east_asian_advance_scale > 1.0)
+        && !windows_measured_cjk()
     {
         glyph_width
             * paragraph_style
@@ -2912,11 +3193,12 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     } else {
         glyph_width
     };
-    let punctuation_adjustment = if measured_width_is_oracle || windows_fixed_cjk {
+    let punctuation_adjustment = if measured_width_is_oracle || script != ScriptCategory::EastAsia {
         0.0
     } else {
         paragraph_style
             .map(|style| punctuation_compression_adjustment(style, grapheme, script, glyph_width))
+            .filter(|adjustment| *adjustment != 0.0 && !windows_measured_cjk())
             .unwrap_or(0.0)
     };
     let top_line_adjustment = if measured_width_is_oracle || !is_line_start {
@@ -2944,17 +3226,18 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
         paragraph_style
             .filter(|style| SNAP_TO_GRID && !style.doc_grid_snap_to_chars)
             .and_then(|style| {
-                let share = if full_grid_cell || !style.balances_half_width_cells() {
+                let space = style.doc_grid_char_space_px?;
+                let share = if !style.balances_half_width_cells() || full_grid_cell() {
                     1.0
                 } else {
                     0.5
                 };
-                style.doc_grid_char_space_px.map(|space| space * share)
+                Some(space * share)
             })
             .unwrap_or(0.0)
     };
-    // ASCII always consumes one tracking interval; terminal glyphs already
-    // have zero extra_spacing.
+    // A balanced blank has the grid width of a half cell, but takes
+    // both tracking intervals. Generated list suffixes keep one interval.
     //
     // Word for Windows 16.0.19127.20936 gives a full-width character two
     // tracking intervals under `w:balanceSingleByteDoubleByteWidth`, on a
@@ -2965,9 +3248,18 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // balanced 10.5pt kana tracked by -0.2pt are 10.1pt apart, and on a grid
     // tracked by -1pt they lose 1pt unbalanced.
     let extra_spacing = if extra_spacing != 0.0
-        && full_grid_cell
         && paragraph_style.is_some_and(|style| style.tracks_full_width_twice())
-    {
+        && (full_grid_cell()
+            || (!mac
+                && grapheme == " "
+                && paragraph_style
+                    .is_some_and(|p| p.east_asian_rules.balance_single_byte_double_byte_width)
+                && windows_balances_blank(
+                    prev_grapheme,
+                    next_grapheme,
+                    false,
+                    resolved_style.is_some_and(|s| s.font_hint == Some(FontHint::EastAsia)),
+                ))) {
         extra_spacing * 2.0
     } else {
         extra_spacing
@@ -2981,6 +3273,14 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
             })
             && !grapheme.bytes().all(|b| b.is_ascii_alphabetic())
             && (requested_ascii_width.is_some()
+                // A proportional Japanese font already supplied the
+                // advance. Balancing still affects the adjoining blank.
+                || font_descriptor.is_some_and(|descriptor| resolved_style.map_or_else(
+                    || crate::line_metrics::is_proportional_japanese_face(descriptor),
+                    |style| style.is_proportional_japanese_face(descriptor)))
+                || font_descriptor
+                    .and_then(crate::line_metrics::cached_word_fixed_east_asian_em_px)
+                    .is_some()
                 || font_descriptor
                     .and_then(crate::line_metrics::word_latin_font_line_height_pt)
                     .is_some()))
@@ -3099,7 +3399,7 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
     // Word for Windows 16.0.19127.20936 adds a quarter of `w:charSpace` too,
     // wider or narrower: with 3pt, 12pt kana and Times New Roman letters are
     // 3.75pt and 3.15pt apart, with -0.5pt 2.9pt and 2.3pt.
-    let grid_auto_space = if measured_width_is_oracle
+    let cell_auto_space = if measured_width_is_oracle
         || (implicit_latin_gap <= 0.0
             && implicit_latin_trailing_gap <= 0.0
             && implicit_numeric_gap <= 0.0)
@@ -3109,16 +3409,29 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
         paragraph_style.map_or(0.0, |style| {
             if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
                 style.mac_grid_auto_space(SNAP_TO_GRID, run_letter_spacing)
-            } else if SNAP_TO_GRID && !style.doc_grid_snap_to_chars {
-                style.doc_grid_char_space_px.unwrap_or(0.0) * 0.25
             } else {
-                0.0
+                let grid = if SNAP_TO_GRID && !style.doc_grid_snap_to_chars {
+                    style.doc_grid_char_space_px.unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                // On both sides of a number or Latin word, Windows uses
+                // a quarter of the synthesized MS Mincho/Gothic pitch.
+                // The extra advance survives even when balancing is off.
+                let weight = font_descriptor
+                    .zip(resolved_style)
+                    .filter(|(descriptor, run)| {
+                        !style.keeps_regular_cjk_cell() && run.monospace_em_px(descriptor).is_some()
+                    })
+                    .map(|(descriptor, run)| run.windows_cjk_bold_extra_px(descriptor))
+                    .unwrap_or(0.0);
+                (grid + weight) * 0.25
             }
         })
     };
     let widen = |gap: f64| {
         if gap > 0.0 {
-            gap + grid_auto_space
+            gap + cell_auto_space
         } else {
             gap
         }
@@ -3249,10 +3562,12 @@ fn is_latin_letter_for_auto_spacing(grapheme: &str, script: ScriptCategory) -> b
     if script != ScriptCategory::Latin {
         return false;
     }
+    // Both Windows Word 16 and Word for Mac 16.118 exclude Roman numerals,
+    // which Unicode classifies as alphabetic.
     grapheme
         .chars()
         .next()
-        .is_some_and(|ch| ch.is_alphabetic() && !ch.is_ascii_digit())
+        .is_some_and(|ch| ch.is_alphabetic() && !matches!(ch, '\u{2160}'..='\u{217f}'))
 }
 
 /// Returns the implicit gap between Latin and East-Asian characters as
@@ -3288,12 +3603,7 @@ pub fn implicit_latin_east_asian_gap_width(
     if paragraph_style.doc_grid_char_pitch_px.is_some() {
         return (0.0, 0.0);
     }
-    // Word for Mac 16.118 sets the Roman numeral characters without auto space,
-    // whichever face draws them.
-    if !is_latin_letter_for_auto_spacing(grapheme, script)
-        || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-            && grapheme.starts_with(|ch| matches!(ch, '\u{2160}'..='\u{217f}'))
-    {
+    if !is_latin_letter_for_auto_spacing(grapheme, script) {
         return (0.0, 0.0);
     }
 
@@ -3511,6 +3821,11 @@ fn implicit_numeric_east_asian_gap_width_with_style(
         && crate::line_metrics::word_balance_suppresses_numeric_auto_space(
             paragraph_style.word_platform,
         )
+        // A Japanese face with proportional Latin glyphs still has a
+        // measurable ideographic cell. Word gives it the same quarter
+        // cell on both sides of a number, even without an ASCII table.
+        && fixed_em_px().is_none()
+        && !font_descriptor.is_some_and(crate::line_metrics::is_proportional_japanese_face)
         && font_descriptor.is_none_or(|descriptor| {
             resolved_style
                 .map_or_else(
@@ -3531,7 +3846,27 @@ fn implicit_numeric_east_asian_gap_width_with_style(
                 metrics.trailing_gap_px(false)
             };
         }
+        // With balanceSingleByteDoubleByteWidth Word prints a quarter
+        // Japanese cell before the number, including fractional pixels.
+        // The opposite boundary still uses the following Japanese face.
+        if current_is_digit
+            && paragraph_style
+                .east_asian_rules
+                .balance_single_byte_double_byte_width
+        {
+            if let Some(em) = resolved_style
+                .and_then(|style| style.observed_cjk_em_px(&style.font_descriptor_east_asia))
+            {
+                return em * 0.25;
+            }
+        }
         if let Some(em) = fixed_em_px() {
+            return em * 0.25;
+        }
+        if let Some(em) = font_descriptor
+            .filter(|d| crate::line_metrics::is_proportional_japanese_face(d))
+            .and_then(crate::line_metrics::font_em_px)
+        {
             return em * 0.25;
         }
     }
@@ -3751,18 +4086,19 @@ pub fn east_asian_justification_gap(prev: &str, next: &str) -> Option<EastAsianJ
     .then_some(EastAsianJustificationGap::InterCharacter)
 }
 
-/// [`east_asian_justification_gap`] in a paragraph of `style`. Word for Mac
-/// spreads an ideographic space like the characters around it, and so it does
-/// the edge of a word or number the paragraph sets without auto spacing.
+/// [`east_asian_justification_gap`] in a paragraph of `style`. Both platforms
+/// spread an ideographic space like the surrounding East Asian characters.
+/// With automatic spacing turned off the edge of a word or number
+/// participates like any other inter-character gap.
 pub fn justification_gap(
     style: &ParagraphStyle,
     prev: &str,
     next: &str,
 ) -> Option<EastAsianJustificationGap> {
-    let gap = east_asian_justification_gap(prev, next);
-    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac {
-        return gap;
+    if is_ideographic_space_gap(prev, next) {
+        return Some(EastAsianJustificationGap::InterCharacter);
     }
+    let gap = east_asian_justification_gap(prev, next);
     let rules = &style.east_asian_rules;
     let auto_space = if [prev, next]
         .iter()
@@ -3776,7 +4112,9 @@ pub fn justification_gap(
         Some(EastAsianJustificationGap::AutoSpace { .. }) if auto_space == Some(false) => {
             Some(EastAsianJustificationGap::InterCharacter)
         }
-        None if is_ideographic_space_gap(prev, next) || is_mark_beside_ascii(prev, next) => {
+        None if style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+            && is_mark_beside_ascii(prev, next) =>
+        {
             Some(EastAsianJustificationGap::InterCharacter)
         }
         gap => gap,
@@ -3803,7 +4141,7 @@ pub fn mac_justification_text(text: &str, width_px: f64, em_px: f64) -> &str {
         && width_px >= em_px - FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX;
     if !symbol {
         text
-    } else if text.chars().next().and_then(mac_symbol_auto_space) == Some(true) {
+    } else if text.chars().next().and_then(symbol_auto_space) == Some(true) {
         // `㎡` takes auto space, which widens like that of an ideograph.
         "字"
     } else {
@@ -4316,7 +4654,7 @@ fn is_auto_space_east_asian_text(grapheme: &str) -> bool {
     if grapheme.as_bytes().first().is_none_or(u8::is_ascii) {
         return false;
     }
-    if let Some(takes_auto_space) = grapheme.chars().next().and_then(mac_symbol_auto_space) {
+    if let Some(takes_auto_space) = grapheme.chars().next().and_then(symbol_auto_space) {
         return takes_auto_space;
     }
     is_non_whitespace_east_asian_grapheme(grapheme)
@@ -4326,11 +4664,11 @@ fn is_auto_space_east_asian_text(grapheme: &str) -> bool {
         })
 }
 
-/// Word for Mac 16.118 sets auto space beside the squared words and units
+/// Word sets auto space beside the squared words and units
 /// (`㎡`), but none beside `々〆〇`, the kana iteration, voicing and long vowel
 /// marks, the small Ainu kana or the circled katakana.
-fn mac_symbol_auto_space(ch: char) -> Option<bool> {
-    let takes_auto_space = match ch {
+fn symbol_auto_space(ch: char) -> Option<bool> {
+    Some(match ch {
         '\u{3300}'..='\u{33FF}' => true,
         '\u{3005}'..='\u{3007}'
         | '\u{309B}'..='\u{309E}'
@@ -4338,9 +4676,7 @@ fn mac_symbol_auto_space(ch: char) -> Option<bool> {
         | '\u{31F0}'..='\u{31FF}'
         | '\u{32D0}'..='\u{32FE}' => false,
         _ => return None,
-    };
-    (crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac)
-        .then_some(takes_auto_space)
+    })
 }
 
 fn is_full_width_kana(grapheme: &str) -> bool {
@@ -4387,84 +4723,6 @@ fn previous_previous_grapheme_at_absolute_offset(
     let mut graphemes = text.get(..rel)?.graphemes(true).rev();
     graphemes.next()?;
     graphemes.next()
-}
-
-fn marker_spacing_gap_ratio(
-    paragraph_style: &ParagraphStyle,
-    clusters: &[InlineCluster],
-    grapheme: &str,
-    script: ScriptCategory,
-) -> f64 {
-    // Word for Mac adds nothing after a literal `(8)` or `(8) ` before East
-    // Asian text (trust-beneficiary-sale-keep-next page 5).
-    if !paragraph_style.east_asian_rules.use_east_asian_layout
-        || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-    {
-        return 0.0;
-    }
-    if script != ScriptCategory::EastAsia {
-        return 0.0;
-    }
-    if clusters.is_empty() || clusters.len() > 4 {
-        return 0.0;
-    }
-    if is_whitespace_text(grapheme) {
-        return 0.0;
-    }
-
-    let mut prefix = String::new();
-    let mut seen_whitespace = false;
-    for cluster in clusters {
-        if cluster.is_whitespace {
-            seen_whitespace = true;
-            continue;
-        }
-        if seen_whitespace {
-            return 0.0;
-        }
-        prefix.push_str(&cluster.text);
-    }
-    if prefix.is_empty() {
-        return 0.0;
-    }
-
-    let marker_like = if prefix.starts_with('(') {
-        prefix.ends_with(')')
-            && prefix
-                .chars()
-                .skip(1)
-                .take(prefix.chars().count().saturating_sub(2))
-                .all(|ch| ch.is_ascii_digit())
-    } else {
-        prefix.chars().all(|ch| ch.is_ascii_digit())
-    };
-    if !marker_like {
-        return 0.0;
-    }
-
-    let Some(prev) = clusters.last() else {
-        return 0.0;
-    };
-    if prev.is_whitespace {
-        // Full-width marker spaces are already visually wide enough.
-        // Avoid adding an extra synthetic gap here.
-        if prev.text.contains('\u{3000}') {
-            return 0.0;
-        }
-        // For plain ASCII whitespace, keep a small compensation.
-        return 0.5;
-    }
-    let Some(prev_char) = prev.text.chars().next() else {
-        return 0.0;
-    };
-    // A bare number running straight into East Asian text is not a marker:
-    // Word sets the closing line `2026年4月1日` of `system-dev-contract.docx`
-    // with only the autoSpaceDN gap after `2026`.
-    if prev_char == ')' {
-        1.0
-    } else {
-        0.0
-    }
 }
 
 /// Run metadata covering contiguous text ranges and their formatting overrides.
@@ -4959,10 +5217,12 @@ fn pair_has_fixed_cjk_advances(
         paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
             && paragraph.oracle_advance_px_by_text_offset.is_none()
     });
-    let full_extra = if paragraph_style.is_some_and(|p| {
-        p.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-            && p.east_asian_rules.word97_line_breaks
-    }) {
+    let full_extra = if paragraph_style.is_some_and(ParagraphStyle::keeps_regular_cjk_cell)
+        && (!windows
+            || crate::line_metrics::word_windows_cjk_synthetic_bold_extra_advance_px(
+                &style.font_descriptor_east_asia,
+            ) > 0.0)
+    {
         0.0
     } else if windows {
         style.windows_cjk_extra_px(&style.font_descriptor_east_asia, 0)
@@ -5010,22 +5270,20 @@ fn fixed_punctuation_pair_adjustment(
     // trailing half and an opening mark's leading half, so 。）, ）、, 、「 and （「
     // each lose half an em. An opening mark followed by a closing one has no
     // blank between them.
-    // Word for Mac 16.118 counts a centred mark as touching the other's blank.
+    // Word 16 on both platforms counts a centred mark as touching
+    // the other's blank. Two centred marks retain both full cells.
     let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     // It never kerns an ideographic space, though the face may.
-    if mac && (previous == "\u{3000}" || grapheme == "\u{3000}") {
+    if previous == "\u{3000}" || grapheme == "\u{3000}" {
         return Some(0.0);
     }
-    let punctuation = |text: &str| {
-        punctuation_blank_after(text)
-            || punctuation_blank_before(text)
-            || mac && matches!(text, "・" | "：" | "；")
-    };
-    let touching_blank = punctuation(previous)
-        && punctuation(grapheme)
-        && (punctuation_blank_after(previous) || punctuation_blank_before(grapheme));
-    if !touching_blank {
+    if !punctuation_pair_shares_blank(previous, grapheme) {
         return None;
+    }
+    if !mac && crate::line_metrics::is_proportional_japanese_face(font_descriptor) {
+        // These faces supply their own punctuation advances. Word
+        // does not remove an additional half cell even with w:kern.
+        return Some(0.0);
     }
     let em = match crate::line_metrics::word_fixed_east_asian_em_px(font_descriptor) {
         Some(em) => em,
@@ -5063,11 +5321,22 @@ fn fixed_punctuation_pair_adjustment(
     // `contract` keep full cells.
     // On a character grid the pair halves the whole cell, character space
     // included.
-    let grid = (mac && !paragraph_style.doc_grid_snap_to_chars)
+    let grid = ((mac || style.snap_to_grid) && !paragraph_style.doc_grid_snap_to_chars)
         .then_some(paragraph_style.doc_grid_char_space_px)
         .flatten()
         .unwrap_or(0.0);
     Some(-0.5 * (em + grid))
+}
+
+pub(crate) fn punctuation_pair_shares_blank(left: &str, right: &str) -> bool {
+    let punctuation = |text: &str| {
+        punctuation_blank_after(text)
+            || punctuation_blank_before(text)
+            || matches!(text, "・" | "：" | "；")
+    };
+    punctuation(left)
+        && punctuation(right)
+        && (punctuation_blank_after(left) || punctuation_blank_before(right))
 }
 
 // Keep Windows' fixed face kerning identical during initial measurement and
@@ -5120,7 +5389,7 @@ fn windows_ascii_pair_adjustment(
         // in plain/tracked runs, but not in its OpenType path.
         // All three compatibility modes and explicit/default
         // typography switches are captured in the Century matrix.
-        Some(crate::line_metrics::WordAsciiMetrics::Century(unit_px))
+        Some(crate::line_metrics::WordAsciiMetrics::Century(unit_px, _))
             if left == b'W' && right == b'o' =>
         {
             Some(if style.has_font_features {
@@ -5188,7 +5457,20 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                 && p.oracle_advance_px_by_text_offset.is_none()
         })
     {
-        style.windows_cjk_realized_advance_px(font_descriptor, grapheme, known_cell)
+        let (weight, fit) =
+            style.windows_cjk_realized_advance_px(font_descriptor, grapheme, known_cell);
+        // A balanced list marker contributes its design width to the
+        // indent. The average printer pitch used to fit body lines would
+        // move a following word by one dot at a half-device em.
+        if fit != 0.0 && paragraph_style.is_some_and(|p| p.doc_grid_balanced_numbering_marker) {
+            (0.0, 0.0)
+        } else if weight != 0.0
+            && paragraph_style.is_some_and(ParagraphStyle::keeps_regular_cjk_cell)
+        {
+            (0.0, fit)
+        } else {
+            (weight, fit)
+        }
     } else if is_whitespace_text(grapheme)
         || paragraph_style.is_some_and(|p| p.east_asian_rules.word97_line_breaks)
     {
@@ -5206,12 +5488,9 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
     let (mut requested_face_width, monospace_cell) = if measured_width_is_oracle {
         (None, false)
     } else if let Some(width) = paragraph_style
-        .filter(|p| {
-            p.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-                && style.font_hint != Some(FontHint::EastAsia)
-        })
+        .filter(|_| style.font_hint != Some(FontHint::EastAsia))
         .and_then(|_| {
-            crate::line_metrics::word_mac_circled_number_advance_px(
+            crate::line_metrics::word_circled_number_advance_px(
                 grapheme,
                 &style.font_descriptor_latin_hansi,
             )
@@ -5366,7 +5645,47 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             paragraph_style,
         )
     };
-    let kerning_adjustment = if let Some(adjustment) = punctuation_adjustment {
+    // A plain run keeps full kana cells even with w:kern. When Word
+    // shapes the run for ligatures, the same switch also admits the
+    // Japanese face's GPOS kern pairs. Measure just the delta, so neither
+    // the host's cell width nor its punctuation policy leaks into layout.
+    let kana_pair = !measured_width_is_oracle
+        && style.joins_characters
+        && script == ScriptCategory::EastAsia
+        && state.prev_font_descriptor_hash == Some(font_descriptor_hash)
+        && known_cell == Some(1.0)
+        && state
+            .prev_grapheme
+            .as_deref()
+            .is_some_and(|s| crate::line_metrics::word_monospace_cell_em(s) == Some(1.0))
+        && paragraph_style
+            .is_some_and(|p| p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows)
+        && crate::line_metrics::split_font_descriptor(font_descriptor).is_some_and(
+            |(_, family)| {
+                matches!(
+                    family.trim_matches(['\'', '"']),
+                    "Yu Mincho" | "游明朝" | "YuMincho" | "游明朝体"
+                )
+            },
+        );
+    let kerning_adjustment = if kana_pair
+        && (!style.enable_pair_kerning
+            || !is_full_width_kana(grapheme)
+            || !state
+                .prev_grapheme
+                .as_deref()
+                .is_some_and(|s| is_full_width_kana(s) || s == "ー")
+            || paragraph_style.is_some_and(|p| p.east_asian_rules.ignores_gpos_kerning))
+    {
+        0.0
+    } else if kana_pair {
+        let previous = state.prev_grapheme.as_deref().unwrap_or_default();
+        let pair = format!("{previous}{grapheme}");
+        let with_kern = font_descriptor.replacen("ot:", "ot:kern,", 1);
+        let delta =
+            ctx.measure_text(&pair, &with_kern)? - ctx.measure_text(&pair, font_descriptor)?;
+        delta * style.text_scale_x.max(0.01)
+    } else if let Some(adjustment) = punctuation_adjustment {
         windows_times_space_kerning_adjustment(
             adjustment * style.text_scale_x.max(0.01),
             paragraph_style,
@@ -5431,6 +5750,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                     && windows_balanced_space_pair(
                         paragraph_style,
                         font_descriptor,
+                        style.font_hint == Some(FontHint::EastAsia),
                         state.prev_prev_grapheme.as_deref(),
                         state.prev_grapheme.as_deref(),
                         grapheme,
@@ -5560,11 +5880,15 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         .or(space_width)
         .or(requested_ascii_measure),
     );
-    if let (Some(paragraph), Some(offset)) = (
-        paragraph_style.filter(|paragraph| !paragraph.unspaced_field_results.is_empty()),
-        text_offset,
-    ) {
-        omit_field_result_auto_space(&mut advance, paragraph, offset, grapheme.len());
+    if let (Some(paragraph), Some(offset)) = (paragraph_style, text_offset) {
+        if !paragraph.unspaced_field_results.is_empty()
+            && (advance.implicit_latin_gap != 0.0
+                || advance.implicit_numeric_gap != 0.0
+                || advance.implicit_latin_trailing_gap != 0.0
+                || advance.trailing_auto_space.is_some())
+        {
+            omit_field_result_auto_space(&mut advance, paragraph, offset, grapheme.len());
+        }
     }
     if advance.implicit_latin_gap + advance.implicit_numeric_gap > 0.0 {
         adjust_mac_leading_auto_space(
@@ -6145,8 +6469,8 @@ impl WrappedLine {
     }
 
     /// Extend the first physical band for a list label. A framed label has
-    /// both ascent and descent; a bare label retains the existing Mac ascent
-    /// rule and requires a grid/proportional plan.
+    /// both ascent and descent. A bare Windows label can raise the baseline
+    /// even without a grid or a proportional plan.
     pub fn line_heights_px_with_numbering_ascent(
         lines: &[Self],
         style: &ParagraphStyle,
@@ -6163,6 +6487,7 @@ impl WrappedLine {
         if border_box.is_none()
             && style.word_grid_line_sizing.is_none()
             && style.word_proportional_line_sizing.is_none()
+            && style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
         {
             return heights;
         }
@@ -6188,6 +6513,7 @@ impl WrappedLine {
                 continue;
             }
             let natural = Some(ascent + descent);
+            let previous = heights.as_ref().map_or(fallback_px, |plan| plan[index]);
             let height = if let Some(grid) = style.word_grid_line_sizing {
                 grid.line_height_px(natural, fallback_px)
             } else if let Some(sizing) = style.word_proportional_line_sizing {
@@ -6202,10 +6528,14 @@ impl WrappedLine {
                 } else {
                     sizing.line_height_px(natural, fallback_px)
                 }
+            } else if border_box.is_none() {
+                // Windows keeps the line's original leading and adds the
+                // ascent above the highest text on the first physical line
+                // once. The first word may use a shorter Latin face.
+                (previous + (ascent - body.0)).max(ascent + descent)
             } else {
                 fallback_px.max(ascent + descent)
             };
-            let previous = heights.as_ref().map_or(fallback_px, |plan| plan[index]);
             let height = height.max(previous);
             if (height - previous).abs() > 0.000001 {
                 let plan = heights.get_or_insert_with(|| vec![fallback_px; lines.len()]);
@@ -6441,14 +6771,14 @@ impl WrappedLine {
             == crate::line_metrics::WordLayoutPlatform::Mac;
         let has = |object: bool| {
             self.clusters.iter().any(|cluster| {
-                !(cluster.sizes_no_line(mac) || mac && cluster.kind == InlineClusterKind::Tab)
+                !(cluster.sizes_no_line() || cluster.kind == InlineClusterKind::Tab)
                     && cluster.inline_object.is_some() == object
             })
         };
         let visible_text = has(false);
         let object = !visible_text && has(true);
         let skips = |cluster: &InlineCluster| {
-            cluster.sizes_no_line(mac)
+            cluster.sizes_no_line()
                 && (visible_text || object && (!mac || cluster.text == "\u{3000}"))
         };
         let mut extent: Option<(f64, f64)> = None;
@@ -6456,8 +6786,9 @@ impl WrappedLine {
         let mut tallest_face = 0.0_f64;
         let positioned = self.has_mac_positioned_text();
         for cluster in &self.clusters {
-            // A tab beside text does not hide the text's box on Mac.
-            if skips(cluster) || mac && visible_text && cluster.kind == InlineClusterKind::Tab {
+            // On both platforms a tab beside text contributes no ascent
+            // or descent. Retain the mark fallback for a tab-only line.
+            if skips(cluster) || visible_text && cluster.kind == InlineClusterKind::Tab {
                 continue;
             }
             let (a, d) = if include_objects && cluster.inline_object.is_some() {
@@ -6630,7 +6961,16 @@ impl WrappedLine {
             return fallback_px;
         }
         if let Some(grid) = style.word_grid_line_sizing {
-            return grid.line_height_px(self.line_box_px(true).map(|(a, d)| a + d), fallback_px);
+            // An empty manual line still has the font on its break run.
+            // Snap that box just like a visible line, including when one
+            // font box occupies two or more grid pitches.
+            let bounds =
+                if self.clusters.is_empty() && matches!(self.break_kind, LineBreakKind::Hard(_)) {
+                    self.empty_break_font_box_px()
+                } else {
+                    self.line_box_px(true)
+                };
+            return grid.line_height_px(bounds.map(|(a, d)| a + d), fallback_px);
         }
         if self.clusters.is_empty() {
             match self.break_kind {
@@ -7171,6 +7511,26 @@ impl WrappedLine {
         if advance <= available_width {
             return 0.0;
         }
+        // An indivisible Western word can already extend across the
+        // margin by part of its final stop. Keep the ink of that stop
+        // inside the paint clip, even without an East Asian overflow
+        // table. This does not make a new break position eligible.
+        if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && !paragraph.in_table_cell
+            && paragraph.float_line_segments.is_empty()
+            && self.tab_stops.is_empty()
+        {
+            if let [.., previous, stop] = self.clusters.as_slice() {
+                if matches!(stop.text.as_str(), "." | ",")
+                    && previous
+                        .text
+                        .ends_with(|ch: char| ch.is_ascii_alphanumeric())
+                    && advance - available_width <= stop.width
+                {
+                    return stop.width;
+                }
+            }
+        }
         (advance - trailing_whitespace_width(&self.clusters) - available_width)
             .clamp(0.0, windows_hanging_mark_px(&self.clusters, paragraph))
     }
@@ -7214,6 +7574,16 @@ impl WrappedLine {
                 // Mac tab fitting already assigned part of this mark to the tab.
                 if mac_tabbed && closed > f64::EPSILON {
                     (cluster.width - closed).max(0.0)
+                } else if paragraph.word_platform
+                    == crate::line_metrics::WordLayoutPlatform::Windows
+                    && !self.tab_stops.is_empty()
+                    && is_justified_alignment(&paragraph.alignment)
+                    && punctuation_blank_after(&cluster.text)
+                    && natural_advance - available_width <= cluster.width * 0.5
+                {
+                    // The aligned text may fit by yielding just the blank
+                    // half of its last mark. Word spreads it to that edge.
+                    cluster.width * 0.5
                 } else if self.spreads_with_a_half_hung_mark(paragraph)
                     && natural_advance - available_width
                         <= cluster.width * 0.5 + MAC_PUNCTUATION_TWIP_PX
@@ -7566,6 +7936,11 @@ impl WrappedLine {
             .rev()
             .find(|cluster| !cluster.is_whitespace)
             .and_then(|cluster| {
+                if self.break_kind == LineBreakKind::ParagraphEnd
+                    && paragraph_style.tracks_last_full_cell(&cluster.text)
+                {
+                    return None;
+                }
                 let segment =
                     self.segments.iter().rev().find(|segment| {
                         segment.start <= cluster.start && cluster.end <= segment.end
@@ -7763,7 +8138,12 @@ impl FloatExclusion {
     /// Whether this exclusion's vertical band overlaps the half-open line band
     /// `[line_top, line_bottom)`.  Touching edges do not count as overlap.
     fn overlaps_line(&self, line_top: f64, line_bottom: f64) -> bool {
-        self.top < line_bottom && self.bottom > line_top && self.right > self.left
+        // Summing a fractional pitch and adding it to a cleared table
+        // edge can differ from the next frame's origin by a few ulps.
+        let tolerance = if self.square_drawing { 1e-6 } else { 0.0 };
+        self.top < line_bottom - tolerance
+            && self.bottom > line_top + tolerance
+            && self.right > self.left
     }
 
     fn occupied_intervals_for_line(&self, line_top: f64, line_bottom: f64) -> Vec<(f64, f64)> {
@@ -8037,14 +8417,18 @@ fn line_available_segment_with_contour_bottom(
             }
         }
         let interval = match wrap_text {
-            WrapTextSide::Left => Some((
-                intervals
+            WrapTextSide::Left => {
+                let mut left = intervals
                     .iter()
                     .map(|(left, _)| *left)
-                    .fold(f64::INFINITY, f64::min)
-                    .max(content_left),
-                content_right,
-            )),
+                    .fold(f64::INFINITY, f64::min);
+                if excl.polygon.is_some() && word_compatibility.is_some_and(|mode| mode < 15) {
+                    // Legacy Word takes the last complete twip before the
+                    // contour intersection, including the wrap distance.
+                    left = (left * 15.0).floor() / 15.0;
+                }
+                Some((left.max(content_left), content_right))
+            }
             WrapTextSide::Right => Some((
                 content_left,
                 intervals
@@ -8143,7 +8527,70 @@ pub fn line_available_segments(
         exclusions,
         None,
     )
-    .0
+    .segments
+}
+
+struct AvailableFloatBand {
+    segments: smallvec::SmallVec<[(f64, f64); 2]>,
+    windows_square_drawing: bool,
+    windows_one_sided_contour: bool,
+    restart_at: Option<f64>,
+}
+
+// In the legacy formatter a line already beside a rectangle can have
+// to restart if the next rectangle narrows a usable gap. With space
+// on both sides even a partly overlapping second frame can do this.
+// With just one available side, touching frames wrap as a union.
+fn legacy_square_restart(
+    stacked: &[&FloatExclusion],
+    line_top: f64,
+    line_bottom: f64,
+    content_left: f64,
+    content_right: f64,
+    minimum_width: f64,
+) -> Option<f64> {
+    // Vertical offsets and the accumulated line pitch can differ by
+    // one unit of Word's 1/4096 pt design grid at a shared edge.
+    const UNIT: f64 = 1.0 / 3072.0;
+    let mut restart: Option<f64> = None;
+    for &upper in stacked {
+        let left = upper.left - content_left >= minimum_width - 1e-6;
+        let right = content_right - upper.right >= minimum_width - 1e-6;
+        for &lower in stacked {
+            if !(left && lower.left < upper.left - 1e-6
+                || right && lower.right > upper.right + 1e-6)
+            {
+                continue;
+            }
+            let retry_bottom = if left && right {
+                // While the upper drawing spans the whole line, both
+                // exclusions narrow this band together. A restart is
+                // possible only on the band that reaches its lower edge.
+                if upper.top > line_top + UNIT
+                    || upper.bottom > line_bottom + UNIT
+                    || lower.top < line_top - UNIT
+                    || lower.top <= upper.top + UNIT
+                {
+                    continue;
+                }
+                line_bottom
+            } else {
+                if lower.top <= upper.bottom + UNIT {
+                    continue;
+                }
+                upper.bottom + (line_bottom - line_top)
+            };
+            // If the second frame ends inside the retried line Word
+            // clears it as well. An exact touch keeps the side space.
+            let edge = if lower.bottom < retry_bottom - UNIT {
+                lower.bottom
+            } else {
+                upper.bottom
+            };
+            restart = Some(restart.map_or(edge, |old| old.min(edge)));
+        }
+    }
+    restart
 }
 
 fn line_available_segments_with_contour_bottom(
@@ -8154,12 +8601,12 @@ fn line_available_segments_with_contour_bottom(
     content_right: f64,
     exclusions: &[FloatExclusion],
     compatibility_mode: Option<u32>,
-) -> (smallvec::SmallVec<[(f64, f64); 2]>, bool, bool) {
+) -> AvailableFloatBand {
     let windows = crate::line_metrics::word_layout_platform()
         == crate::line_metrics::WordLayoutPlatform::Windows;
     let word_compatibility = compatibility_mode.filter(|_| windows);
-    let single = || {
-        smallvec::smallvec![line_available_segment_with_contour_bottom(
+    let single = |windows_square_drawing, windows_one_sided_contour| {
+        let segments = smallvec::smallvec![line_available_segment_with_contour_bottom(
             line_top,
             line_bottom,
             contour_bottom,
@@ -8167,14 +8614,23 @@ fn line_available_segments_with_contour_bottom(
             content_right,
             exclusions,
             word_compatibility,
-        )]
+        )];
+        AvailableFloatBand {
+            segments,
+            windows_square_drawing,
+            windows_one_sided_contour,
+            restart_at: None,
+        }
     };
     if content_right <= content_left {
-        return (single(), false, false);
+        return single(false, false);
     }
     let mut occupied: smallvec::SmallVec<[(f64, f64); 4]> = smallvec::SmallVec::new();
     let mut square_drawing = true;
+    let mut beside_square = false;
     let mut windows_contour_drawing = windows;
+    let legacy = word_compatibility.is_some_and(|mode| mode < 15);
+    let mut stacked = smallvec::SmallVec::<[&FloatExclusion; 2]>::new();
     for exclusion in exclusions.iter().filter(|exclusion| {
         exclusion.overlaps_line(
             line_top,
@@ -8185,12 +8641,13 @@ fn line_available_segments_with_contour_bottom(
             },
         )
     }) {
+        beside_square |= word_compatibility.is_some() && exclusion.square_drawing;
         if exclusion.wrap_text != WrapTextSide::BothSides {
             let keep_whole_words = word_compatibility.is_some_and(|mode| mode >= 15)
                 && exclusion.square_drawing
                 && exclusion.polygon.is_none();
             let one_sided_contour = word_compatibility.is_some() && exclusion.polygon.is_some();
-            return (single(), keep_whole_words, one_sided_contour);
+            return single(keep_whole_words, one_sided_contour);
         }
         if exclusion.polygon.is_some() {
             square_drawing = false;
@@ -8210,11 +8667,16 @@ fn line_available_segments_with_contour_bottom(
                 occupied.push(clipped);
                 square_drawing &= exclusion.square_drawing;
                 windows_contour_drawing = false;
+                if legacy && exclusion.square_drawing {
+                    stacked.push(exclusion);
+                }
             }
         }
     }
     if occupied.is_empty() {
-        return (single(), false, false);
+        // A drawing can occupy just the paragraph's indent. It still
+        // keeps a Western full stop inside the line on Windows.
+        return single(beside_square, false);
     }
     // Word for Mac 16.118 fills narrow gaps beside a square drawing as well.
     let minimum_width = if square_drawing
@@ -8226,6 +8688,23 @@ fn line_available_segments_with_contour_bottom(
     } else {
         BOTH_SIDES_MIN_SEGMENT_PX
     };
+    if stacked.len() > 1 && square_drawing {
+        if let Some(edge) = legacy_square_restart(
+            &stacked,
+            line_top,
+            line_bottom,
+            content_left,
+            content_right,
+            minimum_width,
+        ) {
+            return AvailableFloatBand {
+                segments: smallvec::SmallVec::new(),
+                windows_square_drawing: true,
+                windows_one_sided_contour: false,
+                restart_at: Some(edge),
+            };
+        }
+    }
     occupied.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut gaps: smallvec::SmallVec<[(f64, f64); 2]> = smallvec::SmallVec::new();
     let mut cursor = content_left;
@@ -8240,9 +8719,14 @@ fn line_available_segments_with_contour_bottom(
     }
     let windows_drawing_words = square_drawing || windows_contour_drawing;
     if gaps.len() >= 2 {
-        (gaps, windows_drawing_words, false)
+        AvailableFloatBand {
+            segments: gaps,
+            windows_square_drawing: windows_drawing_words,
+            windows_one_sided_contour: false,
+            restart_at: None,
+        }
     } else {
-        (single(), windows_drawing_words, false)
+        single(windows_drawing_words, false)
     }
 }
 
@@ -8430,16 +8914,20 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
         .unwrap_or(safe_height);
     for index in 0..physical_line_count {
         let line_top = first_line_top + safe_height * index as f64 + origin_shift;
-        let (segments, windows_square_drawing, windows_one_sided_contour) =
-            line_available_segments_with_contour_bottom(
-                line_top,
-                line_top + safe_height,
-                line_top + contour_height,
-                content_left,
-                content_right,
-                exclusions,
-                compatibility_mode,
-            );
+        let AvailableFloatBand {
+            segments,
+            windows_square_drawing,
+            windows_one_sided_contour,
+            restart_at,
+        } = line_available_segments_with_contour_bottom(
+            line_top,
+            line_top + safe_height,
+            line_top + contour_height,
+            content_left,
+            content_right,
+            exclusions,
+            compatibility_mode,
+        );
         let mut band_used = false;
         for (start_x, width) in segments {
             if width <= f64::EPSILON {
@@ -8473,6 +8961,9 @@ fn plan_usable_line_segments_around_floats_impl<const EXACT_CLEARANCE: bool>(
             let clearance_bottom =
                 (EXACT_CLEARANCE && safe_height > 0.0 && !windows_one_sided_contour)
                     .then(|| {
+                        if restart_at.is_some() {
+                            return restart_at;
+                        }
                         exclusions
                             .iter()
                             .filter(|exclusion| {
@@ -9607,6 +10098,8 @@ pub struct TabStopSegment {
     pub end_offset: usize,
     pub start_x: f64,
     pub end_x: f64,
+    /// Stop relative to the text margin of a complete aligned print field.
+    pub print_stop: Option<(TabAlignment, f64)>,
     /// Use the measured stop rather than the fitting gap when positioning the next glyph.
     pub reanchor_after_picture_field: bool,
     /// This picture field changes the line placement of its keepNext group.
@@ -9664,22 +10157,14 @@ pub struct InlineCluster {
 impl InlineCluster {
     /// Whether the cluster is a blank that leaves a line with other text its
     /// height ([`crate::line_metrics::blank_text_sizes_no_line`]).
-    #[inline(always)]
-    fn sizes_no_line(&self, mac: bool) -> bool {
-        if mac {
-            self.sizes_no_mac_line()
+    #[inline]
+    fn sizes_no_line(&self) -> bool {
+        if self.is_whitespace {
+            self.inline_object.is_none()
+                && (self.text.len() == 1 || crate::line_metrics::blank_line_text(&self.text))
         } else {
-            self.is_whitespace
+            self.text == "\u{200b}" && self.inline_object.is_none()
         }
-    }
-
-    fn sizes_no_mac_line(&self) -> bool {
-        (self.is_whitespace || self.text == "\u{200b}")
-            && self.inline_object.is_none()
-            && crate::line_metrics::blank_text_sizes_no_line(
-                &self.text,
-                crate::line_metrics::WordLayoutPlatform::Mac,
-            )
     }
 }
 
@@ -9690,7 +10175,7 @@ pub enum WidthNote {
     None,
     /// A punctuation mark whose face sets it narrower than an ideograph, or
     /// of a proportional Japanese face: Meiryo UI has full-width brackets.
-    /// Word for Mac 16.118 never compresses one.
+    /// Neither Word platform compresses these punctuation marks.
     ProportionalMark,
     /// A space that `w:balanceSingleByteDoubleByteWidth` has widened.
     WidenedSpace,
@@ -9785,17 +10270,28 @@ fn apply_character_border_inline_spacing(line: &mut WrappedLine) -> f64 {
     total
 }
 
-/// Word for Mac 16.118 sizes the line for the size a superscript or subscript
-/// run is set in, not for the reduced one it is drawn at: that size.
-fn mac_script_line_size_pt(properties: Option<&RunProperties>) -> Option<f32> {
-    let props = properties.filter(|_| {
-        crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac
-    })?;
-    matches!(
+/// Automatic line spacing uses the authored size of a superscript or
+/// subscript. Its smaller face is for drawing. This must agree with the
+/// painter even when the largest run on a line is the raised one.
+fn script_line_size_pt(properties: Option<&RunProperties>) -> Option<f32> {
+    let props = properties?;
+    if !matches!(
         props.baseline.as_deref(),
         Some("superscript" | "super" | "subscript" | "sub")
-    )
-    .then(|| props.font_size.unwrap_or(12.0))
+    ) {
+        return None;
+    }
+    if crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows
+    {
+        let families = crate::font_resolver::resolve_font_families(Some(props));
+        if !crate::line_metrics::word_ignores_script_shift_for_line_height(
+            families.latin_ascii_stack(),
+        ) {
+            return None;
+        }
+    }
+    Some(props.font_size.unwrap_or(12.0))
 }
 
 /// `descriptor` (`bold 6.83pt Arial`) with another size.
@@ -9815,15 +10311,10 @@ fn font_descriptor_at_size(descriptor: &str, size_pt: f32) -> Option<String> {
 /// ideographic spaces followed by 7pt Century digits 8.42pt tall, like the
 /// digits alone.
 pub fn wrapped_line_max_font_ascent(line: &WrappedLine) -> Option<f64> {
-    let mac =
-        crate::line_metrics::word_layout_platform() == crate::line_metrics::WordLayoutPlatform::Mac;
-    let visible = line
-        .clusters
-        .iter()
-        .any(|cluster| !cluster.sizes_no_line(mac));
+    let visible = line.clusters.iter().any(|cluster| !cluster.sizes_no_line());
     line.clusters
         .iter()
-        .filter(|cluster| !visible || !cluster.sizes_no_line(mac))
+        .filter(|cluster| !visible || !cluster.sizes_no_line())
         .filter(|cluster| cluster.inline_object.is_none())
         .filter_map(|cluster| cluster.layout.as_ref()?.font_ascent)
         .reduce(f64::max)
@@ -10850,6 +11341,11 @@ impl From<f64> for IndentCharUnit {
 }
 
 fn char_unit_indent_pt(chars: i32, char_unit_pt: f64) -> f64 {
+    if crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows
+    {
+        return crate::windows_print::character_indent_pt(chars, char_unit_pt);
+    }
     // 100 units = 1 character (ECMA-376 §17.3.1.12).
     chars as f64 / 100.0 * char_unit_pt
 }
@@ -10896,7 +11392,7 @@ pub fn resolve_indent_left_pt(indent: &Indent, bidi: bool, char_unit_pt: f64) ->
 }
 
 /// The physical left indent in hundredths of a character, when it is one. A
-/// character hanging makes it one in Word for Mac 16.118, zero without
+/// character hanging makes it one on both platforms, zero without
 /// `w:leftChars`: with 12pt text `w:left="600" w:hangingChars="100"` starts at
 /// the margin and hangs 12pt.
 fn character_left_indent(indent: &Indent, bidi: bool) -> Option<i32> {
@@ -10905,10 +11401,11 @@ fn character_left_indent(indent: &Indent, bidi: bool) -> Option<i32> {
         .physical_left_chars(bidi)
         .filter(nonzero)
         .or_else(|| {
-            (crate::line_metrics::word_layout_platform()
-                == crate::line_metrics::WordLayoutPlatform::Mac
-                && indent.hanging_chars.as_ref().is_some_and(nonzero))
-            .then_some(0)
+            indent
+                .hanging_chars
+                .as_ref()
+                .is_some_and(nonzero)
+                .then_some(0)
         })
 }
 
@@ -11019,14 +11516,10 @@ pub fn numbered_paragraph_origin(
                 None => indent.hanging.map(f64::from),
             },
         );
-    // Word for Mac 16.118 ignores a zero `w:firstLineChars` that stands alone.
-    let counts_zero_chars =
-        crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac;
+    // Both Windows Word and Word for Mac ignore a zero w:firstLineChars
+    // on its own. An explicit w:firstLine="0" does cancel the hanging.
     let paragraph_first_line = paragraph.is_some_and(|indent| {
-        indent.first_line.is_some()
-            || indent
-                .first_line_chars
-                .is_some_and(|chars| chars != 0 || counts_zero_chars)
+        indent.first_line.is_some() || indent.first_line_chars.is_some_and(|chars| chars != 0)
     });
     let hanging_pt = paragraph_hanging.or_else(|| {
         (!paragraph_first_line)
@@ -11208,9 +11701,18 @@ pub fn apply_paragraph_indent_with_char_unit(
         *x += left_px;
         applied_left_indent += left_px;
     }
-    if let Some(first_line_pt) =
-        resolve_indent_first_line_pt(indent, char_unit.first_line_pt, !has_numbering)
-    {
+    // On Windows an inherited nonzero firstLineChars survives a
+    // paragraph's twip hanging indent. A hangingChars value still has
+    // priority, and zero character counts fall back to the twip values.
+    let prefer_first_chars = paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && indent.first_line_chars.is_some_and(|chars| chars != 0)
+        && indent.hanging_chars.unwrap_or(0) == 0;
+    if let Some(first_line_pt) = resolve_indent_first_line_pt(
+        indent,
+        char_unit.first_line_pt,
+        !has_numbering && !prefer_first_chars,
+    ) {
         paragraph_style.first_line_indent = points_to_px(first_line_pt as f32);
         if first_line_pt < 0.0 && left_indent_is_character_unit(indent, bidi) {
             // The first line stays at the character indent; the rest hang.
@@ -11818,6 +12320,36 @@ pub fn wrap_text_into_lines<C: LineWrapContext>(
     base_offset: usize,
     column_right_edge: f64,
 ) -> Result<Vec<WrappedLine>, C::Error> {
+    // The fallback FE scale also changes the wrap edge of a hanging
+    // paragraph. Measured Windows faces bypass that scale, so
+    // they must use the unscaled edge on both first and subsequent lines.
+    let mut fixed_style;
+    let paragraph_style = if paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && paragraph_style.first_line_indent < 0.0
+        && -paragraph_style.tab_origin_offset + paragraph_style.first_line_indent > f64::EPSILON
+        && paragraph_style.east_asian_advance_scale > 1.0
+        && !run_styles.is_empty()
+        && run_styles
+            .iter()
+            .try_fold(true, |fixed, run| -> Result<bool, C::Error> {
+                if !fixed {
+                    return Ok(false);
+                }
+                let style = ctx.resolve_run_style_rc(run.properties.as_ref())?;
+                Ok(style
+                    .fixed_cjk_em_px(&style.font_descriptor_east_asia)
+                    .is_some()
+                    || crate::line_metrics::is_proportional_japanese_face(
+                        &style.font_descriptor_east_asia,
+                    ))
+            })? {
+        fixed_style = paragraph_style.clone();
+        fixed_style.east_asian_advance_scale = 1.0;
+        &fixed_style
+    } else {
+        paragraph_style
+    };
     // Keep shaping state out of the normal wrapping loop. The byte scan
     // skips ASCII and most CJK without looking up their Unicode scripts.
     let has_arabic = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
@@ -11959,7 +12491,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         == crate::line_metrics::WordLayoutPlatform::Windows
         && matches!(
             paragraph_style.east_asian_rules.compatibility_mode,
-            Some(12 | 14 | 15)
+            Some(11 | 12 | 14 | 15)
         )
         && !paragraph_style.bidi;
     let has_aligned_windows_tabs = windows_tabs
@@ -11971,7 +12503,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         || (windows_tabs
             && (paragraph_style.uses_legacy_windows_tab_stops()
                 || !is_justified_alignment(&paragraph_style.alignment))
-            && paragraph_style.float_line_segments.is_empty()
+            && (paragraph_style.float_line_segments.is_empty()
+                || !is_before_word_2013_layout(paragraph_style))
             && paragraph_style.hyphenation.is_none()
             && text.contains('\t'))
         || (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
@@ -12000,6 +12533,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         && !paragraph_style.float_line_segments.is_empty()
         && (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
             || !is_before_word_2013_layout(paragraph_style));
+    let compresses_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
+    let compresses_windows_kana =
+        compresses_windows_punctuation && windows_squeezes_kana(paragraph_style);
     let compresses_mac_punctuation = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Mac
         && compresses_punctuation(
@@ -12118,7 +12654,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         } else {
             &run_style.properties
         };
-        let script_line_size = mac_script_line_size_pt(run_properties.as_deref());
+        let script_line_size = script_line_size_pt(run_properties.as_deref());
         let text_scale = run_style
             .properties
             .as_ref()
@@ -12174,13 +12710,27 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             next_grapheme_at_absolute_offset(text, base_offset, grapheme_end_abs)
                         }
                     });
-            let overflow_punctuation_set = run_overflow_punctuation_set.or_else(|| {
-                (hangs_without_language
-                    && !next_grapheme.is_some_and(|next| {
-                        next.starts_with(|ch: char| matches!(ch, '0'..='9' | '０'..='９'))
-                    }))
-                .then_some(MAC_OVERFLOW_PUNCT_JAPANESE)
-            });
+            // A later float can cause an entire paragraph to have a
+            // plan. Only the bands beside the drawing lose the extra
+            // room for a terminal mark, including a drawing in an indent.
+            let overflow_punctuation_set = run_overflow_punctuation_set
+                .filter(|_| {
+                    !hangs_windows_marks
+                        || paragraph_style
+                            .float_line_segments
+                            .get(lines.len())
+                            .is_none_or(|seg| {
+                                !seg.windows_square_drawing
+                                    && seg.width >= frame_available - WRAP_FIT_TOLERANCE_PX
+                            })
+                })
+                .or_else(|| {
+                    (hangs_without_language
+                        && !next_grapheme.is_some_and(|next| {
+                            next.starts_with(|ch: char| matches!(ch, '0'..='9' | '０'..='９'))
+                        }))
+                    .then_some(MAC_OVERFLOW_PUNCT_JAPANESE)
+                });
 
             if grapheme == "\r" {
                 continue;
@@ -12330,7 +12880,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // is complete (`align_lines_on_cell_decimal_stop`); no tab adds
                 // to it.
                 if let Some(stop) = cell_decimal_stop {
-                    let gap = if current_line_tab_stops.is_empty()
+                    let mut cursor_x = cursor_x;
+                    let mut gap = if current_line_tab_stops.is_empty()
                         && !is_end_alignment(&paragraph_style.alignment)
                     {
                         (stop - current_line_indent - decimal_prefix(&current_line_clusters, false))
@@ -12339,11 +12890,63 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     } else {
                         0.0
                     };
+                    // Move the tab with a decimal number that fits at the
+                    // stop on its own line. Cutting through the number first
+                    // would align the continuation digits independently.
+                    if current_width > 0.0 && gap > 0.0 {
+                        let start = grapheme_end_abs - base_offset;
+                        let field = &text[start..];
+                        if field.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                            let suffix = field.trim_start_matches(|c: char| {
+                                c.is_ascii_digit() || matches!(c, '.' | ',')
+                            });
+                            let end = text.len() - suffix.len();
+                            let (width, _) = measure_tab_segment(
+                                ctx,
+                                &text[..end],
+                                run_styles,
+                                run_index,
+                                grapheme_end_abs,
+                                base_offset,
+                                paragraph_style,
+                                &mut snap_to_chars_cell_width_cache,
+                                None,
+                            )?;
+                            let next = lines.len() + 1;
+                            let indent = paragraph_style.line_indent(next);
+                            let available = paragraph_style
+                                .available_width_for_line(frame_available, next)
+                                .max(1.0);
+                            let shift = (stop - indent).max(0.0);
+                            if current_width + gap + width
+                                > current_available + WRAP_FIT_TOLERANCE_PX
+                                && shift + width <= available + WRAP_FIT_TOLERANCE_PX
+                            {
+                                lines.push(WrappedLine {
+                                    segments: std::mem::take(&mut current_line),
+                                    break_kind: LineBreakKind::Soft,
+                                    break_range: None,
+                                    break_properties: None,
+                                    leaders: std::mem::take(&mut current_line_leaders),
+                                    tab_stops: std::mem::take(&mut current_line_tab_stops),
+                                    clusters: std::mem::take(&mut current_line_clusters),
+                                    hyphen: None,
+                                });
+                                current_width = 0.0;
+                                pending_leading_width = 0.0;
+                                current_available = available;
+                                current_line_indent = indent;
+                                cursor_x = paragraph_style.line_base_x(frame_base_x, next) + indent;
+                                gap = shift;
+                            }
+                        }
+                    }
                     current_line_tab_stops.push(TabStopSegment {
                         start_offset: grapheme_start_abs,
                         end_offset: grapheme_end_abs,
                         start_x: cursor_x,
                         end_x: cursor_x + gap,
+                        print_stop: None,
                         reanchor_after_picture_field: false,
                         wraps_authored_picture_field: false,
                         closed_for_final_mark: 0.0,
@@ -12559,9 +13162,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // Word keeps a tab to a default or left stop on its line when
                 // the first word after it fits there.
                 let left_stop_after_text = windows_tabs
-                    && (!legacy_tabs || !authored_stop)
+                    && (!legacy_tabs
+                        || !authored_stop
+                        || target_x < line_origin + line_available - WRAP_FIT_TOLERANCE_PX)
                     && positional.is_none()
-                    && paragraph_style.float_line_segments.is_empty()
+                    && (paragraph_style.float_line_segments.is_empty()
+                        || !is_before_word_2013_layout(paragraph_style))
                     && current_width > 0.0
                     && alignment == TabAlignment::Left
                     && !implicit_stop_after_aligned_stop
@@ -12576,6 +13182,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             implicit_capacity
                         },
                         width: Some(0.0),
+                        fits_word: false,
+                        joined_space_width: 0.0,
+                        east_asian_prefix: None,
+                        can_spread_east_asian_prefix: false,
                         previous_width: None,
                         interior_ideographic_suffix_start: None,
                         ends_at_tab: false,
@@ -12682,7 +13292,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     .filter(|_| fits_aligned_prefix)
                     .and_then(|prefix| {
                         if !fits_visible_field {
-                            return prefix.width;
+                            return prefix.width.or_else(|| {
+                                (positional.is_none()
+                                    && !legacy_tabs
+                                    && matches!(
+                                        alignment,
+                                        TabAlignment::Right | TabAlignment::Center
+                                    ))
+                                .then_some(prefix.east_asian_prefix)
+                                .flatten()
+                            });
                         }
                         // Word can move the last word off the aligned picture
                         // line before resolving the following tab.
@@ -12864,6 +13483,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                                 prefix
                             }
                         });
+                        // A negative stop can coincide with the cursor on
+                        // the Windows grid, even after consecutive tabs.
+                        let negative_stop = paragraph_style.word_platform
+                            == crate::line_metrics::WordLayoutPlatform::Windows
+                            && alignment == TabAlignment::Left
+                            && positional.is_none()
+                            && target < frame_base_x + paragraph_style.tab_origin_offset;
                         let start = tab_segment_start_width(
                             target,
                             origin,
@@ -12871,7 +13497,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             visible_width,
                             decimal_anchor,
                             alignment,
-                            (!windows_aligned && !windows_position_tab && !mac_aligned)
+                            (!(windows_aligned
+                                || windows_position_tab
+                                || mac_aligned
+                                || negative_stop))
                                 .then_some(paragraph_style.default_tab_width),
                         );
                         // An in-frame stop can shift left so the complete field
@@ -12979,10 +13608,21 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let mut previous_width = current_width;
                 let mut wraps_authored_picture_field = false;
                 let word_fits_at_left_stop = left_stop_after_text
-                    && fitting_prefix
-                        .as_ref()
-                        .and_then(|prefix| prefix.width)
-                        .is_some_and(|width| width > 0.0);
+                    && fitting_prefix.as_ref().is_some_and(|prefix| {
+                        prefix.fits_word
+                            // A blank immediately after the tab is already
+                            // a break opportunity. Keep the tab and its
+                            // blanks here even when the first word wraps.
+                            || whole_tail.starts_with(' ')
+                                && target_x <= line_origin + line_available + WRAP_FIT_TOLERANCE_PX
+                            || prefix.east_asian_prefix.is_some()
+                            || prefix.joined_space_width > 0.0
+                                && !legacy_tabs
+                                && is_justified_alignment(&paragraph_style.alignment)
+                                && segment_width
+                                    - prefix.joined_space_width * JUSTIFIED_WORD_SPACE_SHRINK_RATIO
+                                    <= implicit_capacity + WRAP_FIT_TOLERANCE_PX
+                    });
                 let (mut desired_width, mut authored_field_end_x) = aligned_tab_start(
                     target_x,
                     line_origin,
@@ -12991,6 +13631,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     alignment,
                     aligned_width,
                 );
+                // On a justified line the remaining space is distributed
+                // through the East Asian text after the tab.
+                if fitting_width.is_some()
+                    && fitting_prefix.as_ref().is_some_and(|prefix| {
+                        prefix.width.is_none() && prefix.can_spread_east_asian_prefix
+                    })
+                    && is_justified_alignment(&paragraph_style.alignment)
+                {
+                    desired_width = current_width;
+                }
                 // Text that has no room before the margin moves, with its
                 // tab, to the next line.
                 if stop_beyond_margin {
@@ -13014,6 +13664,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // Word moves the tab with the word after it when that word
                 // has no room on this line.
                 let first_word_overflows = left_stop_after_text
+                    && !word_fits_at_left_stop
                     && segment_width > 0.0
                     && fitting_prefix
                         .as_ref()
@@ -13231,15 +13882,58 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     alignment,
                     decimal_prefix_dots,
                 });
+                // If the fitting words of a decimal field have been pulled
+                // back to the line edge, align their printed advance at
+                // that edge. The decimal prefix is no longer the anchor.
+                // Rounding the logical start instead can lose several dots.
+                // Cell bounds are already rounded by the table formatter;
+                // their decimal fields retain the measured start.
+                let mut print_stop = if normal_windows_tabs
+                    && !paragraph_style.in_table_cell
+                    && explicit_decimal
+                    && gap_end > gap_start
+                    && decimal_prefix_width
+                        .is_some_and(|prefix| gap_end + prefix < target_x - WRAP_FIT_TOLERANCE_PX)
+                {
+                    let right = line_origin + margin_available.unwrap_or(current_available);
+                    let width = if move_tab_and_field {
+                        continuation.map_or(aligned_width, |(width, _)| width)
+                    } else {
+                        aligned_width
+                    };
+                    ((gap_end + width - right).abs() <= WRAP_FIT_TOLERANCE_PX).then_some((
+                        TabAlignment::Right,
+                        right - (frame_base_x + paragraph_style.tab_origin_offset),
+                    ))
+                } else {
+                    None
+                };
                 if let Some(stop) = windows_tab.as_ref().filter(|stop| {
-                    stop.decimal_prefix_dots.is_some() && aligned_width >= segment_width
+                    (stop.decimal_prefix_dots.is_some()
+                        || (matches!(stop.alignment, TabAlignment::Right | TabAlignment::Center)
+                            && gap_end > gap_start))
+                        && aligned_width >= segment_width
                 }) {
                     let field_start = stop.printer_field_start(gap_end);
                     if field_start > gap_start
                         && field_start + segment_width <= line_origin + current_available
                     {
-                        gap_end = field_start;
-                        desired_width = field_start - line_origin;
+                        if stop.decimal_prefix_dots.is_some() {
+                            gap_end = field_start;
+                            desired_width = field_start - line_origin;
+                        } else if stop.alignment == TabAlignment::Center
+                            && gap_end + segment_width / 2.0 < stop.target_x - WRAP_FIT_TOLERANCE_PX
+                        {
+                            // The wrap pass already pulled this field left
+                            // to fit the margin. Keep the selected edge
+                            // when positioning the final device advances.
+                            print_stop = Some((
+                                TabAlignment::Right,
+                                gap_end + segment_width - stop.margin_x,
+                            ));
+                        } else {
+                            print_stop = Some((stop.alignment, stop.target_x - stop.margin_x));
+                        }
                     }
                 }
                 if let Some(index) = blank_picture_line.take().filter(|&index| {
@@ -13321,6 +14015,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     end_offset: grapheme_end_abs,
                     start_x: gap_start,
                     end_x: gap_start + gap_width,
+                    print_stop,
                     reanchor_after_picture_field,
                     wraps_authored_picture_field,
                     closed_for_final_mark: 0.0,
@@ -13417,26 +14112,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     font_desc_id,
                     Some(grapheme_start_abs),
                 )?;
-                let marker_gap_ratio = marker_spacing_gap_ratio(
-                    paragraph_style,
-                    &current_line_clusters,
-                    grapheme,
-                    script,
-                );
-                let marker_gap = if marker_gap_ratio > 0.0 {
-                    let fullwidth_space_width = ctx
-                        .measure_text("　", font_desc)
-                        .unwrap_or(computed.measured_glyph_width)
-                        * text_scale_x;
-                    marker_gap_ratio
-                        * fullwidth_space_width.max(adjusted_glyph_advance_width(
-                            script,
-                            computed.measured_glyph_width,
-                            text_scale_x,
-                        ))
-                } else {
-                    0.0
-                };
                 let fitted_gap = fit_group_adjustment.map_or(0.0, |fit| {
                     fit.for_run(run_style, paragraph_style).gap_after(
                         grapheme_end_abs - base_offset,
@@ -13494,8 +14169,49 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             })
                             .unwrap_or(0.0)
                     };
-                let isolated_width = marker_gap
-                    + computed.advance.total_advance
+                // An authored w:spacing contributes the full terminal
+                // interval to the printed paragraph. Shaping-only spacing
+                // and the internal measurements of a combined run stop at
+                // the last glyph of each row.
+                let tracked = style.letter_spacing_px != 0.0
+                    && !computed.measured_width_is_oracle
+                    && paragraph_style.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Windows;
+                let intervals = if tracked {
+                    paragraph_style.windows_tracking_intervals(
+                        grapheme,
+                        advance_state_across_runs.prev_grapheme.as_deref(),
+                        next_grapheme,
+                        style.font_hint == Some(FontHint::EastAsia),
+                        // A circled number in a Western face takes a
+                        // single tracking interval even at paragraph end.
+                        computed.monospace_cell
+                            || (active_script == ScriptCategory::EastAsia || grapheme == "…")
+                                && !(crate::line_metrics::windows_proportional_single_interval(
+                                    grapheme,
+                                ) && crate::line_metrics::is_proportional_japanese_face(
+                                    font_desc,
+                                )),
+                    )
+                } else {
+                    0.0
+                };
+                let final_tracking = if tracked
+                    && grapheme_end_abs == base_offset + text.len()
+                    && paragraph_style.tracks_last_full_cell(grapheme)
+                    && run_style.properties.as_deref().is_some_and(|props| {
+                        props.char_spacing.is_some()
+                            && !props
+                                .east_asian_layout
+                                .as_deref()
+                                .is_some_and(|e| e.combine)
+                    }) {
+                    intervals * style.letter_spacing_px
+                } else {
+                    0.0
+                };
+                let isolated_width = computed.advance.total_advance
+                    + final_tracking
                     + picture_tab_space_advance
                     + fitted_gap
                     + ruby_leading
@@ -13633,7 +14349,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             > effective_available
                     };
                     let word_end = if windows_tabs {
-                        fitting_ascii_word_end(text, start)
+                        fitting_western_word_end(text, start)
                     } else {
                         Some(mac_word_end(text, start, paragraph_style.kinsoku_enabled()))
                     };
@@ -13675,13 +14391,47 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 } else {
                     0.0
                 };
+                // Round the tracking interval before repeating it. A
+                // one-unit difference can push the last cell to a new line.
+                let fit_tracking = if tracked && (next_grapheme.is_some() || final_tracking != 0.0)
+                {
+                    intervals
+                        * (crate::windows_print::vertical_advance_px(style.letter_spacing_px)
+                            - style.letter_spacing_px)
+                } else {
+                    0.0
+                };
                 let candidate_fit_width = (candidate_width - computed.printer_fit_correction_px
+                    + fit_tracking
                     + last_character_spacing
                     - line_end_auto_space)
                     .max(0.0);
                 let candidate_overflow =
                     current_width + candidate_fit_width + remaining_word_width + trailing_overhang
                         - effective_available;
+                // At a contour, three logical units can decide whether
+                // the last word fits. Keep the comparison on the same
+                // grid as the tracked-cell edge.
+                let exact_edge = candidate_overflow.abs() <= WRAP_FIT_TOLERANCE_PX
+                    && (one_sided_contour
+                        || paragraph_style.tracks_last_full_cell(grapheme)
+                            && (tracked
+                                || current_line_clusters
+                                    .first()
+                                    .is_some_and(|c| c.is_whitespace)));
+                let overfull = if exact_edge {
+                    use crate::windows_print::{position_units, units};
+                    let edge = position_units(effective_available + paragraph_style.right_indent)
+                        - position_units(paragraph_style.right_indent);
+                    units(
+                        current_width
+                            + candidate_fit_width
+                            + remaining_word_width
+                            + trailing_overhang,
+                    ) > edge
+                } else {
+                    candidate_overflow > WRAP_FIT_TOLERANCE_PX
+                };
                 let mac_overflow = mac && candidate_overflow > WRAP_FIT_TOLERANCE_PX;
                 // Legacy Word Mac layout can break before a join control on
                 // an overwide Latin grapheme. Geeza Pro also splits a trailing
@@ -13762,6 +14512,20 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 };
                 let fits_with_justified_space_shrink = candidate_overflow > 0.0
                     && is_justified_alignment(&paragraph_style.alignment)
+                    // When a sequence of closing marks is too long even
+                    // for a fresh line, the emergency break uses the
+                    // natural space. Only a complete word may shrink it.
+                    && !(paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                        && !current_line_tab_stops.is_empty()
+                        && matches!(grapheme, "." | ",")
+                        && text[grapheme_end_abs - base_offset..].starts_with(grapheme))
+                    // A Japanese line can also break one ideograph earlier.
+                    // Compare that alternative together with punctuation
+                    // and spaces below instead of moving the whole word.
+                    && !(script == ScriptCategory::EastAsia
+                        && can_squeeze_tab_field(&current_line_tab_stops, paragraph_style)
+                        && windows_line_squeeze_enabled(paragraph_style)
+                        && current_line_clusters.iter().any(is_shrinkable_word_space))
                     && justified_word_space_shrink_capacity(
                         &current_line_clusters,
                         paragraph_style,
@@ -13780,12 +14544,19 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     );
                 let candidate_auto_space_leading =
                     computed.advance.implicit_latin_gap + computed.advance.implicit_numeric_gap;
-                let proportional_mark = compresses_mac_punctuation
+                // In Windows Word even a full-width bracket in Meiryo UI
+                // keeps its natural advance. It contributes no compression
+                // budget, just like punctuation in MS PGothic. Word's
+                // optional 1/16 em kana cut also requires a fixed face.
+                let proportional_mark = (compresses_mac_punctuation
+                    || compresses_windows_punctuation)
                     && script == ScriptCategory::EastAsia
-                    && is_compressible_mark(grapheme)
-                    && (crate::line_metrics::is_proportional_japanese_face(font_desc)
-                        || computed.measured_glyph_width + 0.1
-                            < ctx.measure_text("一", font_desc)?);
+                    && (is_compressible_mark(grapheme)
+                        || compresses_windows_kana && is_compressible_kana(grapheme))
+                    && (style.is_proportional_japanese_face(font_desc)
+                        || compresses_mac_punctuation
+                            && computed.measured_glyph_width + 0.1
+                                < ctx.measure_text("一", font_desc)?);
                 let squeezes_mac_line = candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && !fits_with_justified_space_shrink
                     && mac_squeeze_enabled(paragraph_style);
@@ -13846,22 +14617,25 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         paragraph_style,
                         bound_marks,
                     );
-                let fits_with_windows_punctuation_squeeze = candidate_overflow
-                    > WRAP_FIT_TOLERANCE_PX
+                let fits_with_windows_punctuation_squeeze = overfull
                     && !fits_with_justified_space_shrink
                     && !is_whitespace
-                    && current_line_tab_stops.is_empty()
-                    && windows_punctuation_squeeze_enabled(paragraph_style)
-                    // A paragraph's last line is not narrowed.
-                    && grapheme_end_abs < base_offset + text.len()
+                    && can_squeeze_tab_field(&current_line_tab_stops, paragraph_style)
+                    && windows_line_squeeze_enabled(paragraph_style)
                     && windows_squeeze_admits(
-                        &current_line_clusters,
+                        &current_line_clusters[squeeze_field_start(
+                            &current_line_clusters,
+                            &current_line_tab_stops,
+                        )..],
                         WindowsSqueezeMark {
                             text: grapheme,
-                            script,
+                            script: compressed_mark_script(script, proportional_mark),
                             glyph: computed.advance.adjusted_glyph_width,
                             measured_glyph: computed.measured_glyph_width,
                             width: candidate_width,
+                            kern: (-computed.advance.kerning_adjustment).max(0.0),
+                            auto_before: candidate_auto_space_leading,
+                            auto_after: 0.0,
                             hangs: overflow_punctuation_set.is_some_and(|set| {
                                 single_char(grapheme)
                                     .is_some_and(|character| char_set_contains(set, character))
@@ -13938,6 +14712,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             && (paragraph_style.word_platform
                                 == crate::line_metrics::WordLayoutPlatform::Mac
                                 || (paragraph_end
+                                    && !windows_weighs_digit_stop(paragraph_style, &current_line_clusters, grapheme)
                                     || !windows_punctuation_squeeze_enabled(paragraph_style)
                                         && !text[grapheme_end_abs - base_offset..]
                                             .graphemes(true)
@@ -14012,7 +14787,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     };
                 // Word for Mac can place an invisible break opportunity on
                 // its own line between overwide glyphs.
-                if (candidate_overflow > WRAP_FIT_TOLERANCE_PX || wraps_picture_tab_space)
+                if (overfull || wraps_picture_tab_space)
                     && (current_width > 0.0
                         || empty_float_segment
                         || (current_line_clusters.last().is_some_and(|cluster| {
@@ -14029,6 +14804,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                                     font_desc,
                                 )))))
                     && (!is_whitespace
+                        // With character wrapping even an ordinary blank
+                        // that does not fit starts the continuation.
+                        || (paragraph_style.windows_character_wrap() && grapheme == " ")
                         // A no-break, figure or thin space wraps as a letter.
                         || (windows_latin_words
                             && script == ScriptCategory::Latin
@@ -14098,26 +14876,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     continue;
                 }
 
-                if marker_gap > f64::EPSILON {
-                    if !buffer.is_empty() {
-                        let segment_text = std::mem::take(&mut buffer);
-                        push_text_segment(
-                            &mut current_line,
-                            segment_text,
-                            buffer_start_abs..grapheme_start_abs,
-                            SegmentMeta {
-                                properties: run_properties,
-                                revision: &run_style.revision,
-                                hyperlink: &run_style.hyperlink,
-                            },
-                            pending_leading_width,
-                        );
-                    }
-                    buffer_is_whitespace = None;
-                    pending_leading_width = marker_gap;
-                    buffer_start_abs = grapheme_start_abs;
-                }
-
                 fit_total_width = candidate_fit_width + line_end_auto_space;
                 // Final line positioning applies its own contextual advance
                 // adjustment to these stored, isolated cluster widths.
@@ -14138,7 +14896,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     crate::line_metrics::word_mac_emoji_vertical_metrics_px(grapheme, font_desc)
                 {
                     Some(metrics)
-                } else if let Some(metrics) = (mac
+                } else if let Some(metrics) = ((mac
+                    || matches!(
+                        grapheme.chars().next(),
+                        Some('\u{3200}'..='\u{321e}' | '\u{3260}'..='\u{327e}')
+                    ))
                     && paragraph_style.word_east_asian_font_line_box
                     && script == ScriptCategory::EastAsia
                     && script_line_size.is_none())
@@ -14204,8 +14966,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     width_note: if proportional_mark {
                         WidthNote::ProportionalMark
                     } else if grapheme == " "
-                        && paragraph_style.word_platform
+                        && (paragraph_style.word_platform
                             == crate::line_metrics::WordLayoutPlatform::Mac
+                            || paragraph_style.balances_half_width_cells())
                         && {
                             // The face that stands in for the font has a space
                             // of another width than Word lays out.
@@ -14221,6 +14984,18 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         WidthNote::None
                     },
                     space_average_width: if grapheme == " "
+                        && paragraph_style.word_platform
+                            == crate::line_metrics::WordLayoutPlatform::Windows
+                        && is_before_word_2013_layout(paragraph_style)
+                        && !paragraph_style.balances_half_width_cells()
+                        && windows_punctuation_squeeze_enabled(paragraph_style)
+                        && !computed.monospace_cell
+                    {
+                        crate::line_metrics::word_windows_legacy_justification_average_width_px(
+                            font_desc,
+                        )
+                        .unwrap_or(0.0) as f32
+                    } else if grapheme == " "
                         && (mac_squeeze_enabled(paragraph_style)
                             || paragraph_style.word_platform
                                 == crate::line_metrics::WordLayoutPlatform::Mac
@@ -14240,7 +15015,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         + computed.advance.snap_leading
                         + ruby_leading
                         + advance_shift,
-                    glyph_box_width: computed.advance.glyph_box_width + fitted_gap + ruby_trailing,
+                    glyph_box_width: computed.advance.glyph_box_width
+                        + fitted_gap
+                        + ruby_trailing
+                        + final_tracking,
                     measured_glyph_width: computed.measured_glyph_width,
                     adjusted_glyph_width: computed.advance.adjusted_glyph_width,
                     font_descriptor_hash: computed.font_descriptor_hash,
@@ -14317,6 +15095,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     || (grapheme == " "
                         && paragraph_style.east_asian_rules.kinsoku != Some(false)
                         && windows_kinsoku_joins_space(text, grapheme_start_abs - base_offset)))
+                || !mac
+                    && paragraph_style.enable_line_break_rules
+                    && !paragraph_style.bidi
+                    && script == ScriptCategory::Latin
+                    && (windows_latin_connector(
+                        text,
+                        grapheme_start_abs - base_offset,
+                        metric_grapheme,
+                    ) || (grapheme == " "
+                        && paragraph_style.east_asian_rules.kinsoku != Some(false)
+                        && closing_mark_follows_space(text, grapheme_start_abs - base_offset)))
                 || mac
                     && script != ScriptCategory::EastAsia
                     && single_char(metric_grapheme).is_some_and(|c| {
@@ -14411,7 +15200,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         .filter_map(|pair| pair[1].clusters.first().map(|cluster| cluster.start))
         .collect();
     prevent_mid_word_breaks(text, paragraph_style, base_available, &mut lines);
-    enforce_line_start_rules(paragraph_style, &mut lines);
+    enforce_line_start_rules_from(paragraph_style, &mut lines, Some(base_available));
     // The kinsoku repair moves single characters: one that may not start a
     // line takes the digit before it along and splits the number (`2` |
     // `0％`, trust-beneficiary-sale-keep-next page 9), so mend words again.
@@ -14423,7 +15212,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     if prefer_explicit_arabic_breaks {
         prefer_arabic_separator_breaks(&mut lines);
     }
-    drop_line_start_auto_space(paragraph_style, &mut lines, &mut dropped_auto_space);
+    drop_line_start_auto_space(&mut lines, &mut dropped_auto_space);
     if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
         && paragraph_style.expand_lines_ending_in_breaks
         && paragraph_style.enable_line_break_rules
@@ -14458,8 +15247,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     // The final width repair can move a closing punctuation cluster to the
     // next line. Reapply kinsoku after that movement so a non-hanging character
     // does not leave its matching opening punctuation at the previous line end.
-    let mut kinsoku_moved = enforce_line_start_rules_from(paragraph_style, &mut lines);
-    drop_line_start_auto_space(paragraph_style, &mut lines, &mut dropped_auto_space);
+    let mut kinsoku_moved =
+        enforce_line_start_rules_from(paragraph_style, &mut lines, Some(base_available));
+    drop_line_start_auto_space(&mut lines, &mut dropped_auto_space);
     // That repair can grow the next line past the edge: Word for Mac sets
     // `…場合に` | `は、…あつ` | `ては、…`, where one repair of each kind would
     // leave `て` overhanging. A justified line has the squeeze above instead.
@@ -14480,8 +15270,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 &mut snap_to_chars_cell_width_cache,
                 if restarts { 0 } else { first },
             )?;
-            kinsoku_moved = enforce_line_start_rules_from(paragraph_style, &mut lines);
-            drop_line_start_auto_space(paragraph_style, &mut lines, &mut dropped_auto_space);
+            kinsoku_moved =
+                enforce_line_start_rules_from(paragraph_style, &mut lines, Some(base_available));
+            drop_line_start_auto_space(&mut lines, &mut dropped_auto_space);
             rounds += 1;
         }
     }
@@ -14717,7 +15508,7 @@ fn in_mark_block(text: &str) -> bool {
 // Blank sides follow JLREQ classes: half an em before an opening or after a
 // closing/stop/comma; a centered mark has a quarter on each side. Adjacent
 // punctuation already uses contextual shaping and must not be reduced twice.
-fn punctuation_blank_before(text: &str) -> bool {
+pub(crate) fn punctuation_blank_before(text: &str) -> bool {
     in_mark_block(text)
         && matches!(
             text,
@@ -14725,7 +15516,7 @@ fn punctuation_blank_before(text: &str) -> bool {
         )
 }
 
-fn punctuation_blank_after(text: &str) -> bool {
+pub(crate) fn punctuation_blank_after(text: &str) -> bool {
     in_mark_block(text)
         && matches!(
             text,
@@ -15554,8 +16345,28 @@ fn mac_punctuation_compression_enabled(style: &ParagraphStyle) -> bool {
 fn windows_punctuation_squeeze_enabled(style: &ParagraphStyle) -> bool {
     style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
         && compresses_punctuation(style.east_asian_rules.character_spacing_control.as_deref())
-        && is_justified_alignment(&style.alignment)
+        && (is_justified_alignment(&style.alignment)
+            || (matches!(style.alignment.as_str(), "left" | "start")
+                && style
+                    .east_asian_rules
+                    .compatibility_mode
+                    .is_some_and(|m| m < 15)))
         && style.oracle_advance_px_by_text_offset.is_none()
+}
+
+/// Modern justified Japanese lines may give up half of the automatic
+/// spacing around an ASCII token even under doNotCompress. In older layout
+/// modes this follows punctuation compression, including on ragged lines.
+fn windows_line_squeeze_enabled(style: &ParagraphStyle) -> bool {
+    windows_punctuation_squeeze_enabled(style)
+        || (style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && style.enable_line_break_rules
+            && style
+                .east_asian_rules
+                .compatibility_mode
+                .is_some_and(|m| m >= 15)
+            && is_justified_alignment(&style.alignment)
+            && style.oracle_advance_px_by_text_offset.is_none())
 }
 
 /// One character of a line for [`WindowsSqueezeBudget`]: a cluster, or the
@@ -15568,6 +16379,10 @@ struct WindowsSqueezeMark<'a> {
     glyph: f64,
     measured_glyph: f64,
     width: f64,
+    /// The part of this cell consumed by pair kerning at its left edge.
+    kern: f64,
+    auto_before: f64,
+    auto_after: f64,
     /// `w:overflowPunct` lets this mark hang whole past the line end.
     hangs: bool,
     is_whitespace: bool,
@@ -15579,10 +16394,18 @@ impl<'a> WindowsSqueezeMark<'a> {
         let layout = cluster.layout.as_ref();
         Self {
             text: cluster.text.as_str(),
-            script: layout.map_or(ScriptCategory::Latin, |layout| layout.script),
+            script: layout.map_or(ScriptCategory::Latin, |layout| {
+                compressed_mark_script(
+                    layout.script,
+                    layout.width_note == WidthNote::ProportionalMark,
+                )
+            }),
             glyph: layout.map_or(0.0, |layout| layout.adjusted_glyph_width),
             measured_glyph: layout.map_or(0.0, |layout| layout.measured_glyph_width),
             width: cluster.width,
+            kern: layout.map_or(0.0, |layout| (-layout.leading_advance).max(0.0)),
+            auto_before: cluster.auto_space_leading,
+            auto_after: cluster.auto_space_trailing,
             hangs: hanging && cluster.can_hang_line_end,
             is_whitespace: cluster.is_whitespace,
             plain: cluster.kind == InlineClusterKind::Grapheme,
@@ -15596,7 +16419,11 @@ impl<'a> WindowsSqueezeMark<'a> {
 /// and small kana give nothing. The blank before a mark that starts the line
 /// stays, and so does what pair kerning (`w:kern`) already took: of `。「`,
 /// `」、` or `）。「` one half-em is left, unkerned they give all of theirs.
-fn windows_punctuation_blank(mark: &WindowsSqueezeMark<'_>, first: bool) -> (f64, f64) {
+fn windows_punctuation_blank(
+    mark: &WindowsSqueezeMark<'_>,
+    next: Option<&WindowsSqueezeMark<'_>>,
+    first: bool,
+) -> (f64, f64) {
     let glyph = mark.glyph;
     if !mark.plain
         || mark.script != ScriptCategory::EastAsia
@@ -15617,9 +16444,25 @@ fn windows_punctuation_blank(mark: &WindowsSqueezeMark<'_>, first: bool) -> (f64
         return (0.0, 0.0);
     };
     let before = if first { 0.0 } else { before };
-    let kerned = (glyph - mark.width).max(0.0);
-    let total = ((before + after) * glyph - kerned).clamp(0.0, mark.width.max(0.0));
-    (total, (after * glyph).min(total))
+    // Character-grid spacing is part of the blank. Pair kerning,
+    // recorded at the start of the second cluster, has already taken
+    // the first stop's trailing blank in 。） and the second opening
+    // mark's leading blank in （「. Never squeeze the same side twice.
+    let cell = (mark.width + mark.kern - mark.auto_before - mark.auto_after).max(0.0);
+    let before = if before == 0.5 && mark.kern > 0.0 {
+        0.0
+    } else {
+        before
+    };
+    let after = if after == 0.5
+        && next.is_some_and(|m| m.kern > 0.0 && !punctuation_blank_before(m.text))
+    {
+        0.0
+    } else {
+        after
+    };
+    let total = ((before + after) * cell).min(mark.width.max(0.0));
+    (total, (after * cell).min(total))
 }
 
 fn windows_squeezes_kana(style: &ParagraphStyle) -> bool {
@@ -15648,6 +16491,11 @@ fn windows_kana_blank(mark: &WindowsSqueezeMark<'_>) -> f64 {
 /// What the punctuation of a Word for Windows line can give up.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct WindowsSqueezeBudget {
+    /// Unbalanced ideographic spaces can give up three quarters of
+    /// their advance before the other punctuation is narrowed.
+    ideographic: f64,
+    /// The removable half of the automatic gaps within this line.
+    auto: f64,
     /// The blanks inside the line.
     inner: f64,
     /// The blank after the line's last mark, which Word drops whole.
@@ -15664,22 +16512,56 @@ struct WindowsSqueezeBudget {
 
 impl WindowsSqueezeBudget {
     fn shrink(self) -> f64 {
-        self.inner + self.final_blank + self.whole_hang + self.kana + self.final_kana
+        self.ideographic
+            + self.inner
+            + self.final_blank
+            + self.whole_hang
+            + self.kana
+            + self.final_kana
+            + self.auto
     }
 
     fn of<'a>(marks: impl Iterator<Item = WindowsSqueezeMark<'a>>, style: &ParagraphStyle) -> Self {
         let squeezes_kana = windows_squeezes_kana(style);
+        let punctuation = windows_punctuation_squeeze_enabled(style);
         let mut budget = Self::default();
         let mut last = (0.0, 0.0, 0.0);
         let mut first = true;
-        for mark in marks {
+        let mut trailing_space = 0.0;
+        let mut ideographic = 0.0;
+        let fit_spaces =
+            punctuation && !style.balances_half_width_cells() && !is_before_word_2013_layout(style);
+        let mut marks = marks.peekable();
+        while let Some(mark) = marks.next() {
+            if !first {
+                budget.auto += (trailing_space + mark.auto_before).max(0.0) * 0.5;
+            }
+            trailing_space = mark.auto_after;
             if mark.is_whitespace {
+                if fit_spaces && !first && mark.text == "　" {
+                    ideographic += mark.width * 0.75;
+                }
                 continue;
             }
+            // Leading and trailing spaces stay outside the fit.
+            budget.ideographic += ideographic;
+            ideographic = 0.0;
             if mark.script == ScriptCategory::EastAsia && mark.glyph.is_finite() {
-                budget.east_asian_em = budget.east_asian_em.max(mark.glyph);
+                // The inter-character stretch is a fraction of a cell
+                // on the character grid. Include its tracking and restore
+                // any kern at the left edge of this character.
+                let cell = if style.doc_grid_char_space_px.is_some() {
+                    mark.width + mark.kern - mark.auto_before - mark.auto_after
+                } else {
+                    mark.glyph
+                };
+                budget.east_asian_em = budget.east_asian_em.max(cell);
             }
-            let (total, trailing) = windows_punctuation_blank(&mark, first);
+            let (total, trailing) = if punctuation {
+                windows_punctuation_blank(&mark, marks.peek(), first)
+            } else {
+                (0.0, 0.0)
+            };
             first = false;
             budget.inner += total;
             budget.kana += budget.final_kana;
@@ -15692,7 +16574,10 @@ impl WindowsSqueezeBudget {
                 total,
                 trailing,
                 if mark.hangs && trailing > 0.0 {
-                    (mark.width - trailing).max(0.0)
+                    // The kern between two closing marks takes the first
+                    // mark's trailing blank. The second can still hang its
+                    // full cell (see windows_hanging_mark_px).
+                    (mark.width + mark.kern - trailing).max(0.0)
                 } else {
                     0.0
                 },
@@ -15707,7 +16592,7 @@ impl WindowsSqueezeBudget {
     fn of_line(line: &WrappedLine, style: &ParagraphStyle) -> Self {
         let hanging = style.allows_hanging_punctuation_at(line.break_kind);
         Self::of(
-            line.clusters
+            line.clusters[squeeze_field_start(&line.clusters, &line.tab_stops)..]
                 .iter()
                 .map(|cluster| WindowsSqueezeMark::of(cluster, hanging)),
             style,
@@ -15715,18 +16600,183 @@ impl WindowsSqueezeBudget {
     }
 }
 
-/// What [`compress_windows_punctuation_on_completed_line`] can take out of
-/// `line`; nothing where it leaves the line alone.
-fn windows_squeeze_capacity(line: &WrappedLine, style: &ParagraphStyle) -> f64 {
-    if !line.tab_stops.is_empty()
-        || line
-            .clusters
+/// When a word moves onto a line, it can change the last permitted break.
+/// Compare that break with the new last character just as in the first pass.
+fn windows_squeeze_fits(line: &WrappedLine, style: &ParagraphStyle, overflow: f64) -> bool {
+    if overflow <= WRAP_FIT_TOLERANCE_PX {
+        return true;
+    }
+    let clusters = &line.clusters[squeeze_field_start(&line.clusters, &line.tab_stops)..];
+    if !can_squeeze_tab_field(&line.tab_stops, style)
+        || clusters
             .iter()
             .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
     {
-        return 0.0;
+        return false;
     }
-    WindowsSqueezeBudget::of_line(line, style).shrink()
+    let Some(end) = clusters.iter().rposition(|cluster| !cluster.is_whitespace) else {
+        return false;
+    };
+    let candidate = &clusters[end];
+    // Kinsoku can move a character to this line after the wrap loop
+    // chose its end. Recompare both breaks even with doNotCompress:
+    // the gaps around numbers can still contract in Word 2013 layout.
+    if candidate.forbid_line_end {
+        return overflow
+            <= WindowsSqueezeBudget::of_line(line, style).shrink() + WRAP_FIT_TOLERANCE_PX;
+    }
+    windows_squeeze_admits(
+        &clusters[..end],
+        WindowsSqueezeMark::of(
+            candidate,
+            style.allows_hanging_punctuation_at(line.break_kind),
+        ),
+        overflow,
+        candidate.width - overflow,
+        candidate.forbid_line_start || end > 0 && clusters[end - 1].forbid_line_end,
+        style,
+    )
+}
+
+/// For fixed cells separated by automatic word spacing, Word compares
+/// two integer costs in thousandths. Each gap has its own rounded limits,
+/// so rounding the sum instead can change which side wins a close break.
+fn windows_auto_space_fits(
+    line: &[InlineCluster],
+    candidate: &WindowsSqueezeMark<'_>,
+    pitch: f64,
+    budget: WindowsSqueezeBudget,
+    style: &ParagraphStyle,
+    overflow: f64,
+) -> Option<bool> {
+    use crate::windows_print::units;
+
+    if budget.auto > 0.0
+        && !style.balances_half_width_cells()
+        && (candidate.width - pitch).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+        && candidate.script == ScriptCategory::EastAsia
+        && budget.shrink() == budget.auto + budget.inner
+        && line.iter().any(|c| is_ascii_digit_grapheme(&c.text))
+    {
+        if let Some(fits) = windows_number_line_fits(line, pitch, budget, overflow, 1) {
+            return Some(fits);
+        }
+    }
+    if budget.auto <= 0.0
+        || budget.shrink() != budget.auto
+        || pitch <= 0.0
+        || (candidate.width - pitch).abs() > FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+    {
+        return None;
+    }
+    let mut half_cells = 0;
+    let mut boundaries = 0;
+    for cluster in line {
+        let gap = cluster.auto_space_leading + cluster.auto_space_trailing;
+        let width = cluster.width - gap;
+        if (width - pitch).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX {
+            half_cells += 2;
+        } else if (2.0 * width - pitch).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX {
+            half_cells += 1;
+        } else {
+            return None;
+        }
+        if cluster.auto_space_leading > 0.0 {
+            boundaries += 1;
+        }
+        if cluster.auto_space_trailing > 0.0 {
+            boundaries += 1;
+        }
+    }
+    let boundaries = boundaries as f64;
+    if (boundaries * pitch / 8.0 - budget.auto).abs() > WRAP_FIT_TOLERANCE_PX {
+        return None;
+    }
+    let cells = half_cells as f64 / 2.0;
+    let width = cells + 1.0 + boundaries / 4.0;
+    let available = units(width * pitch - overflow);
+    let mut cell = units(pitch);
+    if style.balances_half_width_cells() {
+        cell = 2.0 * (cell * 0.5).floor();
+    }
+    let excess = width * cell - available;
+    let shrink = boundaries * (cell / 8.0).round();
+    let stretch = boundaries * (cell / 4.0).round()
+        + (cells - 1.0 - boundaries).max(0.0) * (cell / 64.0).round();
+    if shrink <= 0.0 || stretch <= 0.0 {
+        return None;
+    }
+    Some(excess <= shrink && windows_prefers_contraction(excess, shrink, cell - excess, stretch))
+}
+
+/// A number is one word for justification. Its digits retain their
+/// individual font advances, but the only ordinary expansion opportunities
+/// are between adjacent Japanese cells. The punctuation blanks on the
+/// longer line can shrink together with the autoSpaceDN gaps.
+fn windows_number_line_fits(
+    line: &[InlineCluster],
+    pitch: f64,
+    budget: WindowsSqueezeBudget,
+    overflow: f64,
+    moved: u32,
+) -> Option<bool> {
+    use crate::windows_print::units;
+
+    let cell = units(pitch);
+    let mut automatic = 0.0;
+    let mut adjacent = 0;
+    let mut previous_full = false;
+    for c in line {
+        let gap = c.auto_space_leading + c.auto_space_trailing;
+        automatic += (units(gap * 2.0) * 0.5).floor();
+        let width = c.width - gap;
+        if is_ascii_digit_grapheme(&c.text) {
+            previous_full = false;
+        } else if !c.text.is_ascii() && (width - pitch).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX {
+            adjacent += usize::from(previous_full);
+            previous_full = true;
+        } else {
+            return None;
+        }
+    }
+    let stretch = automatic + adjacent as f64 * (cell / 64.0).round();
+    let punctuation = budget.inner + budget.final_blank + budget.whole_hang;
+    let shrink = (automatic / 2.0).floor() + (punctuation * 2.0 / pitch).round() * cell * 0.5;
+    // The wrap cursor already uses the font's design advances. Raw
+    // cluster widths still carry the printer pitch correction.
+    let excess = units(overflow);
+    if shrink <= 0.0 || stretch <= 0.0 {
+        return None;
+    }
+    Some(
+        excess <= shrink
+            && windows_prefers_contraction(
+                excess,
+                shrink,
+                f64::from(moved) * cell - excess,
+                stretch,
+            ),
+    )
+}
+
+// A stop beside balanced numbers participates in the same comparison
+// even when it could hang on its own. Neither the end of the paragraph
+// nor the subsequent kinsoku repair may overrule that decision.
+fn windows_weighs_digit_stop(style: &ParagraphStyle, prefix: &[InlineCluster], mark: &str) -> bool {
+    windows_punctuation_squeeze_enabled(style)
+        && !is_before_word_2013_layout(style)
+        && style.balances_half_width_cells()
+        && punctuation_blank_after(mark)
+        && prefix.iter().any(|c| is_ascii_digit_grapheme(&c.text))
+        && prefix
+            .iter()
+            .any(|c| c.auto_space_leading > 0.0 || c.auto_space_trailing > 0.0)
+}
+
+/// Windows Word compares the two changes as integer thousandths of the
+/// available space. A tie keeps the extra character or word on the line.
+fn windows_prefers_contraction(excess: f64, shrink: f64, slack: f64, stretch: f64) -> bool {
+    (excess * 1000.0 / shrink).floor() <= (slack * 1000.0 / stretch).floor()
 }
 
 /// Whether Word for Windows keeps `candidate` on a justified
@@ -15773,7 +16823,37 @@ fn windows_squeeze_admits(
     // Pushed out, the candidate would leave the trailing spaces hanging and
     // the line ending at its last character.
     let mut slack = slack + trailing_whitespace_width(clusters);
-    if break_before_forbidden {
+    // The competing line breaks before the word. In particular, when
+    // considering the second digit the alternative is not a line ending
+    // in the first digit. Count expansion gaps only on that shorter line.
+    let word = !break_before_forbidden
+        && trailing_whitespace == 0
+        // With character wrapping Word 2010 still admits the first
+        // letter after a Japanese cell by taking up to half an em.
+        // Later letters may each start a line on their own.
+        && (!style.windows_character_wrap()
+            || is_before_word_2013_layout(style)
+                && clusters.last().is_some_and(|c| is_non_whitespace_east_asian_grapheme(&c.text)
+                    && c.text != candidate.text))
+        && (candidate.text.len() == 1 && candidate.text.as_bytes()[0].is_ascii_alphanumeric()
+            || matches!(candidate.text, "●" | "="));
+    let mut preceding = 0.0;
+    if word {
+        while characters > 0 {
+            let previous = &clusters[characters - 1];
+            let same_word = if matches!(candidate.text, "●" | "=") {
+                previous.text == candidate.text
+            } else {
+                previous.text.len() == 1 && previous.text.as_bytes()[0].is_ascii_alphanumeric()
+            };
+            if !same_word {
+                break;
+            }
+            characters -= 1;
+            preceding += previous.width;
+        }
+        slack += preceding;
+    } else if break_before_forbidden {
         // The earlier line ends at the last break kinsoku permits.
         loop {
             if characters == 0 {
@@ -15789,7 +16869,18 @@ fn windows_squeeze_admits(
             }
         }
     }
-    if characters == 0 || slack <= 0.0 {
+    // In compatibility modes before Word 2013 a blank immediately
+    // before the candidate leaves a break between words. The narrower
+    // line can use the entire punctuation budget before taking that
+    // break, even when the shorter line would end exactly at the edge.
+    let after_space = trailing_whitespace != 0
+        && is_before_word_2013_layout(style)
+        && !break_before_forbidden
+        && candidate.script == ScriptCategory::EastAsia;
+    let legacy_word = word && is_before_word_2013_layout(style);
+    if characters == 0
+        || (slack <= 0.0 && !((after_space || legacy_word) && slack >= -WRAP_FIT_TOLERANCE_PX))
+    {
         return false;
     }
     let hanging = style.allows_hanging_punctuation_at(LineBreakKind::Soft);
@@ -15800,12 +16891,191 @@ fn windows_squeeze_admits(
             .chain(std::iter::once(candidate)),
         style,
     );
-    let shrink = budget.shrink();
-    if shrink <= 0.0 || overflow > shrink + WRAP_FIT_TOLERANCE_PX {
+    let word_capacity = if budget.east_asian_em > 0.0 && !style.balances_half_width_cells() {
+        justified_word_space_shrink_capacity(clusters, style)
+    } else {
+        0.0
+    };
+    // In the alternative kinsoku table an end bracket may give up
+    // only its trailing blank. Word 6 wrapping reserves that blank too.
+    // The mark still paints at its ordinary position once admitted.
+    let alt_bracket = candidate.hangs
+        && budget.whole_hang > 0.0
+        && style.east_asian_rules.alternative_kinsoku
+        && is_before_word_2013_layout(style)
+        && !is_hanging_comma_or_full_stop(candidate.text);
+    let reserve = if alt_bracket {
+        budget.whole_hang
+            + if style.east_asian_rules.wraps_like_word_6 {
+                budget.final_blank
+            } else {
+                0.0
+            }
+    } else {
+        0.0
+    };
+    let shrink = budget.shrink() - reserve + word_capacity;
+    let within_capacity =
+        if style.tracks_full_width_twice() && (overflow - shrink).abs() <= WRAP_FIT_TOLERANCE_PX {
+            crate::windows_print::units(overflow) <= crate::windows_print::units(shrink)
+        } else {
+            overflow <= shrink + WRAP_FIT_TOLERANCE_PX
+        };
+    if shrink <= 0.0 || (!within_capacity && budget.auto == 0.0) {
         return false;
     }
-    let stretch = (characters - 1) as f64 * budget.east_asian_em * MAC_INTER_CHARACTER_STRETCH_EM;
-    overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
+    if style
+        .east_asian_rules
+        .compatibility_mode
+        .is_some_and(|m| m < 15)
+    {
+        // Before Word 2013 the first character can take up to half
+        // an em of the internal punctuation. A longer Latin token
+        // can take the advances before its last letter. Repeated solid
+        // circles retain the half-em allowance of the leading symbol.
+        if legacy_word && budget.inner > 0.0 && budget.east_asian_em > 0.0 {
+            let limit = if candidate.text == "●" {
+                preceding + 0.5 * budget.east_asian_em
+            } else if preceding > 0.0 {
+                preceding
+            } else {
+                0.5 * budget.east_asian_em
+            };
+            return within_capacity && overflow <= limit + WRAP_FIT_TOLERANCE_PX;
+        }
+        // A break after a Western word competes with squeezing the next
+        // ideograph. Word 2010 allows half the last letter's advance,
+        // including its gap to the ideograph. A gap before the letter
+        // belongs to the preceding pair. Field results can omit both.
+        if !break_before_forbidden && candidate.script == ScriptCategory::EastAsia {
+            if let Some(last) = clusters
+                .last()
+                .filter(|c| c.text.len() == 1 && c.text.as_bytes()[0].is_ascii_alphanumeric())
+            {
+                let interval = last.width - last.auto_space_leading + candidate.auto_before;
+                return within_capacity && overflow <= interval * 0.5 + WRAP_FIT_TOLERANCE_PX;
+            }
+        }
+        // Pre-2013 layout compares the space either side of the base
+        // character at the last legal break. The accompanying opening and
+        // closing marks must fit within the compression budget, but do
+        // not add to the base character's cost. This also applies to two
+        // adjacent opening marks and to a full stop followed by a bracket.
+        let mut bound = if candidate.hangs {
+            budget.final_blank + budget.whole_hang
+        } else {
+            0.0
+        };
+        if break_before_forbidden {
+            for cluster in &clusters[characters..] {
+                if cluster.forbid_line_end && punctuation_blank_before(&cluster.text)
+                    || cluster.forbid_line_start
+                        && cluster.can_hang_line_end
+                        && punctuation_blank_after(&cluster.text)
+                {
+                    bound += cluster.width;
+                }
+            }
+        }
+        return within_capacity
+            && (after_space || overflow <= slack + bound + WRAP_FIT_TOLERANCE_PX);
+    }
+    // Two half-width digits in a fixed face occupy one cell. Counting
+    // them as two full cells makes the preceding break look too cheap.
+    let line = &clusters[..characters];
+    let halves = line
+        .iter()
+        .filter(|c| {
+            let width = c.width - c.auto_space_leading - c.auto_space_trailing;
+            c.text.is_ascii()
+                && (2.0 * width - budget.east_asian_em).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+        })
+        .count();
+    // An automatic space can grow by its own width, in place of the
+    // ordinary 1/64-cell opportunity at the same boundary. Only credit
+    // boundaries that would remain inside the shorter line.
+    let mut cells = (characters - 1) as f64 - halves as f64 * 0.5;
+    let mut auto = 0.0;
+    let mut pitch = budget.east_asian_em;
+    if budget.auto > 0.0 {
+        for pair in line.windows(2) {
+            let gap = pair[0].auto_space_trailing + pair[1].auto_space_leading;
+            if gap > 0.0 {
+                // Recover the nominal cell from an automatic quarter-cell
+                // before the printer averages its whole-dot advances.
+                if (4.0 * gap - pitch).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX {
+                    pitch = 4.0 * gap;
+                }
+                auto += gap;
+                cells -= 1.0;
+            }
+        }
+    }
+    // With kinsoku the shorter line loses both the stop and its
+    // preceding full cell. The remaining number gaps stretch by their
+    // own width. The longer line can give up the whole hanging cell.
+    if auto > 0.0
+        && characters + 1 == clusters.len()
+        && budget.whole_hang > 0.0
+        && (clusters[characters].width - pitch).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+        && windows_weighs_digit_stop(style, line, candidate.text)
+    {
+        if let Some(fits) = windows_number_line_fits(line, pitch, budget, overflow, 2) {
+            return fits;
+        }
+    }
+    if auto > 0.0 && characters == clusters.len() && !line.iter().any(is_shrinkable_word_space) {
+        if let Some(fits) =
+            windows_auto_space_fits(line, &candidate, pitch, budget, style, overflow)
+        {
+            return fits;
+        }
+    }
+    // Each word space can grow by half its own width before the
+    // inter-character gaps expand. Consecutive blanks have separate
+    // capacities, including the one immediately before an ideograph.
+    let mut spaces = 0.0;
+    if (style.balances_half_width_cells() || word_capacity > 0.0)
+        && line.iter().any(is_shrinkable_word_space)
+    {
+        let start = windows_justified_text_start(line);
+        cells = 0.0;
+        for (index, pair) in line.windows(2).enumerate().skip(start) {
+            let cluster = &pair[0];
+            let next = &pair[1];
+            if cluster.auto_space_trailing + next.auto_space_leading > 0.0 {
+                continue;
+            }
+            if is_shrinkable_word_space(cluster) {
+                // Word gives neither a widened Latin space nor a single
+                // blank between full cells any word-space priority.
+                // A circled number in a Japanese face is a full cell even
+                // though the scalar's Unicode script is Common.
+                if style.balances_half_width_cells()
+                    && (is_widened_space(cluster)
+                        || index > 0
+                            && !line[index - 1].is_whitespace
+                            && !next.is_whitespace
+                            && crate::line_metrics::windows_double_grid_interval(
+                                &line[index - 1].text,
+                            )
+                            && crate::line_metrics::windows_double_grid_interval(&next.text))
+                {
+                    if !next.text.is_ascii() {
+                        cells += 1.0;
+                    }
+                    continue;
+                }
+                spaces += cluster.width * 0.5;
+            } else if !cluster.text.is_ascii() || !next.text.is_ascii() {
+                // Consecutive Latin letters share a single word. Only
+                // boundaries beside a full cell take ordinary expansion.
+                cells += 1.0;
+            }
+        }
+    }
+    let stretch = spaces + auto + cells.max(0.0) * pitch * MAC_INTER_CHARACTER_STRETCH_EM;
+    within_capacity && overflow * stretch <= slack * shrink + WRAP_FIT_TOLERANCE_PX
 }
 
 /// Narrow the punctuation of a completed Word for Windows line to its width.
@@ -15823,53 +17093,86 @@ fn compress_windows_punctuation_on_completed_line(
     line: &mut WrappedLine,
     style: &ParagraphStyle,
     available: f64,
-    natural: f64,
+    base_x: f64,
+    line_index: usize,
+    measured_overflow: Option<f64>,
 ) {
+    let start = squeeze_field_start(&line.clusters, &line.tab_stops);
     if !matches!(
         line.break_kind,
         LineBreakKind::Soft | LineBreakKind::ParagraphEnd
-    ) || !line.tab_stops.is_empty()
-        || line
-            .clusters
+    ) || !can_squeeze_tab_field(&line.tab_stops, style)
+        || line.clusters[start..]
             .iter()
             .any(|cluster| cluster.kind != InlineClusterKind::Grapheme)
     {
         return;
     }
-    let overflow = natural - trailing_whitespace_width(&line.clusters) - available;
+    // A left stop fixes the field origin in nominal layout units. Do
+    // not charge this field for the difference between printer advances
+    // and nominal cells before the tab.
+    let field = &line.clusters[start..];
+    let available = if let Some(tab) = line.tab_stops.last().filter(|_| start != 0) {
+        let base = base_x + style.wrapped_line_column(line).x_shift;
+        let origin = style.line_base_x(base, line_index) + style.line_indent(line_index);
+        available - (tab.end_x - origin)
+    } else {
+        available
+    };
+    let natural: f64 = field.iter().map(|cluster| cluster.width).sum();
+    let overflow = natural - trailing_whitespace_width(field) - available;
     if !overflow.is_finite() || overflow <= WRAP_FIT_TOLERANCE_PX {
         return;
     }
     let budget = WindowsSqueezeBudget::of_line(line, style);
-    let overflow = (overflow - budget.final_kana).max(0.0);
+    // After a tab Word fits the field at its nominal cell pitch. Printer
+    // advances can add a fraction of a dot to each cell. Do not discard
+    // the entire cut when a mark was just large enough at the fit pitch.
+    let printer_remainder = if start != 0
+        && budget.inner > 0.0
+        && budget.shrink() == budget.inner
+        && measured_overflow.is_some_and(|fit| fit <= budget.inner + WRAP_FIT_TOLERANCE_PX)
+    {
+        (overflow - budget.inner).max(0.0)
+    } else {
+        0.0
+    };
+    let overflow = overflow - printer_remainder;
+    let ideographic_cut = overflow.min(budget.ideographic);
+    let overflow = (overflow - ideographic_cut - budget.final_kana).max(0.0);
     let blanks = budget.inner + budget.kana;
-    let (terminal, inner) =
-        if budget.final_blank > 0.0 && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX {
-            (budget.final_blank, 0.0)
-        } else if overflow <= blanks + WRAP_FIT_TOLERANCE_PX {
-            (0.0, overflow)
-        } else if overflow <= blanks + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
-            (budget.final_blank, overflow - budget.final_blank)
-        } else if budget.whole_hang > 0.0 && overflow <= budget.shrink() + WRAP_FIT_TOLERANCE_PX {
-            // The whole mark hangs (`hanging_punctuation_width_px`); the blanks
-            // inside take what is left.
-            (
-                0.0,
-                (overflow - budget.final_blank - budget.whole_hang).max(0.0),
-            )
-        } else {
-            return;
-        };
+    let take_auto = (overflow - blanks - budget.final_blank).clamp(0.0, budget.auto);
+    let overflow = overflow - take_auto;
+    let (terminal, inner) = if budget.final_blank > 0.0
+        && overflow <= budget.final_blank + WRAP_FIT_TOLERANCE_PX
+    {
+        (budget.final_blank, 0.0)
+    } else if overflow <= blanks + WRAP_FIT_TOLERANCE_PX {
+        (0.0, overflow)
+    } else if overflow <= blanks + budget.final_blank + WRAP_FIT_TOLERANCE_PX {
+        (budget.final_blank, overflow - budget.final_blank)
+    } else if budget.whole_hang > 0.0
+        && overflow <= budget.shrink() - budget.auto - budget.ideographic + WRAP_FIT_TOLERANCE_PX
+    {
+        // The whole mark hangs (`hanging_punctuation_width_px`); the blanks
+        // inside take what is left.
+        (
+            0.0,
+            (overflow - budget.final_blank - budget.whole_hang).max(0.0),
+        )
+    } else {
+        return;
+    };
     let last = line
         .clusters
         .iter()
         .rposition(|cluster| !cluster.is_whitespace);
-    let first = line
-        .clusters
+    let first = line.clusters[start..]
         .iter()
-        .position(|cluster| !cluster.is_whitespace);
+        .position(|cluster| !cluster.is_whitespace)
+        .map(|i| i + start);
     let fraction = if budget.inner > f64::EPSILON {
-        (inner / budget.inner).min(1.0)
+        (inner.min(budget.inner) + printer_remainder) / budget.inner
     } else {
         0.0
     };
@@ -15880,12 +17183,36 @@ fn compress_windows_punctuation_on_completed_line(
     };
     let squeezes_kana = kana_fraction > 0.0 || budget.final_kana > 0.0;
     let hanging = style.allows_hanging_punctuation_at(line.break_kind);
-    for (index, cluster) in line.clusters.iter_mut().enumerate() {
+    if ideographic_cut > 0.0 {
+        let share = ideographic_cut / budget.ideographic;
+        for cluster in &mut line.clusters[first.unwrap_or(0)..last.unwrap_or(0)] {
+            if cluster.text == "　" {
+                let cut = cluster.width * 0.75 * share;
+                cluster.width -= cut;
+                if let Some(layout) = cluster.layout.as_mut() {
+                    layout.glyph_box_width = (layout.glyph_box_width - cut).max(0.0);
+                }
+            }
+        }
+    }
+    if take_auto > 0.0 {
+        contract_windows_spaces(line, style, take_auto, 0.0, budget.auto);
+    }
+    if fraction == 0.0 && !squeezes_kana && terminal == 0.0 {
+        return;
+    }
+    for index in start..line.clusters.len() {
+        let cluster = &line.clusters[index];
         if cluster.is_whitespace {
             continue;
         }
         let mark = WindowsSqueezeMark::of(cluster, hanging);
-        let (total, trailing) = windows_punctuation_blank(&mark, Some(index) == first);
+        let next = line
+            .clusters
+            .get(index + 1)
+            .map(|c| WindowsSqueezeMark::of(c, hanging));
+        let (total, trailing) =
+            windows_punctuation_blank(&mark, next.as_ref(), Some(index) == first);
         let kana = if squeezes_kana {
             windows_kana_blank(&mark)
         } else {
@@ -15906,6 +17233,7 @@ fn compress_windows_punctuation_on_completed_line(
         if leading_cut + trailing_cut <= 0.0 {
             continue;
         }
+        let cluster = &mut line.clusters[index];
         cluster.width = (cluster.width - leading_cut - trailing_cut).max(0.0);
         if let Some(layout) = cluster.layout.as_mut() {
             layout.leading_advance -= leading_cut;
@@ -16293,6 +17621,31 @@ fn windows_latin_line_can_end_after(grapheme: &str) -> bool {
         && !matches!(grapheme, "\u{a0}" | "\u{2007}" | "\u{2009}" | "\u{202f}"))
 }
 
+/// In East Asian text Word keeps the Latin parts of an address together,
+/// including a slash, a domain label containing digits or a symbol printed
+/// by the Latin face. Punctuation at the edge of a word is handled separately.
+fn windows_latin_connector(text: &str, start: usize, grapheme: &str) -> bool {
+    // A sequence of stops or commas can be literal text in a title.
+    // Word carries the whole sequence with the word before the spaces,
+    // including across a font change. A dash is a break opportunity.
+    if matches!(grapheme, "." | "," | "●" | "=")
+        && (text[..start].ends_with(grapheme)
+            || text[start..]
+                .strip_prefix(grapheme)
+                .is_some_and(|tail| tail.starts_with(grapheme)))
+    {
+        return true;
+    }
+    if !matches!(grapheme, "." | "/" | "@" | "●") {
+        return false;
+    }
+    let neighbor = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '●');
+    text[..start].ends_with(neighbor)
+        && text
+            .get(start + grapheme.len()..)
+            .is_some_and(|rest| rest.starts_with(neighbor))
+}
+
 /// Whether the space at `offset` of `text` keeps the mark beside it on its
 /// line. Word for Windows 16.0.19127.20936 applies its kinsoku lists across
 /// the spaces of Western text too, unless `w:kinsoku` is off: no line ends at
@@ -16499,6 +17852,21 @@ fn mac_word_end(text: &str, start: usize, kinsoku: bool) -> usize {
     end
 }
 
+// A left tab fixes the prefix and lets the remaining text use the
+// same punctuation budget as a line starting at that position. Aligned
+// fields depend on the whole field width and use their own fitting pass.
+fn can_squeeze_tab_field(tabs: &[TabStopSegment], style: &ParagraphStyle) -> bool {
+    tabs.is_empty() || !style.has_aligned_tab_fields() && style.positional_tabs.is_none()
+}
+
+fn squeeze_field_start(clusters: &[InlineCluster], tabs: &[TabStopSegment]) -> usize {
+    if tabs.is_empty() {
+        0
+    } else {
+        after_last_tab(clusters)
+    }
+}
+
 /// Start of the text a line's last tab leaves to be justified.
 fn after_last_tab(clusters: &[InlineCluster]) -> usize {
     clusters
@@ -16604,6 +17972,14 @@ fn windows_space_shrink_beats_expansion(
     } else {
         0.0
     };
+    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+        return windows_prefers_contraction(
+            overflow,
+            spaces * shrink_ratio + hanging_mark,
+            slack,
+            (2.0 * earlier_spaces + characters) * shrink_ratio,
+        );
+    }
     overflow * (2.0 * earlier_spaces + characters)
         <= slack * (spaces + hanging_mark / shrink_ratio) + WRAP_FIT_TOLERANCE_PX
 }
@@ -16831,7 +18207,7 @@ fn join_windows_contractible_manual_lines<C: LineWrapContext, const SHAPE_ARABIC
 }
 
 #[inline(never)]
-fn contract_windows_manual_line(
+fn contract_windows_spaces(
     line: &mut WrappedLine,
     style: &ParagraphStyle,
     overflow: f64,
@@ -16845,10 +18221,10 @@ fn contract_windows_manual_line(
         .iter()
         .rposition(|c| !c.is_whitespace)
         .map_or(0, |i| i + 1);
-    for index in 0..end {
-        let word_space = windows_manual_word_space(line, style, index);
+    for index in squeeze_field_start(&line.clusters, &line.tab_stops)..end {
+        let word_space = spaces > 0.0 && windows_manual_word_space(line, style, index);
         let cluster = &mut line.clusters[index];
-        let space = if word_space && spaces > 0.0 {
+        let space = if word_space {
             cluster.width.max(0.0) * 0.25 * space_take / spaces
         } else {
             0.0
@@ -16942,6 +18318,23 @@ fn compress_justified_word_spaces_to_available_width<
     snap_to_chars_cell_width_cache: &mut FxHashMap<SnapToCharsCacheKey, f64>,
 ) -> Result<(), C::Error> {
     if !is_justified_alignment(&paragraph_style.alignment) {
+        if windows_punctuation_squeeze_enabled(paragraph_style) {
+            let base = column_right_edge - paragraph_style.right_indent - base_x;
+            for (index, line) in lines.iter_mut().enumerate() {
+                let available = paragraph_style
+                    .available_width_for_wrapped_line(base, index, line)
+                    .max(1.0);
+                compress_windows_punctuation_on_completed_line(
+                    line,
+                    paragraph_style,
+                    available,
+                    base_x,
+                    index,
+                    None,
+                );
+            }
+            return Ok(());
+        }
         compress_mac_ragged_hung_lines(
             lines,
             paragraph_style,
@@ -16952,7 +18345,7 @@ fn compress_justified_word_spaces_to_available_width<
 
     let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let squeeze_punctuation = mac_punctuation_compression_enabled(paragraph_style);
-    let squeeze_windows_punctuation = windows_punctuation_squeeze_enabled(paragraph_style);
+    let squeeze_windows_punctuation = windows_line_squeeze_enabled(paragraph_style);
     let windows_western = paragraph_style.word_platform
         == crate::line_metrics::WordLayoutPlatform::Windows
         && !paragraph_style.enable_line_break_rules
@@ -16977,7 +18370,7 @@ fn compress_justified_word_spaces_to_available_width<
             )?;
             let overflow = (width - trailing_whitespace_width(&line.clusters) - available).max(0.0);
             if overflow > 0.0 && overflow <= spaces + auto + WRAP_FIT_TOLERANCE_PX {
-                contract_windows_manual_line(line, paragraph_style, overflow, spaces, auto);
+                contract_windows_spaces(line, paragraph_style, overflow, spaces, auto);
             }
             continue;
         }
@@ -17056,13 +18449,20 @@ fn compress_justified_word_spaces_to_available_width<
         }
         let overflow = (overflow - hanging_mark).max(0.0);
         let shrink_spaces = overflow > f64::EPSILON
-            && capacity
+            && (capacity
                 + if hanging_mark > 0.0 {
                     WRAP_FIT_TOLERANCE_PX
                 } else {
                     f64::EPSILON
                 }
-                >= overflow;
+                >= overflow
+                || capacity > 0.0
+                    && squeeze_windows_punctuation
+                    && can_squeeze_tab_field(&line.tab_stops, paragraph_style)
+                    && WindowsSqueezeBudget::of_line(line, paragraph_style).shrink()
+                        + capacity
+                        + WRAP_FIT_TOLERANCE_PX
+                        >= overflow);
         if shrink_spaces {
             let ratio = justified_word_space_shrink_ratio(paragraph_style, &line.clusters);
             // Word for Windows leaves a space next to a footnote or endnote
@@ -17128,12 +18528,13 @@ fn compress_justified_word_spaces_to_available_width<
                 );
             }
         } else if overflow > f64::EPSILON && squeeze_windows_punctuation {
-            let natural = line.clusters.iter().map(|cluster| cluster.width).sum();
             compress_windows_punctuation_on_completed_line(
                 line,
                 paragraph_style,
                 available,
-                natural,
+                base_x,
+                line_index,
+                Some(overflow),
             );
         }
     }
@@ -17397,14 +18798,9 @@ fn find_next_tab_stop(
     // nearer the cursor comes first (trust-beneficiary-sale-keep-next's
     // 600-twip stop under a 630-twip indent).
     //
-    // Word for Mac 16.118 stops a tab at any stop or hanging indent past it,
-    // be it by a twip.
-    let past = cursor_x
-        + if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-            0.5 / 15.0
-        } else {
-            0.5
-        };
+    // Both printers take a custom stop or hanging indent one twip
+    // beyond the text. Ignore sub-twip measurement noise at the stop.
+    let past = cursor_x + 0.5 / 15.0;
     let hanging_stop = (paragraph_style.use_hanging_indent_tab_stop
         && paragraph_style.first_line_indent < -0.5
         && base_x > past)
@@ -17428,13 +18824,28 @@ fn find_next_tab_stop(
         return hanging;
     }
     let interval = paragraph_style.default_tab_width.max(1.0);
-    // Word for Mac 16.118 continues the grid left of the margin.
-    let offset = if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-        cursor_x - tab_origin_x
+    // A negative left indent or hanging first line extends the Windows
+    // grid left of the margin. A cursor before an unindented paragraph
+    // still goes to the first positive stop.
+    let offset = cursor_x - tab_origin_x;
+    let next_multiple = if paragraph_style.word_platform
+        == crate::line_metrics::WordLayoutPlatform::Windows
+        && offset < 0.0
+    {
+        let twips = (offset * 15.0).round();
+        let pitch = (interval * 15.0).round();
+        if paragraph_style.tab_origin_offset <= 0.0 && paragraph_style.first_line_indent >= 0.0 {
+            1.0
+        } else if twips < 0.0 && !is_before_word_2013_layout(paragraph_style) {
+            // Mode 15 stays at an exact negative multiple. Older modes
+            // advance to the next stop, as on the positive side.
+            (twips / pitch).ceil()
+        } else {
+            (twips / pitch).floor() + 1.0
+        }
     } else {
-        (cursor_x - tab_origin_x).max(0.0)
+        (offset / interval).floor() + 1.0
     };
-    let next_multiple = (offset / interval).floor() + 1.0;
     let position = tab_origin_x + next_multiple * interval;
     (position, TabAlignment::Left, TabLeader::None)
 }
@@ -17445,7 +18856,8 @@ fn is_end_alignment(alignment: &str) -> bool {
 
 /// Width of a cell line before its decimal point, after its first number when
 /// that has no point, or up to its first tab or its end. Word for Mac also
-/// counts fullwidth digits and the auto space after the number.
+/// counts fullwidth digits. Both printers count the auto space after
+/// the number when the following ideograph aligns with the stop.
 fn decimal_prefix(clusters: &[InlineCluster], mac: bool) -> f64 {
     let mut width = 0.0;
     let mut number_end = None;
@@ -17456,7 +18868,7 @@ fn decimal_prefix(clusters: &[InlineCluster], mac: bool) -> f64 {
             .all(|ch| ch.is_ascii_digit() || mac && matches!(ch, '０'..='９'));
         let after_number = number_end.is_some() && !digit && cluster.text != ",";
         if cluster.kind == InlineClusterKind::Tab || cluster.text == "." || after_number {
-            if mac && after_number {
+            if after_number {
                 width += cluster.auto_space_leading;
             }
             break;
@@ -17556,6 +18968,15 @@ struct TabFieldPrefix {
     /// Last complete word that fits, or zero when none fits. Non-ASCII fields
     /// use the ordinary wrapping policy.
     width: Option<f64>,
+    // A later change of script can leave the field to normal wrapping.
+    // A left stop stays on this line if a word already fit after it.
+    fits_word: bool,
+    /// Interior spaces of a word joined by the line-start rules.
+    joined_space_width: f64,
+    /// Width through the last legal East Asian break that fits. Windows
+    /// can keep this fragment on the same line as an authored tab.
+    east_asian_prefix: Option<f64>,
+    can_spread_east_asian_prefix: bool,
     previous_width: Option<f64>,
     interior_ideographic_suffix_start: Option<usize>,
     ends_at_tab: bool,
@@ -17584,24 +19005,30 @@ struct TabFieldLine {
     words_width: Option<(f64, f64)>,
 }
 
-/// End of the ASCII word at `start` with the marks that close it, when a space,
-/// a tab or the text's end follows: Word never parts the two.
-fn fitting_ascii_word_end(text: &str, start: usize) -> Option<usize> {
-    let bytes = &text.as_bytes()[start..];
-    let letters = bytes
-        .iter()
-        .take_while(|byte| byte.is_ascii_alphanumeric())
-        .count();
-    if letters == 0 {
-        return None;
+/// End of a Western word immediately before a space, tab, or end of text.
+/// Its opening punctuation, apostrophes and decimal points stay with it
+/// even across runs. A hyphen is itself a legal line break.
+fn fitting_western_word_end(text: &str, start: usize) -> Option<usize> {
+    let mut end = start;
+    let mut letters = false;
+    for ch in text[start..].chars() {
+        if matches!(ch, ' ' | '\t') {
+            break;
+        }
+        if ch == '-' || !windows_tab_word_character(ch) {
+            return None;
+        }
+        letters |= ch.is_alphanumeric();
+        end += ch.len_utf8();
     }
-    let word_len = letters
-        + bytes[letters..]
-            .iter()
-            .take_while(|byte| matches!(byte, b'.' | b',' | b';' | b':' | b'!' | b'?' | b')'))
-            .count();
-    (word_len > 1 && matches!(bytes.get(word_len), None | Some(b' ' | b'\t')))
-        .then_some(start + word_len)
+    (end > start + 1 && letters).then_some(end)
+}
+
+// A Latin accent inside the first word of a field does not force the
+// whole tab to the next line. Keep the separate CJK fitting rules.
+fn windows_tab_word_character(ch: char) -> bool {
+    ch.is_ascii_graphic()
+        || (!ch.is_ascii() && ch.is_alphabetic() && ch.script() == UnicodeScriptKind::Latin)
 }
 
 /// A word moved to the last line by the Latin boundary repair can arrive
@@ -17647,16 +19074,7 @@ fn keep_terminal_word_clear_of_contour(
         .skip_while(|cluster| cluster.is_whitespace)
         .map(|cluster| cluster.width)
         .sum::<f64>();
-    let fits = |index| {
-        width
-            <= style.available_width_for_wrapped_line(base_available, index, terminal)
-                - WRAP_SAFETY_PX
-                + WRAP_FIT_TOLERANCE_PX
-    };
-    if fits(index) {
-        return;
-    }
-    if let Some(next) = (index + 1..style.float_line_segments.len()).find(|&index| fits(index)) {
+    if let Some(next) = next_contour_word_line(style, base_available, index, terminal, width) {
         lines.splice(
             index..index,
             (index..next).map(|_| WrappedLine {
@@ -17671,6 +19089,25 @@ fn keep_terminal_word_clear_of_contour(
             }),
         );
     }
+}
+
+fn next_contour_word_line(
+    style: &ParagraphStyle,
+    base_available: f64,
+    index: usize,
+    terminal: &WrappedLine,
+    width: f64,
+) -> Option<usize> {
+    let fits = |index| {
+        width
+            <= style.available_width_for_wrapped_line(base_available, index, terminal)
+                - WRAP_SAFETY_PX
+                + WRAP_FIT_TOLERANCE_PX
+    };
+    if fits(index) {
+        return None;
+    }
+    (index + 1..style.float_line_segments.len()).find(|&index| fits(index))
 }
 
 fn fitting_ascii_float_word_end(text: &str, start: usize) -> Option<usize> {
@@ -18133,6 +19570,19 @@ fn measure_tab_segment<C: LineWrapContext>(
                 if end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX {
                     prefix.glyph_width = end;
                 }
+                if !measured_object
+                    && width > 0.0
+                    && width <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
+                    && script == ScriptCategory::EastAsia
+                    && !paragraph_style.forbids_line_start(grapheme)
+                    && state.prev_grapheme.as_deref().is_some_and(|prev| {
+                        classify_script(prev) == ScriptCategory::EastAsia
+                            && !paragraph_style.forbids_line_end(prev)
+                    })
+                {
+                    prefix.can_spread_east_asian_prefix |= prefix.east_asian_prefix.is_some();
+                    prefix.east_asian_prefix = Some(width);
+                }
                 // Trailing space characters in a right-aligned picture tab
                 // preserve the fitting words already found before the wrap.
                 let right_picture_blank = prefix.right_position_tab
@@ -18141,17 +19591,33 @@ fn measure_tab_segment<C: LineWrapContext>(
                 picture_tail_has_retained_space = right_picture_blank
                     && (picture_tail_has_retained_space
                         || retains_picture_space_before_hard_break(grapheme));
+                // A literal run of stops or commas following a space
+                // stays with its preceding word under kinsoku. The tab
+                // lookahead must see the same break as the main loop.
+                let joined_space = grapheme == " "
+                    && paragraph_style.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Windows
+                    && !paragraph_style.bidi
+                    && paragraph_style.east_asian_rules.kinsoku != Some(false)
+                    && closing_mark_follows_space(text, grapheme_start_abs - base_offset);
+                if joined_space && width > 0.0 {
+                    prefix.joined_space_width += space_width;
+                }
+                let word_boundary =
+                    grapheme == " " && state.prev_grapheme.as_deref() != Some(" ") && !joined_space;
                 if !right_picture_blank
-                    && !grapheme.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+                    && !grapheme
+                        .chars()
+                        .all(|ch| ch == ' ' || windows_tab_word_character(ch))
                 {
                     prefix.width = None;
                 } else if prefix.width.is_some()
-                    && (ideographic_word_boundary.is_some()
-                        || grapheme == " " && state.prev_grapheme.as_deref() != Some(" "))
+                    && (ideographic_word_boundary.is_some() || word_boundary)
                     && prefix_end <= prefix.capacity + WRAP_FIT_TOLERANCE_PX
                 {
                     prefix.previous_width = prefix.width;
                     prefix.width = Some(prefix_end);
+                    prefix.fits_word |= prefix_end > 0.0;
                     prefix.interior_ideographic_suffix_start =
                         ideographic_word_boundary.map(|(start, _)| start);
                     prefix.with_space = if ideographic_word_boundary.is_some() {
@@ -18167,9 +19633,8 @@ fn measure_tab_segment<C: LineWrapContext>(
                     if end <= line.capacity + WRAP_FIT_TOLERANCE_PX {
                         line.width = end;
                     }
-                    if grapheme == " "
+                    if word_boundary
                         && width > 0.0
-                        && state.prev_grapheme.as_deref() != Some(" ")
                         && width <= line.capacity + WRAP_FIT_TOLERANCE_PX
                     {
                         line.words_width = Some((width, end));
@@ -18308,12 +19773,24 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         if segment.text.is_empty() {
             continue;
         }
+        // A tab has its own measured advance. In particular, the last CJK
+        // letter before a decimal field is not adjacent to its first digit.
+        // Preserve that boundary when rechecking a tentative line break.
+        let starts_field = |offset| {
+            !line.tab_stops.is_empty()
+                && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                && line.tab_stops.iter().any(|tab| tab.end_offset == offset)
+        };
+        if starts_field(segment.start) {
+            state = TextAdvanceState::default();
+        }
         width += segment.leading_width;
         let style = ctx.resolve_run_style_rc(segment.properties.as_ref())?;
         let next_grapheme_after_segment = line
             .segments
             .iter()
             .skip(segment_index + 1)
+            .take_while(|next| !starts_field(next.start))
             .find_map(|next| next.text.graphemes(true).next());
         let segment_width = {
             let mut segment_width = 0.0;
@@ -18404,11 +19881,20 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     if line.break_kind == LineBreakKind::Soft {
         width += last_character_spacing;
     }
-    // So does Word for Mac at the end of a paragraph.
-    if line.break_kind == LineBreakKind::ParagraphEnd
-        && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
-    {
-        width += line.last_character_spacing_px(paragraph_style);
+    if line.break_kind == LineBreakKind::ParagraphEnd {
+        if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
+            width += line.last_character_spacing_px(paragraph_style);
+        } else if line
+            .clusters
+            .last()
+            .is_some_and(|last| paragraph_style.tracks_last_full_cell(&last.text))
+        {
+            width += if paragraph_style.tracks_full_width_twice() {
+                2.0
+            } else {
+                1.0
+            } * last_character_spacing;
+        }
     }
     Ok(width)
 }
@@ -18557,6 +20043,15 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                 || windows_western
                 || (lines[line_index].break_kind == LineBreakKind::ParagraphEnd
                     && (lines[line_index].tab_stops.is_empty()
+                        || windows_left_to_right
+                            && lines[line_index]
+                                .clusters
+                                .iter()
+                                .rev()
+                                .take_while(|c| c.kind != InlineClusterKind::Tab)
+                                .all(|c| {
+                                    c.kind == InlineClusterKind::Grapheme && c.text.is_ascii()
+                                })
                         || mac_punctuation_compression_enabled(paragraph_style)));
             let hanging_mark =
                 windows_hanging_mark_px(&lines[line_index].clusters, paragraph_style);
@@ -18667,13 +20162,18 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                         )
                 };
             // So is a line Word for Windows narrows (`windows_squeeze_admits`).
-            let fits_with_windows_punctuation_squeeze = lines[line_index].break_kind
-                == LineBreakKind::Soft
-                && windows_punctuation_squeeze_enabled(paragraph_style)
-                && width
+            let fits_with_windows_punctuation_squeeze = matches!(
+                lines[line_index].break_kind,
+                LineBreakKind::Soft | LineBreakKind::ParagraphEnd
+            ) && windows_line_squeeze_enabled(
+                paragraph_style,
+            ) && windows_squeeze_fits(
+                &lines[line_index],
+                paragraph_style,
+                width
                     - trailing_whitespace_width(&lines[line_index].clusters)
-                    - windows_squeeze_capacity(&lines[line_index], paragraph_style)
-                    <= effective_available + WRAP_FIT_TOLERANCE_PX;
+                    - effective_available,
+            );
             if fits_with_justified_space_shrink
                 || fits_with_mac_punctuation_squeeze
                 || fits_with_windows_punctuation_squeeze
@@ -18726,6 +20226,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                 if is_justified_alignment(&paragraph_style.alignment)
                     && line_index + 1 < lines.len()
                     && !ends_frame
+                    && !paragraph_style.windows_character_wrap()
                 {
                     if lines[line_index].clusters.len() <= 1 {
                         break;
@@ -18842,6 +20343,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                 let breaks_anywhere = overfilled_line_refits(paragraph_style);
                 let has_word_break_opportunity = lines[line_index].clusters.iter().any(|cluster| {
                     cluster.is_whitespace
+                        || (windows_left_to_right && (cluster.ends_word || cluster.text == "-"))
                         || (breaks_anywhere
                             && cluster
                                 .layout
@@ -18875,6 +20377,33 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                     line.break_kind,
                     LineBreakKind::ParagraphEnd | LineBreakKind::Hard(_)
                 );
+                // A CJK character or a space can be the only break
+                // opportunity before an oversized Western word. Even a
+                // one-character preceding line is enough to trigger a
+                // second wrap (e.g. 春 | ABCDE | F).
+                let windows_moved_word = windows_left_to_right
+                    && ends_text
+                    && line_index.checked_sub(1).is_some_and(|index| {
+                        let previous = &lines[index];
+                        previous.break_kind == LineBreakKind::Soft
+                            && previous.clusters.last().is_some_and(|cluster| {
+                                cluster.is_whitespace
+                                    || is_non_whitespace_east_asian_grapheme(&cluster.text)
+                            })
+                    })
+                    && line.clusters.iter().all(|c| {
+                        c.kind == InlineClusterKind::Grapheme
+                            && (is_latin_word_grapheme(&c.text) || is_ascii_digit_grapheme(&c.text))
+                    })
+                    // Leave a final Western word intact if the contour pass
+                    // can move it below the obstruction.
+                    && !(paragraph_style.float_line_segments.get(line_index)
+                        .is_some_and(|segment| segment.windows_one_sided_contour)
+                        && line_index + 1 == lines.len()
+                        && paragraph_style.east_asian_rules.compatibility_mode.unwrap_or(15) >= 15
+                        && lines[line_index - 1].clusters.last().is_some_and(|c| c.is_whitespace)
+                        && line.clusters.iter().all(|c| c.text.is_ascii())
+                        && next_contour_word_line(paragraph_style, base_available, line_index, line, incremental_width).is_some());
                 let follows_word_break = !paragraph_style.bidi
                     && paragraph_style.allows_mid_word_break()
                     && ends_text
@@ -18937,6 +20466,7 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                     && !windows_expanded_single_cluster
                     && !has_terminal_overflow_punctuation
                     && !has_word_break_opportunity
+                    && !windows_moved_word
                     && !follows_arabic_separator
                     && !follows_word_break
                     && !continues_split_word
@@ -18968,13 +20498,16 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
             };
             let mut moved_width = cluster.width;
             detached.push((cluster, segment));
-            moved_width += detach_remaining_split_latin_word(
-                current,
-                &mut detached,
-                windows_latin_wrap,
-                (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac)
-                    .then_some(effective_available),
-            );
+            if !paragraph_style.windows_character_wrap() {
+                moved_width += detach_remaining_split_latin_word(
+                    current,
+                    &mut detached,
+                    windows_latin_wrap,
+                    windows_left_to_right,
+                    (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac)
+                        .then_some(effective_available),
+                );
+            }
             width = if character_borders {
                 apply_character_border_inline_spacing(current);
                 current.clusters.iter().map(|cluster| cluster.width).sum()
@@ -19045,7 +20578,7 @@ pub fn enforce_line_start_rules(
     paragraph_style: &ParagraphStyle,
     lines: &mut Vec<WrappedLine>,
 ) -> bool {
-    enforce_line_start_rules_from(paragraph_style, lines).is_some()
+    enforce_line_start_rules_from(paragraph_style, lines, None).is_some()
 }
 
 /// [`enforce_line_start_rules`], giving the first line it changed: the lines
@@ -19053,6 +20586,7 @@ pub fn enforce_line_start_rules(
 fn enforce_line_start_rules_from(
     paragraph_style: &ParagraphStyle,
     lines: &mut Vec<WrappedLine>,
+    base_available: Option<f64>,
 ) -> Option<usize> {
     if !paragraph_style.kinsoku_enabled() || lines.len() < 2 {
         return None;
@@ -19096,11 +20630,46 @@ fn enforce_line_start_rules_from(
             continue;
         }
 
+        // An overlong word may include a sequence of literal stops or
+        // commas. Once it is on a line of its own, Windows makes the
+        // emergency break between those marks. Moving the whole suffix
+        // back down here would undo the width repair.
+        if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style.allows_mid_word_break()
+            && prev_line.clusters.last().is_some_and(|last| {
+                last.joins_word
+                    && matches!(last.text.as_str(), "." | ",")
+                    && last.text == next_line.clusters[0].text
+                    && next_line.clusters[0].joins_word
+            })
+        {
+            continue;
+        }
+
         let terminal_punctuation_only = next_line.break_kind == LineBreakKind::ParagraphEnd
             && next_line.clusters.len() == 1
             && !paragraph_style.paragraph_end_punctuation_can_hang();
+        // A mark rejected above after the prefix itself needed squeezing
+        // cannot simply be hung in the repair pass. That would silently
+        // replace the chosen kinsoku break with a longer line.
+        let squeezed_prefix = || {
+            windows_punctuation_squeeze_enabled(paragraph_style)
+                && base_available.is_some_and(|base| {
+                    let available =
+                        paragraph_style.available_width_for_wrapped_line(base, idx - 1, prev_line);
+                    prev_line.clusters.iter().map(|c| c.width).sum::<f64>()
+                        > available + WRAP_FIT_TOLERANCE_PX
+                })
+        };
         if !terminal_punctuation_only
             && paragraph_style.allows_hanging_punctuation_at(prev_line.break_kind)
+            && !squeezed_prefix()
+            && (base_available.is_none()
+                || !windows_weighs_digit_stop(
+                    paragraph_style,
+                    &prev_line.clusters,
+                    &next_line.clusters[0].text,
+                ))
             && hang_single_forbidden_line_start_cluster(prev_line, next_line)
         {
             first_changed.get_or_insert(idx - 1);
@@ -19168,34 +20737,28 @@ fn enforce_line_start_rules_from(
 /// a cluster moved there by a repair drops the auto spacing it was measured
 /// with at the end of the line above. Word starts trust-beneficiary-sale-
 /// keep-next's wrapped `MLPM`, `V` and `20％` lines at the edge.
-/// A later repair can put more text before such a character: Word for Mac
-/// then sets the gap again, so `dropped` keeps it for that case.
-fn drop_line_start_auto_space(
-    paragraph_style: &ParagraphStyle,
-    lines: &mut [WrappedLine],
-    dropped: &mut Vec<(usize, f64)>,
-) {
-    if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac {
-        dropped.retain(|&(start, gap)| {
-            let Some(cluster) = lines.iter_mut().find_map(|line| {
-                let index = line
-                    .clusters
-                    .binary_search_by_key(&start, |cluster| cluster.start)
-                    .ok()?;
-                (index > 0).then(|| &mut line.clusters[index])
-            }) else {
-                return true;
-            };
-            if cluster.auto_space_leading <= 0.0 {
-                if let Some(layout) = cluster.layout.as_mut() {
-                    layout.leading_advance += gap;
-                }
-                cluster.width += gap;
-                cluster.auto_space_leading = gap;
+/// A later repair can put more text before such a character. Word then
+/// sets the gap again, so `dropped` keeps it for that case.
+fn drop_line_start_auto_space(lines: &mut [WrappedLine], dropped: &mut Vec<(usize, f64)>) {
+    dropped.retain(|&(start, gap)| {
+        let Some(cluster) = lines.iter_mut().find_map(|line| {
+            let index = line
+                .clusters
+                .binary_search_by_key(&start, |cluster| cluster.start)
+                .ok()?;
+            (index > 0).then(|| &mut line.clusters[index])
+        }) else {
+            return true;
+        };
+        if cluster.auto_space_leading <= 0.0 {
+            if let Some(layout) = cluster.layout.as_mut() {
+                layout.leading_advance += gap;
             }
-            false
-        });
-    }
+            cluster.width += gap;
+            cluster.auto_space_leading = gap;
+        }
+        false
+    });
     for line in lines.iter_mut().skip(1) {
         let Some(first) = line.clusters.first_mut() else {
             continue;
@@ -19319,6 +20882,7 @@ fn reconcile_windows_ascii_wrap_kerning<C: LineWrapContext>(
                 && windows_balanced_space_pair(
                     Some(paragraph_style),
                     descriptor,
+                    style.font_hint == Some(FontHint::EastAsia),
                     previous_previous,
                     Some(" "),
                     &current.text,
@@ -19345,10 +20909,12 @@ fn reconcile_windows_ascii_wrap_kerning<C: LineWrapContext>(
                             .trim_matches(['\'', '"']);
                         family.eq_ignore_ascii_case("Aptos")
                             || family.eq_ignore_ascii_case("Aptos Display")
+                            || family.eq_ignore_ascii_case("Times New Roman")
+                            || family.eq_ignore_ascii_case("Cambria")
                     },
                 )
             {
-                // Initial measurement uses the selected Aptos font's pair
+                // Initial measurement uses the selected font's pair
                 // width. If word-boundary repair rejoins an initial soft
                 // break inside We, restore that same pair instead of leaving
                 // the second glyph at its unkerned origin. The inverse removes
@@ -19478,7 +21044,7 @@ fn prevent_mid_word_breaks(
     base_available: f64,
     lines: &mut [WrappedLine],
 ) {
-    if lines.len() < 2 {
+    if lines.len() < 2 || paragraph_style.windows_character_wrap() {
         return;
     }
     let allow_mid_word_break = paragraph_style.allows_mid_word_break();
@@ -19518,7 +21084,8 @@ fn prevent_mid_word_breaks(
                 || (next_line.clusters[0].forbid_line_end
                     && is_ascii_opening_bracket(&next_line.clusters[0].text))
                 || closes_latin_word(prev_line, next_line)
-                || paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                || (paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                    || paragraph_style.enable_line_break_rules)
                     && next_line.clusters[0].text == "/"
                     && !prev_line.clusters.is_empty()
                     && is_latin_word_cluster(
@@ -19564,13 +21131,16 @@ fn prevent_mid_word_breaks(
         ) || windows_negative_number
             || (follows_east_asian_text(
                 prev_line,
-                paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac,
-            ) && split_latin_word_width(prev_line, next_line)
-                <= paragraph_style.available_width_for_wrapped_line(
-                    base_available,
-                    idx,
-                    next_line,
-                ) + WRAP_FIT_TOLERANCE_PX);
+                paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
+                    || paragraph_style.enable_line_break_rules,
+            ) && (paragraph_style.word_platform
+                == crate::line_metrics::WordLayoutPlatform::Windows
+                || split_latin_word_width(prev_line, next_line)
+                    <= paragraph_style.available_width_for_wrapped_line(
+                        base_available,
+                        idx,
+                        next_line,
+                    ) + WRAP_FIT_TOLERANCE_PX));
         if allow_mid_word_break && !has_word_boundary {
             continue;
         }
@@ -19697,14 +21267,14 @@ fn is_latin_word_cluster(line: &WrappedLine, index: usize) -> bool {
 }
 
 /// Whether the Latin word ending `line` starts right after East Asian text.
-/// Word for Mac moves an opening bracket between the two down with the word.
-fn follows_east_asian_text(line: &WrappedLine, mac: bool) -> bool {
+/// With kinsoku, an opening bracket between the two moves down with the word.
+fn follows_east_asian_text(line: &WrappedLine, through_opening: bool) -> bool {
     line.clusters
         .iter()
         .enumerate()
         .rev()
         .find(|(index, cluster)| {
-            !(is_latin_word_cluster(line, *index) || mac && cluster.forbid_line_end)
+            !(is_latin_word_cluster(line, *index) || through_opening && cluster.forbid_line_end)
         })
         .is_some_and(|(_, cluster)| {
             !cluster.forbid_line_end && is_non_whitespace_east_asian_grapheme(&cluster.text)
@@ -19779,6 +21349,7 @@ fn detach_remaining_split_latin_word(
     current: &mut WrappedLine,
     detached: &mut Vec<(InlineCluster, TextSegment)>,
     windows_latin_wrap: bool,
+    windows_left_to_right: bool,
     mac_available: Option<f64>,
 ) -> f64 {
     if !detached.last().is_some_and(|(cluster, _)| {
@@ -19791,9 +21362,13 @@ fn detach_remaining_split_latin_word(
     }) {
         return 0.0;
     }
-    // As in `prevent_mid_word_breaks`, East Asian text right before the word
-    // also ends a line, when the whole word fits the next one.
+    // Windows first moves a Latin word past the East Asian text and
+    // then splits an oversized word on the following line. Mac requires
+    // the entire word to fit.
     let ends_after_east_asian_text = || {
+        if windows_left_to_right {
+            return follows_east_asian_text(current, true);
+        }
         mac_available.is_some_and(|available| {
             let kept: f64 = (0..current.clusters.len())
                 .rev()
@@ -20405,6 +21980,52 @@ mod float_exclusion_tests {
     }
 
     #[test]
+    fn legacy_left_contour_uses_whole_twips_for_word_fit() {
+        // Projection of the rotated through-contour at the last text
+        // band. Word 16.0.19127 keeps "ten" with an 11.95 pt distance
+        // but moves it to the next line at 12 pt.
+        let pt = |x: f64| x / 0.75;
+        let lane = |distance: f64, mode| {
+            let x = pt(195.47229);
+            let mut float = excl(0.0, 100.0, x - pt(distance), 400.0);
+            float.wrap_text = WrapTextSide::Left;
+            float.polygon = Some(FloatWrapPolygon {
+                points: vec![
+                    FloatPoint { x, y: 0.0 },
+                    FloatPoint { x: 400.0, y: 0.0 },
+                    FloatPoint { x: 400.0, y: 100.0 },
+                    FloatPoint { x, y: 100.0 },
+                ]
+                .into(),
+                distance_top: 0.0,
+                distance_bottom: 0.0,
+                distance_left: pt(distance),
+                distance_right: 0.0,
+                allow_internal_gaps: true,
+            });
+            line_available_segment_with_contour_bottom(
+                10.0,
+                30.0,
+                30.0,
+                pt(60.0),
+                500.0,
+                &[float],
+                mode,
+            )
+            .1 * 0.75
+        };
+        let text = 123.47607421875;
+        for mode in [Some(12), Some(14)] {
+            assert!((lane(11.95, mode) - 123.5).abs() < 1e-8);
+            assert!(lane(11.95, mode) >= text);
+            assert!(lane(12.0, mode) < text);
+        }
+        for mode in [None, Some(15)] {
+            assert!((lane(11.95, mode) - 123.52229).abs() < 1e-8);
+        }
+    }
+
+    #[test]
     fn tight_polygon_applies_horizontal_and_vertical_clearance() {
         let mut float = excl(-10.0, 110.0, 190.0, 410.0);
         float.polygon = Some(FloatWrapPolygon {
@@ -20788,40 +22409,45 @@ mod float_exclusion_tests {
         assert_eq!(offset_with_tabs(&[tab("clear", 120.0)]), 44.0);
     }
 
-    // Word for Mac 16.118, 630 twips of text before a stop 0 to 4 twips on.
+    // Word for Mac 16.118 and Word for Windows 16.0.19127, 630 twips
+    // of text before a stop 0 to 4 twips on.
     #[test]
-    fn mac_tab_stops_at_a_stop_a_twip_away() {
-        let twips = |twips: f64| twips / 15.0;
-        for (past, hanging, stop, expected) in [
-            (0.0, true, false, 929.0),
-            (1.0, true, false, 631.0),
-            (4.0, true, false, 634.0),
-            (0.0, false, true, 929.0),
-            (1.0, false, true, 631.0),
-        ] {
-            let indent = if hanging { 630.0 + past } else { 0.0 };
-            let style = ParagraphStyle {
-                word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
-                use_hanging_indent_tab_stop: true,
-                first_line_indent: -twips(indent),
-                tab_origin_offset: -twips(indent),
-                ..Default::default()
-            };
-            let stops: Vec<_> = stop
-                .then_some(630.0 + past)
-                .into_iter()
-                .chain([929.0])
-                .map(|position| ParagraphTabStop {
-                    position_pt: (position / 20.0) as f32,
-                    alignment: TabAlignment::Left,
-                    leader: TabLeader::None,
-                })
-                .collect();
-            let (position, ..) = find_next_tab_stop(&style, twips(indent), twips(630.0), &stops);
-            assert!(
-                (position * 15.0 - expected).abs() < 0.01,
-                "{past}: {position}"
-            );
+    fn tab_stops_at_a_stop_a_twip_away() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        for word_platform in [Windows, Mac] {
+            let twips = |twips: f64| twips / 15.0;
+            for (past, hanging, stop, expected) in [
+                (0.0, true, false, 929.0),
+                (1.0, true, false, 631.0),
+                (4.0, true, false, 634.0),
+                (0.0, false, true, 929.0),
+                (1.0, false, true, 631.0),
+            ] {
+                let indent = if hanging { 630.0 + past } else { 0.0 };
+                let style = ParagraphStyle {
+                    word_platform,
+                    use_hanging_indent_tab_stop: true,
+                    first_line_indent: -twips(indent),
+                    tab_origin_offset: -twips(indent),
+                    ..Default::default()
+                };
+                let stops: Vec<_> = stop
+                    .then_some(630.0 + past)
+                    .into_iter()
+                    .chain([929.0])
+                    .map(|position| ParagraphTabStop {
+                        position_pt: (position / 20.0) as f32,
+                        alignment: TabAlignment::Left,
+                        leader: TabLeader::None,
+                    })
+                    .collect();
+                let (position, ..) =
+                    find_next_tab_stop(&style, twips(indent), twips(630.0), &stops);
+                assert!(
+                    (position * 15.0 - expected).abs() < 0.01,
+                    "{word_platform:?}, {past}: {position}"
+                );
+            }
         }
     }
 
@@ -21315,6 +22941,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_character_indent_precedes_twip_hanging() {
+        use crate::line_metrics::WordLayoutPlatform;
+        for (first, hanging, expected) in [
+            (100, None, 10.5),
+            (180, None, 18.9),
+            (0, None, -33.6),
+            (100, Some(80), -8.4),
+        ] {
+            let indent = Indent {
+                first_line_chars: Some(first),
+                hanging_chars: hanging,
+                hanging: Some(33.6),
+                ..Indent::default()
+            };
+            let mut style = ParagraphStyle {
+                word_platform: WordLayoutPlatform::Windows,
+                ..ParagraphStyle::default()
+            };
+            let mut x = 0.0;
+            apply_paragraph_indent(&mut x, &mut style, &indent, false);
+            assert_eq!(style.first_line_indent, points_to_px(expected));
+        }
+    }
+
+    #[test]
     fn apply_paragraph_indent_scales_char_units_with_char_unit_pt() {
         let indent = Indent {
             left_chars: Some(100),
@@ -21340,6 +22991,11 @@ mod tests {
     /// first line instead.
     #[test]
     fn character_left_indent_hangs_continuation_lines_past_it() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let original = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         let cases = [
             // leftChars=202 left=565 hangingChars=67 hanging=141
             (Some(202), Some(28.25), Some(67), Some(7.05), 21.21, 28.245),
@@ -21351,6 +23007,9 @@ mod tests {
             (Some(202), Some(28.25), None, None, 21.21, 21.21),
             // point indents: the first line starts left - hanging
             (None, Some(28.25), None, Some(7.05), 21.2, 28.25),
+            // A hanging in characters cancels the physical left indent
+            // when there is no leftChars value.
+            (None, Some(30.0), Some(100), None, 0.0, 10.5),
         ];
         for (left_chars, left, hanging_chars, hanging, first_pt, continuation_pt) in cases {
             let indent = Indent {
@@ -21374,6 +23033,34 @@ mod tests {
                 x + style.first_line_indent
             );
         }
+        set_word_layout_platform(original);
+    }
+
+    #[test]
+    fn windows_character_left_and_hanging_indents_convert_to_twips_separately() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let original = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let indent = Indent {
+            left_chars: Some(172),
+            hanging_chars: Some(85),
+            ..Indent::default()
+        };
+        let mut style = ParagraphStyle::default();
+        let mut x = 0.0;
+        apply_paragraph_indent_with_char_unit(&mut x, &mut style, &indent, false, 10.5);
+        // 361.2 twips becomes 361. The 178.5 twip hanging value
+        // lands just below the tie on Word's fixed-point grid.
+        assert!((x * 15.0 - 539.0).abs() < 1e-4);
+        assert!((style.first_line_indent * 15.0 + 178.0).abs() < 1e-4);
+        let exact_half = Indent {
+            left_chars: Some(75),
+            ..Indent::default()
+        };
+        assert_eq!(resolve_indent_left_pt(&exact_half, false, 10.5), Some(7.9));
+        set_word_layout_platform(original);
     }
 
     /// Word for Windows 16.0.19127 with level `w:ind w:left="360"
@@ -21422,6 +23109,11 @@ mod tests {
     /// lines start for each paragraph indent.
     #[test]
     fn numbered_paragraph_origin_follows_word_indent_precedence() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let original = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Mac);
         let cases: [(Indent, f64, f64); 6] = [
             // w:left="420" w:firstLine="4": firstLine replaces the hanging
             (
@@ -21507,6 +23199,7 @@ mod tests {
                 "{case}: body start"
             );
         }
+        set_word_layout_platform(original);
     }
 
     /// Unambiguous script values handled by the fast path must agree with the
@@ -23045,6 +24738,61 @@ mod tests {
                         "{label}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_only_compresses_punctuation_in_the_last_left_tab_field() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let font = "10.50pt 'MS Gothic', serif";
+        let mut ctx = TestContext::new(14.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let mut paragraph = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            alignment: "both".into(),
+            default_tab_width: 48.0,
+            enable_line_break_rules: true,
+            ..Default::default()
+        };
+        paragraph.east_asian_rules.compatibility_mode = Some(14);
+        paragraph.east_asian_rules.use_east_asian_layout = true;
+        paragraph.east_asian_rules.character_spacing_control = Some("compressPunctuation".into());
+
+        // Word 16.0.19127 takes the excess from the comma after the tab,
+        // even when the entire 105-twip half cell must be removed.
+        for (prefix, width) in [
+            ("", 8754.0),
+            ("春、", 8754.0),
+            ("", 8715.0),
+            ("春、", 8715.0),
+        ] {
+            let text = format!("{prefix}\t{}、{}", "夏".repeat(13), "冬".repeat(36));
+            let run = RunStyle {
+                properties: Some(Rc::new(RunProperties {
+                    east_asia_language: Some(Rc::from("ja-JP")),
+                    ..RunProperties::default()
+                })),
+                ..make_run(&text)
+            };
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[run], 0.0, &paragraph, 0, 48.0 + width / 15.0)
+                    .unwrap();
+            let first = &lines[0];
+            let field = after_last_tab(&first.clusters);
+            assert_eq!(first.clusters.len() - field, 42);
+            // The tab and the fit use nominal 210-twip cells. The clusters
+            // retain their printer advances, including after the tab.
+            let tab = &first.tab_stops[0];
+            assert_eq!(tab.start_x, if prefix.is_empty() { 0.0 } else { 28.0 });
+            assert_eq!(tab.end_x, 48.0);
+            assert_eq!(first.clusters[field - 1].width, tab.end_x - tab.start_x);
+            let cell = first.clusters[field].width;
+            let mark = first.clusters[field + 13].width;
+            assert!(mark < cell);
+            assert!((mark + 41.0 * cell - width / 15.0).abs() < 1e-6);
+            if !prefix.is_empty() {
+                assert_eq!(first.clusters[1].width, first.clusters[0].width);
             }
         }
     }
@@ -24693,6 +26441,7 @@ mod tests {
                             assert!(windows_balanced_space_pair(
                                 Some(&paragraph),
                                 &descriptor,
+                                style.font_hint == Some(FontHint::EastAsia),
                                 Some("語"),
                                 Some(" "),
                                 "A",
@@ -25967,7 +27716,8 @@ mod tests {
 
     #[test]
     fn field_results_keep_their_unspaced_ranges_through_continuations() {
-        let style = ParagraphStyle {
+        let mut style = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
             unspaced_field_results: vec![1..2, 4..9, 12..14],
             ..ParagraphStyle::default()
         };
@@ -25976,6 +27726,17 @@ mod tests {
                 .filter(|&boundary| style.omits_auto_space_at(boundary))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(
+            (0..16)
+                .filter(|&i| style.is_field_result_edge(i))
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 9, 12, 14]
+        );
+        assert!(unspaced(&style).is_empty());
+        style.east_asian_rules.word97_line_breaks = true;
+        style.east_asian_rules.compatibility_mode = Some(15);
+        assert!(unspaced(&style).is_empty());
+        style.east_asian_rules.compatibility_mode = Some(11);
         assert_eq!(unspaced(&style), [1, 2, 4, 5, 6, 7, 8, 9, 12, 13, 14]);
         let rest = style.continuation_after_break("abc\nef");
         assert_eq!(rest.unspaced_field_results, [0..3, 6..8]);
@@ -28054,6 +29815,27 @@ mod tests {
     }
 
     #[test]
+    fn windows_paint_clip_keeps_only_the_overhanging_latin_stop() {
+        use crate::line_metrics::WordLayoutPlatform;
+
+        let line = finished_punctuation_test_line("word.");
+        let width = line.clusters.last().unwrap().width;
+        let mut style = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        let clip = |style: &ParagraphStyle| line.windows_hang_px(style, 100.0 + width / 2.0, 100.0);
+        assert_eq!(clip(&style), width);
+        assert_eq!(line.windows_hang_px(&style, 100.0, 100.0), 0.0);
+        assert_eq!(line.windows_hang_px(&style, 101.0 + width, 100.0), 0.0);
+        style.in_table_cell = true;
+        assert_eq!(clip(&style), 0.0);
+        style.in_table_cell = false;
+        style.word_platform = WordLayoutPlatform::Mac;
+        assert_eq!(clip(&style), 0.0);
+    }
+
+    #[test]
     fn mac_tiny_hanging_overflow_keeps_other_line_modes_unchanged() {
         let mut line = finished_punctuation_test_line("甲、");
         line.break_kind = LineBreakKind::Soft;
@@ -29619,33 +31401,51 @@ mod tests {
     }
 
     #[test]
-    fn mac_auto_space_stands_beside_squared_units_and_not_beside_kana_marks() {
-        use crate::line_metrics::{
-            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
-        };
-        let previous = word_layout_platform();
-        set_word_layout_platform(WordLayoutPlatform::Mac);
-        let gap = |prev, grapheme, script| {
-            implicit_numeric_east_asian_gap_width(
-                &mac_punctuation_test_style(),
-                ImplicitNumericGapContext {
-                    grapheme,
-                    script,
-                    glyph_width: 7.0,
-                    prev_prev_grapheme: None,
-                    prev_grapheme: Some(prev),
-                    prev_glyph_width: Some(7.0),
-                    font_descriptor: None,
-                    prev_auto_space: None,
-                },
-            )
-        };
-        let after =
-            ["カ", "㎡", "ー", "々", "゛"].map(|c| gap(c, "4", ScriptCategory::Latin) > 0.0);
-        let before = ["カ", "㎡", "ー", "々", "゛"].map(|c| gap("4", c, classify_script(c)) > 0.0);
-        set_word_layout_platform(previous);
-        assert_eq!(after, [true, true, false, false, false]);
-        assert_eq!(before, after);
+    fn word_auto_space_distinguishes_units_kana_marks_and_roman_numerals() {
+        use crate::line_metrics::WordLayoutPlatform;
+        for word_platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            let style = ParagraphStyle {
+                word_platform,
+                ..mac_punctuation_test_style()
+            };
+            let gap = |prev, grapheme, script| {
+                implicit_numeric_east_asian_gap_width(
+                    &style,
+                    ImplicitNumericGapContext {
+                        grapheme,
+                        script,
+                        glyph_width: 7.0,
+                        prev_prev_grapheme: None,
+                        prev_grapheme: Some(prev),
+                        prev_glyph_width: Some(7.0),
+                        font_descriptor: None,
+                        prev_auto_space: None,
+                    },
+                )
+            };
+            let after =
+                ["カ", "㎡", "ー", "々", "゛"].map(|c| gap(c, "4", ScriptCategory::Latin) > 0.0);
+            let before =
+                ["カ", "㎡", "ー", "々", "゛"].map(|c| gap("4", c, classify_script(c)) > 0.0);
+
+            assert_eq!(after, [true, true, false, false, false]);
+            assert_eq!(before, after);
+
+            for numeral in ["Ⅰ", "Ⅷ", "ⅰ", "ⅲ", "ⅿ"] {
+                assert_eq!(
+                    implicit_latin_east_asian_gap_width(
+                        &style,
+                        numeral,
+                        ScriptCategory::Latin,
+                        7.0,
+                        Some("山"),
+                        Some("川"),
+                        None
+                    ),
+                    (0.0, 0.0)
+                );
+            }
+        }
     }
 
     /// Word for Mac 16.118, 10pt Meiryo UI in a justified line: the auto spaces
@@ -30028,7 +31828,11 @@ mod tests {
         style.east_asian_rules.auto_space_de = Some(false);
         assert_eq!(justification_gap(&style, "a", "あ"), Some(InterCharacter));
         style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
-        assert_eq!(justification_gap(&style, "あ", "\u{3000}"), None);
+        assert_eq!(
+            justification_gap(&style, "あ", "\u{3000}"),
+            Some(InterCharacter)
+        );
+        assert_eq!(justification_gap(&style, "\u{3000}", "a"), None);
     }
 
     #[test]
@@ -30513,12 +32317,10 @@ mod tests {
         assert!(last[1].auto_space_leading > 0.0, "{last:?}");
     }
 
-    // Word for Mac 16.118: `w:firstLineChars="0"` alone leaves the level's
+    // Word for Mac 16.118 and Windows Word: `w:firstLineChars="0"` alone leaves the level's
     // hanging indent, `w:firstLine="0"` takes it away.
     #[test]
-    fn mac_zero_first_line_chars_alone_keep_the_level_hanging_indent() {
-        use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};
-        set_word_layout_platform(WordLayoutPlatform::Mac);
+    fn zero_first_line_chars_alone_keep_the_level_hanging_indent() {
         let origin = |paragraph: Indent| {
             let left = points_to_px(40.0);
             numbered_paragraph_origin(
@@ -30546,7 +32348,6 @@ mod tests {
             first_line: Some(0.0),
             ..Indent::default()
         });
-        set_word_layout_platform(WordLayoutPlatform::Windows);
         assert!((bare - points_to_px(20.0)).abs() < 1e-9, "{bare}");
         assert_eq!(chars, bare);
         assert!((twips - points_to_px(40.0)).abs() < 1e-9, "{twips}");
@@ -33724,6 +35525,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_negative_indent_puts_tabs_on_the_grid_left_of_the_margin() {
+        for (mode, at_multiple) in [(14, 50.0), (15, 0.0)] {
+            let mut style = ParagraphStyle {
+                word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                tab_origin_offset: 80.0,
+                default_tab_width: 50.0,
+                ..ParagraphStyle::default()
+            };
+            style.east_asian_rules.compatibility_mode = Some(mode);
+            assert_eq!(find_next_tab_stop(&style, 0.0, 0.0, &[]).0, 30.0);
+            style.tab_origin_offset = 100.0;
+            assert_eq!(find_next_tab_stop(&style, 0.0, 0.0, &[]).0, at_multiple);
+        }
+    }
+
     // Word for Mac 16.118 wraps the whole word before it places a later tab.
     #[test]
     fn mac_whole_words_wrap_before_later_tabs() {
@@ -34046,6 +35863,7 @@ mod tests {
             assert_eq!(tab.start_offset, 3);
             assert_eq!(tab.start_x, 0.0);
             assert!((tab.end_x - 5.0).abs() < 0.001);
+            assert_eq!(tab.print_stop, Some((TabAlignment::Right, 125.0)));
         }
     }
 
@@ -35668,7 +37486,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_east_asian_default_language_turns_auto_spacing_off() {
+    fn east_asian_default_language_turns_auto_spacing_off() {
         use crate::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
@@ -35691,12 +37509,13 @@ mod tests {
             (rules.auto_space_de, rules.auto_space_dn)
         };
         let mac = ["ja-JP", "zh-CN", "en-US"].map(|name| gap(WordLayoutPlatform::Mac, name));
-        let windows = gap(WordLayoutPlatform::Windows, "ja-JP");
+        let windows =
+            ["ja-JP", "zh-CN", "ko-KR", "en-US"].map(|name| gap(WordLayoutPlatform::Windows, name));
         set_word_layout_platform(previous);
         let off = (Some(false), Some(false));
         let on = (Some(true), Some(true));
         assert_eq!(mac, [off, off, on]);
-        assert_eq!(windows, on);
+        assert_eq!(windows, [off, off, off, on]);
     }
 
     #[test]
@@ -35816,7 +37635,8 @@ mod tests {
             None,
         );
         assert_eq!(leading, 0.0);
-        // `々` is an ideograph even though it lives in the punctuation block.
+        // In Word 16.0.19127, 人々2 has no space before the digit,
+        // even if the digit and the iteration mark are in separate runs.
         let after_iteration_mark = implicit_numeric_east_asian_gap_width(
             &paragraph,
             ImplicitNumericGapContext {
@@ -35830,7 +37650,22 @@ mod tests {
                 prev_auto_space: None,
             },
         );
-        assert!(after_iteration_mark > 0.0);
+        assert_eq!(after_iteration_mark, 0.0);
+        assert!(
+            implicit_numeric_east_asian_gap_width(
+                &paragraph,
+                ImplicitNumericGapContext {
+                    grapheme: "2",
+                    script: ScriptCategory::Latin,
+                    glyph_width: 7.0,
+                    prev_prev_grapheme: Some("人"),
+                    prev_grapheme: Some("火"),
+                    prev_glyph_width: Some(14.0),
+                    font_descriptor: None,
+                    prev_auto_space: None,
+                }
+            ) > 0.0
+        );
     }
 
     #[test]
@@ -36045,69 +37880,45 @@ mod tests {
     }
 
     #[test]
-    fn line_initial_number_before_east_asian_text_is_not_a_marker() {
-        let paragraph = ParagraphStyle {
-            east_asian_rules: EastAsianLineBreakingRules {
-                use_east_asian_layout: true,
-                ..EastAsianLineBreakingRules::default()
-            },
-            ..ParagraphStyle::default()
+    fn literal_numbers_and_spaces_do_not_acquire_list_marker_gaps() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
         };
-        let clusters = vec![
-            InlineCluster::grapheme(0, 1, 0.0, "2", false, false, false),
-            InlineCluster::grapheme(1, 2, 0.0, "0", false, false, false),
-            InlineCluster::grapheme(2, 3, 0.0, "2", false, false, false),
-            InlineCluster::grapheme(3, 4, 0.0, "6", false, false, false),
-        ];
-        let ratio = marker_spacing_gap_ratio(&paragraph, &clusters, "年", ScriptCategory::EastAsia);
-        assert_eq!(ratio, 0.0);
-    }
-
-    #[test]
-    fn mac_sets_no_marker_gap_after_a_literal_parenthesized_number() {
-        // trust-beneficiary-sale-keep-next page 5: Word for Mac 16.113 sets
-        // `(8) 売主` with the ASCII space alone between `)` and `売`.
-        let paragraph = ParagraphStyle {
-            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
-            east_asian_rules: EastAsianLineBreakingRules {
-                use_east_asian_layout: true,
-                ..EastAsianLineBreakingRules::default()
-            },
-            ..ParagraphStyle::default()
-        };
-        let mut clusters = vec![
-            InlineCluster::grapheme(0, 1, 0.0, "(", false, false, false),
-            InlineCluster::grapheme(1, 2, 0.0, "8", false, false, false),
-            InlineCluster::grapheme(2, 3, 0.0, ")", false, false, false),
-        ];
-        assert_eq!(
-            marker_spacing_gap_ratio(&paragraph, &clusters, "売", ScriptCategory::EastAsia),
-            0.0
-        );
-        clusters.push(InlineCluster::grapheme(3, 4, 0.0, " ", true, false, false));
-        assert_eq!(
-            marker_spacing_gap_ratio(&paragraph, &clusters, "売", ScriptCategory::EastAsia),
-            0.0
-        );
-    }
-
-    #[test]
-    fn marker_spacing_gap_is_small_after_fullwidth_space() {
-        let paragraph = ParagraphStyle {
-            east_asian_rules: EastAsianLineBreakingRules {
-                use_east_asian_layout: true,
-                ..EastAsianLineBreakingRules::default()
-            },
-            ..ParagraphStyle::default()
-        };
-        let clusters = vec![
-            InlineCluster::grapheme(0, 1, 0.0, "(", false, false, false),
-            InlineCluster::grapheme(1, 2, 0.0, "1", false, false, false),
-            InlineCluster::grapheme(2, 3, 0.0, ")", false, false, false),
-            InlineCluster::grapheme(3, 6, 0.0, "　", true, false, false),
-        ];
-        let ratio = marker_spacing_gap_ratio(&paragraph, &clusters, "法", ScriptCategory::EastAsia);
-        assert!(ratio.abs() < 1e-9);
+        let old = word_layout_platform();
+        for platform in [WordLayoutPlatform::Windows, WordLayoutPlatform::Mac] {
+            set_word_layout_platform(platform);
+            let style = ParagraphStyle {
+                word_platform: platform,
+                east_asian_rules: EastAsianLineBreakingRules {
+                    use_east_asian_layout: true,
+                    ..EastAsianLineBreakingRules::default()
+                },
+                ..ParagraphStyle::default()
+            };
+            // Physical Windows Word controls cover literal numbers both
+            // within a run and followed by a space in a separate run.
+            for text in ["2026年", "(8)売主", "(8) 売主", "(1)　法", "1 春", "12  春"] {
+                let lines = wrap_text_into_lines(
+                    &TestContext::new(10.0),
+                    text,
+                    &[make_run(text)],
+                    0.0,
+                    &style,
+                    0,
+                    1000.0,
+                )
+                .unwrap();
+                assert_eq!(lines.len(), 1);
+                assert!(
+                    lines[0]
+                        .segments
+                        .iter()
+                        .all(|segment| segment.leading_width == 0.0),
+                    "{platform:?}: {text}"
+                );
+            }
+        }
+        set_word_layout_platform(old);
     }
 
     #[test]
@@ -36687,6 +38498,79 @@ mod tests {
                     (actual - plain - px(widened)).abs() < 1e-6,
                     "{grapheme} {balanced} {grid:?} {tracking}: {plain} -> {actual}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn unspaced_windows_advances_match_full_layout_and_exclude_boundaries() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let style = ResolvedRunStyle::new(
+            "12pt Arial",
+            "12pt Arial",
+            "12pt 'MS Mincho'",
+            "12pt Arial",
+            0.0,
+            1.0,
+            false,
+            None,
+        );
+        let mut paragraph = ParagraphStyle {
+            enable_line_break_rules: true,
+            word_platform: WordLayoutPlatform::Windows,
+            ..ParagraphStyle::default()
+        };
+        for (grapheme, prev, next, plain) in [
+            ("本", "日", "語", true),
+            ("。", "文", "次", true),
+            ("、", "文", "次", true),
+            ("ア", "あ", "1", true),
+            ("e", "T", "x", true),
+            ("本", "1", "語", false),
+            ("a", "本", "b", false),
+            ("a", "b", "本", false),
+            ("…", "文", "字", false),
+            ("1", "2", "文", false),
+        ] {
+            for (grid, compress) in [(None, false), (None, true), (Some(2.0), false)] {
+                paragraph.east_asian_advance_scale = if compress { 1.02 } else { 1.0 };
+                paragraph.east_asian_rules.character_spacing_control =
+                    compress.then(|| "compressPunctuationAndJapaneseKana".into());
+                paragraph.doc_grid_char_space_px = grid;
+                let script = classify_script(grapheme);
+                let ascii = (script == ScriptCategory::Latin).then_some(7.5);
+                let context = GraphemeAdvanceContext {
+                    snap_to_grid: true,
+                    paragraph_style: Some(&paragraph),
+                    grapheme,
+                    script,
+                    measured_glyph_width: 16.0,
+                    measured_width_is_oracle: false,
+                    text_scale_x: 1.0,
+                    extra_spacing: 0.0,
+                    kerning_adjustment: -0.25,
+                    is_line_start: false,
+                    prev_prev_grapheme: None,
+                    prev_grapheme: Some(prev),
+                    next_grapheme: Some(next),
+                    prev_glyph_width: Some(16.0),
+                    snap_cell_width: None,
+                    font_descriptor: Some(&style.font_descriptor_east_asia),
+                    prev_auto_space: None,
+                    run_letter_spacing: 0.0,
+                };
+                let fast = unspaced_windows_advance(&context, ascii, &style);
+                assert_eq!(
+                    fast.is_some(),
+                    plain && grid.is_none(),
+                    "{prev}{grapheme}{next}"
+                );
+                if let Some(fast) = fast {
+                    assert_eq!(
+                        fast,
+                        compute_grapheme_advance_for_grid::<true>(context, ascii, Some(&style))
+                    );
+                }
             }
         }
     }
@@ -37637,7 +39521,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_circled_number_in_a_latin_face_takes_cambria_math_advance() {
+    fn circled_number_in_a_latin_face_takes_cambria_math_advance() {
         let ctx = TestContext::new(10.0);
         let width = |hint, family: &str, word_platform| {
             let paragraph = ParagraphStyle {
@@ -37673,14 +39557,20 @@ mod tests {
             width * 0.75
         };
         use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
-        for family in ["Century", "Times New Roman", "Arial"] {
-            let width = width(None, family, Mac);
-            assert!((width - 14.41).abs() < 0.01, "{family}: {width}");
+        for platform in [Mac, Windows] {
+            for family in ["Century", "Times New Roman", "Arial"] {
+                let width = width(None, family, platform);
+                assert!(
+                    (width - 14.41).abs() < 0.01,
+                    "{platform:?}/{family}: {width}"
+                );
+            }
         }
         for other in [
             width(Some(FontHint::EastAsia), "Century", Mac),
             width(None, "MS Mincho", Mac),
-            width(None, "Century", Windows),
+            width(Some(FontHint::EastAsia), "Century", Windows),
+            width(None, "MS Mincho", Windows),
         ] {
             assert!((other - 14.41).abs() > 1.0, "{other}");
         }
@@ -38247,12 +40137,13 @@ mod tests {
     }
 
     #[test]
-    fn word_wrap_off_avoids_breaking_inside_ascii_word() {
+    fn mac_word_wrap_off_avoids_breaking_inside_ascii_word() {
         let ctx = TestContext::new(10.0);
         let text = "法ABCDEF";
         let run = make_run(text);
 
         let normal = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
             enable_line_break_rules: true,
             east_asian_rules: EastAsianLineBreakingRules {
                 use_east_asian_layout: true,
@@ -38278,6 +40169,7 @@ mod tests {
         );
 
         let keep_word = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
             enable_line_break_rules: true,
             east_asian_rules: EastAsianLineBreakingRules {
                 use_east_asian_layout: true,
@@ -38300,11 +40192,12 @@ mod tests {
     }
 
     #[test]
-    fn word_wrap_missing_defaults_to_allow_mid_word_break_for_east_asian_layout() {
+    fn mac_word_wrap_missing_defaults_to_allow_mid_word_break_for_east_asian_layout() {
         let ctx = TestContext::new(10.0);
         let text = "法ABCDEF";
         let run = make_run(text);
         let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
             enable_line_break_rules: true,
             east_asian_rules: EastAsianLineBreakingRules {
                 use_east_asian_layout: true,
@@ -38317,6 +40210,59 @@ mod tests {
         let infos = collect_line_infos(&lines);
         assert_eq!(infos.first().map(|line| line.text.as_str()), Some("法ABC"));
         assert_eq!(infos.get(1).map(|line| line.text.as_str()), Some("DEF"));
+    }
+
+    #[test]
+    fn windows_terminal_word_waits_for_a_wide_contour_line() {
+        let ctx = TestContext::new(10.0);
+        let text = "abc ivoryTail";
+        let segment = |width| FloatLineSegment {
+            start_x: 0.0,
+            width,
+            skipped_lines_before: 0,
+            exact_clearance_height: 0.0,
+            shares_band_with_previous: false,
+            windows_square_drawing: false,
+            windows_one_sided_contour: width < 100.0,
+        };
+        let style = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            enable_line_break_rules: true,
+            float_line_segments: vec![segment(55.0), segment(55.0), segment(100.0)],
+            ..ParagraphStyle::default()
+        };
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 100.0).unwrap();
+        let lengths: Vec<_> = lines.iter().map(|line| line.clusters.len()).collect();
+        assert_eq!(lengths, [4, 0, 9]);
+    }
+
+    #[test]
+    fn windows_word_wrap_moves_then_splits_an_oversized_word_after_east_asian_text() {
+        let ctx = TestContext::new(10.0);
+        for text in ["法ABCDEF", "法123456"] {
+            for wrap in [None, Some(true), Some(false)] {
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    enable_line_break_rules: true,
+                    east_asian_rules: EastAsianLineBreakingRules {
+                        use_east_asian_layout: true,
+                        word_wrap: wrap,
+                        ..EastAsianLineBreakingRules::default()
+                    },
+                    ..ParagraphStyle::default()
+                };
+                let lines =
+                    wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 45.0)
+                        .unwrap();
+                let widths: Vec<_> = lines.iter().map(|line| line.clusters.len()).collect();
+                if wrap == Some(false) {
+                    assert_eq!(widths, [4, 3], "{text} / {wrap:?}");
+                } else {
+                    assert_eq!(widths, [1, 4, 2], "{text} / {wrap:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -39397,17 +41343,118 @@ mod tests {
     }
 
     #[test]
+    fn legacy_windows_weighs_the_base_between_bound_brackets() {
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(14);
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        // This boundary assumes full-width punctuation. A missing
+        // "Test" face can resolve to proportional punctuation on Windows.
+        // The 7.5pt MS Mincho captures change lines at exactly 2,325 twips.
+        let mut ctx = TestContext::new(10.0);
+        let font = "7.50pt 'MS Mincho', serif";
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let prefix = "山、川冬春".repeat(3);
+        let text = format!("{prefix}（春北西");
+        let first = |width| {
+            let lines =
+                wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &style, 0, width)
+                    .expect("wrap");
+            collect_line_infos(&lines)[0].text.clone()
+        };
+        assert_eq!(first(155.1), format!("{prefix}（春"));
+        assert_eq!(first(155.0), format!("{prefix}（春"));
+        assert_eq!(first(155.0 - 1.0 / 15.0), prefix);
+        assert_eq!(first(154.9), prefix);
+        style.east_asian_rules.alternative_kinsoku = true;
+        let text = "春夏、秋冬、山）北西";
+        let lines = wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 150.0)
+            .expect("wrap");
+        let line = &lines[0].clusters;
+        let fits = |style: &ParagraphStyle| {
+            let mut end = WindowsSqueezeMark::of(&line[7], true);
+            end.hangs = true;
+            windows_squeeze_admits(&line[..7], end, 14.5, -4.5, true, style)
+        };
+        assert!(fits(&style));
+        style.east_asian_rules.wraps_like_word_6 = true;
+        assert!(!fits(&style));
+    }
+
+    #[test]
+    fn windows_weighs_the_break_before_a_number_when_squeezing_punctuation() {
+        let text = format!("{}{}12春", "山、川冬春".repeat(6), "夏".repeat(10));
+        let font = "15.00pt 'MS Mincho', serif";
+        let mut ctx = TestContext::new(20.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let run = RunStyle {
+            properties: Some(Rc::new(RunProperties {
+                east_asia_language: Some(Rc::from("ja-JP")),
+                ..RunProperties::default()
+            })),
+            ..make_run(&text)
+        };
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(15);
+            rules.auto_space_dn = Some(false);
+            rules.auto_space_de = Some(false);
+            rules.balance_single_byte_double_byte_width = true;
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let lines =
+            wrap_text_into_lines(&ctx, &text, &[run], 0.0, &style, 0, 1000.0).expect("wrap");
+        let line = &lines[0].clusters;
+        let fits = |overflow: f64, style: &ParagraphStyle| {
+            windows_squeeze_admits(
+                &line[..41],
+                WindowsSqueezeMark::of(&line[41], false),
+                overflow,
+                line[41].width - overflow,
+                false,
+                style,
+            )
+        };
+        // Both digits take half a cell. At 13px of overflow,
+        // keeping just the first digit already exceeds the line width.
+        assert!(fits(13.0, &style));
+        assert!(!fits(19.0, &style));
+        style.east_asian_rules.compatibility_mode = Some(14);
+        assert!(!fits(13.0, &style));
+        assert!(fits(9.0, &style));
+
+        // The next ideograph is a different break. Its allowance is
+        // half of the preceding 10px digit, even with six commas.
+        let after_digits = |overflow: f64| {
+            windows_squeeze_admits(
+                &line[..42],
+                WindowsSqueezeMark::of(&line[42], false),
+                overflow,
+                line[42].width - overflow,
+                false,
+                &style,
+            )
+        };
+        assert!(after_digits(line[41].width * 0.5));
+        assert!(!after_digits(5.1));
+        style.east_asian_rules.word_wrap = Some(false);
+        assert!(!fits(9.0, &style));
+    }
+
+    #[test]
     fn windows_squeezes_kana_by_a_sixteenth_of_an_em() {
         // 45 characters in a cell 4.5pt too narrow: nine kana take the last
         // one in, eight do not, and without the setting none do.
-        let wrap = |kana: usize, control: &str| {
+        let measured = |kana: usize, control: &str, descriptor: &str| {
             let mut text = vec!["漢"; 57];
             for index in 0..kana {
                 text[index * 2 + 1] = "の";
             }
             let text = text.concat();
             let mut ctx = TestContext::new(14.0);
-            let descriptor = "10.50pt 'MS Mincho', serif";
             ctx.style = ResolvedRunStyle::new(
                 descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, false, None,
             );
@@ -39421,6 +41468,14 @@ mod tests {
             wrap_text_into_lines(&ctx, &text, &[run], 0.0, &style, 0, 624.0).expect("wrap")
         };
         let kana = "compressPunctuationAndJapaneseKana";
+        for font in [
+            "10.50pt 'MS PMincho', serif",
+            "10.50pt 'MS PGothic', sans-serif",
+        ] {
+            let lengths = |control| measured(20, control, font)[0].clusters.len();
+            assert_eq!(lengths(kana), lengths("compressPunctuation"), "{font}");
+        }
+        let wrap = |count, control| measured(count, control, "10.50pt 'MS Mincho', serif");
         assert_eq!(wrap(8, kana)[0].clusters.len(), 44);
         assert_eq!(wrap(20, "compressPunctuation")[0].clusters.len(), 44);
         let lines = wrap(9, kana);
@@ -42600,7 +44655,7 @@ mod tests {
         let mut detached = vec![detach_trailing_cluster(line).unwrap()];
 
         assert_eq!(
-            detach_remaining_split_latin_word(line, &mut detached, false, None),
+            detach_remaining_split_latin_word(line, &mut detached, false, false, None),
             1.0
         );
         assert_eq!(

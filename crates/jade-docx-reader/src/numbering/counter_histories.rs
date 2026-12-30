@@ -40,11 +40,9 @@ impl Config {
             .or_else(|| self.definition_start(num, level))
     }
 
-    /// A level that omits its start begins at zero on Word for Mac.
+    /// An existing level with no explicit start begins at zero on both platforms.
     fn definition_start(&self, num: usize, level: usize) -> Option<u32> {
-        let mac = crate::word_platform::word_layout_platform()
-            == crate::word_platform::WordLayoutPlatform::Mac;
-        self.level(num, level)?.start.or(mac.then_some(0))
+        Some(self.level(num, level)?.start.unwrap_or(0))
     }
 
     fn part(&self) -> NumberingPart {

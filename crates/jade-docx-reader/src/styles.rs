@@ -1073,6 +1073,41 @@ impl StylesPart {
         self.paragraph_styles.values()
     }
 
+    /// Word looks up a built-in TOC style by its invariant name. Documents
+    /// can use numeric IDs or contain duplicate display names, so take the
+    /// first matching definition in the package's declaration order.
+    pub fn toc_paragraph_style_id(&self, level: u8) -> Option<&str> {
+        let name = format!("toc {level}");
+        self.paragraph_style_order
+            .iter()
+            .filter_map(|id| self.paragraph_styles.get(id))
+            .find(|style| {
+                style
+                    .name
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+            })
+            .map(|style| style.style_id.as_str())
+    }
+
+    /// Word keeps the first built-in TOC style's identity but takes a
+    /// later definition of its indent when a producer repeats that name.
+    /// Numbered entries use both the saved twips and the character count.
+    pub fn toc_level_indent(&self, level: u8) -> Option<Indent> {
+        let name = format!("toc {level}");
+        self.paragraph_style_order.iter().rev().find_map(|id| {
+            let style = self.paragraph_styles.get(id)?;
+            if !style.name.as_deref()?.eq_ignore_ascii_case(&name) {
+                return None;
+            }
+            Some(
+                self.resolve_paragraph_properties(id)
+                    .and_then(|p| p.indent)
+                    .unwrap_or_default(),
+            )
+        })
+    }
+
     /// Every character (run) style definition in the part.
     pub fn character_style_definitions(&self) -> impl Iterator<Item = &StyleDefinition> {
         self.character_styles.values()
@@ -1350,7 +1385,7 @@ impl StylesPart {
                     }
                 }
             }
-            b"w14:glow" | b"w14:textOutline"
+            b"w14:glow" | b"w14:textOutline" | b"w14:scene3d"
                 if state.in_style_run_properties || state.in_doc_default_run_properties =>
             {
                 apply_to_active_run_properties(self, current_style, state, |props| {
@@ -3538,6 +3573,7 @@ pub fn merge_run_properties_override(target: &mut RunProperties, source: &RunPro
             number_form,
             number_spacing,
             contextual_alternates,
+            scene_3d,
             enclosure
         );
         // An effect element replaces the whole effect. Omitted attributes
@@ -3588,21 +3624,12 @@ pub(crate) fn merge_indent_override(target: &mut Indent, source: &Indent) {
     if source.end_chars.is_some() {
         target.end_chars = source.end_chars;
     }
-    // Word for Mac 16.118 takes the character units as one property as well: a
-    // style with `w:firstLineChars` drops the `w:hangingChars` it inherits.
-    let one_property = crate::word_platform::word_layout_platform()
-        == crate::word_platform::WordLayoutPlatform::Mac;
-    if source.first_line_chars.is_some() {
+    // Character-based first-line and hanging indents are the two signs
+    // of a single property too. An explicit zero on a derived style
+    // clears the inherited value even if it uses the opposite sign.
+    if source.first_line_chars.is_some() || source.hanging_chars.is_some() {
         target.first_line_chars = source.first_line_chars;
-        if one_property {
-            target.hanging_chars = None;
-        }
-    }
-    if source.hanging_chars.is_some() {
         target.hanging_chars = source.hanging_chars;
-        if one_property {
-            target.first_line_chars = source.first_line_chars;
-        }
     }
 }
 
@@ -4604,6 +4631,37 @@ mod tests {
             .and_then(|style| style.paragraph_properties.as_ref())
             .and_then(|props| props.bidi);
         assert_eq!(bidi, Some(true));
+    }
+
+    #[test]
+    fn derived_styles_clear_the_opposite_character_indent() {
+        let mut indent = Indent {
+            left_chars: Some(100),
+            hanging_chars: Some(100),
+            ..Indent::default()
+        };
+        merge_indent_override(
+            &mut indent,
+            &Indent {
+                first_line_chars: Some(0),
+                hanging: Some(18.0),
+                ..Indent::default()
+            },
+        );
+        assert_eq!(indent.left_chars, Some(100));
+        assert_eq!(indent.hanging_chars, None);
+        assert_eq!(indent.first_line_chars, Some(0));
+        assert_eq!(indent.hanging, Some(18.0));
+        merge_indent_override(
+            &mut indent,
+            &Indent {
+                hanging_chars: Some(80),
+                ..Indent::default()
+            },
+        );
+        assert_eq!(indent.first_line_chars, None);
+        assert_eq!(indent.hanging_chars, Some(80));
+        assert_eq!(indent.hanging, Some(18.0));
     }
 
     #[test]
