@@ -47,7 +47,7 @@ fn paint(style: &TextStyle, font: &str) -> Vec<Op> {
             x: 10.0,
             y: 20.0,
             style: style.clone(),
-            fonts: vec![Rc::from(font)],
+            fonts: vec![Rc::from(font)].into(),
             glyphs: steps(),
         },
         &mut FontStateTracker::new(),
@@ -461,7 +461,7 @@ fn discretionary_hyphen_text_run_legacy_roundtrip_and_offset_keep_cached_presenc
         x: 10.0,
         y: 20.0,
         style: TextStyle::default(),
-        fonts: vec![Rc::from("12pt Arial")],
+        fonts: vec![Rc::from("12pt Arial")].into(),
         glyphs: steps(),
     };
     let wire = serde_json::to_value(&command).unwrap();

@@ -2948,7 +2948,7 @@ mod tests {
             x: 10.0,
             y: 20.0,
             style: TextStyle::default(),
-            fonts: vec![Rc::from("12pt Arabic")],
+            fonts: vec![Rc::from("12pt Arabic")].into(),
             glyphs: [(2, 4, 0.0), (0, 2, 7.0)]
                 .into_iter()
                 .map(|(text_start, text_end, x_offset)| GlyphRunStep {
@@ -4091,7 +4091,7 @@ mod painter_backend_tests {
                 x: 0.0,
                 y: 100.0,
                 style: style(),
-                fonts: vec![Rc::from("10.50pt 'Noto Sans JP'")],
+                fonts: vec![Rc::from("10.50pt 'Noto Sans JP'")].into(),
                 glyphs,
             }],
         )
@@ -4189,7 +4189,7 @@ mod painter_backend_tests {
                 x: 8.0,
                 y: 21.0,
                 style: style(),
-                fonts: vec![Rc::from("10.50pt 'Noto Sans JP'"), Rc::from("10.50pt Calibri")],
+                fonts: vec![Rc::from("10.50pt 'Noto Sans JP'"), Rc::from("10.50pt Calibri")].into(),
                 glyphs,
             }]).unwrap();
             let actual: Vec<_> = painter.ops().into_iter().filter_map(|op| match op {

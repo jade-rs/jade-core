@@ -57,6 +57,11 @@ pub(crate) fn paragraph_mark_font_descriptor(descriptor: &str) -> String {
     }
 }
 
+/// Font descriptors indexed by a text run's glyphs. Most runs use one
+/// descriptor, which fits inline in the space of an ordinary vector.
+/// Serde still encodes the same sequence for both single and mixed runs.
+pub type TextRunFonts = smallvec::SmallVec<[Rc<str>; 1]>;
+
 /// Immutable command text with drawing flags resolved at construction, including
 /// when loading the legacy string-only wire representation.
 #[derive(Clone, PartialEq, Eq)]
@@ -465,7 +470,7 @@ pub enum DrawCommand {
         x: f64,
         y: f64,
         style: TextStyle,
-        fonts: Vec<Rc<str>>,
+        fonts: TextRunFonts,
         glyphs: Vec<GlyphRunStep>,
     },
 
@@ -1697,13 +1702,30 @@ mod tests {
     }
 
     #[test]
+    fn text_run_fonts_keep_the_sequence_format_across_inline_and_spilled_storage() {
+        assert_eq!(
+            std::mem::size_of::<TextRunFonts>(),
+            std::mem::size_of::<Vec<Rc<str>>>()
+        );
+        for values in [vec!["12pt Latin"], vec!["12pt Latin", "12pt East"]] {
+            let encoded = serde_json::to_string(&values).unwrap();
+            let mut fonts = TextRunFonts::new();
+            fonts.extend(values.iter().copied().map(Rc::<str>::from));
+            assert_eq!(fonts.spilled(), values.len() > 1);
+            assert_eq!(serde_json::to_string(&fonts).unwrap(), encoded);
+            let decoded: TextRunFonts = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, fonts);
+        }
+    }
+
+    #[test]
     fn test_draw_command_text_run_with_y_offset() {
         let cmd = DrawCommand::TextRun {
             text: "A".into(),
             x: 10.0,
             y: 100.0,
             style: TextStyle::default(),
-            fonts: vec![Rc::from("12pt Latin")],
+            fonts: vec![Rc::from("12pt Latin")].into(),
             glyphs: vec![GlyphRunStep {
                 text_start: 0,
                 text_end: 1,

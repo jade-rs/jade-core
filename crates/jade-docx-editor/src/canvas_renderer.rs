@@ -3,7 +3,7 @@ use crate::docx_xml::XmlNodeId;
 use crate::draw_command::executor::{execute_commands_with_font_state, FontStateTracker};
 use crate::draw_command::{
     paragraph_mark_font_descriptor, DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle,
-    TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
+    TextRunFonts, TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
 };
 use crate::number_format::{format_note_marker, format_number};
 use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingLevel, NumberingPart};
@@ -2972,7 +2972,7 @@ struct PlannedSegmentLayout<'arena> {
 
 #[derive(Debug, Default)]
 struct TextBatchScratch {
-    fonts: Vec<Rc<str>>,
+    fonts: TextRunFonts,
     text: String,
     x_positions: Vec<f64>,
     font_indexes: Vec<u16>,
@@ -51333,7 +51333,7 @@ where
     }
 
     #[inline]
-    fn text_run_font_index(fonts: &mut Vec<Rc<str>>, font_descriptor: &Rc<str>) -> u16 {
+    fn text_run_font_index(fonts: &mut TextRunFonts, font_descriptor: &Rc<str>) -> u16 {
         if let Some(index) = fonts
             .iter()
             .position(|active| Self::same_text_run_font_descriptor(active, font_descriptor))
@@ -51378,7 +51378,7 @@ where
         glyph_steps: &[PlannedGlyphLayoutStep],
     ) {
         let (segment_text, has_soft_hyphen) = segment;
-        let mut fonts: Vec<Rc<str>> = Vec::with_capacity(glyph_steps.len().min(4));
+        let mut fonts = TextRunFonts::new();
         let mut font_index_by_slot = [u16::MAX; 4];
         let glyphs = glyph_steps
             .iter()
@@ -84434,7 +84434,7 @@ mod tests {
                         x: 10.0,
                         y: 20.0 + batch as f64,
                         style: style.clone(),
-                        fonts,
+                        fonts: fonts.into(),
                         glyphs,
                     }])
                 })
@@ -84621,7 +84621,10 @@ mod tests {
             panic!("expected a single text run command");
         };
         assert_eq!(text.as_ref(), "ab漢");
-        assert_eq!(fonts, &vec![Rc::from("12pt Latin"), Rc::from("12pt East")]);
+        assert_eq!(
+            fonts.as_slice(),
+            &[Rc::from("12pt Latin"), Rc::from("12pt East")]
+        );
         assert_eq!(glyphs.len(), 3);
         assert_eq!(glyphs[0].text(text), Some("a"));
         assert_eq!(glyphs[1].text(text), Some("b"));
@@ -86233,7 +86236,7 @@ mod tests {
             scratch.font_indexes.push(font_index);
         }
 
-        assert_eq!(scratch.fonts, vec![latin, east]);
+        assert_eq!(scratch.fonts.as_slice(), &[latin, east]);
         assert_eq!(scratch.font_indexes, vec![0, 1, 0]);
     }
 
@@ -86255,7 +86258,7 @@ mod tests {
         let slots = vec![ResolvedFontSlot::LatinAscii; descriptors.len()];
 
         fn legacy_build_indexes(descriptors: &[Rc<str>]) -> usize {
-            let mut fonts: Vec<Rc<str>> = Vec::new();
+            let mut fonts = TextRunFonts::new();
             let mut font_indexes = Vec::with_capacity(descriptors.len());
             for descriptor in descriptors {
                 let font_index = <CanvasRenderer>::text_run_font_index(&mut fonts, descriptor);
