@@ -1807,19 +1807,9 @@ impl XmlElement {
 
         buffer.push('>');
 
-        let order = schema::schema_order(self, parent);
-        let children = order
-            .iter()
-            .flat_map(schema::SchemaOrder::iter)
-            .map(|index| &self.children[index])
-            .chain(
-                order
-                    .is_none()
-                    .then_some(self.children.iter())
-                    .into_iter()
-                    .flatten(),
-            );
-        for child in children {
+        // A single child is already in schema order. In particular, each
+        // w:t can write its text directly without constructing an order.
+        let mut write_child = |child: &XmlNode| -> Result<(), DocxXmlError> {
             match child {
                 XmlNode::Element(element) => {
                     element.write_with(buffer, None, renumbered, Some(&self.name))?
@@ -1835,6 +1825,18 @@ impl XmlElement {
                     buffer.push_str(comment);
                     buffer.push_str("-->");
                 }
+            }
+            Ok(())
+        };
+        if let [only] = self.children.as_slice() {
+            write_child(only)?;
+        } else if let Some(order) = schema::schema_order(self, parent) {
+            for index in order.iter() {
+                write_child(&self.children[index])?;
+            }
+        } else {
+            for child in &self.children {
+                write_child(child)?;
             }
         }
 
