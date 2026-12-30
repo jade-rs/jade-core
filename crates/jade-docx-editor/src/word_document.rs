@@ -1471,6 +1471,9 @@ pub struct WordDocument {
     /// (pictures' data URIs included). See [`HfStoryCacheEntry`].
     #[serde(skip)]
     hf_story_cache: RefCell<HashMap<String, HfStoryCacheEntry>>,
+    /// Text-piece boundaries before style inheritance obscures the source records.
+    #[serde(skip)]
+    pub(crate) initial_print_pieces: Option<Rc<crate::canvas_renderer::print_pieces::PrintPieces>>,
     /// Retain one compressed source archive to copy untouched members during
     /// export. Clones and undo snapshots share these bytes rather than copying
     /// large embedded media or recompressing it on every save.
@@ -3095,6 +3098,7 @@ impl WordDocument {
             package: Some(package),
             settings_protection_mention_cache: RefCell::new(None),
             hf_story_cache: RefCell::default(),
+            initial_print_pieces: None,
             source_archive: Some(Rc::from(data)),
             binary_parts: HashMap::new(),
             removed_parts: HashSet::new(),
@@ -3600,6 +3604,17 @@ impl WordDocument {
                 }
             }
 
+            // Windows allocates the header stories while reading the source.
+            // Capture only the sparse boundaries. The cascade below fills in
+            // missing properties, so it cannot tell us what occupied the pages.
+            let print_pieces = if windows_first_paint && doc_settings.has_header_shape_defaults {
+                crate::canvas_renderer::print_pieces::PrintPieces::with_header_stories(
+                    &parsed_doc,
+                    document.styles_part.as_ref(),
+                )
+            } else {
+                None
+            };
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
             // be read with, which it is saved as once edited.
@@ -3653,7 +3668,10 @@ impl WordDocument {
             // Last, once the styles and the theme have filled the text in:
             // a fitted box keeps Word's extent until its text changes.
             crate::text_box_fit::record_fit_baselines(&mut parsed_doc);
-            document.document = Some(Rc::new(parsed_doc));
+            let parsed_doc = Rc::new(parsed_doc);
+            document.initial_print_pieces =
+                print_pieces.map(|pieces| Rc::new(pieces.for_source(&parsed_doc)));
+            document.document = Some(parsed_doc);
             document.header_lines = header_lines;
             document.footer_lines = footer_lines;
             document.header_lines_first = header_lines_first;
@@ -6200,6 +6218,7 @@ impl WordDocument {
             package: None,
             settings_protection_mention_cache: RefCell::new(None),
             hf_story_cache: RefCell::default(),
+            initial_print_pieces: None,
             source_archive: None,
             binary_parts: HashMap::new(),
             removed_parts: HashSet::new(),

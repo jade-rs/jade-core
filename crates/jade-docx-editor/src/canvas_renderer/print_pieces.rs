@@ -9,18 +9,31 @@
 use super::{Document, Paragraph, RunProperties};
 
 const TEXT_PAGE: usize = 256;
+mod formats;
 
-#[derive(Default)]
-pub(super) struct PrintPieces {
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PrintPieces {
+    source: std::rc::Weak<Document>,
     opening: Option<(usize, usize)>,
     following: Vec<(usize, usize)>,
 }
 
 impl PrintPieces {
+    /// A copy-on-write edit detaches the weak pointer. Source pieces must
+    /// never be reused for a changed document, even with unchanged styles.
+    pub(crate) fn for_source(mut self, document: &std::rc::Rc<Document>) -> Self {
+        self.source = std::rc::Rc::downgrade(document);
+        self
+    }
+
+    pub(super) fn is_source(&self, document: &std::rc::Rc<Document>) -> bool {
+        self.source.as_ptr() == std::rc::Rc::as_ptr(document)
+    }
+
     pub(super) fn new(document: &Document, printing: bool) -> Self {
         let mut pieces = Self {
             opening: super::opening_print_record(document),
-            following: Vec::new(),
+            ..Self::default()
         };
         // The browser, editing benchmarks and short documents need only
         // the opening page. Never rescan a prefix for each paragraph.
@@ -332,6 +345,69 @@ mod tests {
         assert_eq!(breaks(15, true), [256 * 3, 512 * 3]);
         assert!(breaks(14, false).is_empty());
         assert_eq!(breaks(14, true), [512 * 3]);
+    }
+
+    fn source_document(body: &str) -> crate::document::Document {
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        );
+        crate::parser::DocumentParser::new()
+            .parse_document_xml(&xml)
+            .unwrap()
+    }
+
+    #[test]
+    fn print_pieces_use_the_header_prefix_only_for_the_open_source() {
+        use std::rc::Rc;
+        let mut source = Rc::new(source_document(&format!(
+            "<w:p><w:r><w:t>春夏</w:t></w:r><w:r><w:t>{}</w:t></w:r></w:p>",
+            "秋".repeat(119)
+        )));
+        assert_eq!(PrintPieces::new(&source, true).run(0), None);
+        let pieces = PrintPieces::with_header_stories(&source, None)
+            .unwrap()
+            .for_source(&source);
+        assert_eq!(pieces.run(0), Some(1));
+        assert!(pieces.is_source(&source));
+        Rc::make_mut(&mut source).body = None;
+        assert!(!pieces.is_source(&source));
+    }
+
+    #[test]
+    fn print_pieces_share_identical_character_formats_after_blank_paragraphs() {
+        // Word 16.0.19127.20936, alternating the format before and
+        // after an empty paragraph. Only matching successive marks merge.
+        let font = r#"<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/>"#;
+        let rpr = r#"<w:rPr><w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:hint="eastAsia"/><w:szCs w:val="21"/></w:rPr>"#;
+        let text = format!(
+            "<w:r>{rpr}<w:t>春</w:t></w:r><w:r>{rpr}<w:t>{}</w:t></w:r>",
+            "春".repeat(128)
+        );
+        for (after, expected) in [
+            (
+                false,
+                [0, 17, 46, 76, 98, 104, 133, 151, 163, 191, 205, 220],
+            ),
+            (true, [0, 17, 46, 56, 76, 104, 122, 133, 163, 188, 191, 220]),
+        ] {
+            let mut body = String::new();
+            for i in 0..230 {
+                let blank = i != 0 && i % 3 == 0;
+                let size = if blank || i % 3 == if after { 1 } else { 2 } {
+                    r#"<w:szCs w:val="21"/>"#
+                } else {
+                    r#"<w:sz w:val="22"/>"#
+                };
+                let runs = if blank { "" } else { &text };
+                body.push_str(&format!(
+                    "<w:p><w:pPr><w:rPr>{font}{size}</w:rPr></w:pPr>{runs}</w:p>"
+                ));
+            }
+            let doc = source_document(&body);
+            let pieces = PrintPieces::with_header_stories(&doc, None).unwrap();
+            let cuts: Vec<_> = (0..230).filter(|&i| pieces.run(i) == Some(1)).collect();
+            assert_eq!(cuts, expected);
+        }
     }
 
     #[test]

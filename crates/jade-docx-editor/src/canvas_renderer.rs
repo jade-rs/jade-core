@@ -643,7 +643,7 @@ mod paragraph_join;
 mod planned_batch_tests;
 #[cfg(test)]
 mod preset_shape_tests;
-mod print_pieces;
+pub(crate) mod print_pieces;
 #[cfg(test)]
 mod recording_host;
 mod run_style_key;
@@ -21535,18 +21535,20 @@ where
             // Old paragraph addresses may be reused by a replacement document.
             // Bitmap/layout refreshes of this same Rc retain their hash memo.
             self.invalidate_paragraph_content_hash_cache();
-            self.print_pieces = if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            {
-                print_pieces::PrintPieces::new(
-                    document,
-                    self.host
-                        .windows_print_page(self.page_width, self.page_height)
-                        .is_some(),
-                )
-            } else {
-                print_pieces::PrintPieces::default()
-            };
+            if !self.print_pieces.is_source(&document_rc) {
+                self.print_pieces = if jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                {
+                    print_pieces::PrintPieces::new(
+                        document,
+                        self.host
+                            .windows_print_page(self.page_width, self.page_height)
+                            .is_some(),
+                    )
+                } else {
+                    print_pieces::PrintPieces::default()
+                };
+            }
         }
         self.last_document = Some(Rc::clone(&document_rc));
         self.last_options = Some(options.clone());
@@ -57764,6 +57766,11 @@ where
     /// edit touched. The paragraph layout and paint caches are still dropped
     /// and the next render lays every page out again.
     pub fn sync_word_document(&mut self, document: &WordDocument) {
+        if let (Some(source), Some(pieces)) = (&document.document, &document.initial_print_pieces) {
+            if pieces.is_source(source) && !self.print_pieces.is_source(source) {
+                self.print_pieces = (**pieces).clone();
+            }
+        }
         crate::canvas_view::install_document_font_substitutes(document);
         self.rendered_field_lengths = Some(document.rendered_field_lengths());
         let theme_part = document.loaded_theme_part();
