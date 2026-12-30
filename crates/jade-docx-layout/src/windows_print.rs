@@ -175,6 +175,23 @@ fn significant(value: f64, digits: i32) -> f32 {
     ((value * factor).round() / factor) as f32
 }
 
+/// A 10 pt face has an 83-dot em and a 42-dot average at 600 dpi.
+/// At 99% its average drops to 41. Both the full cells and the PDF
+/// text matrix use that ratio, independently of the layout grid.
+pub fn fixed_face_scale(em_dots: f64, percent: u16) -> Option<f64> {
+    let average = (em_dots * 0.5).round();
+    let width = (average * f64::from(percent) / 100.0).floor();
+    (average.is_finite() && width >= 1.0).then(|| width / average)
+}
+
+pub fn pdf_horizontal_factor(horizontal: f32) -> f32 {
+    if horizontal == 1.0 {
+        1.0
+    } else {
+        significant(f64::from(horizontal), 5)
+    }
+}
+
 /// Metrics of the actual installed face. PDF always uses the unkerned width.
 #[derive(Clone, Copy)]
 pub struct DeviceGlyph {
@@ -359,7 +376,8 @@ enum MixedBlank {
 
 #[derive(Clone, Copy)]
 struct Advance {
-    em: f64,
+    em: f32,
+    horizontal: f32,
     design: f64,
     device: f64,
     script_gap: f64,
@@ -844,7 +862,8 @@ impl PrintPage {
                 }
             };
             let repeated = [Advance {
-                em,
+                em: em as f32,
+                horizontal: 1.0,
                 design: 0.0,
                 device: 0.0,
                 script_gap: 0.0,
@@ -1498,21 +1517,16 @@ impl PrintPage {
             // Windows measures fixed cells at the printer's average width
             // during wrapping. Realize the type and the extra gap separately
             // when a line spreads, or when a punctuation blank contracts.
-            let mut device_em = em.round();
+            let mut horizontal = 1.0;
             let mut design_advance = advance;
             let mut design_correction = correction;
             if spacing.scale_percent != 0 {
-                let percent = f64::from(spacing.scale_percent);
-                let factor = crate::line_metrics::fixed_cell_scale(percent);
-                let average = (device_em * 0.5).round();
-                let width = (average * percent / 100.0).floor();
-                if !fixed || bold || width < 1.0 {
+                if !fixed || bold {
                     return None;
                 }
-                // At 10 pt the 83-dot face has a 42-dot average. At 99% the
-                // new average is 41, so the device em is 83 * 41 / 42 even
-                // though the design advances by 126 / 128 of the em.
-                device_em *= width / average;
+                let factor =
+                    crate::line_metrics::fixed_cell_scale(f64::from(spacing.scale_percent));
+                horizontal = fixed_face_scale(em.round(), spacing.scale_percent)?;
                 design_advance *= factor;
                 design_correction *= factor;
             }
@@ -1732,7 +1746,13 @@ impl PrintPage {
                         || !crate::font_resolver::document_opentype_features_enabled()
                 });
             let ink = if spacing.scale_percent != 0 {
-                (device_em * (advance / em_px)).round()
+                // ASCII uses the scaled average width directly. Rounding
+                // half the full cell loses a dot on odd-height faces.
+                if cell == Some(0.5) {
+                    ((em.round() * 0.5).round() * horizontal).round()
+                } else {
+                    (em.round() * horizontal * (advance / em_px)).round()
+                }
             } else if simulated {
                 native.map_or_else(
                     || ((advance / em_px - 1.0 / 2048.0) * em.round()).round(),
@@ -1813,7 +1833,8 @@ impl PrintPage {
                 .map(f64::from)
                 .unwrap_or_else(|| ((width_em * 64000.0).round() / 64.0).round());
             advances.push(Advance {
-                em: device_em,
+                em: em.round() as f32,
+                horizontal: horizontal as f32,
                 design,
                 device,
                 script_gap,
@@ -2363,8 +2384,12 @@ impl PrintPage {
 // A stable initial interval can instead share one character spacing (Tc).
 // Keep the anchor, font width, advance and adjustment separate as in PDF.
 fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
-    let em = advances[0].em;
+    let em = f64::from(advances[0].em);
     let size = (em * 0.12) as f32;
+    // Word computes spacing in the original font's coordinates, then
+    // writes a five-significant-digit horizontal factor into the text matrix.
+    let horizontal = advances[0].horizontal;
+    let matrix = pdf_horizontal_factor(horizontal);
     // The exporter transforms each advance into 1/3000-inch ticks,
     // independently of the run's origin. This matters on a short line
     // justified across a large measure, where a single word space can
@@ -2380,7 +2405,8 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
     // points. Multiplying before division can leave one float ulp even
     // on a full-em cell. That residual is recorded as a nonzero Tc.
     let gap = |i: usize| {
-        points(interval(dots[i + 1] - dots[i])) - advances[i].pdf_width as f32 * height / 1000.0
+        points(interval(dots[i + 1] - dots[i])) / horizontal
+            - advances[i].pdf_width as f32 * height / 1000.0
     };
     let spacing =
         if dots.len() >= 2 && (1..7.min(dots.len() - 1)).all(|i| (gap(i) - gap(0)).abs() < 0.01) {
@@ -2399,16 +2425,16 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
         // Adding their difference instead changes when a correction
         // first reaches the three-thousandths threshold.
         nominal += (advance.pdf_width / 1000.0) as f32;
-        measured += (points(interval(next - dot)) - spacing) / height;
+        measured += (points(interval(next - dot)) / horizontal - spacing) / height;
         let debt = nominal - measured;
-        x += advance.pdf_width as f32 * 0.001 * size + tc;
+        x += (advance.pdf_width as f32 * 0.001 * size + tc) * matrix;
         if debt.abs() >= 0.003 {
             // The writer adds half a unit before conversion to a signed
             // integer, including when an adjustment is negative.
             let adjustment = (debt * 1000.0 + 0.5).trunc();
             // A TJ displacement scales by the font size before converting
             // from thousandths. Each operation rounds to single precision.
-            x -= adjustment * size * 0.001;
+            x -= adjustment * size * 0.001 * matrix;
             nominal = 0.0;
             measured = 0.0;
         }
