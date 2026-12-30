@@ -1553,16 +1553,19 @@ impl CanvasRenderHost for OffscreenRenderHost {
             }
             // The slot may represent another logical page. Reset clears pixels
             // and the complete drawing-state stack (including clips) before the
-            // standard DPR/default state is restored.
-            recycled.context.reset();
-            Self::initialize_scaled_context(&recycled.context, self.device_pixel_ratio)?;
-            self.context_rebuilds += 1;
+            // standard DPR/default state is restored. A placeholder shows
+            // nothing: it is reset and restored once it takes a page's size.
+            if keep {
+                recycled.context.reset();
+                Self::initialize_scaled_context(&recycled.context, self.device_pixel_ratio)?;
+                self.context_rebuilds += 1;
+            }
 
             self.extra_canvases.push(recycled.canvas.clone());
             self.extra_contexts.push(Some(recycled.context.clone()));
             self.page_logical_sizes.push((width, height));
             self.page_materialized.push(false);
-            self.extra_context_needs_rebuild.push(false);
+            self.extra_context_needs_rebuild.push(!keep);
             self.current_canvas = recycled.canvas;
             self.context = recycled.context;
             return Ok(());

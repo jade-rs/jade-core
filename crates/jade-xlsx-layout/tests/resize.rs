@@ -201,3 +201,55 @@ fn whole_sheet_fit_uses_only_content_exceptions_and_matches_partial_measurement(
     }
     assert!(sheet.default_rows_hidden && sheet.default_row_custom_height);
 }
+
+/// Fitting a few rows measures only them, and gives them the heights that
+/// fitting every row does.
+#[test]
+fn fitting_some_rows_gives_what_fitting_all_of_them_does() {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let mut taller = 0;
+    for name in [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "conditional-formats-workbook.xlsx",
+        "objects-workbook.xlsx",
+        "pivot-style-compat.xlsx",
+    ] {
+        let bytes = std::fs::read(format!("{directory}/{name}")).unwrap();
+        let mut book = jade_xlsx_reader::read_xlsx(&bytes).unwrap();
+        for format in &mut book.styles.cell_formats {
+            format.alignment.wrap_text = true;
+        }
+        for sheet in &mut book.sheets {
+            for row in sheet.rows.iter_mut().step_by(3) {
+                if let Some(cell) = row.cells.first_mut() {
+                    cell.value = CellValue::Text("Many words, one after another ".repeat(9));
+                }
+            }
+            let sheet = &*sheet;
+            let all = jade_xlsx_layout::resize::auto_fit_all_rows(
+                sheet,
+                &book.styles,
+                &Default::default(),
+            );
+            let some = jade_xlsx_layout::resize::auto_fit_rows(
+                sheet,
+                &book.styles,
+                0,
+                12,
+                &Default::default(),
+            );
+            assert_eq!(some.len(), 13);
+            for (row, height) in some {
+                let expected = all.overrides.get(&row).copied();
+                assert_eq!(
+                    height,
+                    expected.unwrap_or(all.default_points),
+                    "{name} {row}"
+                );
+                taller += usize::from(expected.is_some());
+            }
+        }
+    }
+    assert!(taller > 4, "{taller}");
+}

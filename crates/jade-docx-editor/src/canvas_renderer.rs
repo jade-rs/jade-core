@@ -595,6 +595,7 @@ mod continuous_chrome_tests;
 mod control_mark_font_tests;
 #[cfg(test)]
 mod effect_extent_tests;
+mod far_paragraphs;
 #[cfg(test)]
 mod field_auto_space_tests;
 #[cfg(test)]
@@ -7114,6 +7115,8 @@ where
     inline_selection_paint_dirty: bool,
     /// Cache for paragraph render results (DrawCommand + selection layout).
     paragraph_render_cache: RefCell<ParagraphRenderCache>,
+    /// Where paragraphs the render cache does not hold were last placed.
+    far_paragraphs: far_paragraphs::FarParagraphs,
     /// Seek snapshots captured at page-start paragraphs to allow O(1) fast-forward
     /// into later pages without scanning the unchanged prefix.
     /// Render-time decoration plugins (SlateJS-style).
@@ -13690,6 +13693,7 @@ where
             inline_table_row_selection: None,
             inline_selection_paint_dirty: false,
             paragraph_render_cache: RefCell::new(ParagraphRenderCache::default()),
+            far_paragraphs: Default::default(),
             decoration_registry: crate::plugins::DecorationRegistry::new(),
             decoration_cache: RefCell::new(crate::plugins::DecorationCache::new()),
             pending_decorations: RefCell::new(crate::plugins::PendingDecorations::new()),
@@ -15262,6 +15266,15 @@ where
     /// When set, pages outside this range are not drawn (layout is still computed).
     pub fn visible_page_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
         self.visible_page_range.clone()
+    }
+
+    /// The pages (1-indexed) whose paragraphs stay in the render cache after a
+    /// pass; `None` keeps every page.
+    fn render_cache_pages(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        self.visible_page_range.as_ref().map(|range| {
+            range.start().saturating_sub(RENDER_CACHE_KEEP_BUFFER_PAGES)
+                ..=range.end().saturating_add(RENDER_CACHE_KEEP_BUFFER_PAGES)
+        })
     }
 
     /// Clears the visible page range, enabling drawing for all pages.
@@ -17802,9 +17815,22 @@ where
         self.paragraph_render_cache.borrow_mut().reset_stats();
     }
 
+    /// How many paragraphs far from the visible pages were placed as an
+    /// earlier layout had placed them, since the renderer was made.
+    pub fn far_paragraph_hits(&self) -> u64 {
+        self.far_paragraphs.hits()
+    }
+
     /// Clears the paragraph render cache.
     #[allow(dead_code)]
     pub fn clear_paragraph_render_cache(&mut self) {
+        self.far_paragraphs.clear();
+        self.clear_painted_paragraphs();
+    }
+
+    /// Clears the render cache but keeps where far paragraphs were placed:
+    /// those are checked against the full formatting and page box.
+    fn clear_painted_paragraphs(&mut self) {
         self.body_hashes.get_mut().clear();
         self.keep_next_group_surfaces.clear();
         self.paragraph_join_surfaces.clear();
@@ -23494,12 +23520,10 @@ where
         // scroll-back already forces a re-render via the bitmap fetch path), so
         // dropping them is safe. The buffer is generous so ordinary scrolling
         // stays on cache hits.
-        if let Some(range) = self.visible_page_range.clone() {
-            let keep_start = (*range.start()).saturating_sub(RENDER_CACHE_KEEP_BUFFER_PAGES);
-            let keep_end = (*range.end()).saturating_add(RENDER_CACHE_KEEP_BUFFER_PAGES);
+        if let Some(pages) = self.render_cache_pages() {
             self.paragraph_render_cache
                 .borrow_mut()
-                .retain_pages(keep_start, keep_end);
+                .retain_pages(*pages.start(), *pages.end());
         }
 
         // Band redraw: restore the clip (if this pass set one) and, when the
@@ -25084,10 +25108,8 @@ where
         } else {
             section_geometry_changed || self.mirror_margins != effective_mirror_margins
         };
-        if layout_changed {
-            self.paragraph_wrap_cache.borrow_mut().clear();
-        }
-
+        // The wrap cache stays: its key holds every width a line is fitted to, so
+        // lines wrapped for the old geometry are found again when it returns.
         self.deferred_vertical_margins = None;
         self.page_width = new_page_width;
         self.page_height = new_page_height;
@@ -26102,6 +26124,29 @@ where
             }
         }
         result
+    }
+
+    /// How laying out the paragraph advances its list. Cache entries exist
+    /// only when deleted numbering is not rendered, so an entirely deleted
+    /// paragraph advances nothing.
+    fn cached_numbering_increment(
+        paragraph: &Paragraph,
+        numbering_part: Option<&NumberingPart>,
+        options: &Options,
+    ) -> Option<CachedNumberingIncrement> {
+        let numbering = paragraph.properties.as_ref()?.numbering.as_ref()?;
+        let (num_id, level) = (numbering.id.as_ref()?, numbering.level?);
+        if Self::paragraph_loses_its_number(paragraph, options) {
+            return None;
+        }
+        let numbering_part = numbering_part?;
+        Some(CachedNumberingIncrement {
+            num_id: num_id.clone(),
+            abstract_num_id: numbering_part.abstract_num_id(num_id)?.to_string(),
+            level,
+            start_override: numbering_part.start_value(num_id, level),
+            has_start_override: numbering_part.has_start_override(num_id, level),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -27714,6 +27759,28 @@ where
             layout_content_hash,
             cache_render_hash,
         } = start;
+        let far_key = cache_render_hash.and_then(|render_hash| {
+            self.far_paragraph_key(
+                paragraph,
+                body_element_index,
+                render_hash,
+                cache_spacing_after_input,
+                windows_shading_continuation,
+            )
+        });
+        if let Some(key) = far_key.as_ref() {
+            if self.replay_far_paragraph(
+                paragraph,
+                paragraph_index,
+                section_index,
+                key,
+                numbering_part,
+                numbering_counter,
+            ) {
+                return Ok(());
+            }
+        }
+
         let mut column_x = self.current_column_x();
         let mut column_width = self.current_column_width();
         let mut column_right = column_x + column_width;
@@ -27821,6 +27888,18 @@ where
         }
 
         let mut first_border_flow = None;
+        // The cache drops paragraphs of pages far from the visible ones when
+        // the pass ends: do not record their commands first.
+        let records_render = cache_eligible
+            && self
+                .render_cache_pages()
+                .is_none_or(|pages| pages.contains(&cache_start_page));
+        if cache_eligible && !records_render {
+            // One from when the paragraph was on a nearer page must not stay.
+            self.paragraph_render_cache
+                .borrow_mut()
+                .forget(paragraph_index);
+        }
         let mut cache_commands: Vec<DrawCommand> = Vec::new();
         let mut cache_selection_text = String::new();
         let mut cache_selection_lines: Vec<SelectionLineLayout> = Vec::new();
@@ -32081,12 +32160,12 @@ where
                         })
                         .map(Rc::new),
                     &mut first_border_flow,
-                    if cache_eligible {
+                    if records_render {
                         Some(&mut cache_commands)
                     } else {
                         None
                     },
-                    if cache_eligible {
+                    if records_render {
                         Some(&mut cache_selection_lines)
                     } else {
                         None
@@ -32168,7 +32247,7 @@ where
                 self.selection
                     .append_paragraph_text(paragraph_index, debug_text);
             }
-            if cache_eligible {
+            if records_render {
                 cache_selection_text.push_str(debug_text);
             }
         } else if !first_line_consumed {
@@ -32391,7 +32470,7 @@ where
             self.draw_outline_symbol(
                 paragraph_index,
                 &line_layout,
-                &mut if cache_eligible {
+                &mut if records_render {
                     Some(&mut cache_commands)
                 } else {
                     None
@@ -32410,7 +32489,7 @@ where
                     // Visible-page bitmap refresh can replay the paragraph cache after Enter,
                     // and dropping the marker here makes the new empty item look blank until
                     // a later text edit forces a fresh draw.
-                    let mut marker_commands = if cache_eligible {
+                    let mut marker_commands = if records_render {
                         Some(&mut cache_commands)
                     } else {
                         None
@@ -32437,7 +32516,7 @@ where
                 self.band_note_control_marks.set(true);
                 let mark_width = self.measure_text_cached(symbol, style.mark_font(symbol))?;
                 self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
-                if cache_eligible {
+                if records_render {
                     cache_commands.push(DrawCommand::ControlMark {
                         symbol: Rc::from(symbol),
                         x: line_start_x,
@@ -32449,7 +32528,7 @@ where
             }
 
             line_layout.cursor_end_x = final_end_x.min(column_right);
-            if cache_eligible {
+            if records_render {
                 cache_selection_lines.push(line_layout.clone());
             }
             self.selection.record_line(paragraph_index, line_layout);
@@ -32659,7 +32738,7 @@ where
             self.end_float_layer(layer);
         }
 
-        if let (true, Some(render_hash)) = (cache_eligible, cache_render_hash) {
+        if let (true, Some(render_hash)) = (records_render, cache_render_hash) {
             const EPS: f64 = 0.001;
             // Only cache when paragraph rendering stays on the same page/column,
             // and never with a selection highlight in the commands.
@@ -32668,45 +32747,8 @@ where
                 && self.column_index == cache_start_column
                 && (self.page_offset_y - cache_start_page_offset_y).abs() < EPS
             {
-                let numbering_increment = if let (Some(props), Some(numbering_part)) =
-                    (paragraph.properties.as_ref(), numbering_part)
-                {
-                    if let Some(numbering) = &props.numbering {
-                        if let (Some(num_id), Some(level)) = (&numbering.id, numbering.level) {
-                            // Cache entries exist only when render_changes is false, so we never
-                            // render deleted numbering. Keep behavior consistent by skipping
-                            // increment for entirely-deleted paragraphs.
-                            let paragraph_deleted =
-                                Self::paragraph_loses_its_number(paragraph, options);
-                            if !paragraph_deleted {
-                                if let Some(abstract_num_id) =
-                                    numbering_part.abstract_num_id(num_id)
-                                {
-                                    let start_override = numbering_part.start_value(num_id, level);
-                                    let has_start_override =
-                                        numbering_part.has_start_override(num_id, level);
-                                    Some(CachedNumberingIncrement {
-                                        num_id: num_id.clone(),
-                                        abstract_num_id: abstract_num_id.to_string(),
-                                        level,
-                                        start_override,
-                                        has_start_override,
-                                    })
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let numbering_increment =
+                    Self::cached_numbering_increment(paragraph, numbering_part, options);
                 self.paragraph_render_cache.borrow_mut().insert(
                     paragraph_index,
                     CachedParagraphRender {
@@ -32732,7 +32774,7 @@ where
                             .current_spacing_after_consumed()
                             .unwrap_or(f64::NAN),
                         numbering_increment,
-                        start_numbering_state: cache_numbering_state,
+                        start_numbering_state: cache_numbering_state.clone(),
                         commands: cache_commands.into(),
                         selection_text: cache_selection_text,
                         selection_lines: cache_selection_lines,
@@ -33085,6 +33127,11 @@ where
             if end_page > start_page {
                 self.record_spanning_seek_snapshots(paragraph_index, start_page, end_page);
             }
+        }
+
+        if let Some(key) = far_key {
+            let increment = Self::cached_numbering_increment(paragraph, numbering_part, options);
+            self.keep_far_paragraph(paragraph_index, key, increment, cache_numbering_state);
         }
 
         if let Some((start_page, style)) = styled_registration {
@@ -57908,6 +57955,40 @@ where
         Ok(())
     }
 
+    /// Installs the document's styles and theme, dropping every cache.
+    pub(crate) fn install_style_context(&mut self, document: &WordDocument) {
+        self.set_style_context(
+            document.styles_part.clone().map(Rc::new),
+            document.loaded_theme_part().map(Rc::new),
+        );
+        self.synced_layout_inputs = Some(SyncedLayoutInputs::of(document));
+    }
+
+    /// Takes the styles and theme again after an edit that may have changed
+    /// them. While they, the font table, the numbering and the settings equal
+    /// what was last installed, the text measurements and wrapped lines stay.
+    pub(crate) fn refresh_style_context(&mut self, document: &WordDocument) {
+        let unchanged = self
+            .synced_layout_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.matches(document))
+            && self.styles_part.as_deref() == document.styles_part.as_ref()
+            && self.theme_part.as_deref() == document.loaded_theme_part().as_ref();
+        if !unchanged {
+            self.install_style_context(document);
+        } else {
+            // Only the caches keyed on what was compared above survive. The
+            // paragraph layout and paint caches replay on a content hash
+            // that leaves out run and paragraph formatting and section and
+            // table geometry, and change detection compares against the
+            // previous layout: an edit that changes only those would replay
+            // stale pages.
+            self.clear_paragraph_layout_cache();
+            self.clear_painted_paragraphs();
+            self.skip_change_detection_once();
+        }
+    }
+
     /// Installs what a render takes from a loaded document besides the body
     /// it is handed: the style cascade and theme, the font table's substitute
     /// names, every header/footer story, and the bookmark targets `PAGEREF`
@@ -57936,30 +58017,7 @@ where
         }
         crate::canvas_view::install_document_font_substitutes(document);
         self.rendered_field_lengths = Some(document.rendered_field_lengths());
-        let theme_part = document.loaded_theme_part();
-        let unchanged = self
-            .synced_layout_inputs
-            .as_ref()
-            .is_some_and(|inputs| inputs.matches(document))
-            && self.styles_part.as_deref() == document.styles_part.as_ref()
-            && self.theme_part.as_deref() == theme_part.as_ref();
-        if !unchanged {
-            self.set_style_context(
-                document.styles_part.clone().map(Rc::new),
-                theme_part.map(Rc::new),
-            );
-            self.synced_layout_inputs = Some(SyncedLayoutInputs::of(document));
-        } else {
-            // Only the caches keyed on what was compared above survive. The
-            // paragraph layout and paint caches replay on a content hash
-            // that leaves out run and paragraph formatting and section and
-            // table geometry, and change detection compares against the
-            // previous layout: an edit that changes only those would replay
-            // stale pages.
-            self.clear_paragraph_layout_cache();
-            self.clear_paragraph_render_cache();
-            self.skip_change_detection_once();
-        }
+        self.refresh_style_context(document);
         self.sync_document_header_footer_stories(document);
         self.set_document_bookmarks(document, document.bookmark_render_map());
         self.set_bookmark_note_targets(document.bookmark_note_targets());
