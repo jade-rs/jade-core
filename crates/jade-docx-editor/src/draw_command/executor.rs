@@ -888,7 +888,6 @@ fn execute_cached_text_run_with_font_state<P: Painter>(
             text,
             has_arabic: text.has_arabic(),
             bmp_stride: text.bmp_stride(),
-            simple_bmp: false,
         },
         x,
         y,
@@ -976,7 +975,6 @@ fn execute_windows_control_text<P: Painter>(
             text,
             has_arabic,
             bmp_stride: 0,
-            simple_bmp: false,
         },
         x,
         y,
@@ -1037,6 +1035,12 @@ fn simple_bmp_run(command: &DrawCommand) -> bool {
         || text.has_soft_hyphen()
         || text.has_zero_width_controls()
         || style.literal_soft_hyphen
+        || style.effects.is_some()
+        || style.outline
+        || style.shadow
+        || style.emboss
+        || style.imprint
+        || (style.text_scale_x - 1.0).abs() > f64::EPSILON
         || jade_painter::font_features::has_features(&fonts[0])
     {
         return false;
@@ -1112,22 +1116,11 @@ impl CachedDrawCommands {
                     style,
                     fonts,
                     glyphs,
-                } if simple => {
-                    execute_text_run_with_font_state(
-                        context,
-                        RunText {
-                            text,
-                            has_arabic: false,
-                            bmp_stride: text.bmp_stride(),
-                            simple_bmp: true,
-                        },
-                        *x,
-                        *y,
-                        style,
-                        fonts,
-                        glyphs,
-                        font_state,
-                    )?;
+                } if simple && context.text_output_dpi().is_none() => {
+                    font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
+                    font_state.ensure_text_baseline_alphabetic(context);
+                    font_state.set_font_rc_if_changed(context, &fonts[0]);
+                    replay_simple_glyphs(context, text, *x, *y, glyphs)?;
                 }
                 _ => execute_command_with_font_state(context, command, font_state)?,
             }
@@ -1136,12 +1129,51 @@ impl CachedDrawCommands {
     }
 }
 
+/// The immutable cache has checked all ranges, font slots, controls, effects
+/// and transforms. A painter can still decline a batch. Keep the same glyph
+/// order and use the same font for the individual calls in that case.
+#[inline]
+fn replay_simple_glyphs<P: Painter>(
+    context: &P,
+    text: &str,
+    x: f64,
+    y: f64,
+    glyphs: &[crate::draw_command::GlyphRunStep],
+) -> Result<(), P::Error> {
+    if glyphs.len() >= context.min_glyph_run_batch_len() {
+        let mut local = [MaybeUninit::<f64>::uninit(); 128];
+        let mut heap;
+        let slots = if glyphs.len() <= local.len() {
+            &mut local[..glyphs.len()]
+        } else {
+            heap = vec![MaybeUninit::<f64>::uninit(); glyphs.len()];
+            &mut heap[..]
+        };
+        for (glyph, position) in glyphs.iter().zip(slots.iter_mut()) {
+            position.write(x + glyph.x_offset);
+        }
+        // SAFETY: both slices have glyphs.len() elements. Each slot is
+        // written by the loop before it is borrowed by the painter.
+        let positions =
+            unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<f64>(), slots.len()) };
+        if context.try_fill_glyph_run_batch(text, positions, y)? {
+            record_replay_batch_run(glyphs.len() as u64);
+            return Ok(());
+        }
+    }
+    record_replay_fallback_run(glyphs.len() as u64);
+    for glyph in glyphs {
+        let s = &text[glyph.text_start as usize..glyph.text_end as usize];
+        context.fill_text(s, x + glyph.x_offset, y)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct RunText<'a> {
     text: &'a str,
     has_arabic: bool,
     bmp_stride: usize,
-    simple_bmp: bool,
 }
 
 #[inline(always)]
@@ -1813,8 +1845,7 @@ fn paint_text_run_glyphs<P: Painter>(
     // individually measured glyphs used during layout. This mismatch causes
     // visible paragraph expansion/contraction when cache-replayed commands are
     // drawn at positions computed from individual glyph measurements.
-    if !run_text.simple_bmp
-        && (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
+    if (has_arabic || fonts.iter().any(|font| font_state.font_has_features(font)))
         && try_fill_featured_glyph_run(
             context,
             (text, has_arabic),
@@ -1864,7 +1895,6 @@ fn draw_text_run_glyphs<P: Painter>(
             text,
             has_arabic: text_has_arabic(text),
             bmp_stride: CommandText::from(text).bmp_stride(),
-            simple_bmp: false,
         },
         x,
         y,
@@ -2169,21 +2199,6 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
         heap_positions = vec![MaybeUninit::<f64>::uninit(); glyphs.len()];
         &mut heap_positions[..]
     };
-    if source.simple_bmp {
-        // The cache owns this command and has already checked that one
-        // font covers the whole string in source order. The painter can
-        // still decline the batch and use the ordinary glyph fallback.
-        for (glyph, position) in glyphs.iter().zip(x_positions.iter_mut()) {
-            position.write(x + glyph.x_offset);
-        }
-        // SAFETY: the slice has exactly glyphs.len() slots and the loop
-        // writes every slot before the painter borrows it.
-        let positions = unsafe {
-            std::slice::from_raw_parts(x_positions.as_ptr().cast::<f64>(), x_positions.len())
-        };
-        font_state.set_font_rc_if_changed(context, first_font);
-        return context.try_fill_glyph_run_batch(source.text, positions, y);
-    }
     let run_text = source.text;
     // The buffer stores UTF-8 bytes, not glyphs: a BMP character needs up to
     // three bytes. Use the source length as a bounded estimate so dense CJK
@@ -3141,9 +3156,20 @@ mod tests {
             run(&"空".repeat(64), "12pt serif"),
             run(&"春A".repeat(33), "12pt serif"),
         ];
+        commands.push(run(&"a文".repeat(65), "12pt serif"));
         commands.resize(35, run("abcdef", "12pt serif"));
         let saved = CachedDrawCommands::from(commands);
         assert_eq!(saved.simple_runs, u32::MAX << 10 | (1 << 4) | 1);
+        let mut effect = run("basic", "12pt serif");
+        if let DrawCommand::TextRun { style, .. } = &mut effect {
+            style.outline = true;
+        }
+        assert!(!simple_bmp_run(&effect));
+        if let DrawCommand::TextRun { style, .. } = &mut effect {
+            style.outline = false;
+            style.text_scale_x = 0.75;
+        }
+        assert!(!simple_bmp_run(&effect));
         let cached = RecordingPainter::new();
         let direct = RecordingPainter::new();
         saved
