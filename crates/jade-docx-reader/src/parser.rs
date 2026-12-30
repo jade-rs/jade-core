@@ -9498,6 +9498,15 @@ impl DocumentParser {
         static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
             std::sync::LazyLock::new(|| memchr::memmem::Finder::new(KEY));
         let raw = element.attributes_raw();
+        // A short attribute list often contains only a paragraph ID.
+        // Skip the substring search when the key cannot fit, even for
+        // documents using a non-padded run session.
+        const PARA_ID: &[u8] = b" w14:paraId=";
+        if raw.len() < KEY.len()
+            || raw.len() < PARA_ID.len() + KEY.len() && raw.starts_with(PARA_ID)
+        {
+            return 0;
+        }
         let Some(start) = FINDER.find(raw) else {
             return 0;
         };
@@ -16449,6 +16458,7 @@ mod tests {
         for attrs in [
             r#"w14:paraId="12345678" w:rsidRDefault="00aB1200" w:rsidP="00000001""#,
             "w:rsidRDefault = '00AB1200'",
+            "w:rsidRDefault='ab1200'",
             r#"note=' w:rsidRDefault="11223344"' w:rsidRDefault="00AB1200""#,
             r#"xw:rsidRDefault="11223344" w:rsidRDefault="00AB1200""#,
         ] {

@@ -895,6 +895,12 @@ impl NumberingPart {
                         level.ilvl = index;
                         num.overrides.entry(index).or_default().level = Some(level);
                     } else if let Some(abs) = current_abstract.as_mut() {
+                        // Keep single-level lists small. Word commonly emits all
+                        // nine levels once there is a second one. Each level
+                        // carries the full paragraph and run properties.
+                        if abs.levels.len() == 1 {
+                            abs.levels.reserve_exact(8);
+                        }
                         abs.levels.push(level);
                     }
                 }
