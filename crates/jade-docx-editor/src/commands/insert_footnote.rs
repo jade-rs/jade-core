@@ -1,6 +1,5 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::commands::snapshot_edit::SnapshotEditCommand;
-use crate::word_document::WordDocument;
+use crate::commands::snapshot_edit::{EditCheckpoint, EditScope, SnapshotEditCommand};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Replaces one footnote body as an atomic, undoable package edit.
@@ -116,7 +115,7 @@ impl Command for ConvertNoteCommand {
 pub struct InsertFootnoteCommand {
     range: SelectionRange,
     initial_text: String,
-    previous_document: Option<WordDocument>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
     inserted_id: Option<String>,
     custom_mark: Option<String>,
@@ -127,7 +126,7 @@ impl InsertFootnoteCommand {
         Self {
             range,
             initial_text,
-            previous_document: None,
+            undo: None,
             previous_selection: None,
             inserted_id: None,
             custom_mark: None,
@@ -148,7 +147,6 @@ impl Command for InsertFootnoteCommand {
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
-        let previous_document = ctx.document.clone();
         if !self.range.is_collapsed() {
             return Err(CommandError::Custom(
                 "footnote insertion requires a collapsed selection".into(),
@@ -198,6 +196,11 @@ impl Command for InsertFootnoteCommand {
             )));
         }
 
+        let scope = ctx
+            .document
+            .containing_body_index(model_position.paragraph)
+            .map_or(EditScope::Document, EditScope::Note);
+        let checkpoint = EditCheckpoint::begin(ctx, scope)?;
         let inserted = match self.custom_mark.as_deref() {
             Some(mark) => ctx.document.insert_note_with_mark_at(
                 true,
@@ -215,7 +218,7 @@ impl Command for InsertFootnoteCommand {
         let id = match inserted {
             Ok(id) => id,
             Err(error) => {
-                *ctx.document = previous_document;
+                checkpoint.abort(ctx)?;
                 *ctx.selection = previous_selection;
                 return Err(CommandError::Custom(error));
             }
@@ -226,7 +229,7 @@ impl Command for InsertFootnoteCommand {
             .document
             .footnote_paragraph_index(self.inserted_id.as_deref().unwrap_or_default())
         else {
-            *ctx.document = previous_document;
+            checkpoint.abort(ctx)?;
             *ctx.selection = previous_selection;
             return Err(CommandError::Custom(
                 "inserted footnote paragraph is missing".into(),
@@ -242,18 +245,17 @@ impl Command for InsertFootnoteCommand {
                 footnote_paragraph,
                 footnote_offset,
             ));
-        self.previous_document = Some(previous_document);
+        self.undo = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;
         *ctx.selection = Some(SelectionRange::collapsed(rendered_focus));
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let previous_document = self
-            .previous_document
+        self.undo
             .take()
-            .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-        *ctx.document = previous_document;
+            .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
@@ -263,6 +265,7 @@ impl Command for InsertFootnoteCommand {
 mod tests {
     use super::*;
     use crate::commands::{insert_text::InsertTextCommand, CommandContext, CommandExecutor};
+    use crate::word_document::WordDocument;
     use crate::Options;
     use futures::executor;
     use std::io::{Cursor, Write};
