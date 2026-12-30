@@ -4862,13 +4862,20 @@ where
                 }
             }
         }
-        // Fixed rows, minimum line spacing and drawings have explicit
-        // heights. Round each row after adding its border extents.
+        // Word rounds an explicit row advance after adding border extents.
+        // An atLeast row keeps the same grid as an exact row, even if
+        // content overtakes the minimum partway down the table.
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
-            for (row, height) in prepared_rows.iter().zip(&mut row_heights) {
-                let explicit = row.first().is_some_and(|cell| cell.row_height_is_exact)
+            for ((row, height), source) in
+                prepared_rows.iter().zip(&mut row_heights).zip(&table.rows)
+            {
+                let explicit = source.height.is_some()
+                    && matches!(
+                        source.height_rule,
+                        Some(TableRowHeightRule::Exact | TableRowHeightRule::AtLeast)
+                    )
                     || row.iter().flat_map(|cell| &cell.blocks).any(|block| {
                         let CellBlockKind::Paragraph(p) = &block.kind else {
                             return false;
