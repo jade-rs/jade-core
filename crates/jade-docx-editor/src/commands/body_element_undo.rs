@@ -11,11 +11,18 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::{CommandContext, CommandError, CommandResult};
 use crate::document::{BodyElement, Bookmark, PageSettings, SectionProperties, SectionRange};
 use crate::word_document::PackageStateSnapshot;
+use std::collections::BTreeSet;
 
 #[derive(Debug)]
 pub(crate) struct BodyElementUndo {
     index: usize,
     element: BodyElement,
+    /// A later element the edit also changes in place; see
+    /// [`Self::begin_section_break`].
+    section_end: Option<(usize, BodyElement)>,
+    /// The notes there were, for an edit that adds one; see
+    /// [`Self::begin_note`].
+    notes: Option<NoteIds>,
     element_count: usize,
     bookmarks: Vec<Bookmark>,
     sections: Vec<SectionRange>,
@@ -26,7 +33,59 @@ pub(crate) struct BodyElementUndo {
     raw_xml: RawXmlUndo,
 }
 
+/// Which notes a document has. An edit that only adds a note is undone by
+/// dropping what is not listed here.
+#[derive(Debug)]
+struct NoteIds {
+    footnotes: BTreeSet<String>,
+    endnotes: BTreeSet<String>,
+    custom_mark_footnotes: BTreeSet<String>,
+    custom_mark_endnotes: BTreeSet<String>,
+}
+
 impl BodyElementUndo {
+    /// [`Self::begin`] for a section break in the element `index`. The break
+    /// also gives the section after it a start type, which is kept on the
+    /// paragraph that ends the section.
+    pub(crate) fn begin_section_break(
+        ctx: &mut CommandContext<'_>,
+        index: usize,
+    ) -> CommandResult<Self> {
+        let section_end = ctx.document.document.as_ref().and_then(|document| {
+            let section = document
+                .sections
+                .iter()
+                .find(|section| section.start <= index && index < section.end)?;
+            let end = section.end.checked_sub(1).filter(|end| *end != index)?;
+            let element = document.body.as_ref()?.elements.get(end)?;
+            // A section that ends in anything else is the last one, whose
+            // properties are the document's own.
+            matches!(element, BodyElement::Paragraph(_)).then(|| (end, element.clone()))
+        });
+        let mut undo = Self::begin(ctx, index)?;
+        undo.section_end = section_end;
+        Ok(undo)
+    }
+
+    /// [`Self::begin`] for an edit that puts a new note's reference in the
+    /// element `index`.
+    pub(crate) fn begin_note(ctx: &mut CommandContext<'_>, index: usize) -> CommandResult<Self> {
+        let document = ctx
+            .document
+            .document
+            .as_ref()
+            .ok_or(CommandError::DocumentUnavailable)?;
+        let notes = NoteIds {
+            footnotes: document.footnotes.keys().cloned().collect(),
+            endnotes: document.endnotes.keys().cloned().collect(),
+            custom_mark_footnotes: document.custom_mark_footnotes.clone(),
+            custom_mark_endnotes: document.custom_mark_endnotes.clone(),
+        };
+        let mut undo = Self::begin(ctx, index)?;
+        undo.notes = Some(notes);
+        Ok(undo)
+    }
+
     /// Starts an edit that changes or removes the top-level element `index` or
     /// adds elements next to it, but touches no other one.
     pub(crate) fn begin(ctx: &mut CommandContext<'_>, index: usize) -> CommandResult<Self> {
@@ -46,6 +105,8 @@ impl BodyElementUndo {
                 .get(index)
                 .cloned()
                 .ok_or(CommandError::ParagraphUnavailable)?,
+            section_end: None,
+            notes: None,
             element_count: elements.len(),
             bookmarks: document.bookmarks.clone(),
             sections: document.sections.clone(),
@@ -91,6 +152,21 @@ impl BodyElementUndo {
             .filter(|end| *end >= self.index)
             .ok_or_else(|| CommandError::Custom("the edit removed other elements".into()))?;
         elements.splice(self.index..end, [self.element]);
+        if let Some((index, element)) = self.section_end {
+            *elements
+                .get_mut(index)
+                .ok_or(CommandError::DocumentUnavailable)? = element;
+        }
+        if let Some(notes) = self.notes {
+            document
+                .footnotes
+                .retain(|id, _| notes.footnotes.contains(id));
+            document
+                .endnotes
+                .retain(|id, _| notes.endnotes.contains(id));
+            document.custom_mark_footnotes = notes.custom_mark_footnotes;
+            document.custom_mark_endnotes = notes.custom_mark_endnotes;
+        }
         document.bookmarks = self.bookmarks;
         document.sections = self.sections;
         document.default_section = self.default_section;

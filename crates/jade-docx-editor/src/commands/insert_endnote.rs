@@ -1,6 +1,5 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::commands::snapshot_edit::SnapshotEditCommand;
-use crate::word_document::WordDocumentSnapshot;
+use crate::commands::snapshot_edit::{EditCheckpoint, EditScope, SnapshotEditCommand};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Inserts an endnote reference at an exact collapsed body caret and creates
@@ -8,7 +7,7 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 pub struct InsertEndnoteCommand {
     range: SelectionRange,
     initial_text: String,
-    snapshot: Option<WordDocumentSnapshot>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
     custom_mark: Option<String>,
 }
@@ -18,7 +17,7 @@ impl InsertEndnoteCommand {
         Self {
             range,
             initial_text,
-            snapshot: None,
+            undo: None,
             previous_selection: None,
             custom_mark: None,
         }
@@ -105,10 +104,11 @@ impl Command for InsertEndnoteCommand {
         }
 
         let previous_selection = *ctx.selection;
-        let snapshot = ctx
+        let scope = ctx
             .document
-            .snapshot_including_package()
-            .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
+            .containing_body_index(model_position.paragraph)
+            .map_or(EditScope::Document, EditScope::Note);
+        let checkpoint = EditCheckpoint::begin(ctx, scope)?;
         let inserted = match self.custom_mark.as_deref() {
             Some(mark) => ctx.document.insert_note_with_mark_at(
                 false,
@@ -124,23 +124,22 @@ impl Command for InsertEndnoteCommand {
             ),
         };
         if let Err(error) = inserted {
-            ctx.document.restore_snapshot(snapshot);
+            checkpoint.abort(ctx)?;
             *ctx.selection = previous_selection;
             return Err(CommandError::Custom(error));
         }
 
-        self.snapshot = Some(snapshot);
+        self.undo = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;
         *ctx.selection = Some(SelectionRange::collapsed(rendered_position));
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .snapshot
+        self.undo
             .take()
-            .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+            .ok_or_else(|| CommandError::Custom("missing backup for undo".into()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }

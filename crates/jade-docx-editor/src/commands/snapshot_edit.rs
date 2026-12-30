@@ -35,6 +35,12 @@ pub enum EditScope {
     /// The package parts, the round-trip XML and the top-level body element
     /// at this index, which it can remove or add elements next to.
     BodyElement(usize),
+    /// A section break in the top-level body element at this index:
+    /// [`Self::BodyElement`] and the paragraph that ends its section.
+    SectionBreak(usize),
+    /// A new note with its reference in the top-level body element at this
+    /// index: [`Self::BodyElement`] and the added note.
+    Note(usize),
 }
 
 /// A document mutation made undoable by keeping the state it can change. The
@@ -84,6 +90,12 @@ impl EditCheckpoint {
             EditScope::BodyElement(index) if ctx.document.raw_document.is_some() => Ok(
                 Self::BodyElement(Box::new(BodyElementUndo::begin(ctx, index)?)),
             ),
+            EditScope::SectionBreak(index) if ctx.document.raw_document.is_some() => Ok(
+                Self::BodyElement(Box::new(BodyElementUndo::begin_section_break(ctx, index)?)),
+            ),
+            EditScope::Note(index) if ctx.document.raw_document.is_some() => Ok(Self::BodyElement(
+                Box::new(BodyElementUndo::begin_note(ctx, index)?),
+            )),
             _ => Ok(Self::Snapshot(Box::new(
                 ctx.document
                     .snapshot_including_package()
@@ -562,7 +574,18 @@ mod tests {
     use jade_docx_headless_api::{
         HeadlessCommand, HeadlessEditRequest, HeadlessTableCellSelection,
     };
+    use jade_docx_reader::word_platform::{set_word_layout_platform, WordLayoutPlatform};
     use std::path::PathBuf;
+
+    /// Tables and notes over two sections, sections around a table, sections
+    /// with endnotes, and headers per section.
+    const FIXTURES_FOR_BREAKS: [&str; 5] = [
+        "footnote-table-each-page.docx",
+        "word-windows-feature-probe-pagination-sm2-sm2-nextpage-after-table-full.docx",
+        "word-windows-edge-section-endnotes-enabled-compat15.docx",
+        "header-footer-sections.docx",
+        "contract.docx",
+    ];
 
     fn load(name: &str) -> WordDocument {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -730,6 +753,32 @@ mod tests {
         )
     }
 
+    /// The parts of a saved document, without the `w14:paraId`s: a paragraph
+    /// that a redo creates takes a fresh one, as after Enter.
+    fn without_paragraph_ids(docx: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use std::io::Read;
+        const NAME: &str = "w14:paraId=\"";
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).expect("zip");
+        (0..archive.len())
+            .map(|index| {
+                let mut file = archive.by_index(index).expect("part");
+                let name = file.name().expect("part name").into_owned();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).expect("read part");
+                if let Ok(xml) = std::str::from_utf8(&bytes) {
+                    let mut pieces = xml.split(NAME);
+                    let mut out = pieces.next().unwrap_or_default().to_owned();
+                    for piece in pieces {
+                        out.push_str(NAME);
+                        out.push_str(piece.trim_start_matches(|c: char| c.is_ascii_hexdigit()));
+                    }
+                    bytes = out.into_bytes();
+                }
+                (name, bytes)
+            })
+            .collect()
+    }
+
     fn without_node_ids(model: &str) -> String {
         let mut out = String::with_capacity(model.len());
         let mut rest = model;
@@ -788,6 +837,120 @@ mod tests {
                 without_node_ids(&after.1),
                 "{command:?}: redo {round} rebuilds the model"
             );
+        }
+    }
+
+    /// Notes, section breaks and page breaks keep only what they change. Undo
+    /// has to give back every byte and the whole model anyway, wherever the
+    /// caret is: in the text, in a table, in an earlier or the last section.
+    fn assert_break_and_note_undo(fixture: &str, tracked: bool) {
+        use crate::commands::insert_endnote::InsertEndnoteCommand;
+        use crate::commands::insert_footnote::InsertFootnoteCommand;
+        use crate::commands::insert_manual_page_break::InsertManualPageBreakCommand;
+        use crate::commands::insert_section_break::InsertSectionBreakCommand;
+        use crate::word_document::SectionBreakType;
+
+        type Make = fn(SelectionRange) -> Box<dyn Command>;
+        let commands: [(&str, Make); 6] = [
+            ("footnote", |at| {
+                Box::new(InsertFootnoteCommand::new(at, "note".into()))
+            }),
+            ("marked footnote", |at| {
+                Box::new(InsertFootnoteCommand::new(at, "note".into()).with_custom_mark("*".into()))
+            }),
+            ("endnote", |at| {
+                Box::new(InsertEndnoteCommand::new(at, "note".into()))
+            }),
+            ("next page section", |at| {
+                Box::new(InsertSectionBreakCommand::new(
+                    at,
+                    SectionBreakType::NextPage,
+                ))
+            }),
+            ("continuous section", |at| {
+                Box::new(InsertSectionBreakCommand::new(
+                    at,
+                    SectionBreakType::Continuous,
+                ))
+            }),
+            ("page break", |at| {
+                Box::new(InsertManualPageBreakCommand::new(at))
+            }),
+        ];
+        let mut doc = load(fixture);
+        if tracked {
+            doc.set_revision_session(Some(RevisionSession {
+                author: Some("editor".into()),
+                date: Some("2026-12-31T00:00:00Z".into()),
+                ..Default::default()
+            }));
+        }
+        let before = state(&doc);
+        let count = doc.paragraph_count();
+        let mut applied = [0; 6];
+        for paragraph in (0..count).step_by((count / 12).max(1)) {
+            let length = text(&doc, paragraph).len();
+            let middle = text(&doc, paragraph)
+                .char_indices()
+                .nth(text(&doc, paragraph).chars().count() / 2)
+                .map_or(0, |(offset, _)| offset);
+            for (kind, (name, make)) in commands.iter().enumerate() {
+                for offset in [0, middle, length] {
+                    let at = SelectionRange::collapsed(TextPosition::new(paragraph, offset));
+                    let place = format!("{fixture}: {name} at {paragraph}:{offset}");
+                    let mut selection = Some(at);
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    let mut executor = CommandExecutor::new();
+                    if executor.execute(make(at), &mut ctx).is_err() {
+                        // Refused here (in a note, say): nothing may change.
+                        let refused = state(ctx.document);
+                        assert!(refused.0 == before.0, "{place}: refused edit, bytes");
+                        assert!(refused.1 == before.1, "{place}: refused edit, model");
+                        continue;
+                    }
+                    applied[kind] += 1;
+                    let after = state(ctx.document);
+                    assert!(after.0 != before.0, "{place} changes the document");
+                    for _ in 0..2 {
+                        assert!(executor.undo(&mut ctx).expect("undo"));
+                        assert_eq!(*ctx.selection, Some(at), "{place}: selection");
+                        let undone = state(ctx.document);
+                        assert!(undone.0 == before.0, "{place}: undo, bytes");
+                        assert!(undone.1 == before.1, "{place}: undo, model");
+                        assert!(executor.redo(&mut ctx).expect("redo"));
+                        let redone = state(ctx.document);
+                        assert!(
+                            without_paragraph_ids(&redone.0) == without_paragraph_ids(&after.0),
+                            "{place}: redo, parts"
+                        );
+                        assert!(
+                            without_node_ids(&redone.1) == without_node_ids(&after.1),
+                            "{place}: redo, model"
+                        );
+                    }
+                    assert!(executor.undo(&mut ctx).expect("undo"));
+                }
+            }
+        }
+        assert!(
+            applied.iter().all(|count| *count > 0),
+            "{fixture}: every edit applies somewhere: {applied:?}"
+        );
+    }
+
+    #[test]
+    fn breaks_and_notes_undo_exactly() {
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for fixture in FIXTURES_FOR_BREAKS {
+            assert_break_and_note_undo(fixture, false);
+        }
+    }
+
+    #[test]
+    fn tracked_breaks_and_notes_undo_exactly() {
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for fixture in FIXTURES_FOR_BREAKS {
+            assert_break_and_note_undo(fixture, true);
         }
     }
 

@@ -1,14 +1,14 @@
+use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::word_document::{SectionBreakType, WordDocumentSnapshot};
+use crate::word_document::SectionBreakType;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Inserts a Word section boundary at the caret as one undoable structural
-/// edit. The underlying document mutation snapshots the whole package because
-/// it changes both parsed section ranges and raw `sectPr` nodes.
+/// edit.
 pub struct InsertSectionBreakCommand {
     range: SelectionRange,
     break_type: SectionBreakType,
-    snapshot: Option<WordDocumentSnapshot>,
+    undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -17,7 +17,7 @@ impl InsertSectionBreakCommand {
         Self {
             range,
             break_type,
-            snapshot: None,
+            undo: None,
             previous_selection: None,
         }
     }
@@ -81,10 +81,11 @@ impl Command for InsertSectionBreakCommand {
         // rejecting it joins the halves again.
         let tracked = ctx.document.revision_session().is_some();
         let previous_selection = *ctx.selection;
-        let snapshot = ctx
+        let scope = ctx
             .document
-            .snapshot_including_package()
-            .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
+            .containing_body_index(model_position.paragraph)
+            .map_or(EditScope::Document, EditScope::SectionBreak);
+        let checkpoint = EditCheckpoint::begin(ctx, scope)?;
         let following = match ctx.document.insert_section_break_at(
             model_position.paragraph,
             model_position.offset,
@@ -96,7 +97,7 @@ impl Command for InsertSectionBreakCommand {
                 // raw paragraph has been split. Keep the command atomic even
                 // in that case: a rejected edit must not leave partial XML or
                 // shifted paragraph coordinates behind.
-                ctx.document.restore_snapshot(snapshot);
+                checkpoint.abort(ctx)?;
                 *ctx.selection = previous_selection;
                 return Err(CommandError::Custom(error));
             }
@@ -114,24 +115,23 @@ impl Command for InsertSectionBreakCommand {
                 .mark_inserted_paragraph_break(following.saturating_sub(1))
                 .and_then(|()| ctx.document.record_split_section_change(following))
             {
-                ctx.document.restore_snapshot(snapshot);
+                checkpoint.abort(ctx)?;
                 *ctx.selection = previous_selection;
                 return Err(CommandError::Custom(error));
             }
         }
 
-        self.snapshot = Some(snapshot);
+        self.undo = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;
         *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(following, 0)));
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .snapshot
+        self.undo
             .take()
-            .ok_or_else(|| CommandError::Custom("section-break snapshot is missing".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+            .ok_or_else(|| CommandError::Custom("section-break undo state is missing".into()))?
+            .undo(ctx)?;
         *ctx.selection = self.previous_selection;
         Ok(())
     }
