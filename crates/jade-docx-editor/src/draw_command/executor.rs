@@ -1028,7 +1028,7 @@ fn simple_bmp_run(command: &DrawCommand) -> bool {
         return false;
     };
     let stride = text.bmp_stride();
-    if fonts.len() != 1
+    if fonts.is_empty()
         || glyphs.is_empty()
         || u32::try_from(text.len()).is_err()
         || text.has_arabic()
@@ -1041,16 +1041,21 @@ fn simple_bmp_run(command: &DrawCommand) -> bool {
         || style.emboss
         || style.imprint
         || (style.text_scale_x - 1.0).abs() > f64::EPSILON
-        || jade_painter::font_features::has_features(&fonts[0])
+        || fonts
+            .iter()
+            .any(|font| jade_painter::font_features::has_features(font))
     {
         return false;
     }
     let mut start = 0;
-    if stride == 0 {
+    if stride == 0 || fonts.len() != 1 {
+        let first = glyphs[0].font_index;
+        let mut mixed = false;
         // A mixed Latin and CJK line can still use a single UTF-16 unit
         // per glyph. Check the immutable ranges once, including coverage.
         for glyph in glyphs {
-            if glyph.font_index != 0
+            mixed |= glyph.font_index != first;
+            if usize::from(glyph.font_index) >= fonts.len()
                 || glyph.text_start != start
                 || !is_single_bmp_glyph_range(text, start as usize, glyph.text_end as usize)
             {
@@ -1058,7 +1063,9 @@ fn simple_bmp_run(command: &DrawCommand) -> bool {
             }
             start = glyph.text_end;
         }
-        return start as usize == text.len();
+        // A font table may contain entries with no references. Keep
+        // single-slot batches on the ordinary path in that case.
+        return (fonts.len() == 1 || mixed) && start as usize == text.len();
     }
     if glyphs.len().checked_mul(stride) != Some(text.len()) {
         return false;
@@ -1135,8 +1142,15 @@ impl CachedDrawCommands {
                     font_state.invalidate();
                     context.set_fill_style_str(&style.fill_color);
                     context.set_text_baseline("alphabetic");
-                    context.set_font_rc(&fonts[0]);
-                    let result = replay_simple_glyphs(context, text, *x, *y, glyphs);
+                    let result = if fonts.len() == 1 {
+                        context.set_font_rc(&fonts[0]);
+                        replay_simple_glyphs(context, text, *x, *y, glyphs)
+                    } else {
+                        let result =
+                            replay_mixed_glyphs(context, text, *x, *y, fonts, glyphs, font_state);
+                        font_state.invalidate();
+                        result
+                    };
                     context.restore();
                     result?;
                     mask >>= 4;
@@ -1158,14 +1172,90 @@ impl CachedDrawCommands {
                 } if simple && context.text_output_dpi().is_none() => {
                     font_state.set_fill_style_rc_if_changed(context, &style.fill_color);
                     font_state.ensure_text_baseline_alphabetic(context);
-                    font_state.set_font_rc_if_changed(context, &fonts[0]);
-                    replay_simple_glyphs(context, text, *x, *y, glyphs)?;
+                    if fonts.len() == 1 {
+                        font_state.set_font_rc_if_changed(context, &fonts[0]);
+                        replay_simple_glyphs(context, text, *x, *y, glyphs)?;
+                    } else {
+                        replay_mixed_glyphs(context, text, *x, *y, fonts, glyphs, font_state)?;
+                    }
                 }
                 _ => execute_command_with_font_state(context, command, font_state)?,
             }
         }
         Ok(())
     }
+}
+
+/// The cache has checked both the UTF-8 slices and the font of each glyph.
+/// A painter can decline the mixed batch, including for short labels.
+fn replay_mixed_glyphs<P: Painter>(
+    context: &P,
+    text: &str,
+    x: f64,
+    y: f64,
+    fonts: &[Rc<str>],
+    glyphs: &[crate::draw_command::GlyphRunStep],
+    font_state: &mut FontStateTracker,
+) -> Result<(), P::Error> {
+    if glyphs.len() >= context.min_glyph_run_batch_len() {
+        let mut local = [0.0; 64];
+        let mut heap;
+        let positions = if glyphs.len() <= local.len() {
+            &mut local[..glyphs.len()]
+        } else {
+            heap = vec![0.0; glyphs.len()];
+            &mut heap[..]
+        };
+        for (glyph, position) in glyphs.iter().zip(positions.iter_mut()) {
+            *position = x + glyph.x_offset;
+        }
+        if try_mixed_glyph_batch(context, text, positions, y, fonts, glyphs)? {
+            font_state.invalidate();
+            record_replay_batch_run(glyphs.len() as u64);
+            return Ok(());
+        }
+    }
+    record_replay_fallback_run(glyphs.len() as u64);
+    for glyph in glyphs {
+        let s = &text[glyph.text_start as usize..glyph.text_end as usize];
+        font_state.set_font_rc_if_changed(context, &fonts[usize::from(glyph.font_index)]);
+        context.fill_text(s, x + glyph.x_offset, y)?;
+    }
+    Ok(())
+}
+
+fn try_mixed_glyph_batch<P: Painter>(
+    context: &P,
+    text: &str,
+    x_positions: &[f64],
+    y: f64,
+    fonts: &[Rc<str>],
+    glyphs: &[crate::draw_command::GlyphRunStep],
+) -> Result<bool, P::Error> {
+    const LOCAL_CAPACITY: usize = 64;
+    // Build indexes only for a validated multi-font batch, keeping buffer
+    // management out of the common single-font loop. Short runs use stack
+    // storage. Longer runs retain their complete index list on the heap.
+    let mut local_font_indexes = [MaybeUninit::<u16>::uninit(); LOCAL_CAPACITY];
+    let heap_font_indexes;
+    let font_indexes = if glyphs.len() <= LOCAL_CAPACITY {
+        let indexes = &mut local_font_indexes[..glyphs.len()];
+        for (index, glyph) in indexes.iter_mut().zip(glyphs) {
+            index.write(glyph.font_index);
+        }
+        // SAFETY: the same-length loop initialized every index above.
+        // MaybeUninit<u16> has u16's layout, and this array outlives the
+        // immutable slice passed to the painter below.
+        unsafe { std::slice::from_raw_parts(indexes.as_ptr().cast::<u16>(), indexes.len()) }
+    } else {
+        heap_font_indexes = glyphs
+            .iter()
+            .map(|glyph| glyph.font_index)
+            .collect::<Vec<_>>();
+        &heap_font_indexes
+    };
+
+    context.try_fill_glyph_run_batch_multi_font(text, x_positions, font_indexes, fonts, y)
 }
 
 /// The immutable cache has checked all ranges, font slots, controls, effects
@@ -2342,34 +2432,7 @@ fn try_execute_bmp_glyph_run_batch<P: Painter>(
             return Ok(false);
         }
     } else {
-        // Build indexes only for a validated multi-font batch, keeping buffer
-        // management out of the common single-font loop. Short runs use stack
-        // storage; longer runs retain their complete index list on the heap.
-        let mut local_font_indexes = [MaybeUninit::<u16>::uninit(); LOCAL_CAPACITY];
-        let heap_font_indexes;
-        let font_indexes = if glyphs.len() <= LOCAL_CAPACITY {
-            let indexes = &mut local_font_indexes[..glyphs.len()];
-            for (index, glyph) in indexes.iter_mut().zip(glyphs) {
-                index.write(glyph.font_index);
-            }
-            // SAFETY: the same-length loop initialized every index above.
-            // MaybeUninit<u16> has u16's layout, and this array outlives the
-            // immutable slice passed to the painter below.
-            unsafe { std::slice::from_raw_parts(indexes.as_ptr().cast::<u16>(), indexes.len()) }
-        } else {
-            heap_font_indexes = glyphs
-                .iter()
-                .map(|glyph| glyph.font_index)
-                .collect::<Vec<_>>();
-            &heap_font_indexes
-        };
-        if !context.try_fill_glyph_run_batch_multi_font(
-            text,
-            x_positions,
-            font_indexes,
-            fonts,
-            y,
-        )? {
+        if !try_mixed_glyph_batch(context, text, x_positions, y, fonts, glyphs)? {
             return Ok(false);
         }
         // The multi-font JS helper mutates `ctx.font` directly while preserving exact
@@ -3198,7 +3261,34 @@ mod tests {
         lines.extend(clip(run("AあBえ", "12pt serif")));
         lines.extend(clip(run("看板", "14pt sans-serif")));
         lines.extend(clip(run("emoji😀", "14pt sans-serif")));
+        let mixed_line = |n: usize| {
+            let mut r = run(&"日A".repeat(n), "12pt serif");
+            if let DrawCommand::TextRun { fonts, glyphs, .. } = &mut r {
+                fonts.push(Rc::from("12pt sans-serif"));
+                for glyph in glyphs.iter_mut().skip(1).step_by(2) {
+                    glyph.font_index = 1;
+                }
+            }
+            r
+        };
+        let mut unused = two_fonts.clone();
+        if let DrawCommand::TextRun { glyphs, .. } = &mut unused {
+            glyphs[1].font_index = 0;
+        }
+        assert!(!simple_bmp_run(&unused));
+        let mut bad = two_fonts.clone();
+        if let DrawCommand::TextRun { glyphs, .. } = &mut bad {
+            glyphs[1].font_index = 2;
+        }
+        assert!(!simple_bmp_run(&bad));
+        if let DrawCommand::TextRun { fonts, glyphs, .. } = &mut bad {
+            glyphs[1].font_index = 1;
+            fonts[1] = Rc::from("ot:kern 12pt sans-serif");
+        }
+        assert!(!simple_bmp_run(&bad));
         lines.extend(clip(two_fonts.clone()));
+        lines.extend(clip(mixed_line(32)));
+        lines.push(mixed_line(33));
         for _ in 0..5 {
             lines.extend(clip(run("同じ文字列", "13pt serif")));
         }
@@ -3229,7 +3319,7 @@ mod tests {
         commands.push(run(&"a文".repeat(65), "12pt serif"));
         commands.resize(35, run("abcdef", "12pt serif"));
         let saved = CachedDrawCommands::from(commands);
-        assert_eq!(saved.simple_runs, u32::MAX << 10 | (1 << 4) | 1);
+        assert_eq!(saved.simple_runs, u32::MAX << 10 | (1 << 8) | (1 << 4) | 1);
         let mut effect = run("basic", "12pt serif");
         if let DrawCommand::TextRun { style, .. } = &mut effect {
             style.outline = true;
