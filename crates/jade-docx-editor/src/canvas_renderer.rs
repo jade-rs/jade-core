@@ -62656,7 +62656,9 @@ fn prefix_paragraph_layout_is_skippable(
 /// would have global/cross-paragraph side effects the layout cache does NOT
 /// capture (numbering counters, footnote/endnote/comment state, floats, math,
 /// fields, tracked-change marks, forced page break). Such paragraphs must be
-/// rendered normally so downstream state stays correct.
+/// rendered normally so downstream state stays correct. A manual break that
+/// ends a section stays on its paragraph's page and is spent by the section
+/// that follows, so the cached geometry does not show it.
 fn paragraph_skip_unsafe(paragraph: &Paragraph) -> bool {
     if let Some(props) = paragraph.properties.as_ref() {
         if props.numbering.is_some() || props.page_break_before == Some(true) {
@@ -62674,6 +62676,7 @@ fn paragraph_skip_unsafe(paragraph: &Paragraph) -> bool {
             || run.revision.is_some()
             || run.has_footnote_ref
             || run.has_endnote_ref
+            || run.text.contains(PAGE_BREAK_CHAR)
             || !run.comment_reference_ids.is_empty()
             || !run.footnote_reference_ids.is_empty()
             || !run.endnote_reference_ids.is_empty()
