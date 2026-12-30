@@ -19899,6 +19899,76 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     Ok(width)
 }
 
+/// A soft wrap can move text in front of an already measured tab. Find
+/// the next default stop from the new cursor. When the first word no
+/// longer fits, Word wraps the tab with that word, including when the
+/// first pass has already split it between two lines.
+fn repair_moved_tab(
+    lines: &mut [WrappedLine],
+    style: &ParagraphStyle,
+    base_x: f64,
+    index: usize,
+    available: f64,
+) {
+    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+        || style.bidi
+        || style.in_table_cell
+        || !style.tab_stops.is_empty()
+        || !style.float_line_segments.is_empty()
+        || style
+            .positional_tabs
+            .as_ref()
+            .is_some_and(|tabs| !tabs.is_empty())
+    {
+        return;
+    }
+    let (line, rest) = lines[index..].split_first_mut().unwrap();
+    let [tab] = line.tab_stops.as_mut_slice() else {
+        return;
+    };
+    let origin = base_x + style.line_indent(index);
+    let Some(at) = line
+        .clusters
+        .iter()
+        .position(|c| c.start == tab.start_offset && c.kind == InlineClusterKind::Tab)
+    else {
+        return;
+    };
+    let cursor = origin + line.clusters[..at].iter().map(|c| c.width).sum::<f64>();
+    if (cursor - tab.start_x).abs() <= WRAP_FIT_TOLERANCE_PX {
+        return;
+    }
+    let (target, _, _) = find_next_tab_stop(style, base_x, cursor, &[]);
+    if at != 0 && line.break_kind == LineBreakKind::Soft {
+        if let Some(next) = rest.first_mut().filter(|l| l.tab_stops.is_empty()) {
+            let first: f64 = line.clusters[at + 1..]
+                .iter()
+                .chain(&next.clusters)
+                .take_while(|c| {
+                    c.kind == InlineClusterKind::Grapheme
+                        && !c.ends_word
+                        && c.text.chars().all(windows_tab_word_character)
+                })
+                .map(|c| c.width)
+                .sum();
+            if first > 0.0 && target + first > origin + available + WRAP_FIT_TOLERANCE_PX {
+                let split = line.segments.partition_point(|s| s.start < tab.end_offset);
+                next.clusters.splice(..0, line.clusters.drain(at..));
+                next.segments.splice(..0, line.segments.drain(split..));
+                next.tab_stops.insert(0, line.tab_stops.pop().unwrap());
+                return;
+            }
+        }
+    }
+    let advance = target - cursor;
+    tab.start_x = cursor;
+    tab.end_x = target;
+    line.clusters[at].width = advance;
+    if let Some(field) = line.segments.iter_mut().find(|s| s.start == tab.end_offset) {
+        field.leading_width = advance;
+    }
+}
+
 /// Remeasures completed lines and repairs only genuine wrap-boundary drift.
 ///
 /// Incremental cluster advances are used while discovering candidate breaks,
@@ -20007,6 +20077,15 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
             column.start,
             line_index,
         )?;
+        if !lines[line_index].tab_stops.is_empty() {
+            repair_moved_tab(
+                lines,
+                paragraph_style,
+                line_base_x,
+                line_index,
+                effective_available,
+            );
+        }
         let effective_available = tab_fit_width(
             &lines[line_index].tab_stops,
             paragraph_style.line_base_x(line_base_x, line_index)
@@ -21586,7 +21665,8 @@ fn prepend_cluster_to_line_preserving_rules(
     segment.leading_width = 0.0;
 
     if let Some(first) = line.segments.first_mut() {
-        if first.properties == segment.properties
+        if first.start == segment.end
+            && first.properties == segment.properties
             && first.revision == segment.revision
             && first.hyperlink == segment.hyperlink
         {
@@ -21621,7 +21701,8 @@ fn prepend_detached_clusters_to_line(
         clusters.push(cluster);
         segment.leading_width = 0.0;
         if let Some(last) = segments.last_mut() {
-            if last.properties == segment.properties
+            if last.end == segment.start
+                && last.properties == segment.properties
                 && last.revision == segment.revision
                 && last.hyperlink == segment.hyperlink
             {
@@ -21637,7 +21718,8 @@ fn prepend_detached_clusters_to_line(
         segments.push(segment);
     }
     if let (Some(last), Some(first)) = (segments.last_mut(), line.segments.first()) {
-        if last.properties == first.properties
+        if last.end == first.start
+            && last.properties == first.properties
             && last.revision == first.revision
             && last.hyperlink == first.hyperlink
         {
