@@ -9155,7 +9155,7 @@ fn layout_text_vertically_on_grid<C: LineWrapContext>(
         );
         let break_properties = meta.properties.clone();
         let mut segments = Vec::with_capacity(1);
-        push_text_segment(&mut segments, text, range, meta, 0.0);
+        push_text_segment(&mut segments, text.into(), range, meta, 0.0);
         lines.push(WrappedLine {
             segments,
             break_kind: LineBreakKind::Soft,
@@ -12329,9 +12329,58 @@ struct SegmentMeta<'a> {
     hyperlink: &'a Option<RunHyperlink>,
 }
 
+/// Keep normal text as a range of the input until the line is committed.
+/// Only a skipped carriage return makes the visible bytes discontiguous.
+struct SegmentBuffer<'a> {
+    source: &'a str,
+    base: usize,
+    start: Option<(usize, bool)>,
+    tail: usize,
+    prefix: String,
+}
+
+impl<'a> SegmentBuffer<'a> {
+    fn new(source: &'a str, base: usize) -> Self {
+        Self {
+            source,
+            base,
+            start: None,
+            tail: 0,
+            prefix: String::new(),
+        }
+    }
+
+    fn skip_cr(&mut self, offset: usize) {
+        if self.start.is_some() {
+            self.prefix.push_str(&self.source[self.tail..offset]);
+            self.tail = offset + 1;
+        }
+    }
+
+    fn flush(
+        &mut self,
+        line: &mut Vec<TextSegment>,
+        end: usize,
+        meta: SegmentMeta<'_>,
+        leading_width: &mut f64,
+    ) {
+        let Some((start, _)) = self.start.take() else {
+            return;
+        };
+        let rest = &self.source[self.tail..(end - self.base).min(self.source.len())];
+        let text = if self.prefix.is_empty() {
+            std::borrow::Cow::Borrowed(rest)
+        } else {
+            self.prefix.push_str(rest);
+            std::borrow::Cow::Owned(std::mem::take(&mut self.prefix))
+        };
+        push_text_segment(line, text, start..end, meta, std::mem::take(leading_width));
+    }
+}
+
 fn push_text_segment(
     line: &mut Vec<TextSegment>,
-    text: String,
+    text: std::borrow::Cow<'_, str>,
     range: Range<usize>,
     meta: SegmentMeta<'_>,
     leading_width: f64,
@@ -12355,7 +12404,7 @@ fn push_text_segment(
     }
 
     line.push(TextSegment {
-        text,
+        text: text.into_owned(),
         start: range.start,
         end: range.end,
         properties: meta.properties.clone(),
@@ -12769,9 +12818,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             });
         let style = ctx.resolve_run_style_rc(run_properties.as_ref())?;
         let text_scale_x = style.text_scale_x.max(0.01);
-        let mut buffer = String::new();
-        let mut buffer_start_abs = base_offset + start_aligned;
-        let mut buffer_is_whitespace: Option<bool> = None;
+        let mut buffer = SegmentBuffer::new(run_text, base_offset + start_aligned);
+        let segment_meta = SegmentMeta {
+            properties: run_properties,
+            revision: &run_style.revision,
+            hyperlink: &run_style.hyperlink,
+        };
         let mut active_script = ScriptCategory::Latin;
         let shape_arabic_wrap =
             SHAPE_ARABIC && can_shape_arabic_wrap(paragraph_style, run_properties.as_deref());
@@ -12820,25 +12872,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 });
 
             if grapheme == "\r" {
+                buffer.skip_cr(rel_offset);
                 continue;
             }
 
             if grapheme == "\n" {
-                if !buffer.is_empty() {
-                    let segment_text = std::mem::take(&mut buffer);
-                    push_text_segment(
-                        &mut current_line,
-                        segment_text,
-                        buffer_start_abs..grapheme_start_abs,
-                        SegmentMeta {
-                            properties: run_properties,
-                            revision: &run_style.revision,
-                            hyperlink: &run_style.hyperlink,
-                        },
-                        pending_leading_width,
-                    );
-                }
-                buffer_is_whitespace = None;
+                buffer.flush(
+                    &mut current_line,
+                    grapheme_start_abs,
+                    segment_meta,
+                    &mut pending_leading_width,
+                );
                 pending_leading_width = 0.0;
 
                 lines.push(WrappedLine {
@@ -12877,7 +12921,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     .max(1.0);
                 current_line_indent = paragraph_style.line_indent(lines.len());
                 advance_state_across_runs = TextAdvanceState::default();
-                buffer_start_abs = grapheme_end_abs;
                 continue;
             }
 
@@ -12887,27 +12930,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 } else {
                     LineBreakKind::Column
                 };
-                if !buffer.is_empty() {
-                    let segment_text = std::mem::take(&mut buffer);
-                    push_text_segment(
-                        &mut current_line,
-                        segment_text,
-                        buffer_start_abs..grapheme_start_abs,
-                        SegmentMeta {
-                            properties: run_properties,
-                            revision: &run_style.revision,
-                            hyperlink: &run_style.hyperlink,
-                        },
-                        pending_leading_width,
-                    );
-                }
-                buffer_is_whitespace = None;
+                buffer.flush(
+                    &mut current_line,
+                    grapheme_start_abs,
+                    segment_meta,
+                    &mut pending_leading_width,
+                );
                 pending_leading_width = 0.0;
 
                 if paragraph_style.ignore_page_and_column_breaks {
                     // Flush at the control so the visible segments keep their
                     // original byte ranges on either side of it.
-                    buffer_start_abs = grapheme_end_abs;
                     continue;
                 }
 
@@ -12933,28 +12966,17 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     .max(1.0);
                 current_line_indent = paragraph_style.line_indent(lines.len());
                 advance_state_across_runs = TextAdvanceState::default();
-                buffer_start_abs = grapheme_end_abs;
                 continue;
             }
 
             if grapheme == "\t" {
                 float_terminal_end = float_text_end(grapheme_end_abs - base_offset);
-                if !buffer.is_empty() {
-                    let segment_text = std::mem::take(&mut buffer);
-                    push_text_segment(
-                        &mut current_line,
-                        segment_text,
-                        buffer_start_abs..grapheme_start_abs,
-                        SegmentMeta {
-                            properties: run_properties,
-                            revision: &run_style.revision,
-                            hyperlink: &run_style.hyperlink,
-                        },
-                        pending_leading_width,
-                    );
-                    pending_leading_width = 0.0;
-                }
-                buffer_is_whitespace = None;
+                buffer.flush(
+                    &mut current_line,
+                    grapheme_start_abs,
+                    segment_meta,
+                    &mut pending_leading_width,
+                );
 
                 let mut line_origin =
                     paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent;
@@ -13048,7 +13070,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     ));
                     current_width += gap;
                     pending_leading_width += gap;
-                    buffer_start_abs = grapheme_end_abs;
                     advance_state_across_runs = TextAdvanceState::default();
                     continue;
                 }
@@ -14131,7 +14152,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 ));
                 current_width += gap_width;
                 pending_leading_width += gap_width;
-                buffer_start_abs = grapheme_end_abs;
                 advance_state_across_runs = TextAdvanceState::default();
                 continue;
             }
@@ -14920,21 +14940,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             blank_picture_line = Some(lines.len());
                         }
                     }
-                    if !buffer.is_empty() {
-                        let segment_text = std::mem::take(&mut buffer);
-                        push_text_segment(
-                            &mut current_line,
-                            segment_text,
-                            buffer_start_abs..grapheme_start_abs,
-                            SegmentMeta {
-                                properties: run_properties,
-                                revision: &run_style.revision,
-                                hyperlink: &run_style.hyperlink,
-                            },
-                            pending_leading_width,
-                        );
-                    }
-                    buffer_is_whitespace = None;
+                    buffer.flush(
+                        &mut current_line,
+                        grapheme_start_abs,
+                        segment_meta,
+                        &mut pending_leading_width,
+                    );
                     pending_leading_width = 0.0;
                     lines.push(WrappedLine {
                         segments: std::mem::take(&mut current_line),
@@ -14959,7 +14970,6 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     if SHAPE_ARABIC {
                         arabic_span.end = 0;
                     }
-                    buffer_start_abs = grapheme_start_abs;
                     continue;
                 }
 
@@ -15133,36 +15143,25 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 };
             };
 
-            if let Some(token_type) = buffer_is_whitespace {
-                if token_type != is_whitespace && !buffer.is_empty() {
-                    let segment_text = std::mem::take(&mut buffer);
-                    push_text_segment(
-                        &mut current_line,
-                        segment_text,
-                        buffer_start_abs..grapheme_start_abs,
-                        SegmentMeta {
-                            properties: run_properties,
-                            revision: &run_style.revision,
-                            hyperlink: &run_style.hyperlink,
-                        },
-                        pending_leading_width,
-                    );
-                    // The tab gap belongs to the first segment after the tab
-                    // only. Without this reset every later whitespace
-                    // transition on the line re-applied the gap, so words after
-                    // "\t" rendered at successive tab stops instead of their
-                    // natural spacing (Word keeps spaces after a tab ordinary).
-                    pending_leading_width = 0.0;
-                    buffer_start_abs = grapheme_start_abs;
-                }
+            // Without a tab gap the two tokens would be merged immediately
+            // by push_text_segment. Only split off the token carrying the gap.
+            if pending_leading_width.abs() >= f64::EPSILON
+                && buffer
+                    .start
+                    .is_some_and(|(_, space)| space != is_whitespace)
+            {
+                buffer.flush(
+                    &mut current_line,
+                    grapheme_start_abs,
+                    segment_meta,
+                    &mut pending_leading_width,
+                );
+            }
+            if buffer.start.is_none() {
+                buffer.start = Some((grapheme_start_abs, is_whitespace));
+                buffer.tail = rel_offset;
             }
 
-            if buffer.is_empty() {
-                buffer_is_whitespace = Some(is_whitespace);
-                buffer_start_abs = grapheme_start_abs;
-            }
-
-            buffer.push_str(grapheme);
             let (forbid_start, forbid_end) = paragraph_style.forbidden_line_edges(metric_grapheme);
             let mut cluster = InlineCluster::grapheme_with_layout(
                 grapheme_start_abs,
@@ -15232,22 +15231,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             current_width += fit_total_width;
         }
 
-        if !buffer.is_empty() {
-            let final_end = base_offset + run_style.end;
-            let segment_text = std::mem::take(&mut buffer);
-            push_text_segment(
-                &mut current_line,
-                segment_text,
-                buffer_start_abs..final_end,
-                SegmentMeta {
-                    properties: run_properties,
-                    revision: &run_style.revision,
-                    hyperlink: &run_style.hyperlink,
-                },
-                pending_leading_width,
-            );
-            pending_leading_width = 0.0;
-        }
+        buffer.flush(
+            &mut current_line,
+            base_offset + run_style.end,
+            segment_meta,
+            &mut pending_leading_width,
+        );
     }
 
     if let Some(index) = blank_picture_line.filter(|&index| {
@@ -27675,6 +27664,33 @@ mod tests {
     /// directly following the tab starts at the tab stop. A missing
     /// `pending_leading_width` reset used to re-apply the tab gap at every
     /// whitespace transition, spreading each word to a successive stop.
+    #[test]
+    fn wrapped_run_slices_keep_byte_ranges_across_controls_and_whitespace() {
+        let ctx = FontAwareVariableWidthContext::new(6.0, 12.0);
+        let text = "a b\r日 c\n文 d\u{c}e f";
+        let lines = wrap_text_into_lines(
+            &ctx,
+            text,
+            &[make_run(text)],
+            0.0,
+            &ParagraphStyle::default(),
+            37,
+            400.0,
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 3);
+        let ranges: Vec<_> = lines
+            .iter()
+            .flat_map(|line| &line.segments)
+            .map(|s| (s.text.as_str(), s.start, s.end))
+            .collect();
+        assert_eq!(
+            ranges,
+            [("a b日 c", 37, 46), ("文 d", 47, 52), ("e f", 53, 56)]
+        );
+        assert_eq!(lines[1].break_kind, LineBreakKind::Page);
+    }
+
     #[test]
     fn tab_gap_applies_only_to_first_segment_after_tab() {
         let ctx = FontAwareVariableWidthContext::new(6.0, 12.0);
