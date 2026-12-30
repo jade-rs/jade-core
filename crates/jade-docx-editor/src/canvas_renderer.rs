@@ -57402,7 +57402,10 @@ where
             && first_indent < 0.0
             && exclusions.iter().any(|bounds| {
                 bounds.square_drawing
-                    && bounds.wrap_text == WrapTextSide::BothSides
+                    && matches!(
+                        bounds.wrap_text,
+                        WrapTextSide::BothSides | WrapTextSide::Right
+                    )
                     && bounds.top < first_line_top + line_height
                     && bounds.left < content_right
                     && bounds.right > content_left + first_indent
