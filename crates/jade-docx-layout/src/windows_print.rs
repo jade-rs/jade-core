@@ -1038,8 +1038,12 @@ impl PrintPage {
                 && text.starts_with(|c: char| ('\u{2000}'..='\u{2bff}').contains(&c));
             let fallback_math = symbol
                 && !spacing.east_asian_hint
-                && crate::line_metrics::word_circled_number_advance_px(text, glyph.descriptor)
-                    .is_some();
+                && crate::line_metrics::word_circled_number_advance_px(
+                    text,
+                    glyph.descriptor,
+                    crate::line_metrics::WordLayoutPlatform::Windows,
+                )
+                .is_some();
             let mut substituted_family = None;
             let native = device_face.and_then(|(measure, family, bold, italic)| {
                 if fixed && !text.is_ascii() {

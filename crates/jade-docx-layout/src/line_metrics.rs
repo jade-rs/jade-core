@@ -5125,25 +5125,29 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
     emoji_advance_px(font_descriptor)
 }
 
-/// The advance, in px, of a circled number in a run without the East Asian
-/// font hint whose high-ANSI face is Century, Times New Roman or Arial. Those
-/// have no such glyph. Word for Mac 16.118 and Windows 16.0.19127.20936
-/// set it in Cambria Math, 2459/2048 em wide.
+/// Word for Mac 16.118 and Windows 16.0.19127.20936 use Cambria Math
+/// (2459/2048 em) for circled numbers missing from the high-ANSI face.
+/// On Windows, Arial Unicode MS was unavailable and Aptos supplied ①..⑩.
+/// An East Asian font hint selects the Japanese face before this lookup.
 #[inline]
 pub(crate) fn word_circled_number_advance_px(
     grapheme: &str,
     high_ansi_descriptor: &str,
+    platform: WordLayoutPlatform,
 ) -> Option<f64> {
     // Exactly one circled number U+2460..U+2473 in UTF-8.
     if !matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3]) {
         return None;
     }
     let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
-    matches!(
-        family.trim_matches(['\'', '"']),
-        "Century" | "Times New Roman" | "Arial"
-    )
-    .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
+    let family = family.trim_matches(['\'', '"']);
+    (matches!(family, "Century" | "Times New Roman" | "Arial")
+        || platform == WordLayoutPlatform::Windows
+            && (matches!(
+                family,
+                "Arial Unicode MS" | "Segoe UI" | "Garamond" | "Verdana" | "Georgia"
+            ) || (family == "Aptos" && grapheme.as_bytes()[2] >= 0xaa)))
+        .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
 }
 
 /// Word for Mac supplies these advances independently of the substituted face.

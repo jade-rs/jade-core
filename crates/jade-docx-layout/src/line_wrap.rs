@@ -5498,10 +5498,11 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         (None, false)
     } else if let Some(width) = paragraph_style
         .filter(|_| style.font_hint != Some(FontHint::EastAsia))
-        .and_then(|_| {
+        .and_then(|paragraph| {
             crate::line_metrics::word_circled_number_advance_px(
                 grapheme,
                 &style.font_descriptor_latin_hansi,
+                paragraph.word_platform,
             )
         })
     {
@@ -39706,7 +39707,25 @@ mod tests {
                 );
             }
         }
+        for family in [
+            "Arial Unicode MS",
+            "Segoe UI",
+            "Garamond",
+            "Verdana",
+            "Georgia",
+        ] {
+            assert!((width(None, family, Windows) - 14.41).abs() < 0.01);
+        }
+        let aptos = |s: &str| {
+            crate::line_metrics::word_circled_number_advance_px(s, "12.00pt 'Aptos'", Windows)
+        };
+        assert_eq!(aptos("⑩"), None);
+        assert!(aptos("⑪").is_some());
+        assert!(aptos("⑳").is_some());
+        assert_eq!(aptos("⑴"), None);
         for other in [
+            width(Some(FontHint::EastAsia), "Arial Unicode MS", Windows),
+            width(None, "Arial Unicode MS", Mac),
             width(Some(FontHint::EastAsia), "Century", Mac),
             width(None, "MS Mincho", Mac),
             width(Some(FontHint::EastAsia), "Century", Windows),
