@@ -57160,8 +57160,28 @@ where
             .map_or((distance_top, distance_bottom), |polygon| {
                 (polygon.distance_top, polygon.distance_bottom)
             });
-        let left = object_left - distance_left;
-        let right = object_right + distance_right;
+        let offset = layout.position_h.as_ref().and_then(|pos| pos.offset_px);
+        let (left, right) = if let Some(offset) = offset.filter(|_| {
+            windows_layout
+                && layout.wrap == WrapMode::Square
+                && transform.rotation_deg == 0.0
+                && layout.simple_position.is_none()
+        }) {
+            // Word imports the signed offset and width as whole twips
+            // independently. Wrap clearances round to the nearest twip.
+            // Recover whole EMUs before truncation at an exact boundary.
+            let whole = |px: f64| ((px * 9525.0).round() / 635.0).trunc() / 15.0;
+            let shift = whole(offset) - offset;
+            (
+                object_left + shift - (distance_left * 15.0).round() / 15.0,
+                object_right
+                    + shift
+                    + (whole(transform.width) - transform.width)
+                    + (distance_right * 15.0).round() / 15.0,
+            )
+        } else {
+            (object_left - distance_left, object_right + distance_right)
+        };
         let wrap_text = if windows_picture
             && !legacy_contour
             && polygon.is_some()
@@ -102264,6 +102284,56 @@ mod tests {
             (windows - (100.0 + 28.6 + 31.0 - 12.0)).abs() < 0.01,
             "Windows {windows}"
         );
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_square_wrap_truncates_offsets_and_width_before_rounding_clearance() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        let renderer = test_renderer();
+        let px = |emu: i32| f64::from(emu) / 9525.0;
+        for (raw, whole) in [(635 * 100 + 634, 100), (-635 * 100 + 1, -99)] {
+            let offset = px(raw);
+            let layout = RunImageLayout {
+                kind: RunImageKind::Floating,
+                position_h: Some(ImagePosition {
+                    relative_from: Some("column".into()),
+                    offset_px: Some(offset),
+                    align: None,
+                }),
+                wrap: WrapMode::Square,
+                dist_left: Some(px(635 * 10 + 317)),
+                dist_right: Some(px(635 * 10 + 318)),
+                ..RunImageLayout::default()
+            };
+            let frame = FloatingObjectTransform {
+                x: 40.0 + offset,
+                y: 60.0,
+                width: px(635 * 200 + 634),
+                height: 120.0,
+                rotation_deg: 0.0,
+            };
+            let bounds = |platform| {
+                set_word_layout_platform(platform);
+                renderer
+                    .floating_wrap_exclusion_for_transform(
+                        FloatingObjectKind::TextBox,
+                        &layout,
+                        frame,
+                        None,
+                    )
+                    .unwrap()
+            };
+            let win = bounds(WordLayoutPlatform::Windows);
+            assert!((win.left - 40.0 - f64::from(whole - 10) / 15.0).abs() < 1e-8);
+            assert!((win.right - 40.0 - f64::from(whole + 211) / 15.0).abs() < 1e-8);
+            let mac = bounds(WordLayoutPlatform::Mac);
+            assert!((mac.left - frame.x + layout.dist_left.unwrap()).abs() < 1e-8);
+            assert!((mac.right - frame.x - frame.width - layout.dist_right.unwrap()).abs() < 1e-8);
+        }
         set_word_layout_platform(previous);
     }
 
