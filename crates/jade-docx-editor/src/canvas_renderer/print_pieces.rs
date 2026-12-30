@@ -374,6 +374,45 @@ mod tests {
     }
 
     #[test]
+    fn print_pieces_count_direct_paragraph_properties_before_inheritance() {
+        // Word 16.0.19127.20936. Vary the indent to prevent reuse of a
+        // previous paragraph payload, and the flags to exercise alignment.
+        let flags = [
+            r#"<w:widowControl w:val="0"/>"#,
+            r#"<w:adjustRightInd w:val="0"/>"#,
+            r#"<w:snapToGrid w:val="0"/>"#,
+            "<w:contextualSpacing/>",
+            r#"<w:textAlignment w:val="baseline"/>"#,
+            r#"<w:outlineLvl w:val="1"/>"#,
+        ];
+        let text = "春".repeat(128);
+        for (step, expected) in [
+            (1, [0, 9, 22, 35, 44, 48, 60, 74, 87]),
+            (7, [0, 7, 20, 33, 44, 46, 59, 72, 85]),
+        ] {
+            let mut body = String::new();
+            for i in 0..88 {
+                body.push_str("<w:p><w:pPr>");
+                for (j, flag) in flags.iter().enumerate() {
+                    if j == 3 {
+                        body.push_str(&format!(r#"<w:ind w:left="{}"/>"#, 33 + i % 26 * 12));
+                    }
+                    if ((i + 1) * step) & (1 << j) != 0 {
+                        body.push_str(flag);
+                    }
+                }
+                body.push_str(&format!(
+                    "</w:pPr><w:r><w:t>春</w:t></w:r><w:r><w:t>{text}</w:t></w:r></w:p>"
+                ));
+            }
+            let doc = source_document(&body);
+            let pieces = PrintPieces::with_header_stories(&doc, None).unwrap();
+            let cuts: Vec<_> = (0..88).filter(|&i| pieces.run(i) == Some(1)).collect();
+            assert_eq!(cuts, expected);
+        }
+    }
+
+    #[test]
     fn print_pieces_share_identical_character_formats_after_blank_paragraphs() {
         // Word 16.0.19127.20936, alternating the format before and
         // after an empty paragraph. Only matching successive marks merge.

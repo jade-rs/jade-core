@@ -14,7 +14,7 @@ use crate::styles::StylesPart;
 // repeating/distinctly formatting paragraphs on either side of an overflow.
 // Even an empty w:hdrShapeDefaults causes Word to initialize the stories.
 const HEADER_TEXT: usize = 16;
-const HEADER_PARAGRAPHS: usize = 12 * 17 + 4;
+const HEADER_PARAGRAPHS: usize = 12 * 17;
 const HEADER_CHARACTERS: usize = 57;
 
 struct Formats<T, const STRIDE: usize, const CAPACITY: usize> {
@@ -66,6 +66,12 @@ struct ParagraphFormat<'a> {
     indent: Option<&'a Indent>,
     numbering: Option<&'a Numbering>,
     tabs: &'a [TabStop],
+    adjust_right_indent: bool,
+    text_alignment: Option<&'a str>,
+    snap_to_grid: bool,
+    widow_control: bool,
+    contextual_spacing: bool,
+    outline_level: Option<u8>,
 }
 
 impl<'a> ParagraphFormat<'a> {
@@ -77,6 +83,12 @@ impl<'a> ParagraphFormat<'a> {
             indent: p.indent.as_ref(),
             numbering: p.numbering.as_ref(),
             tabs: &p.tabs,
+            adjust_right_indent: p.adjust_right_indent.unwrap_or(true),
+            text_alignment: p.text_alignment.as_deref().filter(|&v| v != "auto"),
+            snap_to_grid: p.snap_to_grid.unwrap_or(true),
+            widow_control: p.widow_control.unwrap_or(true),
+            contextual_spacing: p.contextual_spacing.unwrap_or(false),
+            outline_level: p.outline_level.filter(|&v| v < 9),
         }
     }
 
@@ -126,6 +138,18 @@ impl<'a> ParagraphFormat<'a> {
                 .sum::<usize>();
         }
         size += usize::from(self.numbering.is_some()) * 7;
+        size += usize::from(self.text_alignment.is_some()) * 4;
+        size += [
+            !self.adjust_right_indent,
+            !self.snap_to_grid,
+            !self.widow_control,
+            self.contextual_spacing,
+            self.outline_level.is_some(),
+        ]
+        .into_iter()
+        .filter(|&set| set)
+        .count()
+            * 3;
         size.next_multiple_of(2)
     }
 }

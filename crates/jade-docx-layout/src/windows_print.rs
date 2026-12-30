@@ -283,6 +283,13 @@ pub struct PrintLine {
     pub exact: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedBlank {
+    None,
+    Trailing,
+    Centered,
+}
+
 #[derive(Clone, Copy)]
 struct Advance {
     em: f64,
@@ -298,7 +305,7 @@ struct Advance {
     blank_sides: [u8; 2],
     /// Includes a removable blank even if wrapping already fitted the
     /// mark without recording a separate gap on this cluster.
-    trailing_blank: bool,
+    mixed_blank: MixedBlank,
     shared_blank: bool,
     plain_symbol: bool,
     word_space: bool,
@@ -604,7 +611,12 @@ impl PrintPage {
         let before = units(before_px);
         let span = units(height_px) + before;
         let after = units(after_px);
-        let local_bottom = dots(top - before) + dots(span + after);
+        // The printer advances to a paragraph and then applies its
+        // visible before-space. Rounding their sum can shift the minimum
+        // baseline either way by one dot, even on an automatic line.
+        let origin = dots(top - before);
+        let first_dot = origin + dots(before);
+        let local_bottom = origin + dots(span + after);
         let bottom = local_bottom.min(dots(top - before + span + after));
         let height = (height_px - minimum_extra_px) * DOTS_PER_PX;
         let ascent = ascent_px * DOTS_PER_PX;
@@ -621,7 +633,7 @@ impl PrintPage {
             let ascent = dots(pitch - below);
             let descent = dots(below);
             let y = local_bottom - dots(after) - descent;
-            let required = dots(top - before) + dots(before) + ascent;
+            let required = first_dot + ascent;
             let minimum = if before == 0.0 {
                 descent.min(dots(pitch) - ascent)
             } else {
@@ -647,7 +659,7 @@ impl PrintPage {
                 // After-spacing belongs to the final line. It can
                 // absorb a dot of overflow without moving its ascent.
                 (local_bottom - dots(after) - descent)
-                    .max(dots(top) + (ascent + leading).round())
+                    .max(first_dot + (ascent + leading).round())
                     .min(bottom - descent)
             } else {
                 bottom - descent
@@ -659,7 +671,7 @@ impl PrintPage {
             let below = height - ascent - descent;
             let trailing = below + after * 25.0 / (3.0 * UNITS_PER_PT);
             (local_bottom - trailing.round() - descent.round())
-                .max(dots(top) + ascent.round())
+                .max(first_dot + ascent.round())
                 .min(bottom - descent.round())
         } else if (leading * 2.0 + ascent + descent - height).abs() < 1e-4 {
             // A grid pitch is a local measure. At minimum spacing Word
@@ -735,7 +747,7 @@ impl PrintPage {
                 leading_dots: 0.0,
                 gap_before_next: false,
                 blank_sides: [0; 2],
-                trailing_blank: false,
+                mixed_blank: MixedBlank::None,
                 shared_blank: false,
                 plain_symbol: false,
                 word_space: false,
@@ -1051,6 +1063,9 @@ impl PrintPage {
             // Keep the decimal or grouping separator inside a numeric
             // run. Only its outer edges receive inter-script spacing.
             let digit = |s: &str| matches!(s.as_bytes(), [b'0'..=b'9']);
+            // A single-byte bracket keeps the Western face's advance.
+            // The gap next to a Japanese cell is fitted independently.
+            let bracket = matches!(text, "(" | ")" | "[" | "]");
             let numeric_separator = matches!(text, "," | ".")
                 && previous_text.is_some_and(digit)
                 && glyphs.peek().is_some_and(|g| digit(g.text));
@@ -1193,6 +1208,7 @@ impl PrintPage {
                             || native.is_some()
                                 && (text.len() == 1 && text.as_bytes()[0].is_ascii_alphanumeric()
                                     || symbol
+                                    || bracket
                                     || numeric_separator)
                     };
                 if mixed_cells {
@@ -1278,7 +1294,7 @@ impl PrintPage {
                     || ((before_cjk || cell_auto)
                         && (0.0..=em_px * 0.5).contains(&difference))
                     || (mixed_cells && before_cjk && (spacing.auto_latin || spacing.auto_digits) && difference > 0.0)
-                    || (mixed_cells && symbol && difference > 0.0)
+                    || (mixed_cells && (symbol || bracket) && difference > 0.0)
             });
             let mut bold_cell = None;
             let (advance, correction) = match text.as_bytes() {
@@ -1683,9 +1699,15 @@ impl PrintPage {
                 } else {
                     [0; 2]
                 },
-                trailing_blank: mixed_cells
-                    && fixed
-                    && crate::line_wrap::punctuation_blank_after(text),
+                mixed_blank: if !mixed_cells || !fixed {
+                    MixedBlank::None
+                } else if crate::line_wrap::punctuation_blank_after(text) {
+                    MixedBlank::Trailing
+                } else if crate::line_wrap::is_centred_mark(text) {
+                    MixedBlank::Centered
+                } else {
+                    MixedBlank::None
+                },
                 shared_blank: mixed_cells
                     && !squeezed_pair
                     && fixed
@@ -1695,7 +1717,7 @@ impl PrintPage {
                         g.spacing.pair_kerning
                             && crate::line_wrap::punctuation_pair_shares_blank(text, g.text)
                     }),
-                plain_symbol,
+                plain_symbol: plain_symbol || (!kerned && (symbol || bracket)),
                 word_space: text == " ",
                 balanced_sequence,
                 kerned_space: kerned && text == " ",
@@ -1935,8 +1957,10 @@ impl PrintPage {
                     && (mixed_end < advances.len()
                         && (start_px + content_end - right).abs() < 0.002
                         || overhang < em_px * 0.5
-                        || advances.last().is_some_and(|a| !a.trailing_blank)
-                            && advances.iter().any(|a| a.trailing_blank))
+                        || advances
+                            .last()
+                            .is_some_and(|a| a.mixed_blank == MixedBlank::None)
+                            && advances.iter().any(|a| a.mixed_blank != MixedBlank::None))
                 {
                     fit_mixed(&mut advances, right)
                 } else {
@@ -2477,6 +2501,24 @@ fn fit_mixed_cells(
     let mut marks = 0;
     let mut uncut = 0;
     let mut shared = 0;
+    // Centered punctuation occupies two gaps but is one mark. Assign the
+    // contraction to the mark's own advance, including its leading quarter.
+    let centered = |line: &[Advance], i: usize| {
+        i > 0
+            && i + 1 < line.len()
+            && line[i].mixed_blank == MixedBlank::Centered
+            && line[i - 1].blank_sides == [0, 1]
+            && line[i].blank_sides == [1, 0]
+    };
+    let has_cut = |line: &[Advance], i: usize| {
+        let a = &line[i];
+        a.gap < -1e-5 && !a.shared_blank && (a.blank_sides != [0, 1] || !centered(line, i + 1))
+    };
+    let can_recover = |a: &Advance, i: usize, len: usize| match a.mixed_blank {
+        MixedBlank::None => false,
+        MixedBlank::Trailing => true,
+        MixedBlank::Centered => i > 0 && i + 1 < len,
+    };
     let mut proportional = false;
     for (i, a) in advances.iter().enumerate() {
         if a.leading_dots != 0.0 {
@@ -2487,9 +2529,9 @@ fn fit_mixed_cells(
             if a.shared_blank {
                 shared += 1;
             } else {
-                marks += usize::from(a.gap < -1e-5);
+                marks += usize::from(has_cut(advances, i));
             }
-            uncut += usize::from(a.trailing_blank);
+            uncut += usize::from(can_recover(a, i, advances.len()));
         }
         let width = ((a.design - a.script_gap * DESIGN_SCALE) / DESIGN_UNIT).round();
         natural += width;
@@ -2646,20 +2688,34 @@ fn fit_mixed_cells(
         let mut cuts = GapShares::new(legacy);
         for i in 0..advances.len() - usize::from(terminal) {
             let removable = if recover_blanks {
-                advances[i].trailing_blank
+                can_recover(&advances[i], i, advances.len())
             } else {
-                !advances[i].shared_blank && advances[i].gap < -1e-5
+                has_cut(advances, i)
             };
             if advances[i].word_space || !removable {
                 continue;
             }
-            let cut = cuts.take(blank_cut, marks) as f64 * DESIGN_UNIT;
-            let leading = advances[i].gap_before_next;
-            let a = &mut advances[i + usize::from(leading)];
-            a.design -= cut;
-            a.device -= cut.round();
-            if leading {
-                a.leading_dots -= cut.round();
+            let take = cuts.take(blank_cut, marks);
+            if (recover_blanks && advances[i].mixed_blank == MixedBlank::Centered)
+                || centered(advances, i)
+            {
+                // The two sides are rounded separately on the device. In
+                // Word 2010 the extra layout unit goes to the trailing side.
+                let before = (take / 2) as f64 * DESIGN_UNIT;
+                let after = take.div_ceil(2) as f64 * DESIGN_UNIT;
+                let a = &mut advances[i];
+                a.design -= before + after;
+                a.device -= before.round() + after.round();
+                a.leading_dots -= before.round();
+            } else {
+                let cut = take as f64 * DESIGN_UNIT;
+                let leading = advances[i].gap_before_next;
+                let a = &mut advances[i + usize::from(leading)];
+                a.design -= cut;
+                a.device -= cut.round();
+                if leading {
+                    a.leading_dots -= cut.round();
+                }
             }
         }
     }
@@ -3400,6 +3456,33 @@ mod tests {
             }),
             481
         );
+    }
+
+    #[test]
+    fn automatic_lines_round_the_visible_before_space_separately() {
+        // Word 16.0.19127.20936, 600 dpi. Positions are in 1/4096 pt.
+        // 10pt MS Mincho at 280/240 with 44 twips before, then 61 before
+        // and 23 after. The latter leaves 38 twips of visible space.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        let px = |u: u32| f64::from(u) / UNITS_PER_PX;
+        for (top, before, height, ascent, descent, after, expected) in [
+            (227451, 9011, 61973, 41280, 11840, 0, 546),
+            (308879, 7782, 61973, 41280, 11840, 4710, 713),
+            // Cambria at 259/240, and a single-spaced line with after-space.
+            (338966, 9011, 51822, 38920, 9100, 0, 768),
+            (160563, 12493, 52822, 42812, 10010, 4710, 413),
+        ] {
+            let line = PrintLine {
+                top_px: px(top),
+                before_px: px(before),
+                after_px: px(after),
+                height_px: px(height),
+                ascent_px: px(ascent),
+                descent_px: px(descent),
+                ..PrintLine::default()
+            };
+            assert_eq!((page.baseline(line) * DOTS_PER_PX).round() as i32, expected);
+        }
     }
 
     #[test]

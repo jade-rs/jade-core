@@ -15942,7 +15942,7 @@ fn cell_hanging_half(mark: PunctuationSide<'_>, style: &ParagraphStyle) -> f64 {
 }
 
 /// A mark with a quarter-em blank on both sides.
-fn is_centred_mark(text: &str) -> bool {
+pub(crate) fn is_centred_mark(text: &str) -> bool {
     matches!(text, "・" | "：" | "；")
 }
 
