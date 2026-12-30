@@ -269,10 +269,13 @@ impl Editor {
             )
             .unwrap();
         for (page, shown) in self.pages.iter().zip(&mut self.shown) {
-            // A page that was started again may have come out blank.
-            if !page.ops().is_empty() {
-                *shown = painted(page);
+            // A page that was cleared may have come out blank. One that was not
+            // keeps its pixels: a walk that ends at the top of a page sets the
+            // font there and draws nothing.
+            if page.ops().iter().any(|op| matches!(op, Op::ClearRect(..))) {
+                shown.clear();
             }
+            shown.extend(painted(page));
         }
         for page in anchor..=end {
             assert_eq!(
@@ -436,6 +439,28 @@ fn formatting_one_or_several_paragraphs_matches_a_full_layout() {
             });
             for paint in PAINTS {
                 check_formatting(6, paint, &history);
+            }
+        }
+    }
+}
+
+/// The last paragraph of page 9, and of page 11, ends where the page does. An
+/// edit that keeps the layout walks on to the top of the next page, which it
+/// must leave as it was.
+#[test]
+fn a_walk_that_ends_at_the_top_of_a_page_leaves_the_page_alone() {
+    for visible in [9, 11] {
+        for paint in PAINTS {
+            for paragraph in [0, 1] {
+                check_formatting(
+                    visible,
+                    paint,
+                    &[Formatting {
+                        paragraph,
+                        more: 0,
+                        kind: FormattingKind::Bold,
+                    }],
+                );
             }
         }
     }
