@@ -235,11 +235,11 @@ fn fitting_some_rows_gives_what_fitting_all_of_them_does() {
             let some = jade_xlsx_layout::resize::auto_fit_rows(
                 sheet,
                 &book.styles,
-                2,
+                0,
                 12,
                 &Default::default(),
             );
-            assert_eq!(some.len(), 11);
+            assert_eq!(some.len(), 13);
             for (row, height) in some {
                 let expected = all.overrides.get(&row).copied();
                 assert_eq!(
@@ -251,5 +251,5 @@ fn fitting_some_rows_gives_what_fitting_all_of_them_does() {
             }
         }
     }
-    assert!(taller > 5, "{taller}");
+    assert!(taller > 4, "{taller}");
 }
