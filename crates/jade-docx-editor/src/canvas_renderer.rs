@@ -11466,7 +11466,11 @@ where
                 .is_some_and(|options| options.render_footnotes)
     }
 
-    fn at_page_body_top(&self, y: f64) -> bool {
+    fn at_page_body_top(&self) -> bool {
+        self.is_page_body_top(self.current_y)
+    }
+
+    fn is_page_body_top(&self, y: f64) -> bool {
         y <= self.effective_body_top() + self.current_page_valign_offset() + 0.5
     }
 
@@ -11851,7 +11855,7 @@ where
             allowance,
             min_note_line,
             self.current_page_footnote_separator_height(),
-            self.at_page_body_top(self.current_y),
+            self.at_page_body_top(),
         );
         if let NoteAreaReserve::Fits(height) | NoteAreaReserve::Split(height) = decision {
             self.footnote_reserve_px = height;
@@ -39415,7 +39419,7 @@ where
                                 // Its rounding already belongs to that line.
                                 // Use the saved line top: the cursor now
                                 // points at the bottom of the line.
-                                || (spacing_before == 0.0 && self.at_page_body_top(top)))
+                                || (spacing_before == 0.0 && self.is_page_body_top(top)))
                         {
                             requested_before
                         } else if line_index == 0
