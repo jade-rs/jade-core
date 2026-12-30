@@ -3845,10 +3845,12 @@ fn is_cp932_double_byte_symbol(scalar: u32) -> bool {
 /// from the character alone and Word's line breaks do not depend on which face
 /// a host substitutes for a missing ＭＳ 明朝 (jlsi/jade#469). Other characters
 /// return `None` and keep the host measurement.
+#[inline]
 pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
-    let mut chars = grapheme.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() {
+    // A multi-scalar cluster still needs host shaping. Check its byte
+    // length against the first scalar without decoding a second one.
+    let ch = grapheme.chars().next()?;
+    if grapheme.len() != ch.len_utf8() {
         return None;
     }
     match ch as u32 {

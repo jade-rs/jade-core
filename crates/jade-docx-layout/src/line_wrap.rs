@@ -2420,6 +2420,7 @@ fn uses_requested_ascii_width(context: &GraphemeAdvanceContext<'_>) -> bool {
 fn compute_resolved_grapheme_advance(
     context: GraphemeAdvanceContext<'_>,
     style: &ResolvedRunStyle,
+    monospace_cell: bool,
     requested_ascii_width_override: Option<f64>,
 ) -> GraphemeAdvance {
     let requested_ascii_width = if requested_ascii_width_override.is_some() {
@@ -2476,7 +2477,9 @@ fn compute_resolved_grapheme_advance(
     } else {
         None
     };
-    if let Some(advance) = unspaced_windows_advance(&context, requested_ascii_width, style) {
+    if let Some(advance) =
+        unspaced_windows_advance(&context, requested_ascii_width, style, monospace_cell)
+    {
         return advance;
     }
     compute_grapheme_advance_with_ascii_width(context, requested_ascii_width, Some(style))
@@ -2485,11 +2488,12 @@ fn compute_resolved_grapheme_advance(
 /// Ordinary Windows text needs only the measured width and pair adjustment.
 /// Keep the grid, punctuation, and script-boundary paths out of the inner
 /// loop when they cannot contribute anything to the result.
-#[inline]
+#[inline(always)]
 fn unspaced_windows_advance(
     context: &GraphemeAdvanceContext<'_>,
     requested_ascii_width: Option<f64>,
     style: &ResolvedRunStyle,
+    monospace_cell: bool,
 ) -> Option<GraphemeAdvance> {
     let paragraph = context.paragraph_style?;
     if paragraph.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
@@ -2513,14 +2517,16 @@ fn unspaced_windows_advance(
             // As in the full path, both the FE scale and mid-line
             // compression leave measured Windows faces at their natural
             // width. Test the cached face once for both adjustments.
-            if (paragraph.east_asian_advance_scale > 1.0
-                || paragraph.enable_line_break_rules
-                    && compresses_punctuation(
-                        paragraph
-                            .east_asian_rules
-                            .character_spacing_control
-                            .as_deref(),
-                    ))
+            // A resolved monospaced cell already passed the fixed-face lookup.
+            if !monospace_cell
+                && (paragraph.east_asian_advance_scale > 1.0
+                    || paragraph.enable_line_break_rules
+                        && compresses_punctuation(
+                            paragraph
+                                .east_asian_rules
+                                .character_spacing_control
+                                .as_deref(),
+                        ))
                 && !context.font_descriptor.is_some_and(|descriptor| {
                     style.fixed_cjk_em_px(descriptor).is_some()
                         || style.is_proportional_japanese_face(descriptor)
@@ -5899,6 +5905,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             run_letter_spacing: style.letter_spacing_px,
         },
         style,
+        monospace_cell,
         automatic_note_separator_width_px(
             grapheme,
             paragraph_style,
@@ -26382,6 +26389,7 @@ mod tests {
                                 run_letter_spacing: 0.0,
                             },
                             &style,
+                            false,
                             None,
                         );
                         assert_eq!(
@@ -38728,7 +38736,14 @@ mod tests {
                     prev_auto_space: None,
                     run_letter_spacing: 0.0,
                 };
-                let fast = unspaced_windows_advance(&context, ascii, &style);
+                let fast = unspaced_windows_advance(&context, ascii, &style, false);
+                if script == ScriptCategory::EastAsia {
+                    assert_eq!(
+                        unspaced_windows_advance(&context, ascii, &style, true),
+                        fast,
+                        "resolved fixed cell: {prev}{grapheme}{next}"
+                    );
+                }
                 assert_eq!(
                     fast.is_some(),
                     plain && grid.is_none(),
