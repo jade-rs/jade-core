@@ -5921,6 +5921,40 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         }
     }
     if advance.implicit_latin_gap + advance.implicit_numeric_gap > 0.0 {
+        // The Windows printer scales the automatic gap with the cell
+        // preceding it. Use the same advance when deciding the line
+        // break, including a boundary between two differently scaled runs.
+        if state.prev_adjusted_glyph_width != state.prev_raw_glyph_width
+            && paragraph_style.is_some_and(|p| {
+                p.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+                    && p.oracle_advance_px_by_text_offset.is_none()
+                    && p.doc_grid_char_space_px.is_none()
+            })
+            && state.prev_font_descriptor_hash == Some(font_descriptor_hash)
+            && crate::line_metrics::uses_windows_fixed_cell_scale(font_descriptor)
+        {
+            if let (Some(raw), Some(width)) =
+                (state.prev_raw_glyph_width, state.prev_adjusted_glyph_width)
+            {
+                let gap = advance.implicit_latin_gap + advance.implicit_numeric_gap;
+                // A full-width ideograph contributes 1/4 cell. An ASCII
+                // digit uses the same quarter em, or half its advance.
+                let share = if state.prev_grapheme.as_deref().is_some_and(str::is_ascii) {
+                    0.5
+                } else {
+                    0.25
+                };
+                if width > 0.0 && (gap - raw * share).abs() < 1e-5 {
+                    let delta = width * share - gap;
+                    if advance.implicit_numeric_gap > 0.0 {
+                        advance.implicit_numeric_gap += delta;
+                    } else {
+                        advance.implicit_latin_gap += delta;
+                    }
+                    advance.total_advance = (advance.total_advance + delta).max(0.0);
+                }
+            }
+        }
         adjust_mac_leading_auto_space(
             &mut advance,
             paragraph_style,
