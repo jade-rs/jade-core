@@ -5421,7 +5421,27 @@ impl ParagraphFrame {
         {
             return None;
         }
-        Self::geometry_from_attributes(attribute)
+        Self::geometry_from_attributes(attribute).filter(|frame| !frame.is_unpositioned())
+    }
+
+    /// Whether every attribute has the value of a paragraph without a frame:
+    /// a frame needs a position, size, anchor or wrap other than the default
+    /// ([MS-DOC] 2.6.2, `sprmPFrameTextFlow` and `sprmPPc`). Some producers
+    /// write the defaults out in `w:pPrDefault`, and a paste copies them into
+    /// a style.
+    fn is_unpositioned(&self) -> bool {
+        let unset = |twips: Option<i32>| twips.is_none_or(|value| value == 0);
+        self.width_twips.is_none()
+            && self.height_twips.is_none()
+            && unset(self.x_twips)
+            && unset(self.y_twips)
+            && unset(self.h_space_twips)
+            && unset(self.v_space_twips)
+            && matches!(self.x_align, None | Some(FrameAlign::Start))
+            && matches!(self.y_align, None | Some(FrameAlign::Inline))
+            && matches!(self.h_anchor, None | Some(FrameAnchor::Text))
+            && matches!(self.v_anchor, None | Some(FrameAnchor::Margin))
+            && self.wrap.is_none()
     }
 
     /// Parses the geometry attributes of a `w:framePr` element, whether or
