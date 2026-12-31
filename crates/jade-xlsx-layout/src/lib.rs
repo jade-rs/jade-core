@@ -26,6 +26,7 @@ pub mod pivot_style;
 pub mod resize;
 pub mod selection;
 pub mod shape_style;
+mod shifted;
 pub mod sparkline;
 pub mod table_style;
 pub mod units;
@@ -1870,7 +1871,7 @@ pub fn relayout_changes(
 
 /// [`relayout_changes`], leaving in `displaced` what turns the layout back
 /// into the one it was, where that is had for nothing: when only formats
-/// or column widths differ.
+/// or column widths differ, or rows or columns came or went.
 pub fn relayout_changes_keeping(
     layout: &mut SheetLayout,
     old: &jade_xlsx_reader::Workbook,
@@ -1882,6 +1883,10 @@ pub fn relayout_changes_keeping(
     let (Some(was), Some(is)) = (old.sheets.get(index), new.sheets.get(index)) else {
         return false;
     };
+    if let Some(relaid) = shifted::relayout_shifted(layout, old, new, index, options) {
+        *displaced = Some(relaid);
+        return true;
+    }
     // The grid's extent is what is used, once that is past the least shown.
     let same_extent = |old: u32, new: u32, least: u32| old.max(least) == new.max(least);
     if !same_extent(
@@ -2005,12 +2010,16 @@ fn rows_gaining_or_losing_buttons(
 /// What an edit replaced in a layout: some of its cells, and all that is not
 /// a cell.
 #[derive(Debug, Clone)]
-pub struct DisplacedLayout(SheetLayout);
+pub struct DisplacedLayout(SheetLayout, Option<shifted::Moved>);
 
 impl DisplacedLayout {
     /// Turns `layout`, which this was displaced from, back into what it was,
     /// and this into what turns it forward again.
     pub fn swap(&mut self, layout: &mut SheetLayout) {
+        if let Some(moved) = &mut self.1 {
+            moved.swap(&mut self.0, layout);
+            return;
+        }
         let mut kept = self.0.cells.iter_mut().peekable();
         for cell in &mut layout.cells {
             if let Some(other) = kept.next_if(|other| other.reference == cell.reference) {
@@ -2167,7 +2176,7 @@ fn relayout_restyled(
         return None;
     }
     fresh.cells.retain(|cell| cells.contains(cell.reference));
-    let mut displaced = DisplacedLayout(fresh);
+    let mut displaced = DisplacedLayout(fresh, None);
     displaced.swap(layout);
     Some(displaced)
 }
@@ -2274,7 +2283,7 @@ fn relayout_columns(
     {
         return None;
     }
-    let mut displaced = DisplacedLayout(fresh);
+    let mut displaced = DisplacedLayout(fresh, None);
     displaced.swap(layout);
     Some(displaced)
 }
@@ -3164,7 +3173,7 @@ fn merged_rect(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Axis {
     Column,
     Row,

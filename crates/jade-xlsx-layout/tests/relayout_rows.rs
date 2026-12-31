@@ -541,3 +541,168 @@ fn changed_filters_give_the_whole_layout() {
     assert!(updated > 60, "{updated} updated, {refused} refused");
     assert!(of_tables > 0, "a table's filter changed");
 }
+
+/// `sheet` with `count` rows (or columns) put in before `at`, or taken out
+/// from there on, as the writer leaves it.
+fn shifted(sheet: &Sheet, rows: bool, at: u32, count: u32, inserted: bool) -> Sheet {
+    let index = |index: u32| match (index < at, inserted) {
+        (true, _) => Some(index),
+        (false, true) => Some(index + count),
+        (false, false) => (index >= at + count).then(|| index - count),
+    };
+    let cell = |from: CellRef| {
+        Some(match rows {
+            true => CellRef::new(from.column, index(from.row)?),
+            false => CellRef::new(index(from.column)?, from.row),
+        })
+    };
+    let mut sheet = sheet.clone();
+    sheet.rows.retain_mut(|row| {
+        row.cells.retain_mut(|one| match cell(one.reference) {
+            Some(to) => {
+                one.reference = to;
+                true
+            }
+            None => false,
+        });
+        let to = if rows {
+            index(row.index)
+        } else {
+            Some(row.index)
+        };
+        row.index = to.unwrap_or(row.index);
+        to.is_some()
+    });
+    if !rows {
+        // One span a column, moved with it.
+        let spans = std::mem::take(&mut sheet.columns);
+        for span in spans {
+            for column in span.first..=span.last.min(60) {
+                if let Some(to) = index(column) {
+                    sheet.columns.push(jade_xlsx_reader::ColumnSpan {
+                        first: to,
+                        last: to,
+                        ..span.clone()
+                    });
+                }
+            }
+        }
+    }
+    sheet.rich_text = std::mem::take(&mut sheet.rich_text)
+        .into_iter()
+        .filter_map(|(at, runs)| Some((cell(at)?, runs)))
+        .collect();
+    sheet.phonetic_readings.clear();
+    sheet
+        .comments
+        .retain_mut(|note| match cell(note.reference) {
+            Some(to) => {
+                note.reference = to;
+                true
+            }
+            None => false,
+        });
+    if let Some(range) = sheet
+        .auto_filter
+        .as_mut()
+        .and_then(|f| f.reference.as_mut())
+    {
+        if let (Some(start), Some(end)) = (cell(range.start), cell(range.end)) {
+            (range.start, range.end) = (start, end);
+        }
+    }
+    sheet
+}
+
+/// Rows and columns inserted and deleted: what is past them moves, and what
+/// is next to them is laid out again.
+#[test]
+fn inserted_and_deleted_rows_and_columns_give_the_whole_layout() {
+    let options = LayoutOptions::default();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/fixtures");
+    let (mut updated, mut refused) = ([[0; 2]; 2], 0);
+    let mut books: Vec<(String, jade_xlsx_reader::Workbook)> = [
+        "sample-workbook.xlsx",
+        "grid-operations-workbook.xlsx",
+        "clipboard-workbook.xlsx",
+        "filtered-subtotal-workbook.xlsx",
+        "objects-workbook.xlsx",
+    ]
+    .iter()
+    .map(|name| {
+        let bytes = std::fs::read(format!("{directory}/{name}")).unwrap();
+        (name.to_string(), read_xlsx(&bytes).unwrap())
+    })
+    .collect();
+    // The same without what has a sheet laid out in full, and with text that
+    // spills over as many columns as are free.
+    for (name, book) in books.clone() {
+        let mut plain = book;
+        for sheet in &mut plain.sheets {
+            sheet.merges.clear();
+            sheet.shapes.clear();
+            sheet.tables.clear();
+            sheet.conditional_formats.clear();
+            sheet.sparkline_groups.clear();
+            sheet.ignored_errors.clear();
+            for (at, row) in sheet.rows.iter_mut().enumerate() {
+                let position = at % row.cells.len().max(1);
+                if let Some(cell) = row.cells.get_mut(position) {
+                    cell.value = CellValue::Text("spills over what is next to it ".repeat(3));
+                    cell.formula = None;
+                }
+                if at % 3 == 0 && row.cells.len() > 2 {
+                    row.cells.remove(1);
+                }
+            }
+        }
+        books.push((format!("plain {name}"), plain));
+    }
+    for (name, before) in &books {
+        for index in 0..before.sheets.len() {
+            let first = layout_workbook_sheet(before, index, &options).unwrap();
+            for (rows, at, count, inserted) in [true, false]
+                .into_iter()
+                .flat_map(|rows| [0, 1, 2, 3, 5].map(|at| (rows, at)))
+                .flat_map(|(rows, at)| [1, 2].map(|count| (rows, at, count)))
+                .flat_map(|(rows, at, count)| [true, false].map(|i| (rows, at, count, i)))
+            {
+                let mut after = before.clone();
+                after.sheets[index] = shifted(&before.sheets[index], rows, at, count, inserted);
+                let label = format!("{name} {index} rows {rows} at {at} {count} {inserted}");
+                let full = layout_workbook_sheet(&after, index, &options).unwrap();
+                let (mut layout, mut displaced) = (first.clone(), None);
+                let relaid = relayout_changes_keeping(
+                    &mut layout,
+                    before,
+                    &after,
+                    index,
+                    &options,
+                    &mut displaced,
+                );
+                if !relaid {
+                    assert!(layout == first, "left alone: {label}");
+                    refused += 1;
+                    continue;
+                }
+                assert!(layout == full, "{label}");
+                let Some(mut kept) = displaced else {
+                    continue;
+                };
+                for expected in [&first, &full, &first] {
+                    kept.swap(&mut layout);
+                    assert!(&layout == expected, "back and forward: {label}");
+                    for cell in &expected.cells {
+                        assert_eq!(layout.cell(cell.reference), Some(cell), "found: {label}");
+                    }
+                }
+                updated[usize::from(rows)][usize::from(inserted)] += 1;
+            }
+        }
+    }
+    println!("{updated:?} updated, {refused} refused");
+    assert!(
+        updated.iter().flatten().all(|count| *count > 20),
+        "{updated:?} updated, {refused} refused"
+    );
+}
