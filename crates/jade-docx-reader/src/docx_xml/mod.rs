@@ -1940,35 +1940,34 @@ impl XmlAttribute {
             {
                 return Some(vec![Self {
                     name: "w:val".to_owned(),
-                    value: std::str::from_utf8(value).ok()?.to_owned(),
+                    value: String::from_utf8(value.to_vec()).ok()?,
                 }]);
             }
         }
-        // Validate the tag once. The separators are ASCII, so trimming a
-        // suffix and splitting at a delimiter preserves UTF-8 boundaries.
-        let text = std::str::from_utf8(raw).ok()?;
-        let copy = |suffix: &[u8], len: usize| {
-            let start = raw.len() - suffix.len();
-            text[start..start + len].to_owned()
-        };
         let mut attributes = Vec::<Self>::new();
         // XML whitespace excludes form feed, unlike trim_ascii_*.
         let mut rest = quick_xml::utils::trim_xml_start(raw);
         while !rest.is_empty() {
-            let pair = rest;
-            let eq = rest.iter().position(|&byte| byte == b'=')?;
-            let name = quick_xml::utils::trim_xml_end(&rest[..eq]);
+            // Locate the name and check its delimiters in the same pass.
+            // Leave unusual whitespace or quotes for quick-xml.
+            let end = rest
+                .iter()
+                .position(|&byte| matches!(byte, 0..=b' ' | b'=' | b'"' | b'\''))?;
+            let name = &rest[..end];
             if name.is_empty()
-                || name
-                    .iter()
-                    .any(|&byte| byte.is_ascii_whitespace() || byte == b'"' || byte == b'\'')
                 || attributes
                     .iter()
                     .any(|previous| previous.name.as_bytes() == name)
             {
                 return None;
             }
-            let after = quick_xml::utils::trim_xml_start(&rest[eq + 1..]);
+            let sep = &rest[end..];
+            let after = if sep[0] == b'=' {
+                &sep[1..]
+            } else {
+                quick_xml::utils::trim_xml_start(sep).strip_prefix(b"=")?
+            };
+            let after = quick_xml::utils::trim_xml_start(after);
             let quote = *after
                 .first()
                 .filter(|&&byte| byte == b'"' || byte == b'\'')?;
@@ -1995,8 +1994,8 @@ impl XmlAttribute {
                 attributes = Vec::with_capacity(1 + more);
             }
             attributes.push(Self {
-                name: copy(pair, name.len()),
-                value: copy(body, end),
+                name: String::from_utf8(name.to_vec()).ok()?,
+                value: String::from_utf8(body[..end].to_vec()).ok()?,
             });
             rest = quick_xml::utils::trim_xml_start(rest);
         }
@@ -2149,6 +2148,7 @@ fn push_escaped_attribute(buffer: &mut String, value: &str) {
     push_escaped(buffer, value, &ATTRIBUTE);
 }
 
+#[inline(always)]
 fn push_escaped(buffer: &mut String, value: &str, escapes: &[&str; 64]) {
     // Every escaped character is below '@'. The remaining bytes, including
     // every byte of non-ASCII text, can pass through without a lookup.
