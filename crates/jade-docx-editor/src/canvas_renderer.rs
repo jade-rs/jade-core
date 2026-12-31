@@ -2975,6 +2975,24 @@ struct PlannedSegmentLayout<'arena> {
     has_soft_hyphen: bool,
 }
 
+// An empty Rc slice still owns an allocation. A paragraph generally has
+// no tabs, and its fragment list starts empty until positioning finishes.
+// Keep these immutable empty slices shared across lines and render passes.
+fn empty_line_fragments() -> Rc<[SelectionFragmentLayout]> {
+    thread_local! { static EMPTY: Rc<[SelectionFragmentLayout]> = Rc::from([]); }
+    EMPTY.with(Rc::clone)
+}
+
+fn empty_tab_leaders() -> Rc<[TabLeaderLayout]> {
+    thread_local! { static EMPTY: Rc<[TabLeaderLayout]> = Rc::from([]); }
+    EMPTY.with(Rc::clone)
+}
+
+fn empty_tab_stops() -> Rc<[TabStopLayout]> {
+    thread_local! { static EMPTY: Rc<[TabStopLayout]> = Rc::from([]); }
+    EMPTY.with(Rc::clone)
+}
+
 #[derive(Debug, Default)]
 struct TextBatchScratch {
     fonts: TextRunFonts,
@@ -24782,8 +24800,8 @@ where
             content_height: line_height,
             fragments: fragments.into(),
             break_range: None,
-            tab_leaders: Rc::from([]),
-            tab_stops: Rc::from([]),
+            tab_leaders: empty_tab_leaders(),
+            tab_stops: empty_tab_stops(),
             column_index: self.column_index,
             vertical: false,
             vertical_reversed: false,
@@ -32730,10 +32748,10 @@ where
                 content_top,
                 absolute_content_top: self.page_offset_y + content_top,
                 content_height,
-                fragments: Rc::from([]),
+                fragments: empty_line_fragments(),
                 break_range: None,
-                tab_leaders: Rc::from([]),
-                tab_stops: Rc::from([]),
+                tab_leaders: empty_tab_leaders(),
+                tab_stops: empty_tab_stops(),
                 column_index: self.column_index,
                 vertical: vertical_column.is_some(),
                 vertical_reversed: false,
@@ -40320,25 +40338,33 @@ where
                 .iter()
                 .any(|cluster| matches!(cluster.kind, InlineClusterKind::InlineObject));
 
-            let tab_leaders = wrapped_line
-                .leaders
-                .iter()
-                .map(|leader| TabLeaderLayout {
-                    start_x: leader.start_x,
-                    end_x: leader.end_x,
-                    leader: Self::tab_leader_name(leader.leader).to_string(),
-                })
-                .collect();
-            let tab_stops = wrapped_line
-                .tab_stops
-                .iter()
-                .map(|tab| TabStopLayout {
-                    start_offset: tab.start_offset,
-                    end_offset: tab.end_offset,
-                    start_x: tab.start_x,
-                    end_x: tab.end_x,
-                })
-                .collect();
+            let tab_leaders = if wrapped_line.leaders.is_empty() {
+                empty_tab_leaders()
+            } else {
+                wrapped_line
+                    .leaders
+                    .iter()
+                    .map(|leader| TabLeaderLayout {
+                        start_x: leader.start_x,
+                        end_x: leader.end_x,
+                        leader: Self::tab_leader_name(leader.leader).to_string(),
+                    })
+                    .collect()
+            };
+            let tab_stops = if wrapped_line.tab_stops.is_empty() {
+                empty_tab_stops()
+            } else {
+                wrapped_line
+                    .tab_stops
+                    .iter()
+                    .map(|tab| TabStopLayout {
+                        start_offset: tab.start_offset,
+                        end_offset: tab.end_offset,
+                        start_x: tab.start_x,
+                        end_x: tab.end_x,
+                    })
+                    .collect()
+            };
             let paint_leader = |renderer: &mut Self,
                                 leader: &TabLeaderSegment,
                                 line_layout: &SelectionLineLayout,
@@ -40430,7 +40456,7 @@ where
                     content_top: top,
                     absolute_content_top: absolute_top,
                     content_height: line_height,
-                    fragments: Rc::from([]),
+                    fragments: empty_line_fragments(),
                     break_range: wrapped_line.break_range,
                     tab_leaders,
                     tab_stops,
@@ -40530,7 +40556,6 @@ where
             }
 
             let segment_count = prepared_segments.len();
-            let mut fragments = Vec::with_capacity(segment_count);
             let mut line_layout = SelectionLineLayout {
                 top,
                 absolute_top,
@@ -40542,7 +40567,7 @@ where
                 content_top: top,
                 absolute_content_top: absolute_top,
                 content_height,
-                fragments: Rc::from([]),
+                fragments: empty_line_fragments(),
                 break_range: None,
                 tab_leaders,
                 tab_stops,
@@ -40802,16 +40827,18 @@ where
                         automatic_hyphen,
                     )
                 });
-                for prepared in &mut prepared_segments {
-                    fragments.push(std::mem::take(&mut prepared.fragment));
-                }
-                fragments.extend(inline_object_fragments);
+                let mut fragments: Vec<_> = prepared_segments
+                    .iter()
+                    .map(|prepared| prepared.fragment.clone())
+                    .chain(inline_object_fragments)
+                    .collect();
                 fragments.sort_by(|a, b| {
                     a.x.partial_cmp(&b.x)
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then_with(|| a.start.cmp(&b.start))
                         .then_with(|| a.end.cmp(&b.end))
                 });
+                line_layout.fragments = fragments.into();
             } else {
                 let available_for_line = available_for_line.max(1.0);
                 let hanging_punctuation_width = wrapped_line.hanging_punctuation_width_px(
@@ -41185,16 +41212,18 @@ where
                 } else {
                     printed_hyphen = None;
                 }
-                for prepared in &mut prepared_segments {
-                    fragments.push(std::mem::take(&mut prepared.fragment));
-                }
+                // Fragment glyphs are shared. Collect into the final slice
+                // without allocating a replacement for each prepared run.
+                line_layout.fragments = prepared_segments
+                    .iter()
+                    .map(|prepared| prepared.fragment.clone())
+                    .collect();
             }
 
             // Update the end_x of the line layout to the final cursor position.
             // This is crucial for ensuring that the selection highlight covers the entire line
             // when the line is fully selected (e.g., intermediate paragraphs in a multi-paragraph selection).
             line_layout.cursor_end_x = cursor_x;
-            line_layout.fragments = fragments.into();
 
             let context = self.host.painter();
             let content_top = baseline + paint_top;
@@ -47209,8 +47238,8 @@ where
                 content_height: plan.metrics.ascent + plan.metrics.descent,
                 fragments: fragments.into(),
                 break_range: None,
-                tab_leaders: Rc::from([]),
-                tab_stops: Rc::from([]),
+                tab_leaders: empty_tab_leaders(),
+                tab_stops: empty_tab_stops(),
                 column_index: self.column_index,
                 vertical: false,
                 vertical_reversed: false,
@@ -47656,8 +47685,8 @@ where
                     content_height,
                     fragments: fragments.into(),
                     break_range: wrapped_line.break_range,
-                    tab_leaders: Rc::from([]),
-                    tab_stops: Rc::from([]),
+                    tab_leaders: empty_tab_leaders(),
+                    tab_stops: empty_tab_stops(),
                     column_index: self.column_index,
                     vertical: false,
                     vertical_reversed: false,
@@ -47968,10 +47997,10 @@ where
                     content_top: top,
                     absolute_content_top: self.page_offset_y + top,
                     content_height: TEXT_BOX_LINE_HEIGHT,
-                    fragments: Rc::from([]),
+                    fragments: empty_line_fragments(),
                     break_range: None,
-                    tab_leaders: Rc::from([]),
-                    tab_stops: Rc::from([]),
+                    tab_leaders: empty_tab_leaders(),
+                    tab_stops: empty_tab_stops(),
                     column_index: self.column_index,
                     vertical: false,
                     vertical_reversed: false,
@@ -74104,6 +74133,21 @@ mod tests {
             underline: false,
             ..renderer.cmd_text_style(properties, &style)
         }
+    }
+
+    #[test]
+    fn empty_line_slices_share_storage_and_populated_lines_keep_their_own_data() {
+        let fragments = empty_line_fragments();
+        let leaders = empty_tab_leaders();
+        let stops = empty_tab_stops();
+        assert!(fragments.is_empty() && leaders.is_empty() && stops.is_empty());
+        assert!(Rc::ptr_eq(&leaders, &empty_tab_leaders()));
+        assert!(Rc::ptr_eq(&fragments, &empty_line_fragments()));
+        assert!(Rc::ptr_eq(&stops, &empty_tab_stops()));
+        let line = sample_line();
+        assert!(!line.fragments.is_empty());
+        assert!(!Rc::ptr_eq(&fragments, &line.fragments));
+        assert!(empty_line_fragments().is_empty());
     }
 
     #[test]
