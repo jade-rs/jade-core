@@ -200,7 +200,8 @@ pub struct InsertParagraphBreakCommand {
     range: SelectionRange,
     previous_selection: Option<SelectionRange>,
     applied_start_paragraph: Option<usize>,
-    previous_snapshot: Option<crate::word_document::WordDocumentSnapshot>,
+    /// Only note stories require a full package snapshot on Enter.
+    previous_snapshot: Option<Box<crate::word_document::WordDocumentSnapshot>>,
     split_undo: Option<SplitUndo>,
 }
 
@@ -224,7 +225,8 @@ pub struct InsertParagraphBreaksCommand {
     previous_selection: Option<SelectionRange>,
     applied_start_paragraph: Option<usize>,
     applied_count: usize,
-    previous_snapshot: Option<crate::word_document::WordDocumentSnapshot>,
+    /// Only note stories require a full package snapshot on Enter.
+    previous_snapshot: Option<Box<crate::word_document::WordDocumentSnapshot>>,
     split_undo: Option<SplitUndo>,
 }
 
@@ -291,11 +293,11 @@ impl Command for InsertParagraphBreakCommand {
         let split_at_end = at_rendered_end(ctx.document, position);
 
         if ctx.document.is_note_paragraph_surface(position.paragraph) {
-            self.previous_snapshot = Some(
+            self.previous_snapshot = Some(Box::new(
                 ctx.document
                     .snapshot_including_package()
                     .ok_or(CommandError::DocumentUnavailable)?,
-            );
+            ));
         } else {
             self.split_undo = Some(SplitUndo::begin(ctx, position.paragraph)?);
         }
@@ -307,7 +309,7 @@ impl Command for InsertParagraphBreakCommand {
             after_objects,
         ) {
             if let Some(snapshot) = self.previous_snapshot.take() {
-                ctx.document.restore_snapshot(snapshot);
+                ctx.document.restore_snapshot(*snapshot);
             }
             if let Some(split) = self.split_undo.take() {
                 split.undo(ctx, position.paragraph, 0)?;
@@ -321,7 +323,7 @@ impl Command for InsertParagraphBreakCommand {
                 .mark_inserted_paragraph_break(position.paragraph)
             {
                 if let Some(snapshot) = self.previous_snapshot.take() {
-                    ctx.document.restore_snapshot(snapshot);
+                    ctx.document.restore_snapshot(*snapshot);
                 }
                 if let Some(split) = self.split_undo.take() {
                     split.undo(ctx, position.paragraph, 1)?;
@@ -357,7 +359,7 @@ impl Command for InsertParagraphBreakCommand {
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         if let Some(snapshot) = self.previous_snapshot.take() {
             self.applied_start_paragraph = None;
-            ctx.document.restore_snapshot(snapshot);
+            ctx.document.restore_snapshot(*snapshot);
             *ctx.selection = self.previous_selection;
             return Ok(());
         }
@@ -562,11 +564,11 @@ impl Command for InsertParagraphBreaksCommand {
             .document
             .is_note_paragraph_surface(self.range.focus.paragraph)
         {
-            self.previous_snapshot = Some(
+            self.previous_snapshot = Some(Box::new(
                 ctx.document
                     .snapshot_including_package()
                     .ok_or(CommandError::DocumentUnavailable)?,
-            );
+            ));
         } else {
             self.split_undo = Some(SplitUndo::begin(ctx, self.range.focus.paragraph)?);
         }
@@ -602,7 +604,7 @@ impl Command for InsertParagraphBreaksCommand {
                 after_objects,
             ) {
                 if let Some(snapshot) = self.previous_snapshot.take() {
-                    ctx.document.restore_snapshot(snapshot);
+                    ctx.document.restore_snapshot(*snapshot);
                 }
                 if let Some(split) = self.split_undo.take() {
                     split.undo(ctx, self.range.focus.paragraph, self.applied_count)?;
@@ -617,7 +619,7 @@ impl Command for InsertParagraphBreaksCommand {
                     .mark_inserted_paragraph_break(position.paragraph)
                 {
                     if let Some(snapshot) = self.previous_snapshot.take() {
-                        ctx.document.restore_snapshot(snapshot);
+                        ctx.document.restore_snapshot(*snapshot);
                     }
                     if let Some(split) = self.split_undo.take() {
                         split.undo(ctx, self.range.focus.paragraph, self.applied_count + 1)?;
@@ -651,7 +653,7 @@ impl Command for InsertParagraphBreaksCommand {
         if let Some(snapshot) = self.previous_snapshot.take() {
             self.applied_start_paragraph = None;
             self.applied_count = 0;
-            ctx.document.restore_snapshot(snapshot);
+            ctx.document.restore_snapshot(*snapshot);
             *ctx.selection = self.previous_selection;
             return Ok(());
         }

@@ -70,6 +70,64 @@ fn mark_style(case: usize, source: Rc<str>, baseline_shift_px: f64) -> TextStyle
 }
 
 #[test]
+fn cached_marks_keep_paint_and_font_state_without_measuring_again() {
+    let mut commands = Vec::new();
+    for i in 0..40 {
+        let case = i % CASES.len();
+        let source = Rc::from(SOURCES[CASES[case].0]);
+        let style = mark_style(case, source, 1.5);
+        let symbol = match i % 5 {
+            0 => "·",
+            1 => super::super::PARAGRAPH_MARK_SYMBOL,
+            2 => "↓",
+            3 => "",
+            _ => "　",
+        };
+        commands.push(DrawCommand::ControlMark {
+            symbol: symbol.into(),
+            x: 3.0 + i as f64,
+            baseline: 40.0,
+            style,
+        });
+    }
+    for selected in [false, true] {
+        if selected {
+            commands.insert(
+                0,
+                DrawCommand::SelectionHighlight {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 4.0,
+                    height: 8.0,
+                },
+            );
+        }
+        let cache = CachedDrawCommands::from(commands.clone());
+        for skip in [false, true] {
+            let fast = RecordingPainter::new();
+            let direct = RecordingPainter::new();
+            let mut state = FontStateTracker::new();
+            let mut normal = FontStateTracker::new();
+            cache.replay(&fast, &mut state, skip).unwrap();
+            execute_commands_with_font_state(&direct, &cache.for_replay(skip), &mut normal)
+                .unwrap();
+            assert!(direct.count(|op| matches!(op, Op::MeasureText(_))) > 0);
+            assert_eq!(
+                fast.ops(),
+                direct
+                    .ops()
+                    .iter()
+                    .filter(|op| !matches!(op, Op::MeasureText(_)))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(state.current(), normal.current());
+            assert_eq!(state.current_fill_style, normal.current_fill_style);
+        }
+    }
+}
+
+#[test]
 fn control_mark_geometry_and_font_match_literal_matrix() {
     // 12 descriptor/size cases × 10 symbols × 3 shifts, including empty marks,
     // the 8-byte width-cache boundary, composed symbols and a ZWJ sequence.
