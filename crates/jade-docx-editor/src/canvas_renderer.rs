@@ -8314,11 +8314,7 @@ where
         section_index: usize,
         numbering_counter: &NumberingCounter,
     ) {
-        if self.pageless_mode
-            || self.measuring_keep_next
-            || self.rendering_header_footer_story
-            || self.paragraph_frame_snapshot_unsafe()
-        {
+        if self.pageless_mode || self.measuring_keep_next || self.rendering_header_footer_story {
             return;
         }
         // Only the main document body participates in seeking; notes/other auxiliary rendering
@@ -8330,7 +8326,9 @@ where
         // A tall header can move the body below the section's top margin.
         // Use the same body edge as page advancement when identifying that top.
         const EPS: f64 = 0.5;
-        if (self.current_y - self.effective_body_top()).abs() > EPS {
+        if (self.current_y - self.effective_body_top()).abs() > EPS
+            || self.paragraph_frame_snapshot_unsafe()
+        {
             return;
         }
         let Some(notes) = self
@@ -24048,6 +24046,19 @@ where
         section_index: usize,
         options: &Options,
     ) -> bool {
+        // A reusable prefix entry must start on the current page and
+        // finish on that same page, strictly before the visible range.
+        let Some(visible) = self.visible_page_range.as_ref() else {
+            return false;
+        };
+        let visible_start = *visible.start();
+        if self.current_page_number >= visible_start
+            || self
+                .forced_dirty_from
+                .is_some_and(|from| paragraph_index >= from)
+        {
+            return false;
+        }
         // Only the main document body participates (notes/aux pass sentinels).
         if body_element_index == usize::MAX || section_index == usize::MAX {
             return false;
@@ -24088,10 +24099,6 @@ where
         ) {
             return false;
         }
-        let visible_start = match self.visible_page_range.as_ref() {
-            Some(range) => *range.start(),
-            None => return false,
-        };
         if paragraph_skip_unsafe(paragraph) {
             return false;
         }

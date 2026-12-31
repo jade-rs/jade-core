@@ -21562,12 +21562,30 @@ fn cell_border_property<'a>(
 ///
 /// Every cell asks for up to four keys per side and property on each table
 /// layout, which made formatting the key the bulk of border resolution on
-/// table-heavy pages. The key is assembled on the stack instead.
+/// table-heavy pages. The common keys are static and the rest use a stack buffer.
 fn border_style_entry<'a>(
     style: &'a crate::document::StyleMap,
     side: &str,
     property: &str,
 ) -> Option<&'a String> {
+    if style.is_empty() {
+        return None;
+    }
+    // Use static keys for the physical and logical edges. Other property
+    // names (including extension fields) still use the general lookup.
+    macro_rules! common_edges {
+        ($($edge:literal),+) => {
+            match (side, property) {
+                $(
+                    ($edge,"style") => return style.get(concat!("border-", $edge, "-style")),
+                    ($edge,"width") => return style.get(concat!("border-", $edge, "-width")),
+                    ($edge,"color") => return style.get(concat!("border-", $edge, "-color")),
+                )+
+                _ => {}
+            }
+        };
+    }
+    common_edges!("top", "bottom", "left", "right", "start", "end");
     const PREFIX: &[u8] = b"border-";
     let len = PREFIX.len() + side.len() + 1 + property.len();
     let mut key = [0u8; 48];
@@ -34699,6 +34717,13 @@ mod tests {
     fn border_style_entry_reads_the_same_keys_as_formatting_them() {
         let long_side = "x".repeat(60);
         let mut style = crate::document::StyleMap::new();
+        for side in ["top", "bottom", "left", "right", "start", "end"] {
+            for property in ["style", "width", "color"] {
+                let key = format!("border-{side}-{property}");
+                style.insert(key.clone(), key.clone());
+                assert_eq!(border_style_entry(&style, side, property), Some(&key));
+            }
+        }
         style.insert("border-top-style".to_string(), "single".to_string());
         style.insert("border-tl2br-width".to_string(), "8".to_string());
         style.insert(format!("border-{long_side}-color"), "#ABCDEF".to_string());
