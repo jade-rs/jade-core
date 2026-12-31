@@ -4633,6 +4633,7 @@ pub struct LocalTextEditCache {
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+    no_floating_tables: bool,
     no_page_relative_drawings: bool,
 }
 
@@ -4768,6 +4769,7 @@ enum DeletedRunsWitness {
 struct HorizontalFloatWrapCache {
     document: std::rc::Weak<Document>,
     witness: Option<usize>,
+    no_floating_tables: bool,
     /// Square wraps still guard seek replay, but only a page-relative
     /// top/bottom drawing needs the section-wide search for preceding breaks.
     no_page_relative_drawings: bool,
@@ -4787,16 +4789,28 @@ impl HorizontalFloatWrapCache {
         let identity = Rc::downgrade(document);
         if !self.document.ptr_eq(&identity) {
             self.witness = horizontal_float_wrap_witness(document);
-            // The first wrapping element is also the earliest possible such anchor.
-            self.no_page_relative_drawings = self.witness.is_none_or(|first| {
-                !document.body.as_ref().is_some_and(|body| {
-                    body.elements[first..].iter().any(|element| {
-                        element
-                            .as_paragraph()
-                            .is_some_and(float_lookahead::has_page_relative_drawing)
-                    })
-                })
-            });
+            // No wrapping table or page-relative drawing precedes the first
+            // wrapping element. Check both in one pass so a square drawing
+            // alone never triggers a body-wide table search on each edit.
+            self.no_page_relative_drawings = true;
+            self.no_floating_tables = true;
+            if let (Some(first), Some(body)) = (self.witness, document.body.as_ref()) {
+                for element in &body.elements[first..] {
+                    match element {
+                        BodyElement::Paragraph(p) if self.no_page_relative_drawings => {
+                            self.no_page_relative_drawings =
+                                !float_lookahead::has_page_relative_drawing(p);
+                        }
+                        BodyElement::Table(t) if self.no_floating_tables => {
+                            self.no_floating_tables = !table::table_floats(t);
+                        }
+                        _ => continue,
+                    }
+                    if !self.no_page_relative_drawings && !self.no_floating_tables {
+                        break;
+                    }
+                }
+            }
             self.document = identity;
             #[cfg(test)]
             {
@@ -19765,6 +19779,7 @@ where
             no_horizontal_float_wrap: float_cache.is_some_and(|cache| cache.witness.is_none()),
             horizontal_float_wrap_witness: float_cache.and_then(|cache| cache.witness),
             no_page_relative_drawings: float_cache.is_some_and(|c| c.no_page_relative_drawings),
+            no_floating_tables: float_cache.is_some_and(|c| c.no_floating_tables),
         }
     }
 
@@ -20013,6 +20028,9 @@ where
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
+            // A certified text edit can change drawing anchors and move a
+            // table, but cannot add or convert a top-level table.
+            self.horizontal_float_wrap_cache.no_floating_tables = cache.no_floating_tables;
             // Recheck every changed paragraph even when an unchanged square
             // wrap elsewhere still proves the positive horizontal-wrap fact.
             self.horizontal_float_wrap_cache.no_page_relative_drawings = cache
@@ -21256,6 +21274,7 @@ where
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && self.horizontal_float_wrap_cache.get(&document_rc)
+            && !self.horizontal_float_wrap_cache.no_floating_tables
             && floating_table_wrap::document_may_wrap_before_floating_tables(&document_rc);
         self.page_drawing_wrap.forget_other_documents(&document_rc);
         self.floating_table_wrap =
@@ -66563,6 +66582,30 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_float_wrap_cache_tracks_tables_after_a_drawing() {
+        let mut doc = Rc::new(horizontal_wrap_textbox_document(WrapMode::Square));
+        let mut cache = HorizontalFloatWrapCache::default();
+        assert!(cache.get(&doc));
+        assert!(cache.no_floating_tables);
+        let mut table = jade_docx_reader::document::Table::default();
+        table
+            .style
+            .insert("table-position".into(), "floating".into());
+        assert!(table::table_floats(&table));
+        let undo = Rc::clone(&doc);
+        Rc::make_mut(&mut doc)
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(BodyElement::from_table(table));
+        assert!(cache.get(&doc));
+        assert!(!cache.no_floating_tables);
+        assert!(cache.get(&undo));
+        assert!(cache.no_floating_tables);
+    }
+
+    #[test]
     fn horizontal_float_wrap_cache_scans_positive_and_negative_snapshots_once() {
         let mut cache = HorizontalFloatWrapCache::default();
         let plain = Rc::new(doc_with_paragraph_texts(&vec!["plain"; 3_000]));
@@ -67188,6 +67231,7 @@ mod tests {
                 .horizontal_float_wrap_cache
                 .no_page_relative_drawings
         );
+        assert!(renderer.horizontal_float_wrap_cache.no_floating_tables);
         let mut fresh = HorizontalFloatWrapCache::default();
         assert!(fresh.get(doc));
         assert!(!fresh.no_page_relative_drawings);
