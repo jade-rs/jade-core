@@ -9,7 +9,7 @@ use quick_xml::events::Event;
 use quick_xml::name::QName;
 use quick_xml::Reader;
 
-use jade_xlsx_reader::HeaderFooter;
+use jade_xlsx_reader::{plain_grid::WithoutRows, HeaderFooter};
 
 use crate::patch::{apply, escape, local, Splice};
 use crate::Result;
@@ -92,6 +92,36 @@ pub(crate) fn set_child(
     xml: &str,
     name: &[u8],
     text: impl FnOnce(&str) -> String,
+    following: &[&[u8]],
+) -> Result<String> {
+    let (mut text, mut made) = (Some(text), None);
+    let mut text = |prefix: &str| -> String {
+        if let Some(text) = text.take() {
+            made = Some(text(prefix));
+        }
+        made.clone().unwrap_or_default()
+    };
+    // A sheet's rows hold none of its children: they are not read.
+    if let Some(sheet) = WithoutRows::of(xml).filter(|_| name != b"sheetData") {
+        let changed = set_child_reading(&sheet.text, name, &mut text, following)?;
+        if let Some(changed) = sheet.with_rows_of(xml, &changed) {
+            debug_assert_eq!(
+                Some(&changed),
+                set_child_reading(xml, name, &mut text, following)
+                    .ok()
+                    .as_ref(),
+                "a child set beside the rows is where reading them puts it"
+            );
+            return Ok(changed);
+        }
+    }
+    set_child_reading(xml, name, &mut text, following)
+}
+
+fn set_child_reading(
+    xml: &str,
+    name: &[u8],
+    text: &mut dyn FnMut(&str) -> String,
     following: &[&[u8]],
 ) -> Result<String> {
     let mut reader = Reader::from_str(xml);
