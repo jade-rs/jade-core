@@ -126,6 +126,42 @@ struct DeferredNestedField {
 const DEFERRED_NESTED_FIELD_PREFIX: &str = "\u{e000}jade-nested-field:";
 const DEFERRED_NESTED_FIELD_SUFFIX: char = '\u{e001}';
 
+// Repeated w:rFonts tags are common across runs and paragraph marks.
+// Keep one parsed value per document and compare the complete source bytes.
+// Applying a second tag to existing slots still requires the normal merge.
+#[derive(Default)]
+struct RecentRunFonts {
+    attributes: Vec<u8>,
+    fonts: Option<RunFonts>,
+    family: Option<Rc<str>>,
+    east_asia_hint: Option<bool>,
+    east_asia_name: Option<bool>,
+}
+
+impl RecentRunFonts {
+    fn apply(&mut self, element: &BytesStart<'_>, props: &mut RunProperties) {
+        let raw = element.attributes_raw();
+        // Avoid retaining large payloads from arbitrary extension attributes.
+        if props.fonts.is_some() || props.font_family.is_some() || raw.len() > 512 {
+            DocumentParser::apply_run_fonts(element, props);
+            return;
+        }
+        if self.fonts.is_some() && raw == self.attributes {
+            props.fonts.clone_from(&self.fonts);
+            props.font_family.clone_from(&self.family);
+            props.authored_east_asia_font_hint = self.east_asia_hint;
+            props.authored_east_asia_font_name = self.east_asia_name;
+            return;
+        }
+        DocumentParser::apply_run_fonts(element, props);
+        raw.clone_into(&mut self.attributes);
+        self.fonts.clone_from(&props.fonts);
+        self.family.clone_from(&props.font_family);
+        self.east_asia_hint = props.authored_east_asia_font_hint;
+        self.east_asia_name = props.authored_east_asia_font_name;
+    }
+}
+
 /// Collected state for a `w:ruby` (phonetic guide, ECMA-376 Part 1 §17.3.3.25)
 /// element while the parser is inside it. The `w:rt` guide text is consumed by
 /// a dedicated subtree walk (so it never leaks into the body text), while the
@@ -519,6 +555,7 @@ impl DocumentParser {
                 .map(XmlNodeId::new)
         };
         let mut buf = Vec::new();
+        let mut recent_fonts = RecentRunFonts::default();
         let mut document = Document::default();
         let mut current_paragraph: Option<Paragraph> = None;
         // Word serializes display equations as `w:p > m:oMathPara`. The
@@ -2097,7 +2134,7 @@ impl DocumentParser {
                                     parsing_paragraph_run_props,
                                     &mut current_paragraph_run_props,
                                     &mut current_run_props,
-                                    |props| Self::apply_run_fonts(e, props),
+                                    |props| recent_fonts.apply(e, props),
                                 );
                             }
                         }
@@ -3912,7 +3949,7 @@ impl DocumentParser {
                                 parsing_paragraph_run_props,
                                 &mut current_paragraph_run_props,
                                 &mut current_run_props,
-                                |props| Self::apply_run_fonts(e, props),
+                                |props| recent_fonts.apply(e, props),
                             );
                         }
                     }
@@ -9074,9 +9111,7 @@ impl DocumentParser {
         props.authored_east_asia_font_name = Some(authored_name);
         fonts.drop_names_shadowed_by_themes();
         if props.font_family.is_none() {
-            if let Some(family) = fonts.preferred_latin() {
-                props.font_family = Some(Rc::from(family));
-            }
+            props.font_family = fonts.ascii.as_ref().or(fonts.h_ansi.as_ref()).cloned();
         }
     }
 
@@ -14105,6 +14140,43 @@ mod tests {
         assert_eq!(paragraph.runs[0].text, "Hello");
         assert_eq!(paragraph.runs[1].text, PAGE_BREAK_STR);
         assert_eq!(paragraph.runs[2].text, "world");
+    }
+
+    #[test]
+    fn repeated_run_fonts_preserve_hints_themes_and_existing_slots() {
+        let mut cache = RecentRunFonts::default();
+        let mut plain = BytesStart::new("w:rFonts");
+        plain.push_attribute(("w:ascii", "Face"));
+        let mut themed = plain.clone();
+        themed.push_attribute(("w:eastAsia", "Shadowed"));
+        themed.push_attribute(("w:eastAsiaTheme", "minorEastAsia"));
+        themed.push_attribute(("w:hint", "eastAsia"));
+        let empty = BytesStart::new("w:rFonts");
+        for element in [&empty, &themed, &plain, &themed] {
+            let mut expected = RunProperties::default();
+            DocumentParser::apply_run_fonts(element, &mut expected);
+            let mut actual = RunProperties::default();
+            cache.apply(element, &mut actual);
+            assert_eq!(actual, expected);
+            let mut repeated = RunProperties::default();
+            cache.apply(element, &mut repeated);
+            assert_eq!(repeated, expected);
+            if let (Some(before), Some(after)) = (&actual.font_family, &repeated.font_family) {
+                assert!(std::rc::Rc::ptr_eq(before, after));
+            }
+            let mut merged = RunProperties {
+                fonts: Some(RunFonts {
+                    complex: Some("Keep".into()),
+                    ..Default::default()
+                }),
+                font_family: Some("Existing".into()),
+                ..Default::default()
+            };
+            let mut expected = merged.clone();
+            DocumentParser::apply_run_fonts(element, &mut expected);
+            cache.apply(element, &mut merged);
+            assert_eq!(merged, expected);
+        }
     }
 
     #[test]
