@@ -4901,7 +4901,10 @@ fn formulas_read_the_same(was: &Workbook, is: &Workbook) -> bool {
             book.full_calculation_on_load,
         )
     };
-    let asks_for_looks = |formula: &str| formula.to_ascii_uppercase().contains("CELL(");
+    let asks_for_looks = |formula: &str| {
+        let mut parts = formula.as_bytes().windows(5);
+        parts.any(|part| part.eq_ignore_ascii_case(b"CELL("))
+    };
     settings(was) == settings(is)
         && is.full_precision
         && !is.full_calculation_on_load
