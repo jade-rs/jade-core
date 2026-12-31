@@ -18,8 +18,8 @@ use web_sys::{
 };
 
 use crate::canvas_renderer::{
-    CanvasRenderer, EditRenderKind, FieldDateTime, LazyEditPaint, TableResizeHandleKind,
-    TableResizeMetadata, TableRowResizeHandleKind,
+    CanvasRenderer, EditRenderKind, FieldDateTime, LazyEditPaint, RenderSource,
+    TableResizeHandleKind, TableResizeMetadata, TableRowResizeHandleKind,
 };
 use crate::commands::apply_underline::ApplyUnderlineCommand;
 use crate::commands::bookmark::{
@@ -9018,8 +9018,11 @@ impl OffscreenDocumentView {
                     }
                     // Use _rc variant to avoid cloning the document (Rc is already shared).
                     renderer.prepare_wrap_cache_capacity(word_doc);
-                    renderer.render_with_numbering_rc(
-                        Rc::clone(document),
+                    renderer.render_with_numbering_source(
+                        RenderSource {
+                            document: Rc::clone(document),
+                            model: Some(word_doc),
+                        },
                         &options,
                         numbering_part.as_ref(),
                         header_lines.as_deref(),
@@ -9440,8 +9443,11 @@ impl OffscreenDocumentView {
                     renderer.restore_auxiliary_story_base(document, snapshot);
                 }
                 renderer.prepare_wrap_cache_capacity(word_doc);
-                renderer.render_with_numbering_rc(
-                    Rc::clone(document),
+                renderer.render_with_numbering_source(
+                    RenderSource {
+                        document: Rc::clone(document),
+                        model: Some(word_doc),
+                    },
                     &options,
                     numbering_part.as_ref(),
                     header_lines.as_deref(),
