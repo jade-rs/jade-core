@@ -1925,6 +1925,19 @@ impl XmlAttribute {
     /// hanging on whether the optimizer inlines quick-xml's attribute
     /// iterator here. Anything else returns `None` for the checked path.
     fn parse_plain_attributes(raw: &[u8]) -> Option<Vec<Self>> {
+        // A quoted value ends at its own quote. References and the three
+        // normalized whitespace bytes need quick-xml. Form feed stays literal.
+        const fn stops(quote: u8) -> [bool; 256] {
+            let mut stop = [false; 256];
+            stop[quote as usize] = true;
+            stop[b'&' as usize] = true;
+            stop[b'\t' as usize] = true;
+            stop[b'\n' as usize] = true;
+            stop[b'\r' as usize] = true;
+            stop
+        }
+        const DOUBLE: [bool; 256] = stops(b'"');
+        const SINGLE: [bool; 256] = stops(b'\'');
         if raw.is_empty() {
             return Some(Vec::new());
         }
@@ -1934,7 +1947,7 @@ impl XmlAttribute {
             .strip_prefix(b" w:val=\"")
             .and_then(|v| v.strip_suffix(b"\""))
         {
-            if !value.iter().any(|&b| matches!(b, 0..=0x1f | b'"' | b'&')) {
+            if !value.iter().any(|&byte| DOUBLE[byte as usize]) {
                 return Some(vec![Self {
                     name: "w:val".to_owned(),
                     value: String::from_utf8(value.to_vec()).ok()?,
@@ -1965,13 +1978,14 @@ impl XmlAttribute {
                 quick_xml::utils::trim_xml_start(sep).strip_prefix(b"=")?
             };
             let after = quick_xml::utils::trim_xml_start(after);
-            let quote = *after
-                .first()
-                .filter(|&&byte| byte == b'"' || byte == b'\'')?;
+            let quote = *after.first()?;
+            let stop = match quote {
+                b'"' => &DOUBLE,
+                b'\'' => &SINGLE,
+                _ => return None,
+            };
             let body = &after[1..];
-            let end = body
-                .iter()
-                .position(|&byte| byte == quote || matches!(byte, 0..=0x1f | b'&'))?;
+            let end = body.iter().position(|&byte| stop[byte as usize])?;
             if body[end] != quote {
                 return None;
             }
