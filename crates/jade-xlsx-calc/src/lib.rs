@@ -211,7 +211,7 @@ pub struct Session {
 
 impl Session {
     /// Notes that the workbook went back to holding `values`, and other
-    /// cached values in `formulas`, as Undo and Redo of typing have it. The
+    /// cached values in `formulas`, as Undo, Redo and pastes have it. The
     /// next [`reevaluate`] sets the values along with those typed, and
     /// answers for the formulas whether or not anything reaches them. None of
     /// the cells may hold a formula before or after.
@@ -222,6 +222,11 @@ impl Session {
     ) {
         self.values_put_back.extend(values);
         self.formulas_put_back.extend(formulas);
+    }
+
+    /// How many values wait for the next evaluation to set them.
+    pub fn waiting(&self) -> usize {
+        self.values_put_back.len()
     }
 }
 
