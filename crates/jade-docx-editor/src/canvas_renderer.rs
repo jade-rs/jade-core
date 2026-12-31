@@ -4675,6 +4675,7 @@ pub struct LocalTextEditCache {
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+    frame_free: Option<(usize, usize)>,
     no_floating_tables: bool,
     no_page_relative_drawings: bool,
 }
@@ -4811,6 +4812,9 @@ enum DeletedRunsWitness {
 struct HorizontalFloatWrapCache {
     document: std::rc::Weak<Document>,
     witness: Option<usize>,
+    /// Half-open body interval inspected for a bounded redraw. Even
+    /// collapsed paragraphs must have no frame for this fact to hold.
+    frame_free: Option<(usize, usize)>,
     no_floating_tables: bool,
     /// Square wraps still guard seek replay, but only a page-relative
     /// top/bottom drawing needs the section-wide search for preceding breaks.
@@ -4830,6 +4834,7 @@ impl HorizontalFloatWrapCache {
     fn get(&mut self, document: &Rc<Document>) -> bool {
         let identity = Rc::downgrade(document);
         if !self.document.ptr_eq(&identity) {
+            self.frame_free = None;
             self.witness = horizontal_float_wrap_witness(document);
             // No wrapping table or page-relative drawing precedes the first
             // wrapping element. Check both in one pass so a square drawing
@@ -7065,6 +7070,7 @@ where
     current_font: RefCell<Option<Rc<str>>>,
     /// Tracks the currently set fill color to avoid redundant set_fill_style_str calls.
     current_fill_color: RefCell<Option<Rc<str>>>,
+    control_mark_color: OnceCell<Rc<str>>,
     /// Reusable buffers for the direct canvas text batch path.
     text_batch_scratch: RefCell<TextBatchScratch>,
     /// Empty outside paragraph layout. Reusing its capacity avoids allocating
@@ -13732,6 +13738,7 @@ where
             document_east_asian_rules: EastAsianLineBreakingRules::default(),
             current_font: RefCell::new(None),
             current_fill_color: RefCell::new(None),
+            control_mark_color: OnceCell::new(),
             text_batch_scratch: RefCell::new(TextBatchScratch::default()),
             paragraph_run_scratch: Vec::new(),
             render_pass_arena: Rc::new(RefCell::new(Bump::new())),
@@ -14870,13 +14877,16 @@ where
 
     /// Sets the canvas fill style only when it differs from the cached value.
     #[inline]
-    fn set_fill_style_if_changed(&self, color: &str) -> bool {
+    fn set_fill_style_if_changed(&self, color: &Rc<str>) -> bool {
         let mut current = self.current_fill_color.borrow_mut();
-        if current.as_deref() == Some(color) {
+        if current
+            .as_ref()
+            .is_some_and(|active| Rc::ptr_eq(active, color) || active == color)
+        {
             return false;
         }
         self.host.painter().set_fill_style_str(color);
-        *current = Some(Rc::from(color));
+        *current = Some(Rc::clone(color));
         true
     }
 
@@ -19930,6 +19940,7 @@ where
             footnote_surface_layout: None,
             no_horizontal_float_wrap: float_cache.is_some_and(|cache| cache.witness.is_none()),
             horizontal_float_wrap_witness: float_cache.and_then(|cache| cache.witness),
+            frame_free: float_cache.and_then(|cache| cache.frame_free),
             no_page_relative_drawings: float_cache.is_some_and(|c| c.no_page_relative_drawings),
             no_floating_tables: float_cache.is_some_and(|c| c.no_floating_tables),
         }
@@ -20044,8 +20055,21 @@ where
         // Only this operation proves every other body element remained at
         // its old index. Structural edits and table stories discard the map.
         let mut hashes = std::mem::take(&mut cache.body_hashes);
+        let frame_free = cache.frame_free;
         self.restore_edit_feature_cache(cache, document, &[paragraph]);
         if let Some(index) = model.top_level_body_index(paragraph_index) {
+            if let Some((start, end)) = frame_free {
+                if self
+                    .horizontal_float_wrap_cache
+                    .document
+                    .ptr_eq(&Rc::downgrade(document))
+                    && (index < start
+                        || index >= end
+                        || Self::paragraph_frame_properties(paragraph).is_none())
+                {
+                    self.horizontal_float_wrap_cache.frame_free = frame_free;
+                }
+            }
             if let Some(slot) = hashes.get_mut(index) {
                 *slot = None;
             }
@@ -20180,6 +20204,7 @@ where
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
+            self.horizontal_float_wrap_cache.frame_free = None;
             // A certified text edit can change drawing anchors and move a
             // table, but cannot add or convert a top-level table.
             self.horizontal_float_wrap_cache.no_floating_tables = cache.no_floating_tables;
@@ -23313,19 +23338,10 @@ where
                                 if !self.allows_paragraph_frames() {
                                     return true;
                                 }
-                                let next_element = body_element_index + 1;
-                                !body.elements[next_element..end].iter().enumerate().any(
-                                    |(offset, element)| {
-                                        let index = next_element + offset;
-                                        element
-                                            .as_paragraph()
-                                            .and_then(Self::paragraph_frame_properties)
-                                            .is_some()
-                                            && options
-                                                .collapsed_blocks()
-                                                .binary_search(&index)
-                                                .is_err()
-                                    },
+                                self.band_tail_without_visible_frame(
+                                    &body.elements,
+                                    body_element_index + 1..end,
+                                    options.collapsed_blocks(),
                                 )
                             })
                     {
@@ -33676,6 +33692,38 @@ where
         Self::paragraph_frame_properties(paragraph)
     }
 
+    // Repeated edits on the same page can retain thousands of following
+    // paragraphs. Remember a frame-free interval on this document so only
+    // the first edit needs to visit all those paragraphs.
+    fn band_tail_without_visible_frame(
+        &mut self,
+        elements: &[BodyElement],
+        tail: std::ops::Range<usize>,
+        collapsed: &[usize],
+    ) -> bool {
+        let cached = &mut self.horizontal_float_wrap_cache.frame_free;
+        if cached.is_some_and(|(start, end)| start <= tail.start && tail.end <= end) {
+            return true;
+        }
+        let mut hidden = false;
+        for index in tail.clone() {
+            if elements[index]
+                .as_paragraph()
+                .and_then(Self::paragraph_frame_properties)
+                .is_some()
+            {
+                if collapsed.binary_search(&index).is_err() {
+                    return false;
+                }
+                hidden = true;
+            }
+        }
+        if !hidden && !tail.is_empty() {
+            *cached = Some((tail.start, tail.end));
+        }
+        true
+    }
+
     fn allows_paragraph_frames(&self) -> bool {
         !self.rendering_note_story
             && !self.pageless_mode
@@ -41479,7 +41527,7 @@ where
                     text_style.letter_spacing_px = 0.0;
                 }
                 if self.should_draw_current_page_for_render() {
-                    self.set_fill_style_if_changed(text_style.fill_color.as_ref());
+                    self.set_fill_style_if_changed(&text_style.fill_color);
                 }
                 let text_y = if let Some((page, line)) = printed_line.filter(|_| {
                     style.script_shift_px != 0.0
@@ -50178,10 +50226,10 @@ where
         // Arabic painting uses logical text for joining and the individual
         // visual cluster positions for spacing and marks.
         if glyph_steps.len() > 1
-            && !crate::draw_command::executor::text_has_arabic(&segment.text)
             && glyph_steps.windows(2).all(|pair| {
                 pair[0].text_start == pair[1].text_end && pair[0].font_slot == pair[1].font_slot
             })
+            && !crate::draw_command::executor::text_has_arabic(&segment.text)
         {
             glyph_steps[0].text_start = glyph_steps.last().unwrap().text_start;
             glyph_steps.truncate(1);
@@ -51140,7 +51188,7 @@ where
             &self.host.painter(),
             &style.resolved.font_descriptor_latin_ascii,
         );
-        self.set_fill_style_if_changed(self.resolved_style_fill_color(style, None).as_ref());
+        self.set_fill_style_if_changed(&self.resolved_style_fill_color(style, None));
     }
 
     fn resolve_applied_run_style_cached_rc(
@@ -51744,8 +51792,14 @@ where
 
     fn cmd_control_mark_style(&self, style: &AppliedRunStyle) -> CmdTextStyle {
         // Marks use a fixed color, so skip automatic color/background resolution.
-        let mut command_style =
-            Self::cmd_text_style_with_colors(style, Rc::from(CONTROL_MARK_COLOR), None);
+        let mut command_style = Self::cmd_text_style_with_colors(
+            style,
+            Rc::clone(
+                self.control_mark_color
+                    .get_or_init(|| Rc::from(CONTROL_MARK_COLOR)),
+            ),
+            None,
+        );
         command_style.strike = false;
         command_style.underline = false;
         command_style
@@ -67457,6 +67511,86 @@ mod tests {
     }
 
     #[test]
+    fn local_text_edit_cache_rechecks_frames_in_the_retained_tail() {
+        let mut document = horizontal_wrap_textbox_document(WrapMode::Square);
+        let elements = &mut document.body.as_mut().unwrap().elements;
+        elements.extend(
+            (0..2)
+                .map(|_| BodyElement::from_paragraph(band_test_paragraph(vec![band_plain_run()]))),
+        );
+        let mut model = WordDocument::from_document(document);
+        let (mut renderer, _) = recording_renderer();
+        let doc = model.document.as_ref().unwrap();
+        renderer.last_document = Some(Rc::clone(doc));
+        renderer.horizontal_float_wrap_cache.get(doc);
+        assert!(renderer.band_tail_without_visible_frame(
+            &doc.body.as_ref().unwrap().elements,
+            1..3,
+            &[]
+        ));
+        assert_eq!(
+            renderer.horizontal_float_wrap_cache.frame_free,
+            Some((1, 3))
+        );
+        let surface = model.surface_index_for_body(2).unwrap();
+        for framed in [false, true] {
+            let cache = renderer.local_text_edit_cache();
+            renderer.drop_document_cache();
+            let doc = Rc::make_mut(model.document.as_mut().unwrap());
+            let last = doc.body.as_mut().unwrap().elements[2]
+                .as_paragraph_mut()
+                .unwrap();
+            last.runs[0].text.push('a');
+            if framed {
+                last.properties.get_or_insert_with(Default::default).frame =
+                    Some(ParagraphFrame::default());
+            }
+            renderer.restore_local_text_edit_cache(cache, &model, surface);
+            let doc = model.document.as_ref().unwrap();
+            renderer.last_document = Some(Rc::clone(doc));
+            renderer.horizontal_float_wrap_cache.get(doc);
+            assert_eq!(
+                renderer.horizontal_float_wrap_cache.frame_free,
+                (!framed).then_some((1, 3))
+            );
+            let tail = &doc.body.as_ref().unwrap().elements;
+            assert!(renderer.band_tail_without_visible_frame(tail, 2..3, &[2]));
+            assert_eq!(
+                renderer.band_tail_without_visible_frame(tail, 2..3, &[]),
+                !framed
+            );
+        }
+        let mut replacement = Rc::clone(model.document.as_ref().unwrap());
+        Rc::make_mut(&mut replacement)
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .swap(1, 2);
+        renderer
+            .horizontal_float_wrap_cache
+            .get(model.document.as_ref().unwrap());
+        assert!(renderer.band_tail_without_visible_frame(
+            &model
+                .document
+                .as_ref()
+                .unwrap()
+                .body
+                .as_ref()
+                .unwrap()
+                .elements,
+            1..2,
+            &[]
+        ));
+        renderer.horizontal_float_wrap_cache.get(&replacement);
+        assert!(!renderer.band_tail_without_visible_frame(
+            &replacement.body.as_ref().unwrap().elements,
+            1..2,
+            &[]
+        ));
+    }
+
+    #[test]
     fn local_text_edit_cache_rechecks_page_anchors_beyond_a_square_wrap() {
         let mut document = horizontal_wrap_textbox_document(WrapMode::Square);
         let elements = &mut document.body.as_mut().unwrap().elements;
@@ -77738,6 +77872,23 @@ mod tests {
             ops.contains(&Op::SetFillStyle(CONTROL_MARK_COLOR.to_string())),
             "mark should use its own colour, not the run's: {ops:?}"
         );
+    }
+
+    #[test]
+    fn fill_tracking_reuses_owned_colors_and_compares_distinct_allocations() {
+        let (renderer, painter) = recording_renderer();
+        let color: Rc<str> = Rc::from("#123456");
+        let same: Rc<str> = Rc::from(color.as_ref());
+        assert!(renderer.set_fill_style_if_changed(&color));
+        assert!(!renderer.set_fill_style_if_changed(&color));
+        assert!(!renderer.set_fill_style_if_changed(&same));
+        assert!(Rc::ptr_eq(
+            renderer.current_fill_color.borrow().as_ref().unwrap(),
+            &color
+        ));
+        renderer.reset_fill_style_state();
+        assert!(renderer.set_fill_style_if_changed(&same));
+        assert_eq!(painter.count(|op|matches!(op,jade_painter::recording::Op::SetFillStyle(value) if value==color.as_ref())),2);
     }
 
     #[test]

@@ -12666,7 +12666,16 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     let mut current_width = 0.0;
     let mut current_line_indent = paragraph_style.line_indent(0);
     let mut current_line_leaders: Vec<TabLeaderSegment> = Vec::new();
-    let mut current_line_clusters: Vec<InlineCluster> = Vec::new();
+    // A cluster holds glyph and font measurements. Copying the first few
+    // dozen on every vector growth is costly during incremental layout.
+    // Bound both the initial allocation and the amount of text inspected.
+    const CLUSTER_HINT_LIMIT: usize = 64;
+    let first_cluster_hint = if text.len() <= 3 * CLUSTER_HINT_LIMIT {
+        text.chars().count().min(CLUSTER_HINT_LIMIT)
+    } else {
+        CLUSTER_HINT_LIMIT
+    };
+    let mut current_line_clusters: Vec<InlineCluster> = Vec::with_capacity(first_cluster_hint);
     let mut current_line_tab_stops: Vec<TabStopSegment> = Vec::new();
     let mut picture_tab_space_advances = smallvec::SmallVec::<[(usize, f64); 4]>::new();
     let mut picture_tab_end_spaces = None;
@@ -15055,6 +15064,12 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         &mut pending_leading_width,
                     );
                     pending_leading_width = 0.0;
+                    // The preceding line is a better estimate once we know
+                    // how many glyphs this particular column can hold.
+                    let previous_count = current_line_clusters
+                        .len()
+                        .min(CLUSTER_HINT_LIMIT)
+                        .next_power_of_two();
                     lines.push(WrappedLine {
                         segments: std::mem::take(&mut current_line),
                         break_kind: LineBreakKind::Soft,
@@ -15066,6 +15081,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         clusters: std::mem::take(&mut current_line_clusters),
                         hyphen: None,
                     });
+                    let remaining_bytes =
+                        text.len().saturating_sub(grapheme_start_abs - base_offset);
+                    current_line_clusters.reserve_exact(previous_count.min(remaining_bytes));
                     if candidate_auto_space_leading > 0.0 && !is_whitespace {
                         dropped_auto_space.push((grapheme_start_abs, candidate_auto_space_leading));
                     }

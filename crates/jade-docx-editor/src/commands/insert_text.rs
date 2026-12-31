@@ -35,12 +35,13 @@ pub struct InsertTextCommand {
     previous_revision_id: Option<u32>,
     /// Package snapshot for cross-container replacements and structural note
     /// edits, whose raw part XML cannot be restored from paragraph models.
-    previous_snapshot: Option<crate::word_document::WordDocumentSnapshot>,
+    /// Keep this out of the allocation for each ordinary typed character.
+    previous_snapshot: Option<Box<crate::word_document::WordDocumentSnapshot>>,
     /// Undo for a replacement that rewrites its paragraphs without removing
     /// any: a tracked one across sibling paragraphs (it marks the text and
     /// paragraph marks deleted) or one across containers.
     in_place: Option<ParagraphRangeUndo>,
-    note_range_deletion: Option<DeleteTextCommand>,
+    note_range_deletion: Option<Box<DeleteTextCommand>>,
     paragraph_index: usize,
 }
 
@@ -164,7 +165,7 @@ impl InsertTextCommand {
 
         if let Some(scope) = self.table_deletion.filter(|_| self.text.is_empty()) {
             if let Some(snapshot) = delete_range_with_tables(ctx, start, end, scope)? {
-                self.previous_snapshot = Some(snapshot);
+                self.previous_snapshot = Some(Box::new(snapshot));
                 self.previous_selection = previous_selection;
                 self.in_place = None;
                 self.note_range_deletion = None;
@@ -296,7 +297,7 @@ impl InsertTextCommand {
                 tracked_range.finish(ctx);
             }
             self.in_place = tracked_range;
-            self.previous_snapshot = snapshot;
+            self.previous_snapshot = snapshot.map(Box::new);
             *ctx.selection = Some(SelectionRange::collapsed(
                 ctx.document
                     .model_to_rendered_text_position(TextPosition::new(
@@ -345,7 +346,7 @@ impl InsertTextCommand {
                     ctx.document.restore_snapshot(snapshot);
                     return Err(error);
                 }
-                self.previous_snapshot = Some(snapshot);
+                self.previous_snapshot = Some(Box::new(snapshot));
             } else {
                 // Undo splits the following paragraph back into the removed
                 // ones, as for a join, and rolls back the XML; a snapshot of
@@ -379,7 +380,7 @@ impl InsertTextCommand {
         {
             let mut command = DeleteTextCommand::new(self.range, DeleteDirection::Backward);
             command.apply(ctx)?;
-            self.note_range_deletion = Some(command);
+            self.note_range_deletion = Some(Box::new(command));
             return Ok(());
         }
 
@@ -545,7 +546,7 @@ impl InsertTextCommand {
                 range_undo.finish(ctx);
             }
             self.in_place = range_undo;
-            self.previous_snapshot = snapshot;
+            self.previous_snapshot = snapshot.map(Box::new);
             let new_focus = ctx
                 .document
                 .model_to_rendered_text_position(TextPosition::new(
@@ -853,7 +854,8 @@ impl InsertTextCommand {
                 } else {
                     ctx.document.snapshot()
                 };
-                self.previous_snapshot = Some(snapshot.ok_or(CommandError::DocumentUnavailable)?);
+                self.previous_snapshot =
+                    Some(Box::new(snapshot.ok_or(CommandError::DocumentUnavailable)?));
             } else {
                 self.raw_xml_undo.begin(ctx);
                 let mut previous_paragraphs =
@@ -1268,7 +1270,7 @@ impl InsertTextCommand {
         self.note_range_deletion = None;
         self.previous_paragraphs = None;
         self.previous_runs = None;
-        self.previous_snapshot = Some(snapshot);
+        self.previous_snapshot = Some(Box::new(snapshot));
         self.previous_selection = previous_selection;
         self.paragraph_index = start.paragraph;
         Ok(())
@@ -1291,7 +1293,7 @@ impl Command for InsertTextCommand {
         self.raw_xml_undo.finish(ctx, result.is_ok());
         if result.is_err() {
             if let Some(snapshot) = self.previous_snapshot.take() {
-                ctx.document.restore_snapshot(snapshot);
+                ctx.document.restore_snapshot(*snapshot);
             }
         }
         result
@@ -1332,7 +1334,7 @@ impl Command for InsertTextCommand {
                 return Ok(());
             }
             if let Some(snapshot) = self.previous_snapshot.take() {
-                ctx.document.restore_snapshot(snapshot);
+                ctx.document.restore_snapshot(*snapshot);
                 *ctx.selection = self.previous_selection;
                 return Ok(());
             }
