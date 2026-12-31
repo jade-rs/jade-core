@@ -1,7 +1,8 @@
 use super::insert_paragraph_break::InsertParagraphBreakCommand;
 use super::insert_text::InsertTextCommand;
+use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
-use crate::word_document::{WordDocument, WordDocumentSnapshot};
+use crate::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessCommand;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
@@ -10,14 +11,22 @@ use jade_docx_reader::PAGE_BREAK_STR;
 /// Windows Word inserts a dedicated paragraph for the ribbon/keyboard page break.
 pub struct InsertManualPageBreakCommand {
     range: SelectionRange,
-    before: Option<(WordDocumentSnapshot, Option<SelectionRange>)>,
+    applied: Vec<Step>,
+    previous_selection: Option<SelectionRange>,
+}
+
+/// One part of the edit, with what undoes it.
+enum Step {
+    Command(Box<dyn Command>),
+    Edit(EditCheckpoint),
 }
 
 impl InsertManualPageBreakCommand {
     pub fn new(range: SelectionRange) -> Self {
         Self {
             range,
-            before: None,
+            applied: Vec::new(),
+            previous_selection: None,
         }
     }
 
@@ -33,7 +42,49 @@ impl InsertManualPageBreakCommand {
             || matches!(start, Some((_, true, _))) && start == end
     }
 
-    fn insert(&self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+    fn run(
+        &mut self,
+        mut command: impl Command + 'static,
+        ctx: &mut CommandContext<'_>,
+    ) -> CommandResult<()> {
+        command.apply(ctx)?;
+        self.applied.push(Step::Command(Box::new(command)));
+        Ok(())
+    }
+
+    /// Runs an edit of the document that changes no more than `scope`.
+    fn edit<T>(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        scope: EditScope,
+        edit: impl FnOnce(&mut WordDocument) -> Result<T, String>,
+    ) -> CommandResult<T> {
+        let checkpoint = EditCheckpoint::begin(ctx, scope)?;
+        match edit(ctx.document) {
+            Ok(value) => {
+                self.applied.push(Step::Edit(checkpoint.finish(ctx)));
+                Ok(value)
+            }
+            Err(error) => {
+                checkpoint.abort(ctx)?;
+                Err(CommandError::Custom(error))
+            }
+        }
+    }
+
+    /// Undoes the parts that were applied, last first.
+    fn undo_applied(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        while let Some(step) = self.applied.pop() {
+            match step {
+                Step::Command(mut command) => command.undo(ctx)?,
+                Step::Edit(checkpoint) => checkpoint.undo(ctx)?,
+            }
+        }
+        *ctx.selection = self.previous_selection;
+        Ok(())
+    }
+
+    fn insert(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let (start, _) = self.range.normalized();
         let (_, before_table, _) = ctx
             .document
@@ -45,13 +96,16 @@ impl InsertManualPageBreakCommand {
         } else {
             *ctx.selection = Some(self.range);
             if !self.range.is_collapsed() {
-                InsertTextCommand::new(self.range, String::new(), None).apply(ctx)?;
+                self.run(InsertTextCommand::new(self.range, String::new(), None), ctx)?;
             }
             let caret = ctx.selection.ok_or(CommandError::InvalidSelection)?.focus;
             if caret.offset == 0 {
                 caret.paragraph
             } else {
-                InsertParagraphBreakCommand::new(SelectionRange::collapsed(caret)).apply(ctx)?;
+                self.run(
+                    InsertParagraphBreakCommand::new(SelectionRange::collapsed(caret)),
+                    ctx,
+                )?;
                 ctx.selection
                     .ok_or(CommandError::InvalidSelection)?
                     .focus
@@ -59,16 +113,23 @@ impl InsertManualPageBreakCommand {
             }
         };
 
-        let paragraph = ctx
+        let scope = ctx
             .document
-            .insert_manual_page_break_paragraph(anchor)
-            .map_err(CommandError::Custom)?;
+            .containing_body_index(anchor)
+            .map_or(EditScope::Document, EditScope::BodyElement);
+        let paragraph = self.edit(ctx, scope, |document| {
+            document.insert_manual_page_break_paragraph(anchor)
+        })?;
         let at_break = SelectionRange::collapsed(TextPosition::new(paragraph, 0));
-        InsertTextCommand::new(at_break, PAGE_BREAK_STR.to_owned(), None).apply(ctx)?;
+        self.run(
+            InsertTextCommand::new(at_break, PAGE_BREAK_STR.to_owned(), None),
+            ctx,
+        )?;
         if ctx.document.revision_session().is_some() {
-            ctx.document
-                .mark_inserted_paragraph_break(paragraph)
-                .map_err(CommandError::Custom)?;
+            let scope = EditScope::Paragraphs(Some((paragraph, paragraph)));
+            self.edit(ctx, scope, |document| {
+                document.mark_inserted_paragraph_break(paragraph)
+            })?;
         }
         if !before_table {
             *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
@@ -86,7 +147,7 @@ impl Command for InsertManualPageBreakCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        self.before = None;
+        self.applied.clear();
         if !Self::supports(ctx.document, self.range) {
             return Err(CommandError::UnsupportedSelection);
         }
@@ -110,28 +171,19 @@ impl Command for InsertManualPageBreakCommand {
                 )
                 .map_err(CommandError::Custom)?;
         }
-        let snapshot = ctx
-            .document
-            .snapshot_including_package()
-            .ok_or(CommandError::DocumentUnavailable)?;
-        let previous_selection = *ctx.selection;
+        self.previous_selection = *ctx.selection;
         if let Err(error) = self.insert(ctx) {
-            ctx.document.restore_snapshot(snapshot);
-            *ctx.selection = previous_selection;
+            self.undo_applied(ctx)?;
             return Err(error);
         }
-        self.before = Some((snapshot, previous_selection));
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let (snapshot, selection) = self
-            .before
-            .take()
-            .ok_or_else(|| CommandError::Custom("missing page-break undo state".into()))?;
-        ctx.document.restore_snapshot(snapshot);
-        *ctx.selection = selection;
-        Ok(())
+        if self.applied.is_empty() {
+            return Err(CommandError::Custom("missing page-break undo state".into()));
+        }
+        self.undo_applied(ctx)
     }
 
     fn history_render_footprint(&self) -> HistoryRenderFootprint {

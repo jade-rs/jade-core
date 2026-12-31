@@ -248,3 +248,122 @@ fn formatting_and_geometry_edits_and_their_undo_match_a_fresh_open() {
         }
     }
 }
+
+/// Lines wrapped for a page geometry are found again when it returns, so
+/// undoing and redoing a margin change wraps nothing.
+#[test]
+fn margins_that_return_reuse_the_lines_wrapped_for_them() {
+    let bytes = repeated_contract(3);
+    let mut document = open_with(&bytes, DEFAULT);
+    let margins = HeadlessCommand::SetPageMargins {
+        top: Some(60.0),
+        bottom: Some(60.0),
+        left: Some(120.0),
+        right: Some(60.0),
+        header: None,
+        footer: None,
+        gutter: None,
+    };
+    document.apply_commands(vec![margins], true).unwrap();
+    for step in ["undo", "redo"] {
+        let before = document.renderer().paragraph_wrap_cache_stats();
+        match step {
+            "undo" => document.undo().unwrap(),
+            _ => document.redo().unwrap(),
+        };
+        let after = document.renderer().paragraph_wrap_cache_stats();
+        assert!(after.hits > before.hits, "{step}: nothing was laid out");
+        assert_eq!(after.misses, before.misses, "{step}: lines wrapped again");
+        assert_matches_fresh_open(&document, DEFAULT, step);
+    }
+}
+
+/// With only the last pages painted, an undo of a whole-document edit places
+/// the paragraphs before them as they were. Every line must be where a
+/// document that paints everything has it, and the pages painted afterwards
+/// must be the ones a fresh open draws.
+#[test]
+fn far_paragraphs_return_to_where_a_full_layout_puts_them() {
+    let bytes = repeated_contract(10);
+    let edits: [NamedEdit; 3] = [
+        ("margins", |_| {
+            vec![HeadlessCommand::SetPageMargins {
+                top: Some(60.0),
+                bottom: None,
+                left: Some(120.0),
+                right: Some(60.0),
+                header: None,
+                footer: None,
+                gutter: None,
+            }]
+        }),
+        // The bottom margin alone moves page breaks, not lines.
+        ("bottom margin", |_| {
+            vec![HeadlessCommand::SetPageMargins {
+                top: None,
+                bottom: Some(140.0),
+                left: None,
+                right: None,
+                header: None,
+                footer: None,
+                gutter: None,
+            }]
+        }),
+        ("bold", |paragraph| {
+            vec![HeadlessCommand::SetBold {
+                start_paragraph: paragraph,
+                start_offset: 0,
+                end_paragraph: paragraph + 30,
+                end_offset: 0,
+                value: true,
+            }]
+        }),
+    ];
+    for display in [DEFAULT, PLAIN] {
+        let mut windowed = open_with(&bytes, display);
+        let mut full = open_with(&bytes, display);
+        let paragraph = common::paragraph_on_first_page(&mut windowed);
+        let pages = windowed.page_count();
+        assert!(pages > 20, "{pages} pages leave none far from the last");
+        // Lay the pages out as visible ones first, as opening the document in
+        // an editor does: the first undo returns to those placements.
+        windowed.set_paint_window(Some(0..pages));
+        windowed
+            .apply_commands((edits[0].1)(paragraph), true)
+            .unwrap();
+        windowed.undo().unwrap();
+        windowed.set_paint_window(Some(pages - 1..pages));
+        for (name, edit) in &edits {
+            for step in ["edit", "undo", "redo", "undo again"] {
+                let context = format!("{display:?} {name}: {step}");
+                let before = windowed.renderer().far_paragraph_hits();
+                for document in [&mut windowed, &mut full] {
+                    match step {
+                        "edit" => {
+                            document.apply_commands(edit(paragraph), true).unwrap();
+                        }
+                        "redo" => {
+                            document.redo().unwrap();
+                        }
+                        _ => {
+                            document.undo().unwrap();
+                        }
+                    }
+                }
+                let reused = windowed.renderer().far_paragraph_hits() - before;
+                if step.starts_with("undo") || step == "redo" {
+                    assert!(reused > 100, "{context}: only {reused} placed again");
+                }
+                assert_eq!(windowed.page_count(), full.page_count(), "{context}");
+                let lines = windowed.renderer().layout_debug_lines();
+                let expected = full.renderer().layout_debug_lines();
+                assert_eq!(lines.len(), expected.len(), "{context}: line count");
+                for (line, expected) in lines.iter().zip(&expected) {
+                    assert_eq!(format!("{line:?}"), format!("{expected:?}"), "{context}");
+                }
+            }
+        }
+        windowed.paint_stale_pages(0..usize::MAX).unwrap();
+        assert_matches_fresh_open(&windowed, display, &format!("{display:?} at the end"));
+    }
+}
