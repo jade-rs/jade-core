@@ -601,3 +601,17 @@ fn emptying_a_one_point_paragraph_matches_a_full_repaint() {
         ],
     );
 }
+
+#[test]
+fn typing_directly_under_an_inline_table_repaints_its_bottom_border() {
+    for (height, compact) in [(360, true), (2400, false)] {
+        let body = format!(
+            "{}{}{}",
+            text_paragraph("", "0 Body text before, gypsy"),
+            table("D9E2F3", 2, height, 0),
+            text_paragraph("", "after the table, gypsy quay"),
+        );
+        let taken = check_edits("immediately below a table", &package(&body, ""), 5, &TYPING);
+        assert_eq!(taken > 0, compact, "row height {height}");
+    }
+}
