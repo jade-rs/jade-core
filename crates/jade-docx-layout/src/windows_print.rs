@@ -60,6 +60,12 @@ pub fn vertical_advance_px(px: f64) -> f64 {
     units(px) / UNITS_PER_PX
 }
 
+/// Word gives the lower half of a vertically centered cell any odd
+/// 1/4096 pt unit. Return the upper inset in layout pixels.
+pub fn centered_cell_inset_px(spare_px: f64) -> f64 {
+    (units(spare_px.max(0.0)) * 0.5).floor() / UNITS_PER_PX
+}
+
 /// Each inline shape advances the print cursor by the complete printer
 /// dots in its line box, including the effect insets. A fractional dot
 /// cannot carry over to an adjacent drawing. Keep the frame itself intact.
@@ -175,6 +181,23 @@ fn significant(value: f64, digits: i32) -> f32 {
     ((value * factor).round() / factor) as f32
 }
 
+/// A 10 pt face has an 83-dot em and a 42-dot average at 600 dpi.
+/// At 99% its average drops to 41. Both the full cells and the PDF
+/// text matrix use that ratio, independently of the layout grid.
+pub fn fixed_face_scale(em_dots: f64, percent: u16) -> Option<f64> {
+    let average = (em_dots * 0.5).round();
+    let width = (average * f64::from(percent) / 100.0).floor();
+    (average.is_finite() && width >= 1.0).then(|| width / average)
+}
+
+pub fn pdf_horizontal_factor(horizontal: f32) -> f32 {
+    if horizontal == 1.0 {
+        1.0
+    } else {
+        significant(f64::from(horizontal), 5)
+    }
+}
+
 /// Metrics of the actual installed face. PDF always uses the unkerned width.
 #[derive(Clone, Copy)]
 pub struct DeviceGlyph {
@@ -189,6 +212,99 @@ pub struct DeviceGlyph {
 
 /// The optional second scalar selects the font's pair adjustment.
 pub type DeviceMetrics = fn(&str, bool, bool, u32, char, Option<char>) -> Option<DeviceGlyph>;
+
+/// Windows measures one font twice for w:textAlignment. Its design
+/// box sets the line anchor. The hinted box at the realized printer
+/// size sets the offset of that font's ink from the anchor.
+#[derive(Clone, Copy, Debug)]
+pub struct AlignmentMetrics {
+    pub units_per_em: f64,
+    pub ascent: i32,
+    pub descent: i32,
+    pub external_leading: i32,
+    pub hinted_ascent: i32,
+    pub hinted_descent: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AlignedFont {
+    pub above_px: f64,
+    pub below_px: f64,
+    pub offset_dots: i32,
+}
+
+fn alignment_offset(share: f64, east_asian: bool, ascent: i32, descent: i32) -> i32 {
+    if share == 0.0 {
+        ascent - 1
+    } else if share == 0.5 {
+        (ascent - descent + 1).div_euclid(2)
+    } else {
+        // Windows Word 16.0.19127 uses 497 thousandths of the
+        // Western descent, not half of it. For example, the 509-dot
+        // descent of a large Cambria face yields a 253-dot offset.
+        let factor = if east_asian { 750 } else { 497 };
+        -((descent * factor + 500) / 1000)
+    }
+}
+
+// A Windows host can lack the Japanese supplemental fonts. For these
+// faces GDI rounds the two design metrics independently at the printer
+// size (verified at 8 through 239 pixels per em). Keep the installed
+// face authoritative, and use the existing Word metrics only on a miss.
+fn mincho_alignment(family: &str, em: u32) -> Option<AlignmentMetrics> {
+    if !matches!(
+        family,
+        "MS Mincho" | "ＭＳ 明朝" | "MS 明朝" | "ＭＳ明朝" | "Yu Mincho" | "游明朝" | "YuMincho"
+    ) {
+        return None;
+    }
+    let (above, below, units) = crate::line_metrics::word_east_asian_font_vertical_units(family)?;
+    let units_per_em = f64::from(units);
+    let device = |v: f32| (f64::from(v) * f64::from(em) / units_per_em).round() as i32;
+    Some(AlignmentMetrics {
+        units_per_em,
+        ascent: above as i32,
+        descent: below as i32,
+        // The East Asian line box already includes its own leading.
+        external_leading: 0,
+        hinted_ascent: device(above),
+        hinted_descent: device(below),
+    })
+}
+
+/// Return the geometry of a top-, center- or bottom-aligned font.
+pub fn aligned_font(
+    descriptor: &str,
+    share: f64,
+    measure: fn(&str, bool, bool, u32) -> Option<AlignmentMetrics>,
+) -> Option<AlignedFont> {
+    let (points, family) = split_font_descriptor(descriptor)?;
+    let family = windows_metric_family(family.trim_matches(['\'', '"']));
+    let (bold, italic) = font_descriptor_style(descriptor);
+    let em = f64::from(points) * 96.0 / 72.0;
+    let dots = (em * DOTS_PER_PX).round() as u32;
+    let metrics = measure(family, bold, italic, dots).or_else(|| mincho_alignment(family, dots))?;
+    let scale = em / metrics.units_per_em;
+    let east = crate::line_metrics::word_east_asian_font_vertical_metrics_px(descriptor);
+    let offset = alignment_offset(share, east.is_some(), metrics.ascent, metrics.descent);
+    let (above, below) = east.unwrap_or_else(|| {
+        let leading = crate::line_metrics::external_leading(metrics.external_leading);
+        (
+            f64::from(metrics.ascent + leading) * scale,
+            f64::from(metrics.descent) * scale,
+        )
+    });
+    Some(AlignedFont {
+        above_px: above - f64::from(offset) * scale,
+        below_px: below + f64::from(offset) * scale,
+        offset_dots: alignment_offset(
+            share,
+            east.is_some(),
+            metrics.hinted_ascent,
+            metrics.hinted_descent,
+        ),
+    })
+}
 
 /// How a Word section maps logical pages onto printer paper. Two-up
 /// printing doubles the sheet along the page stacking direction. It
@@ -283,9 +399,17 @@ pub struct PrintLine {
     pub exact: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedBlank {
+    None,
+    Trailing,
+    Centered,
+}
+
 #[derive(Clone, Copy)]
 struct Advance {
-    em: f64,
+    em: f32,
+    horizontal: f32,
     design: f64,
     device: f64,
     script_gap: f64,
@@ -298,7 +422,7 @@ struct Advance {
     blank_sides: [u8; 2],
     /// Includes a removable blank even if wrapping already fitted the
     /// mark without recording a separate gap on this cluster.
-    trailing_blank: bool,
+    mixed_blank: MixedBlank,
     shared_blank: bool,
     plain_symbol: bool,
     word_space: bool,
@@ -329,6 +453,8 @@ pub struct PrintGlyph<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrintSpacing {
     starts_field: bool,
+    /// Zero is the default, unscaled run.
+    scale_percent: u16,
     tracking_px: f64,
     legacy: bool,
     auto_latin: bool,
@@ -344,6 +470,7 @@ pub struct PrintSpacing {
     latin_east_asia: bool,
     word_spaces_only: bool,
     omit_auto_after: bool,
+    justify_grid: bool,
 }
 
 /// Grid rules shared by every run in a paragraph. Table layout caches
@@ -351,6 +478,7 @@ pub struct PrintSpacing {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrintGridRules {
     balanced: bool,
+    justify_grid: bool,
     legacy: bool,
     auto_latin: bool,
     auto_digits: bool,
@@ -361,6 +489,7 @@ impl PrintGridRules {
     pub fn spacing(self, grid_px: f64) -> PrintSpacing {
         PrintSpacing {
             grid_px,
+            justify_grid: self.justify_grid && grid_px < 0.0,
             balanced: self.balanced,
             legacy: self.legacy,
             auto_latin: self.auto_latin,
@@ -392,6 +521,13 @@ impl PrintSpacing {
     /// changing the physical face or the Unicode script of the glyph.
     pub fn with_east_asian_hint(mut self, enabled: bool) -> Self {
         self.east_asian_hint = enabled;
+        self
+    }
+
+    pub fn with_character_scale(mut self, scale: f64) -> Self {
+        if scale != 1.0 {
+            self.scale_percent = (scale * 100.0).round() as u16;
+        }
         self
     }
 
@@ -443,6 +579,7 @@ impl PrintSpacing {
         };
         let rules = PrintGridRules {
             balanced: paragraph.balances_half_width_cells() && !paragraph.doc_grid_snap_to_chars,
+            justify_grid: pitch < 0.0 && matches!(paragraph.alignment.as_str(), "both" | "justify"),
             auto_latin: paragraph.east_asian_rules.auto_space_de != Some(false),
             auto_digits: paragraph.east_asian_rules.auto_space_dn != Some(false),
             legacy: paragraph
@@ -490,6 +627,11 @@ pub enum PrintAlignment {
     },
     TerminalStop {
         right: f64,
+        /// Whether a half-cell blank may be taken from the stop.
+        compress: bool,
+        /// Older alternative kinsoku gives up the closing bracket's
+        /// trailing half cell before it touches the inner blanks.
+        bracket_first: bool,
         legacy: bool,
         /// Older formatters spread whole dots from the right on the
         /// last line. A soft wrap still uses justified design advances.
@@ -587,6 +729,18 @@ impl PrintPage {
 
     /// A script is displaced in printer dots before the page transform.
     pub fn shifted_baseline(self, line: PrintLine, shift_px: f64) -> f64 {
+        self.y
+            .px(Self::line_dot::<false>(line) + dots(units(shift_px)), true)
+    }
+
+    /// The aligned runs share a device anchor. Add the hinted offset
+    /// before projecting back to page coordinates, even for vector PDF.
+    pub fn aligned_baselines(self, line: PrintLine) -> impl Fn(i32) -> f64 {
+        let dot = Self::line_dot::<true>(line);
+        move |offset| self.y.px(dot + f64::from(offset), true)
+    }
+
+    fn line_dot<const ALIGNED: bool>(line: PrintLine) -> f64 {
         let PrintLine {
             top_px,
             before_px,
@@ -602,13 +756,18 @@ impl PrintPage {
         let before = units(before_px);
         let span = units(height_px) + before;
         let after = units(after_px);
-        let local_bottom = dots(top - before) + dots(span + after);
+        // The printer advances to a paragraph and then applies its
+        // visible before-space. Rounding their sum can shift the minimum
+        // baseline either way by one dot, even on an automatic line.
+        let origin = dots(top - before);
+        let first_dot = origin + dots(before);
+        let local_bottom = origin + dots(span + after);
         let bottom = local_bottom.min(dots(top - before + span + after));
         let height = (height_px - minimum_extra_px) * DOTS_PER_PX;
         let ascent = ascent_px * DOTS_PER_PX;
         let descent = descent_px * DOTS_PER_PX;
         let leading = (leading_px - minimum_extra_px) * DOTS_PER_PX;
-        let y = if exact {
+        if exact {
             // The baseline is four fifths of the pitch. Word rounds
             // the two sides and the paragraph spaces independently,
             // returning at most one dot to the ascent when the local
@@ -619,7 +778,7 @@ impl PrintPage {
             let ascent = dots(pitch - below);
             let descent = dots(below);
             let y = local_bottom - dots(after) - descent;
-            let required = dots(top - before) + dots(before) + ascent;
+            let required = first_dot + ascent;
             let minimum = if before == 0.0 {
                 descent.min(dots(pitch) - ascent)
             } else {
@@ -640,12 +799,24 @@ impl PrintPage {
             } else {
                 (height - height.round()).max(0.0)
             };
-            let descent = (below - overflow / 2.0).round();
+            let descent = if ALIGNED {
+                // If the two sides meet at a half-dot, the upper side
+                // gets the odd dot. Compute twice the lower extent so
+                // the two terms cancel exactly at a centered anchor.
+                let below_twice = if overflow > 0.0 {
+                    height.round() + (descent - ascent)
+                } else {
+                    2.0 * below
+                };
+                ((below_twice - 1.0) * 0.5).ceil()
+            } else {
+                (below - overflow / 2.0).round()
+            };
             if after > 0.0 {
                 // After-spacing belongs to the final line. It can
                 // absorb a dot of overflow without moving its ascent.
                 (local_bottom - dots(after) - descent)
-                    .max(dots(top) + (ascent + leading).round())
+                    .max(first_dot + (ascent + leading).round())
                     .min(bottom - descent)
             } else {
                 bottom - descent
@@ -657,7 +828,7 @@ impl PrintPage {
             let below = height - ascent - descent;
             let trailing = below + after * 25.0 / (3.0 * UNITS_PER_PT);
             (local_bottom - trailing.round() - descent.round())
-                .max(dots(top) + ascent.round())
+                .max(first_dot + ascent.round())
                 .min(bottom - descent.round())
         } else if (leading * 2.0 + ascent + descent - height).abs() < 1e-4 {
             // A grid pitch is a local measure. At minimum spacing Word
@@ -671,8 +842,7 @@ impl PrintPage {
             start + ((band + ascent.round() - descent.round()) / 2.0).round()
         } else {
             dots(top + units(leading_px + ascent_px))
-        };
-        self.y.px(y + dots(units(shift_px)), true)
+        }
     }
 
     /// A leader has already been fitted to its tab stop on whole device
@@ -724,7 +894,8 @@ impl PrintPage {
                 }
             };
             let repeated = [Advance {
-                em,
+                em: em as f32,
+                horizontal: 1.0,
                 design: 0.0,
                 device: 0.0,
                 script_gap: 0.0,
@@ -733,7 +904,7 @@ impl PrintPage {
                 leading_dots: 0.0,
                 gap_before_next: false,
                 blank_sides: [0; 2],
-                trailing_blank: false,
+                mixed_blank: MixedBlank::None,
                 shared_blank: false,
                 plain_symbol: false,
                 word_space: false,
@@ -931,8 +1102,12 @@ impl PrintPage {
                 && text.starts_with(|c: char| ('\u{2000}'..='\u{2bff}').contains(&c));
             let fallback_math = symbol
                 && !spacing.east_asian_hint
-                && crate::line_metrics::word_circled_number_advance_px(text, glyph.descriptor)
-                    .is_some();
+                && crate::line_metrics::word_circled_number_advance_px(
+                    text,
+                    glyph.descriptor,
+                    crate::line_metrics::WordLayoutPlatform::Windows,
+                )
+                .is_some();
             let mut substituted_family = None;
             let native = device_face.and_then(|(measure, family, bold, italic)| {
                 if fixed && !text.is_ascii() {
@@ -981,12 +1156,15 @@ impl PrintPage {
             symbol_shaping |= kerned
                 && (symbol && !plain_symbol
                     || device_face.is_some_and(|(_, family, _, _)| family == "Meiryo UI"));
+            // Halfwidth kana and their punctuation use the same Japanese
+            // proportional face. Keep the glyph's measured width and
+            // the single grid interval even for Common-script marks.
             let proportional_cjk = !fixed
-                && full
+                && (full || cell == Some(0.5) && !text.is_ascii())
                 && native.is_some()
                 && crate::line_metrics::is_proportional_japanese_face(glyph.descriptor);
             proportional_cell = proportional_cell
-                && visible
+                && (visible || text == " ")
                 && spacing.tracking_px == 0.0
                 && (proportional_cjk
                     || !fixed
@@ -1046,6 +1224,9 @@ impl PrintPage {
             // Keep the decimal or grouping separator inside a numeric
             // run. Only its outer edges receive inter-script spacing.
             let digit = |s: &str| matches!(s.as_bytes(), [b'0'..=b'9']);
+            // A single-byte bracket keeps the Western face's advance.
+            // The gap next to a Japanese cell is fitted independently.
+            let bracket = matches!(text, "(" | ")" | "[" | "]");
             let numeric_separator = matches!(text, "," | ".")
                 && previous_text.is_some_and(digit)
                 && glyphs.peek().is_some_and(|g| digit(g.text));
@@ -1188,6 +1369,7 @@ impl PrintPage {
                             || native.is_some()
                                 && (text.len() == 1 && text.as_bytes()[0].is_ascii_alphanumeric()
                                     || symbol
+                                    || bracket
                                     || numeric_separator)
                     };
                 if mixed_cells {
@@ -1273,7 +1455,7 @@ impl PrintPage {
                     || ((before_cjk || cell_auto)
                         && (0.0..=em_px * 0.5).contains(&difference))
                     || (mixed_cells && before_cjk && (spacing.auto_latin || spacing.auto_digits) && difference > 0.0)
-                    || (mixed_cells && symbol && difference > 0.0)
+                    || (mixed_cells && (symbol || bracket) && difference > 0.0)
             });
             let mut bold_cell = None;
             let (advance, correction) = match text.as_bytes() {
@@ -1367,7 +1549,24 @@ impl PrintPage {
             // Windows measures fixed cells at the printer's average width
             // during wrapping. Realize the type and the extra gap separately
             // when a line spreads, or when a punctuation blank contracts.
-            let mut delta = actual - advance - correction - kern_px;
+            let mut horizontal = 1.0;
+            let mut design_advance = advance;
+            let mut design_correction = correction;
+            if spacing.scale_percent != 0 {
+                if !fixed || bold {
+                    return None;
+                }
+                let factor =
+                    crate::line_metrics::fixed_cell_scale(f64::from(spacing.scale_percent));
+                horizontal = fixed_face_scale(em.round(), spacing.scale_percent)?;
+                design_advance *= factor;
+                design_correction *= factor;
+            }
+            let mut delta = actual - design_advance - design_correction - kern_px;
+            if spacing.scale_percent != 0 && (delta - em_px * 0.25).abs() < 1e-5 {
+                // The inter-script space belongs to the preceding cell.
+                delta *= crate::line_metrics::fixed_cell_scale(f64::from(spacing.scale_percent));
+            }
             let simulated = text.is_ascii()
                 && matches!(
                     ascii,
@@ -1443,10 +1642,20 @@ impl PrintPage {
                     .is_some_and(|g| crate::line_wrap::punctuation_blank_before(g.text));
             // A kerned pair already used one half-cell. Only the remaining
             // blank participates in the line's compression.
-            let squeezed_pair = facing_blanks
+            let kerned_boundary = fixed
+                && full
                 && spacing.pair_kerning
-                && glyphs.peek().is_some_and(|g| g.spacing.pair_kerning)
-                && delta < -(em_px + grid_px) * 0.5 - 1e-5;
+                && delta < -(em_px + grid_px) * 0.5 - 1e-5
+                && glyphs.peek().is_some_and(|g| g.spacing.pair_kerning);
+            let squeezed_center = mixed_cells
+                && kerned_boundary
+                && glyphs.peek().is_some_and(|g| {
+                    crate::line_wrap::punctuation_blank_after(text)
+                        && crate::line_wrap::is_centred_mark(g.text)
+                        || crate::line_wrap::is_centred_mark(text)
+                            && crate::line_wrap::punctuation_blank_before(g.text)
+                });
+            let squeezed_pair = facing_blanks && kerned_boundary || squeezed_center;
             // Mixed Japanese text can expand a proportional word space
             // after fixed cells. Carry their pitch correction into the
             // expanded gap, retaining the face's PDF width for the blank.
@@ -1486,7 +1695,8 @@ impl PrintPage {
                         && !spacing.legacy
                         && (text == " " || delta > 0.0))
                 && (delta.abs() <= em_px * 0.505
-                    || facing_blanks && -delta <= em_px + correction + grid_px + tracking_px + 1e-5
+                    || (facing_blanks || squeezed_pair)
+                        && -delta <= em_px + correction + grid_px + tracking_px + 1e-5
                     // A short, manually broken line may spread a full
                     // ideograph by more than half an em. Keep the measured
                     // expansion on a filled line so the printer still
@@ -1550,7 +1760,7 @@ impl PrintPage {
             );
             let kana_kern = leading_kern + if gap_before_next { 0.0 } else { kana_kern };
             let tracking = units(spacing.tracking_px) / UNITS_PER_PX;
-            let design = ((advance + tracking * tracking_cells + design_grid_px + kern_px)
+            let design = ((design_advance + tracking * tracking_cells + design_grid_px + kern_px)
                 * DOTS_PER_PX
                 + blank_padding
                 + script_gap
@@ -1567,7 +1777,15 @@ impl PrintPage {
                         || !m.has_latin_positioning
                         || !crate::font_resolver::document_opentype_features_enabled()
                 });
-            let ink = if simulated {
+            let ink = if spacing.scale_percent != 0 {
+                // ASCII uses the scaled average width directly. Rounding
+                // half the full cell loses a dot on odd-height faces.
+                if text.is_ascii() || cell == Some(0.5) {
+                    ((em.round() * 0.5).round() * horizontal).round()
+                } else {
+                    (em.round() * horizontal * (advance / em_px)).round()
+                }
+            } else if simulated {
                 native.map_or_else(
                     || ((advance / em_px - 1.0 / 2048.0) * em.round()).round(),
                     |m| m.advance_dots,
@@ -1647,7 +1865,8 @@ impl PrintPage {
                 .map(f64::from)
                 .unwrap_or_else(|| ((width_em * 64000.0).round() / 64.0).round());
             advances.push(Advance {
-                em: em.round(),
+                em: em.round() as f32,
+                horizontal: horizontal as f32,
                 design,
                 device,
                 script_gap,
@@ -1658,7 +1877,12 @@ impl PrintPage {
                 blank_sides: if gap < 0.0 && fixed {
                     let next = glyphs.peek().map_or("", |next| next.text);
                     let centered = |s: &str| matches!(s, "・" | "：" | "；");
-                    if centered(text) || centered(next) || facing_blanks && !squeezed_pair {
+                    if squeezed_center {
+                        // Pair kerning consumed the half-cell at the stop
+                        // or opening bracket. The other face of the gap
+                        // still contributes one quarter from a center mark.
+                        [u8::from(centered(text)), u8::from(centered(next))]
+                    } else if centered(text) || centered(next) || facing_blanks && !squeezed_pair {
                         let trailing = if centered(text) {
                             1
                         } else {
@@ -1678,9 +1902,15 @@ impl PrintPage {
                 } else {
                     [0; 2]
                 },
-                trailing_blank: mixed_cells
-                    && fixed
-                    && crate::line_wrap::punctuation_blank_after(text),
+                mixed_blank: if !mixed_cells || !fixed {
+                    MixedBlank::None
+                } else if crate::line_wrap::punctuation_blank_after(text) {
+                    MixedBlank::Trailing
+                } else if crate::line_wrap::is_centred_mark(text) {
+                    MixedBlank::Centered
+                } else {
+                    MixedBlank::None
+                },
                 shared_blank: mixed_cells
                     && !squeezed_pair
                     && fixed
@@ -1690,7 +1920,13 @@ impl PrintPage {
                         g.spacing.pair_kerning
                             && crate::line_wrap::punctuation_pair_shares_blank(text, g.text)
                     }),
-                plain_symbol,
+                // A bracket in a face without Latin GPOS still shares the
+                // adjacent expansion with a Japanese cell, even if the run
+                // requests pair kerning. Its legacy kern table cannot
+                // create a separate OpenType positioning run.
+                plain_symbol: plain_symbol
+                    || (!kerned && (symbol || bracket))
+                    || (bracket && native.is_some_and(|m| !m.has_latin_positioning)),
                 word_space: text == " ",
                 balanced_sequence,
                 kerned_space: kerned && text == " ",
@@ -1749,6 +1985,7 @@ impl PrintPage {
             latin_symbol = half_symbol;
             math_symbol = fallback_math;
         }
+        let mut cell_end = None;
         let mut latin_edge = None;
         if let PrintAlignment::Justified {
             right,
@@ -1765,7 +2002,21 @@ impl PrintPage {
             // amount of width when the final kern pair is remeasured.
             // Word still fits the printed spaces against the column edge.
             let excess = start_px + content_end - right;
-            if fitted_latin
+            // A proportional Japanese line can have native metrics for
+            // every character, including the Latin text. Fit it first so
+            // that a word space doesn't absorb the entire line excess.
+            if proportional_cell {
+                let left = position_units(start_px + first.offset_px - self.column_px);
+                let limit = position_units(right - self.column_px);
+                cell_end = fit_proportional_cell(
+                    &mut advances,
+                    left,
+                    limit,
+                    units(em_px + first.spacing.grid_px),
+                );
+            }
+            if cell_end.is_none()
+                && fitted_latin
                 && (hanging
                     || excess.abs() < 0.002
                     || changed_space && (excess - trailing_kern).abs() < 0.002
@@ -1793,7 +2044,7 @@ impl PrintPage {
                     let target = self.column_dots + dots(limit);
                     latin_edge = Some((end, target));
                 }
-            } else if changed_space && !mixed_cells {
+            } else if cell_end.is_none() && changed_space && !mixed_cells {
                 return None;
             }
         }
@@ -1838,40 +2089,96 @@ impl PrintPage {
                 fit_inner_blanks(
                     &mut advances,
                     right - start_px - first.offset_px,
-                    false,
+                    TerminalBlank::None,
                     first.spacing.legacy,
                 )
             }
-            PrintAlignment::TerminalStop { right, legacy, .. } if visible_len < advances.len() => {
+            PrintAlignment::TerminalStop {
+                right,
+                legacy,
+                compress: false,
+                ..
+            } => {
+                let width = right - start_px - first.offset_px;
+                fit_hanging_stop(&mut advances[..visible_len], width, legacy)
+            }
+            PrintAlignment::TerminalStop {
+                right,
+                legacy,
+                soft_wrap,
+                bracket_first,
+                ..
+            } if visible_len < advances.len() => {
                 // Word fits the stop at the visible edge. Spaces beyond
                 // the stop still need their caret positions.
                 let width = right - start_px - first.offset_px;
                 let visible = &mut advances[..visible_len];
-                fit_inner_blanks(visible, width, true, legacy)
-                    .or_else(|| fit_terminal_blank(visible, width, legacy))
+                fit_inner_blanks(visible, width, TerminalBlank::stop(bracket_first), legacy)
+                    .or_else(|| fit_terminal_blank(visible, width, legacy, soft_wrap))
             }
-            PrintAlignment::TerminalStop { right, legacy, .. } => {
+            PrintAlignment::TerminalStop {
+                right,
+                legacy,
+                soft_wrap,
+                bracket_first,
+                ..
+            } => {
                 let width = right - start_px - first.offset_px;
                 // The final stop can occupy zero, half or one cell.
                 // A half-width digit stays at its design advance even
                 // when it abuts an ideograph from another font slot.
+                // On a condensed character grid Word fits the terminal
+                // mark before distributing space. A single half-width blank
+                // between cells shares the ordinary gaps. Consecutive blanks
+                // receive the first part of the available width.
+                let grid_line = first.spacing.justify_grid
+                    && !bracket_first
+                    && advances
+                        .iter()
+                        .all(|a| a.script_gap == 0.0 && (a.pdf_width == 1000.0 || a.word_space));
+                // A soft wrap can leave a full-width stop inside the measure.
+                // Share positive slack in integer layout units before rounding
+                // to dots, just as for an ordinary justified line. Rounding the
+                // mean gap instead biases every half-dot tie in one direction.
+                let expanded_stop = soft_wrap
+                    && !bracket_first
+                    && changed > 0
+                    && changed + 1 == advances.len()
+                    && (start_px + width_px - right).abs() < 0.002
+                    && advances[..changed]
+                        .iter()
+                        .all(|a| a.gap > 0.0 && a.pdf_width == 1000.0);
                 let expanded = if fixed_cells
                     && !legacy
-                    && first.spacing.balanced
-                    && !first.spacing.auto_digits
-                    && !advances.iter().any(|a| a.word_space)
+                    && (expanded_stop
+                        || first.spacing.balanced
+                            && (grid_line
+                                || !first.spacing.auto_digits
+                                    && !advances.iter().any(|a| a.word_space)))
                 {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    fit_expanded_cells(&mut advances, left, limit, first.spacing, true)
+                    let end = if expanded_stop || grid_line && soft_wrap {
+                        CellEnd::WrappedStop
+                    } else {
+                        CellEnd::Stop
+                    };
+                    fit_expanded_cells(&mut advances, left, limit, first.spacing, end)
                 } else if fit_number || mixed_cells && !balanced_numbers && !fixed_cells {
                     fit_mixed(&mut advances, right)
                 } else {
                     None
                 };
                 expanded
-                    .or_else(|| fit_inner_blanks(&mut advances, width, true, legacy))
-                    .or_else(|| fit_terminal_blank(&mut advances, width, legacy))
+                    .or_else(|| {
+                        fit_inner_blanks(
+                            &mut advances,
+                            width,
+                            TerminalBlank::stop(bracket_first),
+                            legacy,
+                        )
+                    })
+                    .or_else(|| fit_terminal_blank(&mut advances, width, legacy, soft_wrap))
             }
             PrintAlignment::Justified {
                 right, fill_cell, ..
@@ -1881,21 +2188,28 @@ impl PrintPage {
                 // outside the measure. Its advance cannot be redistributed.
                 let overhang = start_px + width_px - right;
                 let expanded = if proportional_cell {
-                    let left = position_units(start_px + first.offset_px - self.column_px);
-                    let limit = position_units(right - self.column_px);
-                    fit_proportional_cell(
-                        &mut advances,
-                        left,
-                        limit,
-                        units(em_px + first.spacing.grid_px),
-                    )
+                    cell_end
                 } else if fit_number && overhang >= -0.002 {
                     fit_mixed(&mut advances, right)
+                } else if fixed_cells
+                    && overhang > 0.0
+                    && changed > 0
+                    && changed + 1 == advances.len()
+                    && advances.last().is_some_and(|a| {
+                        a.gap == 0.0
+                            && (overhang - a.design / (DESIGN_SCALE * DOTS_PER_PX)).abs() < 0.002
+                    })
+                    && advances[..changed].iter().all(|a| a.gap > 0.0)
+                {
+                    // With a full cell hanging outside the measure the spacing
+                    // before it is still justified. Carry fractional 1/4096 pt
+                    // shares across the line, including on scaled Japanese text.
+                    fit_hanging_stop(&mut advances, width, first.spacing.legacy)
                 } else if fixed_cells && (fill_cell || overhang >= -0.002) && overhang < em_px * 0.5
                 {
                     let left = position_units(start_px + first.offset_px - self.column_px);
                     let limit = position_units(right - self.column_px);
-                    fit_expanded_cells(&mut advances, left, limit, first.spacing, false)
+                    fit_expanded_cells(&mut advances, left, limit, first.spacing, CellEnd::Ordinary)
                 } else if mixed_cells
                     && !balanced_numbers
                     && !fitted_latin
@@ -1903,8 +2217,10 @@ impl PrintPage {
                     && (mixed_end < advances.len()
                         && (start_px + content_end - right).abs() < 0.002
                         || overhang < em_px * 0.5
-                        || advances.last().is_some_and(|a| !a.trailing_blank)
-                            && advances.iter().any(|a| a.trailing_blank))
+                        || advances
+                            .last()
+                            .is_some_and(|a| a.mixed_blank == MixedBlank::None)
+                            && advances.iter().any(|a| a.mixed_blank != MixedBlank::None))
                 {
                     fit_mixed(&mut advances, right)
                 } else {
@@ -1912,7 +2228,12 @@ impl PrintPage {
                 };
                 expanded.or_else(|| {
                     if changed > 0 {
-                        fit_inner_blanks(&mut advances, width, false, first.spacing.legacy)
+                        fit_inner_blanks(
+                            &mut advances,
+                            width,
+                            TerminalBlank::None,
+                            first.spacing.legacy,
+                        )
                     } else {
                         None
                     }
@@ -1998,7 +2319,27 @@ impl PrintPage {
         } else {
             None
         };
-        if let Some((length, error)) = adjustment {
+        if let Some((length, mut error)) = adjustment {
+            // Apply the integer expansion without regrouping the advances
+            // into different 1024-dot blocks. The remainder travels from
+            // the right, just like the normal edge correction.
+            if error > length as f64
+                && length > 0
+                && matches!(
+                    alignment,
+                    PrintAlignment::TerminalStop {
+                        legacy: true,
+                        soft_wrap: false,
+                        ..
+                    }
+                )
+            {
+                let share = (error / length as f64).floor();
+                for (i, x) in result[..length].iter_mut().enumerate() {
+                    *x += i as f64 * share;
+                }
+                error -= share * length as f64;
+            }
             adjust_edge(&mut result[..length], error);
         }
         if let PrintAlignment::CellDecimal { stop, at } = alignment {
@@ -2079,7 +2420,7 @@ impl PrintPage {
                 let boundary = end == advances.len()
                     || advances[end].starts_run
                     || (itemize && advances[end].script_boundary)
-                    || (opentype && end - run == 256);
+                    || (!first.spacing.legacy && end - run == 256);
                 let record = end - start == 125 || (end == start + 1 && advances[start].word_space);
                 if boundary || record {
                     let x = (self.x.px(result[start], false) * 0.75) as f32;
@@ -2103,8 +2444,12 @@ impl PrintPage {
 // A stable initial interval can instead share one character spacing (Tc).
 // Keep the anchor, font width, advance and adjustment separate as in PDF.
 fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
-    let em = advances[0].em;
+    let em = f64::from(advances[0].em);
     let size = (em * 0.12) as f32;
+    // Word computes spacing in the original font's coordinates, then
+    // writes a five-significant-digit horizontal factor into the text matrix.
+    let horizontal = advances[0].horizontal;
+    let matrix = pdf_horizontal_factor(horizontal);
     // The exporter transforms each advance into 1/3000-inch ticks,
     // independently of the run's origin. This matters on a short line
     // justified across a large measure, where a single word space can
@@ -2120,7 +2465,8 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
     // points. Multiplying before division can leave one float ulp even
     // on a full-em cell. That residual is recorded as a nonzero Tc.
     let gap = |i: usize| {
-        points(interval(dots[i + 1] - dots[i])) - advances[i].pdf_width as f32 * height / 1000.0
+        points(interval(dots[i + 1] - dots[i])) / horizontal
+            - advances[i].pdf_width as f32 * height / 1000.0
     };
     let spacing =
         if dots.len() >= 2 && (1..7.min(dots.len() - 1)).all(|i| (gap(i) - gap(0)).abs() < 0.01) {
@@ -2129,6 +2475,7 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
             0.0
         };
     let tc = significant(f64::from(spacing), 3);
+    let horizontal_em = height * horizontal;
     let mut nominal = 0.0_f32;
     let mut measured = 0.0_f32;
     for (i, advance) in advances.iter().enumerate() {
@@ -2139,44 +2486,69 @@ fn pdf_origins(advances: &[Advance], dots: &mut [f64], mut x: f32, scale: f32) {
         // Adding their difference instead changes when a correction
         // first reaches the three-thousandths threshold.
         nominal += (advance.pdf_width / 1000.0) as f32;
-        measured += (points(interval(next - dot)) - spacing) / height;
+        let distance = points(interval(next - dot));
+        // Without Tc the PDF exporter normalizes by the horizontal em
+        // in one step. Unscaling first changes a half-unit TJ correction
+        // at 80% (81 printer dots on a 12 pt face).
+        measured += if spacing == 0.0 {
+            distance / horizontal_em
+        } else {
+            (distance / horizontal - spacing) / height
+        };
         let debt = nominal - measured;
-        x += advance.pdf_width as f32 * 0.001 * size + tc;
+        x += (advance.pdf_width as f32 * 0.001 * size + tc) * matrix;
         if debt.abs() >= 0.003 {
             // The writer adds half a unit before conversion to a signed
             // integer, including when an adjustment is negative.
             let adjustment = (debt * 1000.0 + 0.5).trunc();
             // A TJ displacement scales by the font size before converting
             // from thousandths. Each operation rounds to single precision.
-            x -= adjustment * size * 0.001;
+            x -= adjustment * size * 0.001 * matrix;
             nominal = 0.0;
             measured = 0.0;
         }
     }
 }
 
-fn spread_terminal_dots(advances: &mut [Advance], edge: f64) {
-    let count = advances.len();
-    let used = place_glyphs(advances, 0.0, |_| {});
-    let extra = (edge - used).max(0.0) as usize;
-    let share = extra / count;
-    let remainder = extra % count;
-    for (i, advance) in advances.iter_mut().enumerate() {
-        let add = (share + usize::from(i >= count - remainder)) as f64;
-        advance.design += add;
-        advance.device += add;
+// Without punctuation compression the entire final mark hangs. Justify
+// the cells before it and apply edge rounding at its visible origin, even
+// if spaces follow the mark in the same run.
+fn fit_hanging_stop(advances: &mut [Advance], width_px: f64, legacy: bool) -> Option<(f64, bool)> {
+    let (stop, text) = advances.split_last_mut()?;
+    let cell = stop.design;
+    if text.is_empty()
+        || stop.pdf_width != 1000.0
+        || !width_px.is_finite()
+        || text.iter().any(|a| {
+            a.pdf_width != 1000.0 || a.leading_dots != 0.0 || (a.design - cell).abs() > 1e-5
+        })
+    {
+        return None;
     }
+    let width = position_units(width_px);
+    let count = text.len();
+    let extra = width - (cell * count as f64 / DESIGN_UNIT).round();
+    if extra < 0.0 || extra * DESIGN_UNIT >= cell {
+        return None;
+    }
+    let mut parts = GapShares::new(legacy);
+    for a in text {
+        let add = parts.take(extra as usize, count) as f64 * DESIGN_UNIT;
+        a.design += add;
+        a.device += add.round();
+    }
+    Some((dots(width), true))
 }
 
-/// On a line of equal full-width cells Word fits a hanging terminal
-/// mark in two steps. A stop uses its half cell first. In older layout
-/// modes the unused printer dots are handed out from the right, even
-/// on a ragged line. In 2013 layout the expansion has continuous pitch.
-/// A further overflow hangs the entire stop with either layout.
+/// A stop first gives up its trailing half cell. Older layout modes
+/// distribute whole dots from the right on paragraph ends. A soft wrap
+/// shares 1/4096 pt units, as does the 2013 layout. A further overflow
+/// hangs the entire stop in either layout.
 fn fit_terminal_blank(
     advances: &mut [Advance],
     width_px: f64,
     legacy: bool,
+    soft_wrap: bool,
 ) -> Option<(f64, bool)> {
     let last = advances.last()?;
     let count = advances.len();
@@ -2207,29 +2579,16 @@ fn fit_terminal_blank(
     let stop = &mut advances[count - 1];
     stop.design = half;
     stop.device -= (half / DESIGN_SCALE).round();
-    if legacy && !full {
-        spread_terminal_dots(advances, edge);
-    } else {
+    // Legacy paragraph ends share whole device dots after placement.
+    // The first trailing space, when present, determines the visible
+    // edge. Measuring the stop again in isolation loses that rounding.
+    if !legacy || soft_wrap || full {
         let slack = (if full { cell } else { half }) - overflow;
-        // A whole hanging mark is outside the measure. Word divides the
-        // spare point-grid units among the other cells. In the older
-        // algorithm the first gaps receive the remainder. In 2013 it
-        // carries forward to the next gap.
-        let unit = DESIGN_SCALE * 25.0 / (3.0 * UNITS_PER_PT);
-        let extra = (slack / unit).round().max(0.0) as usize;
+        let extra = (slack / DESIGN_UNIT).round().max(0.0) as usize;
         let gaps = count - 1;
-        let mut carry = 0;
-        for (i, a) in advances[..gaps].iter_mut().enumerate() {
-            let gap = if !full {
-                slack / gaps as f64
-            } else if legacy {
-                (extra / gaps + usize::from(i < extra % gaps)) as f64 * unit
-            } else {
-                carry += extra;
-                let units = carry / gaps;
-                carry %= gaps;
-                units as f64 * unit
-            };
+        let mut parts = GapShares::new(legacy);
+        for a in &mut advances[..gaps] {
+            let gap = parts.take(extra, gaps) as f64 * DESIGN_UNIT;
             a.design += gap;
             a.device += (gap / DESIGN_SCALE).round();
         }
@@ -2277,41 +2636,69 @@ fn fit_proportional_cell(
     if rest.is_empty() || last.script_gap != 0.0 || last.gap < -1e-5 {
         return None;
     }
+    if last.word_space || rest[0].word_space {
+        return None;
+    }
     let mut natural = last.design;
+    let mut space_width = None;
+    let mut spaces = 0;
     let mut auto = 0;
     let mut ordinary = 0;
     for (i, a) in rest.iter().enumerate() {
         if a.gap < -1e-5 {
             return None;
         }
-        natural += a.design - a.script_gap * DESIGN_SCALE;
-        if a.script_gap > 0.0 {
+        let width = a.design - a.script_gap * DESIGN_SCALE;
+        natural += width;
+        if a.word_space {
+            let units = (width / DESIGN_UNIT).round() as usize;
+            if *space_width.get_or_insert(units) != units || a.balanced_sequence {
+                return None;
+            }
+            spaces += 1;
+        } else if a.script_gap > 0.0 {
             auto += 1;
         } else if a.proportional_cjk || advances[i + 1].proportional_cjk {
             ordinary += 1;
         }
     }
-    let space = limit - left - (natural / DESIGN_UNIT).round();
-    if space < 0.0 || auto + ordinary == 0 {
+    if auto + ordinary == 0 {
+        return None;
+    }
+    // Reserve the normal script gaps, then shrink or stretch each
+    // inter-word space by up to 1/4 or 1/2 of its own gridded width.
+    // Only the remaining adjustment reaches the script boundaries.
+    let normal = auto * (pitch as usize / 4);
+    let width = space_width.unwrap_or(0);
+    let extra = limit - left - (natural / DESIGN_UNIT).round() - normal as f64;
+    let blank = extra.clamp(
+        -((width / 4 * spaces) as f64),
+        (width.div_ceil(2) * spaces) as f64,
+    );
+    let space = extra - blank + normal as f64;
+    if space < 0.0 {
         return None;
     }
     let space = space as usize;
-    let widened = space.min(auto * (pitch as usize / 4) * 2);
+    let widened = space.min(normal * 2);
     if ordinary == 0 && space > widened {
         return None;
     }
+    let mut words = GapShares::new(false);
     let mut script = GapShares::new(false);
     let mut other = GapShares::new(false);
     for i in 0..advances.len() - 1 {
         let a = advances[i];
-        let amount = if a.script_gap > 0.0 {
-            script.take(widened, auto)
+        let amount = if a.word_space {
+            words.take(blank.abs() as usize, spaces) as f64 * blank.signum()
+        } else if a.script_gap > 0.0 {
+            script.take(widened, auto) as f64
         } else if a.proportional_cjk || advances[i + 1].proportional_cjk {
-            other.take(space - widened, ordinary)
+            other.take(space - widened, ordinary) as f64
         } else {
             continue;
         };
-        let gap = amount as f64 * DESIGN_UNIT;
+        let gap = amount * DESIGN_UNIT;
         advances[i].design += gap - a.script_gap * DESIGN_SCALE;
         advances[i].device += gap.round() - a.script_gap.round();
     }
@@ -2393,19 +2780,47 @@ fn fit_mixed_cells(
     let mut marks = 0;
     let mut uncut = 0;
     let mut shared = 0;
+    // Centered punctuation occupies two gaps but is one mark. Assign the
+    // contraction to the mark's own advance, including its leading quarter.
+    let centered = |line: &[Advance], i: usize| {
+        i > 0
+            && i + 1 < line.len()
+            && line[i].mixed_blank == MixedBlank::Centered
+            && !line[i - 1].shared_blank
+            && line[i - 1].blank_sides[1] == 1
+            && line[i].blank_sides[0] == 1
+    };
+    let has_cut = |line: &[Advance], i: usize| {
+        let a = &line[i];
+        a.gap < -1e-5 && !a.shared_blank && (a.blank_sides != [0, 1] || !centered(line, i + 1))
+    };
+    // A stop and an opening mark at the same boundary can each give
+    // up half a cell. The second cut belongs to the following glyph,
+    // even when the first cut belongs to a centered mark.
+    let leading_pair = |a: &Advance| a.blank_sides[0] != 0 && a.blank_sides[1] == 2;
+    let can_recover = |a: &Advance, i: usize, len: usize| match a.mixed_blank {
+        MixedBlank::None => false,
+        MixedBlank::Trailing => true,
+        MixedBlank::Centered => i > 0 && i + 1 < len,
+    };
     let mut proportional = false;
     for (i, a) in advances.iter().enumerate() {
-        if a.leading_dots != 0.0 {
+        if a.leading_dots != 0.0
+            && !(i != 0
+                && advances[i - 1].mixed_blank == MixedBlank::Centered
+                && advances[i - 1].gap_before_next
+                && advances[i - 1].blank_sides == [1, 0])
+        {
             return None;
         }
         proportional |= a.pdf_width != 1000.0;
         if !(a.word_space || terminal && i + 1 == advances.len()) {
             if a.shared_blank {
                 shared += 1;
-            } else {
-                marks += usize::from(a.gap < -1e-5);
+            } else if has_cut(advances, i) {
+                marks += 1 + usize::from(leading_pair(a));
             }
-            uncut += usize::from(a.trailing_blank);
+            uncut += usize::from(can_recover(a, i, advances.len()));
         }
         let width = ((a.design - a.script_gap * DESIGN_SCALE) / DESIGN_UNIT).round();
         natural += width;
@@ -2467,8 +2882,7 @@ fn fit_mixed_cells(
     if narrow {
         extra += if hangs { cell } else { half };
     }
-    let spread_dots = legacy && final_stop && narrow && !hangs && extra >= 0.0;
-    if spread_dots {
+    if legacy && final_stop && narrow && !hangs && extra >= 0.0 {
         extra = 0.0;
     }
     let contract = extra < 0.0;
@@ -2563,20 +2977,41 @@ fn fit_mixed_cells(
         let mut cuts = GapShares::new(legacy);
         for i in 0..advances.len() - usize::from(terminal) {
             let removable = if recover_blanks {
-                advances[i].trailing_blank
+                can_recover(&advances[i], i, advances.len())
             } else {
-                !advances[i].shared_blank && advances[i].gap < -1e-5
+                has_cut(advances, i)
             };
             if advances[i].word_space || !removable {
                 continue;
             }
-            let cut = cuts.take(blank_cut, marks) as f64 * DESIGN_UNIT;
-            let leading = advances[i].gap_before_next;
-            let a = &mut advances[i + usize::from(leading)];
-            a.design -= cut;
-            a.device -= cut.round();
-            if leading {
-                a.leading_dots -= cut.round();
+            let take = cuts.take(blank_cut, marks);
+            if (recover_blanks && advances[i].mixed_blank == MixedBlank::Centered)
+                || centered(advances, i)
+            {
+                // The two sides are rounded separately on the device. In
+                // Word 2010 the extra layout unit goes to the trailing side.
+                let before = (take / 2) as f64 * DESIGN_UNIT;
+                let after = take.div_ceil(2) as f64 * DESIGN_UNIT;
+                let a = &mut advances[i];
+                a.design -= before + after;
+                a.device -= before.round() + after.round();
+                a.leading_dots -= before.round();
+            } else {
+                let cut = take as f64 * DESIGN_UNIT;
+                let leading = advances[i].gap_before_next;
+                let a = &mut advances[i + usize::from(leading)];
+                a.design -= cut;
+                a.device -= cut.round();
+                if leading {
+                    a.leading_dots -= cut.round();
+                }
+            }
+            if !recover_blanks && leading_pair(&advances[i]) {
+                let cut = cuts.take(blank_cut, marks) as f64 * DESIGN_UNIT;
+                let next = advances.get_mut(i + 1)?;
+                next.design -= cut;
+                next.device -= cut.round();
+                next.leading_dots -= cut.round();
             }
         }
     }
@@ -2586,9 +3021,6 @@ fn fit_mixed_cells(
         stop.device -= dots(half);
     }
     let edge = dots(limit) - dots(left);
-    if spread_dots {
-        spread_terminal_dots(advances, edge);
-    }
     Some((edge, hangs))
 }
 
@@ -2646,6 +3078,13 @@ fn fit_latin_gaps(line: &mut [Advance], spaces: usize, extra: f64) -> Option<()>
     Some(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellEnd {
+    Ordinary,
+    Stop,
+    WrappedStop,
+}
+
 /// A justified line of fixed cells expands on the 1/4096pt text grid.
 /// A word of half-width digits keeps its internal spacing. When automatic
 /// spacing is enabled, the script boundaries receive their share first.
@@ -2656,8 +3095,9 @@ fn fit_expanded_cells(
     left: f64,
     limit: f64,
     spacing: PrintSpacing,
-    terminal: bool,
+    end: CellEnd,
 ) -> Option<(f64, bool)> {
+    let terminal = end != CellEnd::Ordinary;
     let legacy = spacing.legacy;
     // In balanced Japanese text a widened proportional blank or a
     // single half-width space between full cells has the same priority
@@ -2732,7 +3172,7 @@ fn fit_expanded_cells(
     let hangs = narrow && -extra > (half / unit).round();
     if narrow {
         extra += (if hangs { pitch } else { half } / unit).round();
-    } else if terminal && extra > advances.len() as f64 {
+    } else if end == CellEnd::Stop && extra > advances.len() as f64 {
         // A full cell contains two independently rounded tracking
         // intervals. Their accumulated error is at most one design
         // unit per cell. A shorter paragraph needs no expansion.
@@ -2816,6 +3256,22 @@ fn fit_expanded_cells(
     }
     Some((dots(limit) - dots(left), hangs))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalBlank {
+    None,
+    Stop,
+    Bracket,
+}
+
+impl TerminalBlank {
+    fn stop(bracket_first: bool) -> Self {
+        if bracket_first {
+            Self::Bracket
+        } else {
+            Self::Stop
+        }
+    }
+}
 
 /// A compressed line of fixed cells is measured in design units. The
 /// average device advance used for wrapping can be a few dots longer.
@@ -2825,10 +3281,11 @@ fn fit_expanded_cells(
 fn fit_inner_blanks(
     advances: &mut [Advance],
     width_px: f64,
-    terminal: bool,
+    end: TerminalBlank,
     legacy: bool,
 ) -> Option<(f64, bool)> {
     let count = advances.len();
+    let terminal = end != TerminalBlank::None;
     let cell = advances.iter().map(|a| a.design).reduce(f64::max)?;
     if count < 2
         || !width_px.is_finite()
@@ -2839,7 +3296,7 @@ fn fit_inner_blanks(
             // cell each. The other blanks still divide the same deficit.
             let half = (a.design * 2.0 - cell).abs() <= 1e-5
                 || a.pdf_width == 500.0 && a.design < cell && a.leading_dots == 0.0;
-            a.gap > 1e-5
+            end != TerminalBlank::Bracket && a.gap > 1e-5
                 || if half {
                     a.pdf_width != 500.0 && a.pdf_width != 1000.0
                 } else {
@@ -2857,6 +3314,16 @@ fn fit_inner_blanks(
         return Some((edge, false));
     }
     let half = (cell * 0.5 / unit).round();
+    if end == TerminalBlank::Bracket && overflow > 0.0 && overflow <= half {
+        // The trailing blank can absorb the entire overflow. Its
+        // unused part still contributes to the width of the last
+        // printer block and can shift the bracket origin by one dot.
+        let cut = overflow * unit;
+        let a = advances.last_mut()?;
+        a.design -= cut;
+        a.device -= cut.round();
+        return Some((edge, false));
+    }
     let inner_count = count - usize::from(terminal);
     // U+0020 can give up a quarter of its advance, U+3000 three
     // quarters. Only the remainder reaches the punctuation blanks.
@@ -2882,16 +3349,21 @@ fn fit_inner_blanks(
         .any(|a| a.blank_sides.contains(&1));
     let divisor = if quarters { 1 } else { 2 };
     let shares = |weight: u8| usize::from(weight) / divisor;
-    let blanks: usize = advances[..inner_count]
+    let (trailing, leading) = advances[..inner_count]
         .iter()
         .filter(|a| removable(a) == 0.0 && a.gap < -1e-5)
-        .map(|a| shares(a.blank_sides[0]) + shares(a.blank_sides[1]))
-        .sum();
+        .fold((0, 0), |(after, before), a| {
+            (
+                after + shares(a.blank_sides[0]),
+                before + shares(a.blank_sides[1]),
+            )
+        });
+    let blanks = trailing + leading;
     if (blanks == 0 && overflow > 0.0) || overflow < 0.0 || terminal && overflow <= half {
         return None;
     }
     let capacity = blanks as f64 * half * divisor as f64 * 0.5;
-    let reduce_last = terminal && overflow > capacity;
+    let reduce_last = terminal && (end == TerminalBlank::Bracket || overflow > capacity);
     let hangs = reduce_last && overflow > capacity + half;
     if reduce_last {
         overflow -= if hangs { half * 2.0 } else { half };
@@ -2901,6 +3373,17 @@ fn fit_inner_blanks(
     }
     let total = overflow as usize;
     let mut parts = GapShares::new(legacy);
+    // In modern layout, Word compresses leading half-cell blanks (opening
+    // brackets) in reading order, then trailing blanks (stops and closing
+    // brackets). Keep separate cursors so the cuts still apply in one pass.
+    // A single 1/4096 pt unit can change the printed dot after a comma.
+    let leading_first = !legacy && !quarters && leading != 0 && trailing != 0;
+    let mut opening = GapShares::new(false);
+    if leading_first {
+        for _ in 0..leading {
+            parts.take(total, blanks);
+        }
+    }
     // In legacy layout the remainder is assigned to punctuation
     // marks first. A centred mark splits that share between its
     // two sides, leaving an odd layout unit on the trailing side.
@@ -2932,7 +3415,9 @@ fn fit_inner_blanks(
             if weight == 0 {
                 continue;
             }
-            let take: usize = if paired {
+            let take: usize = if leading_first && side == 1 {
+                opening.take(total, blanks)
+            } else if paired {
                 if weight == 2 {
                     parts.take(total, blanks / 2)
                 } else if side == 1 {
@@ -3033,11 +3518,113 @@ mod tests {
     }
 
     #[test]
+    fn scaled_mincho_runs_share_a_device_face_but_keep_different_design_advances() {
+        // Windows Word 16.0.19127.20936, 600 dpi. Both runs request a
+        // 41-dot average width. Their design pitches are 125 and 126 units.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        for (scale, units, expected) in [
+            (0.98, 125.0, [0, 81, 162, 244, 325, 406, 488, 569]),
+            (0.99, 126.0, [0, 82, 164, 246, 328, 410, 492, 574]),
+        ] {
+            let pitch = (10.0 / 0.75) * units / 128.0;
+            let glyphs = (0..8).map(|i| PrintGlyph {
+                text: "春",
+                offset_px: f64::from(i) * pitch,
+                descriptor: "10pt 'MS Mincho'",
+                starts_run: i == 0,
+                spacing: PrintSpacing::default().with_character_scale(scale),
+            });
+            let origins = page
+                .glyph_origins(0.0, 8.0 * pitch, PrintAlignment::Start, glyphs)
+                .unwrap();
+            assert_eq!(origins.len(), expected.len());
+            for (x, dot) in origins.iter().zip(expected) {
+                assert_eq!((x * DOTS_PER_PX).round() as i32, dot);
+            }
+        }
+    }
+
+    #[test]
     fn consecutive_inline_shapes_discard_each_fractional_dot() {
         let px = |extra: f64| inline_shape_advance_px((304_800.0 + extra) / 9525.0);
         assert_eq!(px(1270.0), 200.0 / DOTS_PER_PX);
         assert_eq!(px(1524.0), 201.0 / DOTS_PER_PX);
         assert_eq!(px(1905.0) * 4.0, 804.0 / DOTS_PER_PX);
+    }
+
+    #[test]
+    fn justified_proportional_cell_shares_space_with_script_gaps() {
+        // Word 16.0.19127, Meiryo UI 10 pt, 4090 twips. The table
+        // wrapper gave all the extra width to the ordinary word space.
+        fn text_units(ch: char) -> f64 {
+            match ch {
+                'A' => 1388.0,
+                'B' => 1378.0,
+                'C' => 1377.0,
+                ' ' => 696.0,
+                _ => 2048.0,
+            }
+        }
+        let page =
+            PrintPage::new(816.0, 1056.0)
+                .unwrap()
+                .with_device_metrics(|_, _, _, _, ch, _| {
+                    let width_em = text_units(ch) / 2048.0;
+                    Some(DeviceGlyph {
+                        pdf_width: None,
+                        width_em,
+                        advance_dots: (83.0 * width_em).round(),
+                        kerning_em: 0.0,
+                        has_latin_positioning: true,
+                    })
+                });
+        let width = 4090.0 / 15.0;
+        let em = 10.0 / 0.75;
+        let line = "春夏秋冬山A BC星空山川海星空山川海星空";
+        let mut offset = 0.0;
+        let glyphs = line.char_indices().map(|(i, ch)| {
+            let start = offset;
+            let advance = match ch {
+                ' ' => {
+                    width
+                        - em * (17.5
+                            + (text_units('A') + text_units('B') + text_units('C')) / 2048.0)
+                }
+                '山' if i == 12 => em * 1.25,
+                'C' => em * (0.25 + text_units(ch) / 2048.0),
+                _ => em * text_units(ch) / 2048.0,
+            };
+            offset += advance;
+            PrintGlyph {
+                text: &line[i..i + ch.len_utf8()],
+                offset_px: start,
+                descriptor: "10pt 'Meiryo UI', sans-serif",
+                starts_run: matches!(i, 0 | 15 | 19),
+                spacing: PrintSpacing {
+                    auto_latin: true,
+                    auto_digits: true,
+                    balanced: true,
+                    ..Default::default()
+                },
+            }
+        });
+        let origins = page
+            .glyph_origins(
+                0.0,
+                width,
+                PrintAlignment::Justified {
+                    right: width,
+                    fill_cell: true,
+                    fill_characters: false,
+                },
+                glyphs,
+            )
+            .unwrap();
+        let dots = |i: usize| (origins[i] * DOTS_PER_PX).round() as i32;
+        assert_eq!(
+            [dots(4), dots(5), dots(7), dots(8), dots(9)],
+            [333, 454, 553, 609, 704]
+        );
     }
 
     #[test]
@@ -3138,6 +3725,140 @@ mod tests {
     }
 
     #[test]
+    fn partially_compressed_final_bracket_keeps_the_unused_part_of_its_blank() {
+        // Windows Word 16.0.19127.20936, 42 full cells and a closing quote.
+        // Moving the margin by less than two points changes the last device advance.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        let em = 10.0 / 0.75;
+        for (width, expected) in [(8571.0, 3499), (8543.0, 3500), (8501.0, 3499)] {
+            let origins = page
+                .glyph_origins(
+                    0.0,
+                    42.5 * em,
+                    PrintAlignment::TerminalStop {
+                        right: width / 15.0,
+                        compress: true,
+                        bracket_first: true,
+                        legacy: true,
+                        soft_wrap: true,
+                    },
+                    (0..43).map(|i| PrintGlyph {
+                        spacing: PrintSpacing::default(),
+                        text: if i == 42 { "」" } else { "春" },
+                        offset_px: f64::from(i) * em,
+                        descriptor: "10pt 'MS Mincho', serif",
+                        starts_run: i == 0,
+                    }),
+                )
+                .unwrap();
+            assert_eq!((origins[41] * DOTS_PER_PX).round() as i32, 3416);
+            assert_eq!((origins[42] * DOTS_PER_PX).round() as i32, expected);
+        }
+    }
+
+    #[test]
+    fn balanced_grid_gives_adjacent_spaces_priority_before_a_terminal_stop() {
+        // Word 16.0.19127.20936, 10.5 pt MS Mincho with a -4251 grid.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        let em = 10.5 / 0.75;
+        let pitch = em - 4252.0 / UNITS_PER_PX;
+        let spacing = PrintSpacing {
+            grid_px: -4251.0 / UNITS_PER_PX,
+            balanced: true,
+            justify_grid: true,
+            auto_latin: true,
+            auto_digits: true,
+            ..PrintSpacing::default()
+        };
+        for soft_wrap in [false, true] {
+            let mut offset = 0.0;
+            let glyphs = (0..52).map(|i| {
+                let start = offset;
+                offset += if matches!(i, 1 | 2) {
+                    pitch / 2.0
+                } else {
+                    pitch
+                };
+                PrintGlyph {
+                    spacing,
+                    text: match i {
+                        0 => "２",
+                        1 | 2 => " ",
+                        51 => "。",
+                        _ => "春",
+                    },
+                    starts_run: matches!(i, 0 | 1 | 3),
+                    offset_px: start,
+                    descriptor: "10.5pt 'MS Mincho', serif",
+                }
+            });
+            let v = page
+                .glyph_origins(
+                    0.0,
+                    51.0 * pitch,
+                    PrintAlignment::TerminalStop {
+                        right: 9639.0 / 15.0,
+                        compress: true,
+                        bracket_first: false,
+                        legacy: false,
+                        soft_wrap,
+                    },
+                    glyphs,
+                )
+                .unwrap();
+            assert_eq!(
+                [3, 4, 5, 51].map(|i: usize| (v[i] * DOTS_PER_PX).round() as i32),
+                [192, 271, 350, 3977]
+            );
+        }
+    }
+
+    #[test]
+    fn hanging_stop_uses_the_visible_text_edge_in_both_layout_modes() {
+        // Word 16.0.19127, 8940 twips, 42 full cells and a comma.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        for (compress, legacy, soft_wrap, trailing, expected) in [
+            (true, true, true, false, [614, 1754, 3506, 3682]),
+            (true, true, false, false, [613, 1751, 3504, 3681]),
+            (true, true, false, true, [613, 1751, 3503, 3680]),
+            (true, false, false, false, [614, 1754, 3506, 3682]),
+            (false, true, true, false, [622, 1775, 3550, 3726]),
+            (false, false, true, true, [622, 1775, 3550, 3726]),
+        ] {
+            let count = if trailing { 44 } else { 43 };
+            let x = page
+                .glyph_origins(
+                    96.0,
+                    14.0 * f64::from(count),
+                    PrintAlignment::TerminalStop {
+                        right: 96.0 + 8940.0 / 15.0,
+                        compress,
+                        bracket_first: false,
+                        legacy,
+                        soft_wrap,
+                    },
+                    (0..count).map(|i| PrintGlyph {
+                        spacing: PrintSpacing::default(),
+                        text: match i {
+                            42 => "、",
+                            43 => "　",
+                            _ => "春",
+                        },
+                        offset_px: 14.0 * f64::from(i),
+                        descriptor: "10.5pt 'MS Mincho', serif",
+                        starts_run: i == 0,
+                    }),
+                )
+                .unwrap();
+            let dots = [7, 20, 40, 42].map(|i: usize| (x[i] * DOTS_PER_PX).round() as i32 - 600);
+            assert_eq!(
+                dots, expected,
+                "compress={compress}, legacy={legacy}, soft={soft_wrap}, trailing={trailing}"
+            );
+        }
+    }
+
+    #[test]
     fn hanging_stop_allocates_the_remainder_in_the_compatibility_mode_order() {
         let page = PrintPage::new(816.0, 1056.0).unwrap();
         for (size, count, overhang, legacy, index, expected) in [
@@ -3158,6 +3879,8 @@ mod tests {
                     width,
                     PrintAlignment::TerminalStop {
                         right,
+                        compress: true,
+                        bracket_first: false,
                         legacy,
                         soft_wrap: false,
                     },
@@ -3200,6 +3923,85 @@ mod tests {
             }),
             481
         );
+    }
+
+    #[test]
+    fn missing_mincho_faces_keep_the_installed_print_anchors() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        // Design and device pairs from GetTextMetricsW on the capture PC.
+        for (face, design, small, large) in [
+            ("ＭＳ 明朝", (220, 36), (76, 12), (86, 14)),
+            ("MS Mincho", (220, 36), (76, 12), (86, 14)),
+            ("游明朝", (2038, 598), (88, 26), (100, 29)),
+            ("Yu Mincho", (2038, 598), (88, 26), (100, 29)),
+        ] {
+            for (size, dots, hinted) in [("10.5", 88, small), ("12", 100, large)] {
+                let m = mincho_alignment(face, dots).unwrap();
+                assert_eq!((m.ascent, m.descent), design);
+                assert_eq!((m.hinted_ascent, m.hinted_descent), hinted);
+                for share in [0.0, 0.5, 1.0] {
+                    let descriptor = format!("{size}pt '{face}', serif");
+                    let f = aligned_font(&descriptor, share, |_, _, _, _| None).unwrap();
+                    assert_eq!(
+                        f.offset_dots,
+                        alignment_offset(share, true, hinted.0, hinted.1)
+                    );
+                }
+            }
+        }
+        assert!(aligned_font("12pt 'Unknown Face'", 0.5, |_, _, _, _| None).is_none());
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn text_alignment_uses_the_device_box_of_each_run() {
+        // Word 16.0.19127.20936 on an exact line at 600 dpi.
+        // The same offset rules apply to the font's design box.
+        for (east, ascent, descent, offsets) in [
+            (false, 95, 22, [94, 37, -11]),
+            (false, 90, 24, [89, 33, -12]),
+            (true, 86, 14, [85, 36, -11]),
+            (true, 100, 29, [99, 36, -22]),
+            (false, 1946, 455, [1945, 746, -226]),
+            (true, 2038, 598, [2037, 720, -449]),
+        ] {
+            assert_eq!(
+                [0.0, 0.5, 1.0].map(|share| alignment_offset(share, east, ascent, descent)),
+                offsets
+            );
+        }
+        assert_eq!(alignment_offset(1.0, false, 2174, 509), -253);
+    }
+
+    #[test]
+    fn automatic_lines_round_the_visible_before_space_separately() {
+        // Word 16.0.19127.20936, 600 dpi. Positions are in 1/4096 pt.
+        // 10pt MS Mincho at 280/240 with 44 twips before, then 61 before
+        // and 23 after. The latter leaves 38 twips of visible space.
+        let page = PrintPage::new(816.0, 1056.0).unwrap();
+        let px = |u: u32| f64::from(u) / UNITS_PER_PX;
+        for (top, before, height, ascent, descent, after, expected) in [
+            (227451, 9011, 61973, 41280, 11840, 0, 546),
+            (308879, 7782, 61973, 41280, 11840, 4710, 713),
+            // Cambria at 259/240, and a single-spaced line with after-space.
+            (338966, 9011, 51822, 38920, 9100, 0, 768),
+            (160563, 12493, 52822, 42812, 10010, 4710, 413),
+        ] {
+            let line = PrintLine {
+                top_px: px(top),
+                before_px: px(before),
+                after_px: px(after),
+                height_px: px(height),
+                ascent_px: px(ascent),
+                descent_px: px(descent),
+                ..PrintLine::default()
+            };
+            assert_eq!((page.baseline(line) * DOTS_PER_PX).round() as i32, expected);
+        }
     }
 
     #[test]

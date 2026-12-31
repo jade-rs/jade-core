@@ -124,6 +124,9 @@ pub struct DocumentSettings {
     pub snap_to_grid_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tab_stop: Option<f32>,
+    /// Presence of the header drawing defaults, including an empty element.
+    #[serde(default)]
+    pub has_header_shape_defaults: bool,
     /// Content-revision visibility from an authored `w:revisionView`.
     /// Absence leaves the host's initial display policy unspecified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -669,6 +672,8 @@ impl DocumentSettings {
                         e.attributes().flatten(),
                         &mut settings.hyphenation,
                     ) {
+                    } else if name == b"hdrShapeDefaults" {
+                        settings.has_header_shape_defaults = true;
                     } else if name == b"defaultTabStop" {
                         settings.default_tab_stop =
                             Self::parse_twips_attribute(e.attributes().flatten());
@@ -857,6 +862,8 @@ impl DocumentSettings {
                         e.attributes().flatten(),
                         &mut settings.hyphenation,
                     ) {
+                    } else if name == b"hdrShapeDefaults" {
+                        settings.has_header_shape_defaults = true;
                     } else if name == b"defaultTabStop" {
                         settings.default_tab_stop =
                             Self::parse_twips_attribute(e.attributes().flatten());
@@ -1301,6 +1308,25 @@ mod tests {
             settings.character_spacing_control.as_deref(),
             Some("doNotCompress")
         );
+    }
+
+    #[test]
+    fn header_shape_defaults_are_distinct_from_body_shape_defaults() {
+        for (node, present) in [
+            ("<w:shapeDefaults/>", false),
+            ("<w:hdrShapeDefaults/>", true),
+            ("<w:hdrShapeDefaults></w:hdrShapeDefaults>", true),
+        ] {
+            let xml = format!(
+                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{node}</w:settings>"#
+            );
+            assert_eq!(
+                DocumentSettings::from_xml(&xml)
+                    .unwrap()
+                    .has_header_shape_defaults,
+                present
+            );
+        }
     }
 
     #[test]

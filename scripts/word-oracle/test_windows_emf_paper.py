@@ -5,7 +5,7 @@ import struct
 import unittest
 
 import check_windows_paper_geometry as paper
-from extract_windows_emf import emf_glyphs
+from extract_windows_emf import _integer_reference_canvas, emf_glyphs
 
 
 class WordPaperMetafileTests(unittest.TestCase):
@@ -50,6 +50,18 @@ class WordPaperMetafileTests(unittest.TestCase):
         digest = hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(',', ':'),
                                            ensure_ascii=False).encode()).hexdigest()
         self.assertEqual(digest, '91bfe0d633b24734dea2ca2d9b813548e717af67460e59d0f6ff8c19b37f0be6')
+
+    def test_half_dot_paper_edge_rounds_in_word_layout_units(self):
+        # 11898 x 24000 twips on the 600 dpi reference device. The raw
+        # scale, frame and device values come from a single Word EMF.
+        def matches(width):
+            return _integer_reference_canvas(
+                (4.233181476593018, 4.2334442138671875), (width, 10000),
+                (20986, 42334), (7016, 9921), (297, 420), (594.9, 1200.0))
+
+        self.assertTrue(matches(4957))
+        self.assertFalse(matches(4958))
+        self.assertFalse(matches(4956))
 
     def test_rounded_metadata_rejects_a_forged_scale_or_reference_device(self):
         _, data, page, offset, delta = self.rounded_record()

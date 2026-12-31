@@ -1916,6 +1916,17 @@ impl TableMathContext {
     }
 }
 
+fn cell_alignment_offset_px(spare: f64, share: f64) -> f64 {
+    if share == 0.5
+        && jade_docx_layout::line_metrics::word_layout_platform()
+            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+    {
+        jade_docx_layout::windows_print::centered_cell_inset_px(spare)
+    } else {
+        (spare * share).max(0.0)
+    }
+}
+
 /// Vertical paragraphs share the writing axis and advance across columns.
 /// A nested table or page-fragment spacing starts a new block band.
 fn cell_content_height(blocks: &[CellBlock], direction: Option<TextDirection>) -> f64 {
@@ -4873,13 +4884,20 @@ where
                 }
             }
         }
-        // Fixed rows, minimum line spacing and drawings have explicit
-        // heights. Round each row after adding its border extents.
+        // Word rounds an explicit row advance after adding border extents.
+        // An atLeast row keeps the same grid as an exact row, even if
+        // content overtakes the minimum partway down the table.
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
-            for (row, height) in prepared_rows.iter().zip(&mut row_heights) {
-                let explicit = row.first().is_some_and(|cell| cell.row_height_is_exact)
+            for ((row, height), source) in
+                prepared_rows.iter().zip(&mut row_heights).zip(&table.rows)
+            {
+                let explicit = source.height.is_some()
+                    && matches!(
+                        source.height_rule,
+                        Some(TableRowHeightRule::Exact | TableRowHeightRule::AtLeast)
+                    )
                     || row.iter().flat_map(|cell| &cell.blocks).any(|block| {
                         let CellBlockKind::Paragraph(p) = &block.kind else {
                             return false;
@@ -7328,7 +7346,7 @@ where
             - text_bottom_border)
             .max(0.0);
         let vertical_align_offset =
-            ((inner_height - content_height) * cell.vertical_align_share).max(0.0);
+            cell_alignment_offset_px(inner_height - content_height, cell.vertical_align_share);
         let mut block_top =
             y_top + cell.cell_spacing + padding.top + text_top_border + vertical_align_offset;
         let mut consumed_height = 0.0;
@@ -8839,7 +8857,7 @@ where
             (row_height - padding.top - padding.bottom - 2.0 * cell.cell_spacing - bottom_band)
                 .max(0.0);
         let vertical_align_offset =
-            ((inner_height - content_height) * cell.vertical_align_share).max(0.0);
+            cell_alignment_offset_px(inner_height - content_height, cell.vertical_align_share);
         let mut block_top = y_top + cell.cell_spacing + padding.top + vertical_align_offset;
 
         let content_top = block_top;
@@ -23302,13 +23320,17 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 _ => None,
                             };
                         if windows {
-                            // Match the body cursor. Word stores each line advance
-                            // on its 1/4096 pt grid before accumulating the next
-                            // line top, including inside a multi-line cell.
-                            cell_paragraph.line_height =
-                                jade_docx_layout::windows_print::vertical_advance_px(
-                                    cell_paragraph.line_height,
-                                );
+                            // The block height and the line cursor must use the same
+                            // pitch. Rounding the sum of two lines instead can add
+                            // one grid unit to every minimum-height row.
+                            let pitch = cell_paragraph.line_height;
+                            let rounded =
+                                jade_docx_layout::windows_print::vertical_advance_px(pitch);
+                            let count = cell_paragraph.lines.len() as f64;
+                            if (cell_paragraph.height - count * pitch).abs() < 1e-7 {
+                                cell_paragraph.height = count * rounded;
+                            }
+                            cell_paragraph.line_height = rounded;
                             let (grid_px, rules) =
                                 jade_docx_layout::windows_print::PrintSpacing::paragraph_grid(
                                     &paragraph_style,
@@ -23339,7 +23361,13 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         } else if windows_vertical_cell(cell.text_direction) {
                             cell_paragraph.height
                         } else {
-                            let height = cell_paragraph.height.max(paragraph_line_height);
+                            let height = cell_paragraph.height.max(if windows && horizontal {
+                                jade_docx_layout::windows_print::vertical_advance_px(
+                                    paragraph_line_height,
+                                )
+                            } else {
+                                paragraph_line_height
+                            });
                             if horizontal {
                                 height
                                     + cell_paragraph.spacing_before

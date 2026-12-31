@@ -3317,6 +3317,32 @@ impl Painter for SkiaPainter {
         });
     }
 
+    fn fill_scaled_scalar(
+        &self,
+        scalar: char,
+        x: f64,
+        y: f64,
+        scale_x: f64,
+    ) -> Result<(), Self::Error> {
+        let mut bytes = [0; 4];
+        let text = scalar.encode_utf8(&mut bytes);
+        let mut font = self.font_covering(text);
+        let paint = self.fill_paint();
+        let scale = font.scale_x() * scale_x as f32;
+        font.set_scale_x(scale);
+        self.shared
+            .fill_text_calls
+            .set(self.shared.fill_text_calls.get() + 1);
+        // Keep the original point origin through PDF serialization.
+        // Scaling the canvas and dividing x first can shift a glyph by one ulp.
+        if self.record_text_in_points(&paint) {
+            self.draw_at_point(text, &font, (x, y), &paint, None);
+        } else {
+            self.draw_text(text, &font, x as f32, self.baseline_y(&font, y), &paint);
+        }
+        Ok(())
+    }
+
     fn fill_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {
         self.shared
             .fill_text_calls

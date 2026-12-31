@@ -563,6 +563,19 @@ impl CanvasRenderHost for SkiaRenderHost {
         self.print_sheet = sheet;
     }
 
+    #[cfg(windows)]
+    fn windows_aligned_font(
+        &self,
+        descriptor: &str,
+        share: f64,
+    ) -> Option<jade_docx_layout::windows_print::AlignedFont> {
+        jade_docx_layout::windows_print::aligned_font(
+            descriptor,
+            share,
+            windows_text::alignment_metrics,
+        )
+    }
+
     fn windows_print_page(
         &self,
         width_px: f64,

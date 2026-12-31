@@ -9,6 +9,65 @@ pub(super) struct FlexibleWordLine {
     pub(super) trailing_leading: f64,
 }
 
+/// An aligned text-only line uses a common design anchor and a
+/// printer offset for each run. Leave the original line intact if any
+/// face cannot be selected on the reference device.
+pub(super) struct PrintedAlignment {
+    above: f64,
+    below: f64,
+    offsets: Vec<i32>,
+}
+
+impl PrintedAlignment {
+    pub(super) fn measure(
+        segments: &[super::PreparedSegment<'_, '_>],
+        font: impl Fn(&str) -> Option<jade_docx_layout::windows_print::AlignedFont>,
+    ) -> Option<Self> {
+        let mut above = 0.0_f64;
+        let mut below = 0.0_f64;
+        let mut offsets = Vec::with_capacity(segments.len());
+        for segment in segments {
+            if !segment.supports_print_positions() || segment.style.baseline_shift_px != 0.0 {
+                return None;
+            }
+            let slot = segment.glyph_steps.first()?.font_slot;
+            let descriptor = segment.style.resolved.descriptor_for_slot(slot);
+            let metrics = font(descriptor.as_ref())?;
+            above = above.max(metrics.above_px);
+            below = below.max(metrics.below_px);
+            offsets.push(metrics.offset_dots);
+        }
+        Some(Self {
+            above,
+            below,
+            offsets,
+        })
+    }
+
+    pub(super) fn place(
+        self,
+        segments: &mut [super::PreparedSegment<'_, '_>],
+        page: jade_docx_layout::windows_print::PrintPage,
+        mut line: jade_docx_layout::windows_print::PrintLine,
+    ) -> f64 {
+        // A line multiple adds leading below the same design box. The
+        // exact pitch, on the other hand, already determines the anchor.
+        if !line.exact {
+            line.ascent_px = self.above;
+            line.descent_px = self.below;
+            line.leading_px = 0.0;
+        }
+        let project = page.aligned_baselines(line);
+        let anchor = project(0);
+        for (segment, offset) in segments.iter_mut().zip(self.offsets) {
+            let shift = project(offset) - anchor;
+            segment.fragment.baseline_shift_px += shift - segment.text_alignment_shift;
+            segment.text_alignment_shift = shift;
+        }
+        anchor
+    }
+}
+
 pub(super) fn windows_baseline_offset(alignment: f64, ascent: f64, descent: f64) -> f64 {
     if alignment == 1.0 {
         -descent * 0.5

@@ -200,6 +200,19 @@ class DrawingOriginTests(unittest.TestCase):
             with self.subTest(size=len(data)), self.assertRaises(ValueError):
                 emf_glyphs(data, 1, 612, 792)
 
+    def test_numeric_latin_flag_preserves_symbol_bullets_and_their_origins(self):
+        def symbols(flags, text):
+            return metafile(flags=flags).replace(
+                'A日'.encode('utf-16-le'), text.encode('utf-16-le'))
+
+        bullets = '\uf06c\uf0d8'
+        self.assertEqual(emf_glyphs(symbols(0x0804, bullets), 1, 612, 792),
+                         emf_glyphs(symbols(4, bullets), 1, 612, 792))
+        with self.assertRaisesRegex(ValueError, 'numeric substitution'):
+            emf_glyphs(symbols(0x0804, '١٢'), 1, 612, 792)
+        with self.assertRaisesRegex(ValueError, 'Unsupported text options'):
+            emf_glyphs(symbols(0x0404, '12'), 1, 612, 792)
+
     def test_glyph_indices_and_other_graphics_modes_are_not_guessed(self):
         for data in [metafile(mode=2), metafile(flags=0x10), metafile(flags=0x80)]:
             with self.assertRaises(ValueError):

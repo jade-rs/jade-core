@@ -1,7 +1,7 @@
 //! Advances of the selected Windows printer face, at its actual integer
 //! pixels per em. The hinted advances differ from both classic GDI and
 //! rounded outline widths, particularly in small Latin text.
-use jade_docx_layout::windows_print::DeviceGlyph;
+use jade_docx_layout::windows_print::{AlignmentMetrics, DeviceGlyph};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use ttf_parser::{
@@ -11,8 +11,8 @@ use ttf_parser::{
 use windows::core::{Interface, BOOL, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontIndirectW, DeleteDC, DeleteObject, GetCharWidth32W, SelectObject,
-    LOGFONTW,
+    CreateCompatibleDC, CreateFontIndirectW, DeleteDC, DeleteObject, GetCharWidth32W,
+    GetTextMetricsW, SelectObject, HDC, LOGFONTW, TEXTMETRICW,
 };
 
 struct Face {
@@ -21,6 +21,7 @@ struct Face {
     kerning: Option<IDWriteFontFace1>,
     positioning: OnceCell<Option<Positioning>>,
     pdf_widths: OnceCell<Option<Box<[i32; 224]>>>,
+    alignment: OnceCell<Option<AlignmentMetrics>>,
     advances: HashMap<(char, Option<char>), Option<DeviceGlyph>>,
 }
 
@@ -215,6 +216,7 @@ impl Face {
         // CreateFontIndirect can silently map an uninstalled font name to
         // a different typeface. Keep the embedded face's actual widths.
         result.pdf_widths.set(None).ok()?;
+        result.alignment.set(None).ok()?;
         Some(result)
     }
 
@@ -227,6 +229,7 @@ impl Face {
             kerning: face.cast().ok(),
             positioning: OnceCell::new(),
             pdf_widths: OnceCell::new(),
+            alignment: OnceCell::new(),
             face,
             units,
             advances: HashMap::new(),
@@ -314,16 +317,16 @@ impl Face {
     }
 }
 
-// A Word PDF's simple font Widths array uses GDI at 1000 pixels/em.
-// Re-scaling the design units or the printer's hinted advance gives
-// different results, for example for Cambria Bold Y and Verdana i.
-// Read the Latin range once, then release both GDI handles immediately.
-fn pdf_widths(face: &IDWriteFontFace) -> Option<Box<[i32; 224]>> {
+// GDI may select a substitute for a private font. The caller restricts
+// these queries to installed faces.
+fn with_gdi_font<T>(
+    face: &IDWriteFontFace,
+    height: i32,
+    measure: impl FnOnce(HDC) -> Option<T>,
+) -> Option<T> {
     let mut font = LOGFONTW::default();
-    let mut widths = Box::new([0; 224]);
-    // SAFETY: the face is live, the buffer has one element per code
-    // point from U+0020 through U+00FF, and the DC is private. Restore
-    // its previous font before releasing the objects on all paths.
+    // SAFETY: the face is live and the DC is private. Restore its old
+    // font before releasing both resources, even on a failed query.
     unsafe {
         let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
         factory
@@ -331,25 +334,60 @@ fn pdf_widths(face: &IDWriteFontFace) -> Option<Box<[i32; 224]>> {
             .ok()?
             .ConvertFontFaceToLOGFONT(face, &mut font)
             .ok()?;
-        font.lfHeight = -1000;
+        font.lfHeight = -height;
         font.lfWidth = 0;
         let handle = CreateFontIndirectW(&font);
         if handle.is_invalid() {
             return None;
         }
         let dc = CreateCompatibleDC(None);
-        let mut read = false;
+        let mut result = None;
         if !dc.is_invalid() {
             let saved = SelectObject(dc, handle.into());
             if !saved.is_invalid() {
-                read = GetCharWidth32W(dc, 32, 255, widths.as_mut_ptr()).as_bool();
+                result = measure(dc);
                 SelectObject(dc, saved);
             }
             let _ = DeleteDC(dc);
         }
         let _ = DeleteObject(handle.into());
-        read.then_some(widths)
+        result
     }
+}
+
+// A Word PDF's simple font Widths array uses GDI at 1000 pixels/em.
+// Re-scaling the design units or the printer's hinted advance gives
+// different results, for example for Cambria Bold Y and Verdana i.
+fn pdf_widths(face: &IDWriteFontFace) -> Option<Box<[i32; 224]>> {
+    with_gdi_font(face, 1000, |dc| {
+        let mut widths = Box::new([0; 224]);
+        // SAFETY: one output slot for each character from U+0020 to U+00FF.
+        unsafe { GetCharWidth32W(dc, 32, 255, widths.as_mut_ptr()) }
+            .as_bool()
+            .then_some(widths)
+    })
+}
+
+fn font_box(face: &Face, em: u32) -> Option<AlignmentMetrics> {
+    let query = |height| {
+        with_gdi_font(&face.face, height, |dc| {
+            let mut m = TEXTMETRICW::default();
+            // SAFETY: the DC has a selected font and m is a writable TEXTMETRIC.
+            unsafe { GetTextMetricsW(dc, &mut m) }
+                .as_bool()
+                .then_some(m)
+        })
+    };
+    let design = query(face.units as i32)?;
+    let device = query(i32::try_from(em).ok()?)?;
+    Some(AlignmentMetrics {
+        units_per_em: face.units,
+        ascent: design.tmAscent,
+        descent: design.tmDescent,
+        external_leading: design.tmExternalLeading,
+        hinted_ascent: device.tmAscent,
+        hinted_descent: device.tmDescent,
+    })
 }
 
 struct Entry {
@@ -380,15 +418,7 @@ impl Cache {
         })
     }
 
-    fn advance(
-        &mut self,
-        family: &str,
-        bold: bool,
-        italic: bool,
-        em: u32,
-        ch: char,
-        next: Option<char>,
-    ) -> Option<DeviceGlyph> {
+    fn face(&mut self, family: &str, bold: bool, italic: bool, em: u32) -> Option<&mut Face> {
         let index = self.entries.iter().position(|entry| {
             entry.em == em && entry.bold == bold && entry.italic == italic && entry.family == family
         });
@@ -411,7 +441,19 @@ impl Cache {
                 self.entries.truncate(32);
             }
         }
-        let face = self.entries.front_mut()?.face.as_mut()?;
+        self.entries.front_mut()?.face.as_mut()
+    }
+
+    fn advance(
+        &mut self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        em: u32,
+        ch: char,
+        next: Option<char>,
+    ) -> Option<DeviceGlyph> {
+        let face = self.face(family, bold, italic, em)?;
         if let Some(&advance) = face.advances.get(&(ch, next)) {
             return advance;
         }
@@ -424,6 +466,21 @@ impl Cache {
     }
 }
 
+thread_local! { static CACHE: RefCell<Option<Cache>> = RefCell::new(Cache::new()); }
+
+pub(super) fn alignment_metrics(
+    family: &str,
+    bold: bool,
+    italic: bool,
+    em: u32,
+) -> Option<AlignmentMetrics> {
+    CACHE.with(|state| {
+        let mut state = state.borrow_mut();
+        let face = state.as_mut()?.face(family, bold, italic, em)?;
+        *face.alignment.get_or_init(|| font_box(face, em))
+    })
+}
+
 pub(super) fn advance(
     family: &str,
     bold: bool,
@@ -432,7 +489,6 @@ pub(super) fn advance(
     ch: char,
     next: Option<char>,
 ) -> Option<DeviceGlyph> {
-    thread_local! { static CACHE: RefCell<Option<Cache>> = RefCell::new(Cache::new()); }
     CACHE.with(|state| {
         state
             .borrow_mut()

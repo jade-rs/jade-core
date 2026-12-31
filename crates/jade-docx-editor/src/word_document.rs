@@ -1471,6 +1471,9 @@ pub struct WordDocument {
     /// (pictures' data URIs included). See [`HfStoryCacheEntry`].
     #[serde(skip)]
     hf_story_cache: RefCell<HashMap<String, HfStoryCacheEntry>>,
+    /// Text-piece boundaries before style inheritance obscures the source records.
+    #[serde(skip)]
+    pub(crate) initial_print_pieces: Option<Rc<crate::PrintPieces>>,
     /// Retain one compressed source archive to copy untouched members during
     /// export. Clones and undo snapshots share these bytes rather than copying
     /// large embedded media or recompressing it on every save.
@@ -3095,6 +3098,7 @@ impl WordDocument {
             package: Some(package),
             settings_protection_mention_cache: RefCell::new(None),
             hf_story_cache: RefCell::default(),
+            initial_print_pieces: None,
             source_archive: Some(Rc::from(data)),
             binary_parts: HashMap::new(),
             removed_parts: HashSet::new(),
@@ -3600,6 +3604,14 @@ impl WordDocument {
                 }
             }
 
+            // Windows allocates the header stories while reading the source.
+            // Capture only the sparse boundaries. The cascade below fills in
+            // missing properties, so it cannot tell us what occupied the pages.
+            let print_pieces = if windows_first_paint && doc_settings.has_header_shape_defaults {
+                crate::PrintPieces::with_header_stories(&parsed_doc, document.styles_part.as_ref())
+            } else {
+                None
+            };
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
             // be read with, which it is saved as once edited.
@@ -3653,7 +3665,10 @@ impl WordDocument {
             // Last, once the styles and the theme have filled the text in:
             // a fitted box keeps Word's extent until its text changes.
             crate::text_box_fit::record_fit_baselines(&mut parsed_doc);
-            document.document = Some(Rc::new(parsed_doc));
+            let parsed_doc = Rc::new(parsed_doc);
+            document.initial_print_pieces =
+                print_pieces.map(|pieces| Rc::new(pieces.for_source(&parsed_doc)));
+            document.document = Some(parsed_doc);
             document.header_lines = header_lines;
             document.footer_lines = footer_lines;
             document.header_lines_first = header_lines_first;
@@ -6200,6 +6215,7 @@ impl WordDocument {
             package: None,
             settings_protection_mention_cache: RefCell::new(None),
             hf_story_cache: RefCell::default(),
+            initial_print_pieces: None,
             source_archive: None,
             binary_parts: HashMap::new(),
             removed_parts: HashSet::new(),
@@ -14154,8 +14170,9 @@ impl WordDocument {
         }
 
         Ok(if let Some(source) = self.source_archive.as_deref() {
-            jade_docx_writer::write_docx_preserving_archive(
+            jade_docx_writer::write_docx_preserving_archive_with_parts(
                 source,
+                &package.files,
                 &overrides,
                 &self.removed_parts,
             )?
@@ -42238,11 +42255,16 @@ impl WordDocument {
         for surface in &mut self.paragraph_surfaces[suffix..] {
             Self::bump_surface_path_after_insert(surface, prefix, insert_index);
         }
-        let replacement = original_text_boxes
-            .into_iter()
-            .chain(std::iter::once(ParagraphSurface::Body { path: new_path }))
-            .chain(new_text_boxes);
-        drop(self.paragraph_surfaces.splice(start..suffix, replacement));
+        let tail = ParagraphSurface::Body { path: new_path };
+        if removed == 0 && added == 1 {
+            self.paragraph_surfaces.insert(start, tail);
+        } else {
+            let replacement = original_text_boxes
+                .into_iter()
+                .chain(std::iter::once(tail))
+                .chain(new_text_boxes);
+            drop(self.paragraph_surfaces.splice(start..suffix, replacement));
+        }
 
         // The replacement range previously held only text-box surfaces. Keep
         // the body prefix and rebase the ordinals' surface indices after it.
@@ -42272,10 +42294,9 @@ impl WordDocument {
     }
 
     fn bump_path_after_insert(path: &mut [PathEntry], prefix: &[PathEntry], insert_index: usize) {
-        if path.len() <= prefix.len() {
-            return;
-        }
-        if !path.iter().take(prefix.len()).eq(prefix.iter()) {
+        // Top-level paragraphs share the empty prefix. Nested splits must
+        // only move paths belonging to the same table cell.
+        if !prefix.is_empty() && !path.starts_with(prefix) {
             return;
         }
         if let Some(PathEntry::Element(idx)) = path.get_mut(prefix.len()) {
@@ -42631,7 +42652,11 @@ impl WordDocument {
     }
 
     pub(crate) fn rebuild_section_ranges(document: &mut Document) {
-        document.sections = Self::section_ranges(document);
+        Self::fill_section_ranges(
+            document.body.as_ref(),
+            document.default_section.as_ref(),
+            &mut document.sections,
+        );
         document.sync_page_settings_with_first_section();
     }
 
@@ -42669,82 +42694,58 @@ impl WordDocument {
         true
     }
 
+    #[cfg(any(test, debug_assertions))]
     fn section_ranges(document: &Document) -> Vec<SectionRange> {
-        let Some(body) = document.body.as_ref() else {
-            return Vec::new();
+        let mut sections = Vec::new();
+        Self::fill_section_ranges(
+            document.body.as_ref(),
+            document.default_section.as_ref(),
+            &mut sections,
+        );
+        sections
+    }
+
+    fn fill_section_ranges(
+        body: Option<&Body>,
+        default_section: Option<&SectionProperties>,
+        sections: &mut Vec<SectionRange>,
+    ) {
+        // Insert and undo often rebuild the same ranges. Keep their storage,
+        // and clone each section's properties only into its final range.
+        sections.clear();
+        let Some(body) = body else {
+            return;
         };
 
-        if body.elements.is_empty() {
-            return Vec::new();
+        let mut start = 0;
+        for (index, element) in body.elements.iter().enumerate() {
+            let BodyElement::Paragraph(paragraph) = element else {
+                continue;
+            };
+            let Some(section) = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.section.as_ref())
+            else {
+                continue;
+            };
+            let end = index + 1;
+            sections.push(SectionRange {
+                start,
+                end,
+                properties: Some(section.clone()),
+            });
+            start = end;
         }
 
-        struct TempSection {
-            start: usize,
-            end: usize,
-            props: Option<SectionProperties>,
-        }
-
-        let mut segments: Vec<TempSection> = Vec::new();
-        let mut start_idx = 0usize;
-
-        for (idx, element) in body.elements.iter().enumerate() {
-            if let BodyElement::Paragraph(paragraph) = element {
-                if let Some(section_props) = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.section.clone())
-                {
-                    segments.push(TempSection {
-                        start: start_idx,
-                        end: idx + 1,
-                        props: Some(section_props),
-                    });
-                    start_idx = idx + 1;
-                }
-            }
-        }
-
-        if start_idx < body.elements.len() {
-            segments.push(TempSection {
-                start: start_idx,
+        // Only an unterminated tail takes the body-level w:sectPr.
+        if start < body.elements.len() {
+            sections.push(SectionRange {
+                start,
                 end: body.elements.len(),
-                props: None,
+                properties: default_section.cloned(),
             });
         }
-
-        if segments.is_empty() {
-            segments.push(TempSection {
-                start: 0,
-                end: body.elements.len(),
-                props: None,
-            });
-        }
-
-        let mut section_ranges: Vec<SectionRange> = vec![SectionRange::default(); segments.len()];
-        let mut next_props = document.default_section.clone();
-
-        for index in (0..segments.len()).rev() {
-            let segment = &segments[index];
-            let mut effective_props = match &segment.props {
-                Some(props) => {
-                    next_props = Some(props.clone());
-                    Some(props.clone())
-                }
-                None => next_props.clone(),
-            };
-
-            if effective_props.is_none() {
-                effective_props = next_props.clone();
-            }
-
-            section_ranges[index] = SectionRange {
-                start: segment.start,
-                end: segment.end,
-                properties: effective_props,
-            };
-        }
-
-        section_ranges
     }
 
     /// Splits the run sequence at `offset`, returning the trailing runs while
@@ -43119,25 +43120,35 @@ impl WordDocument {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
         let original = raw.element(paragraph_id)?;
-        let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
-            raw,
-            &original.children,
-            offset,
-            objects_before,
-            head_runs,
-        );
-        // The tail keeps the original paragraph mark: its section break (see
-        // the model split) and its revision.
-        Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
-        // The split already owns both sets of children. Copy just the
-        // paragraph tag and attributes for the new element.
-        let tail = XmlElement {
-            id: paragraph_id,
-            name: original.name.clone(),
-            attributes: original.attributes.clone(),
-            children: tail_children,
+        // Runs are templates for the later text sync. With no anchors or
+        // wrappers to partition, the head already has the right templates.
+        // Clone only the tail, before changing the original paragraph mark.
+        let (head_children, tail) = if original.children.iter().all(|child| {
+            matches!(child, XmlNode::Element(element) if matches!(element.name.as_str(), "w:r" | "w:pPr"))
+        }) {
+            (None, original.clone())
+        } else {
+            let (head, children) = Self::split_paragraph_anchor_children(
+                raw,
+                &original.children,
+                offset,
+                objects_before,
+                head_runs,
+            );
+            (Some(head), XmlElement {
+                id: paragraph_id,
+                name: original.name.clone(),
+                attributes: original.attributes.clone(),
+                children,
+            })
         };
-        raw.element_mut(paragraph_id)?.children = head_children;
+
+        let head = raw.element_mut(paragraph_id)?;
+        if let Some(children) = head_children {
+            head.children = children;
+        }
+        // The tail keeps the original paragraph mark, its section break and revision.
+        Self::remove_original_mark_properties_from_paragraph_children(&mut head.children);
         let insert_index = path
             .as_slice()
             .last()
@@ -72017,6 +72028,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rebuild_section_ranges_keeps_explicit_ends_and_replaces_only_the_tail() {
+        let paragraph = |name: Option<&str>| {
+            BodyElement::Paragraph(Box::new(Paragraph {
+                runs: Vec::new(),
+                properties: name.map(|name| ParagraphProperties {
+                    section: Some(SectionProperties {
+                        header_reference: Some(name.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                node_id: None,
+                comment_ranges: Vec::new(),
+                comment_markers: Vec::new(),
+            }))
+        };
+        let mut document = Document {
+            body: Some(Body {
+                elements: vec![
+                    paragraph(None),
+                    paragraph(Some("a")),
+                    paragraph(Some("b")),
+                    paragraph(None),
+                ],
+            }),
+            default_section: Some(SectionProperties {
+                header_reference: Some("body".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fn ranges(document: &mut Document) -> Vec<(usize, usize, Option<&str>)> {
+            WordDocument::rebuild_section_ranges(document);
+            document
+                .sections
+                .iter()
+                .map(|s| {
+                    (
+                        s.start,
+                        s.end,
+                        s.properties
+                            .as_ref()
+                            .and_then(|p| p.header_reference.as_deref()),
+                    )
+                })
+                .collect()
+        }
+        assert_eq!(
+            ranges(&mut document),
+            [(0, 2, Some("a")), (2, 3, Some("b")), (3, 4, Some("body"))]
+        );
+        document.body.as_mut().unwrap().elements.truncate(3);
+        assert_eq!(
+            ranges(&mut document),
+            [(0, 2, Some("a")), (2, 3, Some("b"))]
+        );
+        document.body.as_mut().unwrap().elements.clear();
+        assert!(ranges(&mut document).is_empty());
+        document.body = None;
+        assert!(ranges(&mut document).is_empty());
+    }
+
     /// The final section range mirrors the body-level `w:sectPr`. A toggle
     /// that names no section still has to update it, or the ribbon checkbox
     /// (which reads the caret's section) keeps showing the old state.
@@ -78620,6 +78694,42 @@ mod tests {
         );
         assert!(head.comment_markers.is_empty());
         assert_eq!(tail.comment_markers[0].position, 1);
+    }
+
+    #[test]
+    fn split_plain_run_templates_keeps_the_original_mark_in_the_tail_and_rolls_back() {
+        let mut raw = DocxXmlDocument::parse(concat!(
+            "<w:body><w:p><w:pPr><w:rPr><w:b/><w:ins w:id=\"5\"/></w:rPr>",
+            "<w:sectPr/></w:pPr><w:r><w:t>AB</w:t></w:r>",
+            "<w:r><w:br w:type=\"page\"/><w:t>CD</w:t></w:r></w:p></w:body>",
+        ))
+        .unwrap();
+        let original = raw.to_string().unwrap();
+        let XmlNode::Element(paragraph) = &raw.root().children[0] else {
+            unreachable!();
+        };
+        let id = paragraph.id;
+        raw.begin_edit_journal();
+        let (tail_id, _) = WordDocument::split_paragraph_element(&mut raw, id, 2, 0, None).unwrap();
+        assert_ne!(tail_id, id);
+        let journal = raw.finish_edit_journal().unwrap();
+        let split = raw.to_string().unwrap();
+        let (head, tail) = split.split_once("</w:p>").unwrap();
+        for template in [head, tail] {
+            assert!(template.contains("<w:b/"));
+            assert!(template.contains("<w:br "));
+            assert!(template.contains(">AB</w:t>"));
+            assert!(template.contains(">CD</w:t>"));
+        }
+        for mark in ["<w:sectPr", "<w:ins "] {
+            assert!(!head.contains(mark));
+            assert!(tail.contains(mark));
+        }
+
+        raw.roll_back(journal).unwrap();
+        assert_eq!(raw.to_string().unwrap(), original);
+        assert!(raw.element(id).is_some());
+        assert!(raw.element(tail_id).is_none());
     }
 
     #[test]

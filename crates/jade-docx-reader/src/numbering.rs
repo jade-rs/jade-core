@@ -12,8 +12,9 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Formats a list, page or note number as the Word platform laid out for
 /// writes it: [`jade_number_format::format_number_value`], except for the
@@ -1596,8 +1597,10 @@ fn start_override_joins_shared_list() -> bool {
 /// deeper levels automatically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumberingCounter {
-    counters: HashMap<String, Vec<Option<u32>>>,
-    abstract_counters: HashMap<String, Vec<Option<u32>>>,
+    // Replaying a paragraph probes both small maps several times. Ordered
+    // maps allow borrowed lookups, and snapshots share immutable list IDs.
+    counters: BTreeMap<Arc<str>, Vec<Option<u32>>>,
+    abstract_counters: BTreeMap<Arc<str>, Vec<Option<u32>>>,
 }
 
 /// The counters that can affect a marker for one concrete numbering instance.
@@ -1637,8 +1640,8 @@ impl NumberingCounter {
 
     pub fn new() -> Self {
         Self {
-            counters: HashMap::new(),
-            abstract_counters: HashMap::new(),
+            counters: BTreeMap::new(),
+            abstract_counters: BTreeMap::new(),
         }
     }
 
@@ -1668,10 +1671,17 @@ impl NumberingCounter {
             .get(abstract_id)
             .map(|definition| definition.levels.as_slice())
             .unwrap_or_default();
-        let concrete = self.counters.entry(num_id.to_owned()).or_default();
+        // A list may define only its displayed level. There is no implicit
+        // parent to seed in that case, even on repeated cache replays.
+        if instance.overrides.is_empty()
+            && !abstract_levels.iter().any(|ancestor| ancestor.ilvl < level)
+        {
+            return;
+        }
+        let concrete = self.counters.entry(num_id.into()).or_default();
         let shared = self
             .abstract_counters
-            .entry(abstract_id.to_owned())
+            .entry(abstract_id.into())
             .or_default();
         for ancestor in 0..level {
             let level_override = instance.overrides.get(&ancestor);
@@ -1732,7 +1742,12 @@ impl NumberingCounter {
     ) -> u32 {
         let advance = |counters: &mut Vec<Option<u32>>, abstract_levels: &mut Vec<Option<u32>>| {
             let has_deeper_levels = level as usize + 1 < counters.len().max(abstract_levels.len());
-            let instance = if has_deeper_levels || level != 0 {
+            let instance = if has_deeper_levels
+                || abstract_levels
+                    .iter()
+                    .take(level as usize)
+                    .any(Option::is_some)
+            {
                 numbering.and_then(|part| part.numbering_instances.get(num_id))
             } else {
                 None
@@ -1827,9 +1842,9 @@ impl NumberingCounter {
             return advance(counters, abstract_levels);
         }
         advance(
-            self.counters.entry(num_id.to_owned()).or_default(),
+            self.counters.entry(num_id.into()).or_default(),
             self.abstract_counters
-                .entry(abstract_num_id.to_owned())
+                .entry(abstract_num_id.into())
                 .or_default(),
         )
     }
@@ -2527,6 +2542,39 @@ mod tests {
             );
             assert_eq!(numbering.format_number("1", level, &counter), expected);
         }
+    }
+
+    #[test]
+    fn sparse_levels_seed_only_defined_ancestors_and_preserve_shared_values() {
+        let xml = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:abstractNum w:abstractNumId="4">
+            <w:lvl w:ilvl="1"><w:start w:val="7"/></w:lvl>
+          </w:abstractNum>
+          <w:num w:numId="a"><w:abstractNumId w:val="4"/></w:num>
+          <w:num w:numId="b"><w:abstractNumId w:val="4"/>
+            <w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"/></w:lvlOverride>
+          </w:num></w:numbering>"#;
+        let part = NumberingPart::from_xml(xml).unwrap();
+        let mut counter = NumberingCounter::new();
+        let start = counter.state_for("a", "4");
+        counter.initialize_ancestor_levels(Some(&part), "a", 1);
+        assert!(counter.matches_state("a", "4", &start));
+        assert_eq!(
+            counter.increment_with(Some(&part), "a", "4", 1, Some(7), false),
+            7
+        );
+        assert_eq!(counter.counter_value("a", 0), None);
+
+        let saved = counter.clone();
+        counter.initialize_ancestor_levels(Some(&part), "b", 1);
+        assert_eq!(counter.counter_value("b", 0), Some(1));
+        assert_eq!(
+            counter.increment_with(Some(&part), "a", "4", 1, Some(7), false),
+            8
+        );
+        assert_eq!(counter.counter_value("a", 0), Some(1));
+        assert_eq!(saved.counter_value("a", 0), None);
+        assert_eq!(saved.counter_value("a", 1), Some(7));
     }
 
     #[test]

@@ -459,7 +459,7 @@ pub fn set_document_external_leading(
 }
 
 /// A face's external leading in this document.
-fn external_leading<T: Default>(units: T) -> T {
+pub(crate) fn external_leading<T: Default>(units: T) -> T {
     if DOCUMENT_DROPS_EXTERNAL_LEADING.with(std::cell::Cell::get) {
         T::default()
     } else {
@@ -1674,6 +1674,9 @@ pub(crate) fn word_windows_scaled_advance_px(
     if (scale * 100.0 - percent).abs() > 1e-4 || !advance_px.is_finite() {
         return None;
     }
+    if uses_windows_fixed_cell_scale(descriptor) {
+        return Some(advance_px * fixed_cell_scale(percent));
+    }
     let average = word_windows_average_width_units(descriptor)?;
     let em_px = font_em_px(descriptor)?;
     let width = (average * percent / 100.0 + 1e-9).floor();
@@ -1686,6 +1689,28 @@ pub(crate) fn word_windows_scaled_advance_px(
         units = units.round();
     }
     Some((units * width / average + 0.5 + 1e-9).floor() * em_px / UNITS_PER_EM)
+}
+
+/// Word for Windows uses 128 design units per fixed cell for these faces.
+/// The printer separately scales the average width in whole device dots.
+pub fn uses_windows_fixed_cell_scale(descriptor: &str) -> bool {
+    split_font_descriptor(descriptor).is_some_and(|(_, family)| {
+        matches!(
+            family.trim_matches(['\'', '"']),
+            "ＭＳ 明朝"
+                | "MS 明朝"
+                | "MS Mincho"
+                | "ＭＳ明朝"
+                | "ＭＳ ゴシック"
+                | "MS ゴシック"
+                | "MS Gothic"
+                | "ＭＳゴシック"
+        )
+    })
+}
+
+pub(crate) fn fixed_cell_scale(percent: f64) -> f64 {
+    (percent * 128.0 / 100.0).floor() / 128.0
 }
 
 /// Whether the requested face is MS PMincho, MS PGothic or Meiryo UI, which
@@ -3820,10 +3845,12 @@ fn is_cp932_double_byte_symbol(scalar: u32) -> bool {
 /// from the character alone and Word's line breaks do not depend on which face
 /// a host substitutes for a missing ＭＳ 明朝 (jlsi/jade#469). Other characters
 /// return `None` and keep the host measurement.
+#[inline]
 pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
-    let mut chars = grapheme.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() {
+    // A multi-scalar cluster still needs host shaping. Check its byte
+    // length against the first scalar without decoding a second one.
+    let ch = grapheme.chars().next()?;
+    if grapheme.len() != ch.len_utf8() {
         return None;
     }
     match ch as u32 {
@@ -5145,39 +5172,49 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
     emoji_advance_px(font_descriptor)
 }
 
-/// The advance, in px, of a circled number in a run without the East Asian
-/// font hint whose high-ANSI face is Century, Times New Roman or Arial. Those
-/// have no such glyph. Word for Mac 16.118 and Windows 16.0.19127.20936
-/// set it in Cambria Math, 2459/2048 em wide.
+/// Word for Mac 16.118 and Windows 16.0.19127.20936 use Cambria Math
+/// (2459/2048 em) for circled numbers missing from the high-ANSI face.
+/// On Windows, Arial Unicode MS was unavailable and Aptos supplied ①..⑩.
+/// An East Asian font hint selects the Japanese face before this lookup.
 #[inline]
 pub(crate) fn word_circled_number_advance_px(
     grapheme: &str,
     high_ansi_descriptor: &str,
+    platform: WordLayoutPlatform,
 ) -> Option<f64> {
     // Exactly one circled number U+2460..U+2473 in UTF-8.
     if !matches!(grapheme.as_bytes(), [0xe2, 0x91, 0xa0..=0xb3]) {
         return None;
     }
     let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
-    matches!(
-        family.trim_matches(['\'', '"']),
-        "Century" | "Times New Roman" | "Arial"
-    )
-    .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
+    let family = family.trim_matches(['\'', '"']);
+    (matches!(family, "Century" | "Times New Roman" | "Arial")
+        || platform == WordLayoutPlatform::Windows
+            && (matches!(
+                family,
+                "Arial Unicode MS" | "Segoe UI" | "Garamond" | "Verdana" | "Georgia"
+            ) || (family == "Aptos" && grapheme.as_bytes()[2] >= 0xaa)))
+        .then(|| f64::from(size) * 96.0 / 72.0 * 2459.0 / 2048.0)
 }
 
-/// Word for Mac supplies these advances independently of the substituted face.
+/// These advances are independent of the host's substitute font.
 #[inline]
-pub(crate) fn word_mac_substitute_advance_px(
+pub(crate) fn word_substitute_advance_px(
     font_descriptor: &str,
     grapheme: &str,
     high_ansi_descriptor: &str,
     mac_paragraph: bool,
 ) -> Option<f64> {
-    if word_layout_platform() == WordLayoutPlatform::Mac {
+    let mac = word_layout_platform() == WordLayoutPlatform::Mac;
+    // A Windows PDF may encode a full-width space as a WinAnsi
+    // space, leaving U+3000 out of the embedded subset. Its advance in
+    // MS PGothic is still 170/256 em, the same as on Mac.
+    if mac || grapheme == "　" {
         if let Some(width) = ms_pgothic_advance_px(font_descriptor, grapheme) {
             return Some(width);
         }
+    }
+    if mac {
         if is_emoji_presentation_cluster(grapheme) {
             return emoji_advance_px(font_descriptor);
         }
@@ -6275,12 +6312,12 @@ pub fn resolve_effective_snap_to_grid(
     if let Some(value) = paragraph_snap_to_grid {
         if value
             && word_layout_platform() == WordLayoutPlatform::Windows
-            && doc_grid.is_some()
             && !doc_grid_has_active_line_grid(doc_grid)
             && !doc_grid_has_active_char_grid(doc_grid)
         {
-            // Explicit snap opts into an enabled grid. It cannot turn
-            // saved pitches on in an otherwise ungridded section.
+            // Explicit snap only opts into an enabled grid. A missing
+            // grid must use the same font height for widow control as
+            // for placement, just like an inactive grid with saved pitches.
             return false;
         }
         return value;
@@ -7124,6 +7161,11 @@ mod tests {
         }
         // A fitted width is not a whole percentage; an unknown face keeps
         // the exact scale.
+        for face in ["12.00pt 'MS Mincho'", "12.00pt 'ＭＳ ゴシック'"] {
+            assert_eq!(units(face, 2048.0, 99.0), Some(2016.0));
+            assert_eq!(units(face, 1024.0, 119.0), Some(1216.0));
+            assert_eq!(units(face, 2048.0, 99.01), None);
+        }
         assert_eq!(units(times, 1024.0, 49.995), None);
         assert_eq!(units("12.00pt Unknown Face", 1024.0, 50.0), None);
     }
@@ -8533,6 +8575,31 @@ mod tests {
             assert!(!doc_grid_has_active_line_grid(Some(&grid)));
             assert!(!doc_grid_has_active_char_grid(Some(&grid)));
         }
+    }
+
+    #[test]
+    fn windows_explicit_snap_needs_a_section_grid() {
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for default in [false, true] {
+            assert!(!resolve_effective_snap_to_grid(Some(true), default, None));
+            let active = DocGrid {
+                grid_type: Some("lines".into()),
+                line_pitch: Some(18.0),
+                char_space: None,
+            };
+            assert!(resolve_effective_snap_to_grid(
+                Some(true),
+                default,
+                Some(&active)
+            ));
+            assert!(!resolve_effective_snap_to_grid(
+                Some(false),
+                default,
+                Some(&active)
+            ));
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]
