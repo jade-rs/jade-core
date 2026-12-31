@@ -2651,6 +2651,7 @@ dependencies = [
  "jade-xlsx-headless-editor",
  "jade-xlsx-layout",
  "jade-xlsx-reader",
+ "memchr",
  "proptest",
  "quick-xml 0.39.2",
  "serde",

@@ -115,6 +115,12 @@ impl WithoutRows {
         Some([&text[..at], rows, &text[at..]].concat())
     }
 
+    /// `text`, changed anywhere but where the rows stood, with the rows `xml`
+    /// (the sheet this came from) has.
+    pub fn with_rows_of(&self, xml: &str, text: &str) -> Option<String> {
+        Self::with_rows(text, xml.get(self.rows.clone())?)
+    }
+
     /// `None` when the rows cannot be told from the rest by their tags alone.
     pub fn of(xml: &str) -> Option<Self> {
         let rows = bounds(xml)?;
