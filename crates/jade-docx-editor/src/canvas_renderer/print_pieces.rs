@@ -1,4 +1,4 @@
-//! Physical Windows text pieces in a flow of equally formatted paragraphs.
+//! Physical Windows text pieces in the main text story.
 //!
 //! Word can coalesce adjacent runs, but the first character in a new
 //! backing piece gets a fresh text matrix. The 256 UTF-16 unit text pages
@@ -6,7 +6,7 @@
 //! Page sizes here follow the Windows Word captures. They concern storage
 //! of the input string, so the line wrap and the PDF advances are unchanged.
 
-use super::{Document, Paragraph, RunProperties};
+use super::{Document, RunProperties};
 
 const TEXT_PAGE: usize = 256;
 mod formats;
@@ -31,107 +31,34 @@ impl PrintPieces {
     }
 
     pub(super) fn new(document: &Document, printing: bool) -> Self {
-        let mut pieces = Self {
+        // Only a Windows print pass needs the later text pieces. Avoid
+        // scanning the entire story during interactive layout.
+        if printing {
+            if let Some(pieces) = Self::body_pieces(document, None, false) {
+                return pieces;
+            }
+        }
+        Self {
             opening: super::opening_print_record(document),
             ..Self::default()
-        };
-        // The browser, editing benchmarks and short documents need only
-        // the opening page. Never rescan a prefix for each paragraph.
-        if printing {
-            pieces.extend(document);
         }
-        pieces
     }
 
     pub(super) fn run(&self, element: usize) -> Option<usize> {
+        self.run_from(element, 0)
+    }
+
+    /// Multiple formatting pages can fill before a long paragraph ends.
+    pub(super) fn run_from(&self, element: usize, from: usize) -> Option<usize> {
         if let Some((block, index)) = self.opening {
-            if block == element {
-                return Some(index);
-            }
+            return (block == element && index >= from).then_some(index);
         }
         if self.following.is_empty() {
             return None;
         }
-        let pos = self
-            .following
-            .binary_search_by_key(&element, |p| p.0)
-            .ok()?;
-        Some(self.following[pos].1)
-    }
-
-    fn extend(&mut self, document: &Document) {
-        let Some(body) = &document.body else { return };
-        if body.elements.len() < 29 {
-            return;
-        }
-        let Some(first) = body.elements[0].as_paragraph() else {
-            return;
-        };
-        let Some(first_run) = first.runs.first() else {
-            return;
-        };
-        let form = first_run.properties.as_ref();
-        let Some((paragraphs, characters)) = format_capacities(first, form) else {
-            return;
-        };
-        let mut page = TextPage::default();
-        let mut next_ch = characters;
-        for (index, item) in body.elements.iter().enumerate() {
-            let Some(p) = item.as_paragraph() else { break };
-            // A new set of property records, a field or a nested story
-            // ends the range where these capacities apply.
-            if p.properties != first.properties || p.runs.is_empty() {
-                break;
-            }
-            let mut boundary = None;
-            for (run_index, run) in p.runs.iter().enumerate() {
-                if run.properties.as_ref() != form
-                    || run.text.is_empty()
-                    || run.image.is_some()
-                    || run.field.is_some()
-                    || run.text_box.is_some()
-                    || run.math.is_some()
-                    || run.hyperlink.is_some()
-                    || run.text_controls.is_some()
-                {
-                    return;
-                }
-                let len = run.text.encode_utf16().count();
-                // A character page allocated at the first run normally
-                // separates the next two pieces. If the run itself needs
-                // another text page the allocation precedes that run.
-                let new_format = run_index == 0 && index * 2 == next_ch;
-                let fills_page = len >= page.free || page.free == 1;
-                if new_format && fills_page {
-                    page.pending = true;
-                }
-                if page.append(len) && run_index != 0 {
-                    boundary = Some(run_index);
-                }
-                // The text and the mark carry separate character formats.
-                if new_format {
-                    page.pending = !fills_page;
-                    next_ch += characters;
-                }
-            }
-            if let Some(run) = boundary {
-                if self.opening != Some((index, run)) {
-                    self.following.push((index, run));
-                }
-            }
-            // A paragraph mark closes the character run before a
-            // new format page can separate the following text. At
-            // unit 255, moving this allocation ahead of the mark
-            // would split twice at coincident page boundaries.
-            page.append(1);
-            if index * 2 + 1 == next_ch {
-                page.pending = true;
-                next_ch += characters;
-            }
-            if (index + 1).is_multiple_of(paragraphs) {
-                page.pending = true;
-            }
-        }
+        let pos = self.following.partition_point(|&key| key < (element, from));
+        let &(block, run) = self.following.get(pos)?;
+        (block == element).then_some(run)
     }
 }
 
@@ -167,148 +94,6 @@ impl TextPage {
         };
         split
     }
-}
-
-/// A repeated property set is stored once per formatting page. Each
-/// paragraph uses a four-byte offset and a thirteen-byte descriptor.
-/// Character formatting uses a four-byte offset and a one-byte index.
-fn format_capacities(first: &Paragraph, form: Option<&RunProperties>) -> Option<(usize, usize)> {
-    let props = first.properties.as_ref();
-    if props.is_some_and(|p| {
-        p.section.is_some()
-            || p.numbering.is_some()
-            || p.style.is_some()
-            || p.mark_revision.is_some()
-            || p.frame.is_some()
-    }) {
-        return None;
-    }
-    // Both generations of paragraph indents and justification are
-    // present in the native property record. A default (left-aligned)
-    // paragraph has no justification entry. The two-byte style and
-    // count prefix are padded to a whole number of words.
-    let mut para_bytes = 3usize;
-    if let Some(p) = props {
-        if p.alignment
-            .as_deref()
-            .is_some_and(|a| !matches!(a, "left" | "start"))
-        {
-            para_bytes += 6;
-        }
-        if let Some(s) = &p.spacing {
-            if s.line.is_some_and(|value| {
-                value != 240.0 || s.line_rule.as_deref().is_some_and(|r| r != "auto")
-            }) {
-                para_bytes += 6;
-            }
-            para_bytes += 4 * [s.before, s.after]
-                .into_iter()
-                .flatten()
-                .filter(|&x| x != 0.0)
-                .count();
-        }
-        if let Some(ind) = &p.indent {
-            para_bytes += 8 * [
-                ind.left.or(ind.start),
-                ind.right.or(ind.end),
-                ind.first_line.or(ind.hanging),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|&x| x != 0.0)
-            .count();
-        }
-        let east = p.east_asian_settings.as_ref();
-        para_bytes += 3 * [
-            p.snap_to_grid,
-            p.adjust_right_indent,
-            p.widow_control,
-            east.and_then(|e| e.auto_space_de),
-            east.and_then(|e| e.auto_space_dn),
-            east.and_then(|e| e.kinsoku),
-            east.and_then(|e| e.word_wrap),
-            east.and_then(|e| e.overflow_punctuation),
-        ]
-        .into_iter()
-        .filter(|&x| x == Some(false))
-        .count();
-        para_bytes += 3 * [
-            p.keep_next,
-            p.keep_lines,
-            p.contextual_spacing,
-            p.page_break_before,
-        ]
-        .into_iter()
-        .filter(|&x| x == Some(true))
-        .count();
-    }
-    let para_bytes = para_bytes.next_multiple_of(2);
-    let mark = props.and_then(|p| p.mark_run_properties.as_ref());
-    let chars = run_bytes(form)? + run_bytes(mark)?;
-    Some(((506 - para_bytes) / 17, (500 - chars) / 5))
-}
-
-fn run_bytes(form: Option<&RunProperties>) -> Option<usize> {
-    let Some(r) = form else { return Some(0) };
-    if r.style.is_some()
-        || r.change.is_some()
-        || r.shading.is_some()
-        || r.border.is_some()
-        || r.fit_text.is_some()
-        || r.theme_color.is_some()
-    {
-        return None;
-    }
-    // Loading fills in missing font slots from the paragraph and document
-    // defaults. Only direct formatting occupied the backing text page.
-    let direct = &r.direct_font_properties;
-    let (fonts, size, complex, kerning) = if direct.known {
-        (
-            &direct.fonts,
-            direct.font_size,
-            direct.font_size_complex,
-            direct.kerning,
-        )
-    } else {
-        (&r.fonts, r.font_size, r.font_size_complex, r.kerning)
-    };
-    let mut bytes = 0;
-    if let Some(f) = fonts {
-        bytes += [&f.ascii, &f.east_asia, &f.h_ansi, &f.complex]
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
-            * 4;
-        bytes += usize::from(f.hint.is_some()) * 3;
-    }
-    bytes += [
-        r.bold,
-        r.italic,
-        r.underline,
-        r.strike,
-        r.caps,
-        r.small_caps,
-    ]
-    .iter()
-    .flatten()
-    .count()
-        * 3;
-    bytes += [size, complex, kerning, r.char_spacing]
-        .iter()
-        .flatten()
-        .count()
-        * 4;
-    bytes += [&r.language, &r.east_asia_language]
-        .into_iter()
-        .flatten()
-        .count()
-        * 4;
-    bytes += usize::from(r.color.is_some()) * 9;
-    Some(if bytes == 0 {
-        0
-    } else {
-        (bytes + 1).next_multiple_of(2)
-    })
 }
 
 #[cfg(test)]
@@ -348,12 +133,212 @@ mod tests {
     }
 
     fn source_document(body: &str) -> crate::document::Document {
+        parse_body(body, false)
+    }
+
+    fn parse_body(body: &str, mark_fields: bool) -> crate::document::Document {
         let xml = format!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
         );
         crate::parser::DocumentParser::new()
+            .marking_field_results(mark_fields)
             .parse_document_xml(&xml)
             .unwrap()
+    }
+
+    #[test]
+    fn print_pieces_return_all_record_starts_in_source_order() {
+        let pieces = PrintPieces {
+            following: vec![(3, 2), (3, 5), (5, 1)],
+            ..Default::default()
+        };
+        assert_eq!(pieces.run(3), Some(2));
+        assert_eq!(pieces.run_from(3, 3), Some(5));
+        assert_eq!(pieces.run_from(3, 6), None);
+        assert_eq!(pieces.run(4), None);
+        assert_eq!(pieces.run(5), Some(1));
+    }
+
+    #[test]
+    fn print_pieces_do_not_extend_the_opening_piece_through_a_hyperlink() {
+        let lead = r#"<w:r><w:t>z</w:t></w:r>"#;
+        let link = format!(r#"<w:hyperlink w:anchor="field">{lead}</w:hyperlink>"#);
+        for (first, expected) in [(lead, Some(1)), (link.as_str(), None)] {
+            let body = format!(
+                "<w:p>{first}</w:p><w:p><w:r><w:t>bbbbbbbb</w:t></w:r><w:r><w:t>{}</w:t></w:r></w:p>",
+                "a".repeat(150)
+            );
+            let doc = source_document(&body);
+            assert_eq!(PrintPieces::new(&doc, true).run(1), expected);
+        }
+    }
+
+    #[test]
+    fn print_pieces_resume_internal_fields_across_plain_paragraphs() {
+        let p = |content: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:spacing w:line="245" w:lineRule="exact" w:after="0"/></w:pPr>{content}</w:p>"#
+            )
+        };
+        let run = "<w:r><w:t>k</w:t></w:r>";
+        let link = p(&format!(
+            r#"<w:hyperlink w:anchor="field">{run}</w:hyperlink>"#
+        ));
+        let probe = p(&run.repeat(220));
+        for (before, between, count, expected) in [
+            (0, 0, 1, 164),
+            (4, 0, 1, 172),
+            (0, 0, 2, 102),
+            (0, 4, 2, 110),
+        ] {
+            let mut body = p(run).repeat(before);
+            body.push_str(&link);
+            body.push_str(&p(run).repeat(between));
+            if count == 2 {
+                body.push_str(&link);
+            }
+            body.push_str(&p(run).repeat(29 - count - before - between));
+            body.push_str(&probe);
+            let doc = source_document(&body);
+            assert_eq!(PrintPieces::new(&doc, true).run(29), Some(expected));
+            // Windows also marks link text as a field result before
+            // resolving the local target. Neither adds a text character.
+            let mut doc = parse_body(&body, true);
+            for element in &mut doc.body.as_mut().unwrap().elements {
+                for run in &mut element.as_paragraph_mut().unwrap().runs {
+                    if let Some(link) = &mut run.hyperlink {
+                        link.target_mode = Some("Internal".into());
+                    }
+                }
+            }
+            assert_eq!(PrintPieces::new(&doc, true).run(29), Some(expected));
+            let link = &mut doc.body.as_mut().unwrap().elements[before]
+                .as_paragraph_mut()
+                .unwrap()
+                .runs[0];
+            assert!(link.is_in_field_result());
+            // A distinct print boundary remains a real control.
+            link.text_controls.as_mut().unwrap().starts_print_record = true;
+            assert_eq!(PrintPieces::new(&doc, true).run(29), None);
+        }
+    }
+
+    #[test]
+    fn print_pieces_follow_section_data_stored_after_the_mark() {
+        // Word 16.0.19127.20936. A4 and the four margins occupy six
+        // property records. An explicit next-page break is the default.
+        let page = r#"<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="900" w:right="750" w:bottom="900" w:left="1350"/>"#;
+        for (kind, sections, lead, threshold) in [
+            ("nextPage", 1, "", 117),
+            ("continuous", 1, "", 116),
+            ("continuous", 1, "fghij", 114),
+            ("continuous", 2, "", 108),
+        ] {
+            let prefix = format!(
+                r#"<w:p><w:pPr><w:sectPr><w:type w:val="{kind}"/>{page}</w:sectPr></w:pPr><w:r><w:t>{lead}</w:t></w:r></w:p>"#
+            ).repeat(sections);
+            for len in [threshold - 1, threshold] {
+                let body = format!(
+                    "{prefix}<w:p><w:r><w:t>bbbbbbbb</w:t></w:r><w:r><w:t>{}</w:t></w:r></w:p>",
+                    "a".repeat(len)
+                );
+                let doc = source_document(&body);
+                let pieces = PrintPieces::new(&doc, true);
+                assert_eq!(
+                    pieces.run(sections),
+                    (len == threshold).then_some(1),
+                    "{kind} {sections} {lead} {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn print_pieces_count_empty_cells_and_row_ends_separately() {
+        // Word 16.0.19127.20936. The first text run has eight characters.
+        // With one cell and one row end, the next run starts a new piece
+        // at 123 characters. Two identical rows reduce the threshold to 122.
+        for (rows, threshold) in [(1, 123), (2, 122)] {
+            let grid = "<w:tr><w:tc><w:p/></w:tc></w:tr>".repeat(rows);
+            for len in [threshold - 1, threshold] {
+                let body = format!(
+                    "<w:tbl>{grid}</w:tbl><w:p><w:r><w:t>bbbbbbbb</w:t></w:r><w:r><w:t>{}</w:t></w:r></w:p>",
+                    "a".repeat(len)
+                );
+                let doc = source_document(&body);
+                let pieces = PrintPieces::new(&doc, true);
+                assert_eq!(pieces.run(1), (len == threshold).then_some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn print_pieces_follow_paragraph_format_pages_even_in_short_documents() {
+        for (auto, second) in [(0, 10), (1, 11)] {
+            let body: String = (0..16)
+                .map(|i| format!(
+                    r#"<w:p><w:pPr><w:widowControl w:val="0"/><w:autoSpaceDE w:val="{auto}"/><w:autoSpaceDN w:val="{auto}"/><w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="exact"/><w:ind w:left="{}"/><w:jc w:val="both"/></w:pPr><w:r><w:t>春春春春春春</w:t></w:r><w:r><w:t>{}</w:t></w:r></w:p>"#,
+                    800 + i,
+                    "夏".repeat(33)
+                ))
+                .collect();
+            let doc = source_document(&body);
+            let pieces = PrintPieces::new(&doc, true);
+            let starts: Vec<_> = (0..16).filter(|&i| pieces.run(i) == Some(1)).collect();
+            assert_eq!(starts, [5, second], "automatic spacing {auto}");
+        }
+    }
+
+    #[test]
+    fn print_pieces_close_a_span_only_when_direct_character_format_changes() {
+        let mut body = String::new();
+        let run = |len: usize, spacing: usize| {
+            let text = "春".repeat(len);
+            format!(
+                r#"<w:r><w:rPr><w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:hint="eastAsia"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:kern w:val="2"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/><w:spacing w:val="{spacing}"/></w:rPr><w:t>{text}</w:t></w:r>"#
+            )
+        };
+        for index in 0..84 {
+            let spacing = 1 + (index / 3) % 9;
+            body.push_str(&format!(
+                r#"<w:p><w:pPr><w:snapToGrid w:val="0"/><w:spacing w:after="0" w:line="400" w:lineRule="exact"/><w:ind w:left="720" w:hanging="766"/></w:pPr>{}{}{}</w:p>"#,
+                run(3 + index % 4, spacing + 1),
+                run(5 + index % 5, spacing),
+                run(9, spacing),
+            ));
+        }
+        let document = source_document(&body);
+        let pieces = PrintPieces::new(&document, true);
+        // The first run already differs in tracking. These are the three
+        // additional text matrices between equally formatted runs in Word.
+        let starts: Vec<_> = (0..84).filter(|&i| pieces.run(i) == Some(2)).collect();
+        assert_eq!(starts, [11, 45, 80]);
+    }
+
+    #[test]
+    fn print_pieces_close_the_last_highlight_at_the_paragraph_mark() {
+        // In the Windows capture the 43rd paragraph mark fills the page.
+        // Moving its split one character later changes five later records.
+        let mut body = String::new();
+        let run = |len: usize, color: &str| {
+            let text = "春".repeat(len);
+            format!(
+                r#"<w:r><w:rPr><w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:hint="eastAsia"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:kern w:val="2"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/><w:spacing w:val="1"/><w:highlight w:val="{color}"/></w:rPr><w:t>{text}</w:t></w:r>"#
+            )
+        };
+        for index in 0..84 {
+            body.push_str(&format!(
+                r#"<w:p><w:pPr><w:snapToGrid w:val="0"/><w:spacing w:after="0" w:line="400" w:lineRule="exact"/><w:ind w:left="720" w:hanging="766"/></w:pPr>{}{}{}</w:p>"#,
+                run(3 + index % 4, ["yellow", "cyan", "green"][index % 3]),
+                run(5 + index % 5, "magenta"),
+                run(22, "magenta"),
+            ));
+        }
+        let pieces = PrintPieces::new(&source_document(&body), true);
+        let starts: Vec<_> = (0..84)
+            .filter(|&i| pieces.run_from(i, 2) == Some(2))
+            .collect();
+        assert_eq!(starts, [6, 57, 64]);
     }
 
     #[test]

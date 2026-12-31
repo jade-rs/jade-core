@@ -1289,6 +1289,7 @@ struct PreparedCell {
 struct CellPrintOrigin {
     offset_px: f64,
     offset_units: f64,
+    extra_width_px: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -1344,6 +1345,35 @@ impl InlinePrintGrid {
 
     /// Word stores the anchor, displacement and text inset separately.
     /// For older tables the displacement already locates the text edge.
+    // Before compatibility mode 15, the indent aligns the first cell's
+    // text. An omitted indent leaves the grid on the margin. The table
+    // position is resolved in twips before converting any column to dots.
+    fn legacy(table: &Table, nominal_left: f64, room: f64) -> Option<Self> {
+        let alignment = table_alignment(table);
+        let (indent, automatic) = table_leading_indent_for(table, alignment);
+        if automatic || table_has_ignored_indent(table) {
+            return None;
+        }
+        let margin = table.rows.first().and_then(|row| {
+            row.cells
+                .first()
+                .map(|cell| first_cell_padding(table, row, cell).left)
+        })?;
+        let first_edge = match alignment.map(str::trim) {
+            Some("center" | "centre") => (room * 15.0).round().div_euclid(2.0) / 15.0,
+            Some("right" | "end") => room + margin,
+            _ => indent.map_or(0.0, |indent| {
+                let outside = (leading_cell_border_half_px(table, false) * 15.0).round() / 15.0;
+                indent - margin.max(outside)
+            }),
+        };
+        Some(Self {
+            nominal_left,
+            alignment_units: 0.0,
+            first_edge,
+        })
+    }
+
     fn absolute_float(table: &Table, modern: bool) -> Option<Self> {
         use jade_docx_layout::windows_print::position_units;
         if floating_horizontal_alignment(table).is_some() {
@@ -1364,15 +1394,43 @@ impl InlinePrintGrid {
         })
     }
 
-    fn cell(self, column: f64, padding: f64, border: &CellBorderSpec) -> CellPrintOrigin {
+    fn cell(
+        self,
+        column: f64,
+        padding: f64,
+        horizontal_margin: f64,
+        borders: [f64; 2],
+    ) -> CellPrintOrigin {
         use jade_docx_layout::windows_print::position_units;
-        let inset = (visible_border_width(border) * 7.5).round() / 15.0;
+        // Word splits a collapsed rule at whole twips. Its outer half
+        // belongs to the table edge. Convert the inner half and any
+        // remaining margin separately before rounding to a printer dot.
+        // Keep the continuous coordinates for layout and hit testing.
+        let half = borders[0] * 0.5;
+        let inside = (half * 15.0 + 1e-6).floor() / 15.0;
+        let margin = if (padding - half).abs() < 1e-6 {
+            0.0
+        } else {
+            padding - inside
+        };
+        // The text area uses both rules. Word truncates each width to
+        // twips, sums them, then halves the sum with integer division.
+        // A wider pair of cell margins still wins over the rules.
+        let rules = (borders[0] + borders[1]) * 0.5;
+        let extra_width_px = if rules > horizontal_margin {
+            let [left, right] = borders.map(|width| (width * 15.0 + 1e-6).floor());
+            let printed = ((left + right) * 0.5).floor() / 15.0;
+            rules - printed.max(horizontal_margin)
+        } else {
+            0.0
+        };
         CellPrintOrigin {
+            extra_width_px,
             offset_px: self.nominal_left + column + padding,
             offset_units: self.alignment_units
                 + position_units(self.first_edge + column)
-                + position_units(inset + padding)
-                - position_units(inset),
+                + position_units(inside)
+                + position_units(margin),
         }
     }
 }
@@ -2865,6 +2923,7 @@ struct TableLineWrapContext<'a, P: Painter> {
     ascii_measure_memo: RefCell<FxHashMap<(u32, u32), f64>>,
     wrap_cache: Option<Rc<RefCell<ParagraphWrapCache>>>,
     math: Option<TableMathContext>,
+    legacy_inline_grid: Option<(&'a Table, InlinePrintGrid)>,
     floating_cell_text_frame: Option<(&'a Table, f64)>,
     /// The paragraph at character position zero keeps its line box in Word.
     first_document_cell: Option<&'a TableCell>,
@@ -2899,6 +2958,7 @@ impl<'a, P: Painter> TableLineWrapContext<'a, P> {
             ascii_measure_memo: RefCell::new(FxHashMap::default()),
             wrap_cache: None,
             math: None,
+            legacy_inline_grid: None,
             floating_cell_text_frame: None,
             first_document_cell: None,
         };
@@ -4671,6 +4731,23 @@ where
             edges_with_jc(renderer, alignment_width, opening_page, None)
         };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
+        if !mac
+            && compatibility_mode.is_some_and(|mode| mode < 15)
+            && !table.bidi_visual
+            && !table_floats(table)
+            && !self.pageless_mode
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+        {
+            // Retain the nominal origin for the layout, including columns.
+            // Only the body table uses this grid, never one nested in a cell.
+            table_wrap_context.legacy_inline_grid = InlinePrintGrid::legacy(
+                table,
+                table_x - inline_left,
+                available_width - table_width,
+            )
+            .map(|grid| (table, grid));
+        }
         let at_table_frame_top = |renderer: &Self| {
             let top = if use_column_frame || renderer.current_vertical_band().is_some() {
                 renderer.current_column_top()
@@ -7374,6 +7451,7 @@ where
             cell.text_direction,
             cell_width - pad_horizontal,
         );
+        let mut held_tables = None;
         for (block_index, block) in cell.blocks.iter_mut().enumerate() {
             let placement = placements.as_ref().map(|items| items[block_index]);
             if let Some(placement) = placement {
@@ -7869,18 +7947,30 @@ where
                     } else {
                         None
                     };
-                    let nested_height = self.render_nested_table(
-                        nested_table,
-                        numbering_part,
-                        numbering_counter,
-                        content_left,
-                        block_top,
-                        content_width,
-                        TableProjectionClip {
-                            vertical: projection_clip,
-                            right,
-                        },
-                    )?;
+                    let defer_table = nested_table.cell_float_origin.is_some()
+                        && printed_clip.is_some()
+                        && self.page_export_mode
+                        && jade_docx_layout::line_metrics::word_layout_platform()
+                            == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+                    let mut render = |renderer: &mut Self| {
+                        renderer.render_nested_table(
+                            nested_table,
+                            numbering_part,
+                            numbering_counter,
+                            content_left,
+                            block_top,
+                            content_width,
+                            TableProjectionClip {
+                                vertical: projection_clip,
+                                right,
+                            },
+                        )
+                    };
+                    let nested_height = if defer_table {
+                        self.capture_cell_table(&mut held_tables, render)
+                    } else {
+                        render(self)
+                    }?;
                     drop(nested_clip);
                     if overflow {
                         clip_guard = cell_clip(x_start, cell_width);
@@ -7897,6 +7987,9 @@ where
             }
         }
 
+        if let Some(tables) = held_tables {
+            self.paint_cell_tables(tables)?;
+        }
         drop(clip_guard);
         self.clip_captured_story_lines(first_captured_line, captured_clip);
         for placement in &front_floats {
@@ -10341,12 +10434,14 @@ where
                         style.enable_pair_kerning,
                     )
                     .with_substituted_ascii(style.windows_substituted_ascii)
+                    .with_run_punctuation(style)
                     .with_east_asian_hint(style.font_hint == Some(FontHint::EastAsia)),
             });
             previous = Some((i, descriptor));
         }
         let left = cell_start + line.left_inset;
-        let available = content_width - line.left_inset - line.right_inset;
+        let available =
+            content_width + print_origin.extra_width_px - line.left_inset - line.right_inset;
         let alignment = match align {
             // The wrapper can already position the first glyph at a decimal
             // stop, even when there is no explicit tab in the text.
@@ -17144,7 +17239,9 @@ fn autofit_content_widths<C: TableAutofitContext>(
                     nested_padding = 0.0;
                 }
                 if let Some(config) = demand_config {
-                    let (low, high) = windows_paragraph_demand(config, paragraph, &natural, &text);
+                    let (left, style) = config.paragraph_style(paragraph);
+                    let (low, high) =
+                        windows_paragraph_demand(left, &style, &natural, &text, &run_styles);
                     demand = (demand.0.max(low), demand.1.max(high));
                 }
                 natural_paragraph_layouts.push(NaturalParagraphLayout {
@@ -17314,16 +17411,87 @@ fn windows_sizes_columns_from_content(table: &Table) -> bool {
 /// The greatest width a paragraph asks for: 22 inches, in px.
 const WINDOWS_AUTOFIT_PARAGRAPH_LIMIT_PX: f64 = 2112.0;
 
+// AutoFit measures a fixed-pitch cell before the printer rounds its advance.
+// Keep the natural glyph width for other faces, scaling and explicit tracking.
+#[derive(Clone, Copy, Default)]
+struct WindowsAutofitCells {
+    east: Option<f64>,
+    ascii: Option<f64>,
+    kern: bool,
+    language: jade_docx_layout::line_wrap::PunctuationLanguage,
+}
+
+impl WindowsAutofitCells {
+    fn for_run(run: &RunStyle) -> Self {
+        use jade_docx_layout::line_metrics::is_word_monospace_family;
+        let Some(props) = run.properties.as_deref() else {
+            return Self::default();
+        };
+        if props.char_spacing.unwrap_or(0.0) != 0.0
+            || props.text_scale.unwrap_or(100.0) != 100.0
+            || run.inline_object.is_some()
+        {
+            return Self::default();
+        }
+        let fonts = props.fonts.as_ref();
+        let latin = fonts
+            .and_then(|f| f.preferred_latin())
+            .or(props.font_family.as_deref());
+        let east = fonts.and_then(|f| f.preferred_east_asia()).or(latin);
+        let size = props.font_size.unwrap_or(12.0);
+        let fixed = |family: Option<&str>| {
+            family
+                .filter(|f| is_word_monospace_family(f))
+                .map(|_| points_to_px(size))
+        };
+        let ascii = fixed(latin);
+        Self {
+            east: if east == latin { ascii } else { fixed(east) },
+            ascii,
+            language: props
+                .east_asia_language
+                .as_deref()
+                .map(jade_docx_layout::line_wrap::PunctuationLanguage::for_tag)
+                .unwrap_or_default(),
+            kern: props.kerning.is_some_and(|min| min > 0.0 && min <= size),
+        }
+    }
+
+    fn advance(self, grapheme: &str, measured: f64) -> Option<(f64, bool)> {
+        let em = if grapheme.is_ascii() {
+            self.ascii
+        } else {
+            self.east
+        }?;
+        let cells = jade_docx_layout::line_metrics::word_monospace_cell_em(grapheme)?;
+        let advance = cells * em;
+        // Exclude transformed glyphs and fallback fonts with other metrics.
+        ((advance - measured).abs() < 1.0 / 15.0).then_some((advance, cells == 0.5))
+    }
+}
+
 /// The narrowest and the widest measure of an unwrapped paragraph, in px,
 /// with its indents.
 fn windows_paragraph_demand(
-    config: &LayoutConfig,
-    paragraph: &Paragraph,
+    left: f64,
+    style: &ParagraphStyle,
     natural: &CellParagraph,
     text: &str,
+    run_styles: &[RunStyle],
 ) -> (f64, f64) {
-    let (left, style) = config.paragraph_style(paragraph);
     let (mut widest_piece, mut widest_line) = (0.0_f64, 0.0_f64);
+    // The natural layout uses a neutral paragraph style. Account for the grid
+    // when asking how small a column can get without breaking a text unit.
+    let grid = style.doc_grid_char_space_px.unwrap_or(0.0);
+    let narrow_grid = if style.balances_half_width_cells() {
+        grid * 0.5
+    } else {
+        grid
+    };
+    let mut runs = run_styles.iter();
+    let mut run_end = 0;
+    let mut cells = WindowsAutofitCells::default();
+    let mut widest_fixed = 0.0_f64;
     for (index, line) in natural.lines.iter().enumerate() {
         let first = if index == 0 {
             style.first_line_indent
@@ -17332,31 +17500,64 @@ fn windows_paragraph_demand(
         };
         widest_line = widest_line.max(line.visual_width + first);
         let mut piece = first;
+        let mut previous = None;
         for glyph in &line.glyphs {
+            while glyph.start >= run_end {
+                let Some(run) = runs.next() else {
+                    cells = WindowsAutofitCells::default();
+                    run_end = usize::MAX;
+                    break;
+                };
+                run_end = run.end;
+                cells = WindowsAutofitCells::for_run(run);
+            }
             let grapheme = text.get(glyph.start..glyph.end).unwrap_or("");
             let mut chars = grapheme.chars();
             match (chars.next(), chars.next()) {
-                (None, _) => piece = 0.0,
                 (Some('\u{a0}' | '\u{202f}'), None) => piece += glyph.width,
-                (Some(space), None) if space.is_whitespace() => piece = 0.0,
                 (Some('-' | '\u{2013}' | '\u{2014}'), None) => {
                     widest_piece = widest_piece.max(piece + glyph.width);
                     piece = 0.0;
+                    previous = None;
                 }
-                (Some(first), _)
-                    if !first.is_ascii()
-                        && classify_script(grapheme) == ScriptCategory::EastAsia =>
-                {
-                    widest_piece = widest_piece.max(glyph.width);
-                    piece = 0.0;
+                (Some(c), next) if next.is_some() || !c.is_whitespace() => {
+                    let east =
+                        !c.is_ascii() && classify_script(grapheme) == ScriptCategory::EastAsia;
+                    // A break beside an East Asian glyph starts a fresh unit
+                    // unless the pair is inseparable, as in （秋） or （A）.
+                    // Only the first unit gets the first-line indent.
+                    let fixed = cells.advance(grapheme, glyph.width);
+                    let (width, half) = fixed.unwrap_or((glyph.width, !east));
+                    let mut advance = width + if half { narrow_grid } else { grid };
+                    let kern = cells.kern && east && fixed.is_some() && !half;
+                    if let Some((before, was_east, prev_kern)) = previous {
+                        if (east || was_east)
+                            && !style.forbids_line_end(before)
+                            && !style.forbids_line_start(grapheme)
+                            && !style.forbids_break_between(before, Some(grapheme))
+                        {
+                            piece = 0.0;
+                        } else if kern && prev_kern && cells.language.kerns_pair(before, grapheme) {
+                            advance *= 0.5;
+                        }
+                    }
+                    piece += advance;
+                    if fixed.is_some() {
+                        widest_fixed = widest_fixed.max(piece);
+                    } else {
+                        widest_piece = widest_piece.max(piece);
+                    }
+                    previous = Some((grapheme, east, kern));
                 }
                 _ => {
-                    piece += glyph.width;
-                    widest_piece = widest_piece.max(piece);
+                    piece = 0.0;
+                    previous = None;
                 }
             }
         }
     }
+    // Round once per unbreakable unit, including the fractional grid.
+    widest_piece = widest_piece.max((widest_fixed * 15.0 - 1e-8).ceil() / 15.0);
     // Word gives no width back for a negative indent.
     let indents = left.max(0.0) + style.right_indent.max(0.0);
     (
@@ -22523,7 +22724,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
         && !separated
     {
         InlinePrintGrid::absolute_float(table, config.word_modern_border_insets)
-    } else if config.word_modern_border_insets
+    } else if (config.word_modern_border_insets || wrap_context.legacy_inline_grid.is_some())
         && jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         && !table.bidi_visual
@@ -22534,7 +22735,14 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             .is_none_or(|alignment| table_alignment(table) == Some(alignment.as_ooxml()))
         && slot_scale == 1.0
     {
-        InlinePrintGrid::new(table, config, column_widths.iter().sum())
+        if config.word_modern_border_insets {
+            InlinePrintGrid::new(table, config, column_widths.iter().sum())
+        } else {
+            wrap_context
+                .legacy_inline_grid
+                .filter(|(body, _)| std::ptr::eq(*body, table))
+                .map(|(_, grid)| grid)
+        }
     } else {
         None
     };
@@ -22729,6 +22937,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
         });
         let windows = jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+        let horizontal_margin = padding.horizontal();
         let border_inset = if separated && cell_spacing <= f64::EPSILON && windows {
             padding = if table.bidi_visual {
                 let mut padding = windows_zero_spacing_rtl_cell_padding(
@@ -22819,6 +23028,14 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
             && !wrap_context
                 .first_document_cell
                 .is_some_and(|first| std::ptr::eq(first, cell));
+        let print_origin = print_grid.map_or_else(CellPrintOrigin::default, |grid| {
+            grid.cell(
+                print_column_start,
+                padding.left,
+                horizontal_margin,
+                painted_border_widths,
+            )
+        });
         let terminal_marker = terminal_cell_marker_after_nested_table(cell);
         let hidden_end_marker_paragraph_count = if contains_only_hidden_end_marker {
             logical_paragraph_count
@@ -23398,7 +23615,13 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         )?;
                         let mut height = nested_layout.height;
                         let anchor_top = blocks.iter().map(|block| block.height).sum::<f64>();
-                        let float_origin = float_wrap.anchor_table(&nested_layout, anchor_top);
+                        let float_origin = float_wrap.anchor_table(
+                            &nested_layout,
+                            anchor_top,
+                            painted_border_widths,
+                            print_origin,
+                            config.word_modern_border_insets,
+                        );
                         if let Some((_, top)) = float_origin {
                             nested_layout.cell_float_origin = float_origin;
                             height += top;
@@ -23534,9 +23757,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
 
         layouts.push(PreparedCell {
             column_index: start,
-            print_origin: print_grid.map_or_else(CellPrintOrigin::default, |grid| {
-                grid.cell(print_column_start, padding.left, &border_left)
-            }),
+            print_origin,
             span: span.min(total_columns.saturating_sub(start)).max(1),
             vertical_merge: cell.vertical_merge.clone(),
             border_top,
@@ -27395,6 +27616,81 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
+    fn windows_print_grid_combines_rule_widths_before_halving() {
+        // Distances from the left-aligned text origin to the right edge
+        // of the same cell from Word 16.0.19127 at 600 dpi.
+        let grid = InlinePrintGrid {
+            nominal_left: 0.0,
+            alignment_units: 0.0,
+            first_edge: 0.0,
+        };
+        let page = jade_docx_layout::windows_print::PrintPage::new(11900.0 / 15.0, 16840.0 / 15.0)
+            .unwrap();
+        for (left, right, margin, column, expected) in [
+            (0., 2., 0., 2800., 1166),
+            (7., 5., 0., 2801., 1161),
+            (3., 6., 0., 2808., 1165),
+            (2., 5., 0., 2809., 1167),
+            (7., 5., 15., 2805., 1163),
+            (3., 6., 108., 2807., 1125),
+        ] {
+            let borders = [left / 6.0, right / 6.0];
+            let total: f64 = margin / 15.0;
+            let padding = total.max((borders[0] + borders[1]) * 0.5);
+            let origin = grid.cell(0.0, borders[0] * 0.5, total, borders);
+            let width = column / 15.0 - padding + origin.extra_width_px;
+            let (_, extent) = page.in_cell(0.0, 0.0, 0.0).cell_clip(0.0, width);
+            assert_eq!(
+                (extent * 600.0 / 96.0).round() as i32,
+                expected,
+                "{left}, {right}, {margin}, {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_print_grid_rounds_each_side_of_a_collapsed_rule() {
+        use jade_docx_layout::windows_print::PrintPage;
+        // Second column, 600 dpi Windows Word 16.0.19127. Columns differ
+        // by a single twip around the point where the next dot is chosen.
+        let page = PrintPage::new(11900.0 / 15.0, 16840.0 / 15.0).unwrap();
+        for (left, size, pad, column, expected) in [
+            (1701.0, 2.0, 0.0, 2802.0, 1878),
+            (1701.0, 2.0, 0.0, 2803.0, 1879),
+            (1701.0, 6.0, 0.0, 2804.0, 1883),
+            (1701.0, 6.0, 0.0, 2805.0, 1884),
+            (1701.0, 3.0, 0.0, 2810.0, 1882),
+            (1701.0, 3.0, 108.0, 2801.0, 1922),
+            (1701.0, 5.0, 7.0, 2804.0, 1883),
+            (1704.0, 5.0, 108.0, 2803.0, 1925),
+            (1701.0, 2.0, 108.0, 2804.0, 1923),
+        ] {
+            let width_px = size / 6.0_f64;
+            let half = width_px * 0.5;
+            let grid = InlinePrintGrid {
+                nominal_left: half,
+                alignment_units: 0.0,
+                first_edge: (half * 15.0).round() / 15.0,
+            };
+            let origin = grid.cell(
+                column / 15.0,
+                half.max(pad / 15.0),
+                pad * 2.0 / 15.0,
+                [width_px; 2],
+            );
+            let start = left / 15.0 + origin.offset_px;
+            let (x, _) = page
+                .in_cell(start, origin.offset_px, origin.offset_units)
+                .cell_clip(start, 100.0);
+            assert_eq!(
+                (x * 600.0 / 96.0).round() as i32,
+                expected,
+                "border {size}, padding {pad}, column {column}"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_automatic_column_grids_match_each_platform_word_origins() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
@@ -29099,6 +29395,103 @@ mod tests {
             (content_edge - 55.0).abs() < 0.001,
             "content edge {content_edge}"
         );
+    }
+
+    #[test]
+    fn windows_autofit_keeps_kinsoku_units_on_their_grid_with_hanging_indents() {
+        let context = FixedWidthWrapContext::new();
+        let minimum = |text: &str, kinsoku: bool| {
+            let natural = layout_horizontal_paragraph_with_run_styles_context(
+                &context,
+                text,
+                1000.0,
+                20.0,
+                &plain_text_run_styles(text),
+                &ParagraphStyle::default(),
+            )
+            .unwrap();
+            let mut style = ParagraphStyle {
+                first_line_indent: -9.0,
+                doc_grid_char_space_px: Some(-1.0),
+                enable_line_break_rules: true,
+                ..ParagraphStyle::default()
+            };
+            style.east_asian_rules.kinsoku = Some(kinsoku);
+            style.east_asian_rules.balance_single_byte_double_byte_width = true;
+            windows_paragraph_demand(9.0, &style, &natural, text, &[]).0
+        };
+        assert_eq!(minimum("春（秋）", true), 36.0);
+        assert_eq!(minimum("（秋）春", true), 27.0);
+        assert_eq!(minimum("春（A）", true), 36.5);
+        assert_eq!(minimum("春（秋）", false), 18.0);
+        assert_eq!(minimum("春（秋色）", true), 27.0);
+    }
+
+    #[test]
+    fn windows_autofit_rounds_a_fixed_grid_unit_once_across_runs() {
+        let context = FixedWidthWrapContext::new();
+        let measure = |language: Option<&str>, text: &str, kern: bool, balance: bool| {
+            let properties = Rc::new(RunProperties {
+                font_family: Some("MS Mincho".into()),
+                font_size: Some(10.5),
+                east_asia_language: language.map(Rc::from),
+                kerning: kern.then_some(1.0),
+                ..RunProperties::default()
+            });
+            let mut runs = Vec::new();
+            for (start, c) in text.char_indices() {
+                let mut run = plain_text_run_styles(text).remove(0);
+                run.start = start;
+                run.end = start + c.len_utf8();
+                run.properties = Some(properties.clone());
+                runs.push(run);
+            }
+            let mut natural = layout_horizontal_paragraph_with_run_styles_context(
+                &context,
+                text,
+                1000.0,
+                20.0,
+                &plain_text_run_styles(text),
+                &ParagraphStyle::default(),
+            )
+            .unwrap();
+            for glyph in &mut Rc::make_mut(&mut natural.lines)[0].glyphs {
+                let value = &text[glyph.start..glyph.end];
+                // A fractional printer correction must not widen the column.
+                glyph.width = 14.0
+                    * jade_docx_layout::line_metrics::word_monospace_cell_em(value).unwrap()
+                    + 0.007;
+            }
+            let mut style = ParagraphStyle {
+                doc_grid_char_space_px: Some(-4251.0 * 20.0 / 4096.0 / 15.0),
+                enable_line_break_rules: true,
+                ..ParagraphStyle::default()
+            };
+            style.east_asian_rules.kinsoku = Some(true);
+            style.east_asian_rules.balance_single_byte_double_byte_width = balance;
+            windows_paragraph_demand(0.0, &style, &natural, text, &runs).0
+        };
+        let minimum = |text: &str, kern, balance| measure(None, text, kern, balance);
+        // A Japanese stop shares the closing bracket's half cell.
+        assert_eq!(
+            measure(Some("ja-JP"), "春（秋。）", true, true),
+            663.0 / 15.0
+        );
+        assert_eq!(
+            measure(Some("en-US"), "春（秋。）", true, true),
+            757.0 / 15.0
+        );
+        assert_eq!(
+            measure(Some("ko-KR"), "春（（秋）", true, true),
+            757.0 / 15.0
+        );
+        assert_eq!(minimum("春（秋）", true, true), 568.0 / 15.0);
+        assert_eq!(minimum("春（（秋）", true, true), 663.0 / 15.0);
+        assert_eq!(minimum("春『（秋）』", true, true), 757.0 / 15.0);
+        assert_eq!(minimum("春『（秋）』", false, true), 947.0 / 15.0);
+        assert_eq!(minimum("春（秋。）", true, true), 757.0 / 15.0);
+        assert_eq!(minimum("春（ｱ）", true, true), 474.0 / 15.0);
+        assert_eq!(minimum("春（A）", true, false), 463.0 / 15.0);
     }
 
     #[test]
@@ -37269,6 +37662,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(colored_rects(header_painter.ops()), expected);
+    }
+
+    #[test]
+    fn windows_print_grid_uses_text_margins_for_pre_2013_alignment() {
+        // Word 16.0.19127, mode 14. Asymmetric 13 and 108 twip margins.
+        // The second column starts 2,802 twips into an 8,487 twip grid.
+        use jade_docx_layout::windows_print::PrintPage;
+        let page = PrintPage::new(11900.0 / 15.0, 16840.0 / 15.0).unwrap();
+        for (alignment, expected) in [
+            ("left", [1882, 1904]),
+            ("center", [2030, 2030]),
+            ("right", [2184, 2184]),
+        ] {
+            let mut table = Table {
+                cell_margins: Some(TableCellMargins {
+                    left: Some(0.65),
+                    right: Some(5.4),
+                    ..TableCellMargins::default()
+                }),
+                rows: vec![TableRow {
+                    cells: vec![TableCell::default()],
+                    ..TableRow::default()
+                }],
+                ..Table::default()
+            };
+            table.style.insert("text-align".into(), alignment.into());
+            for (index, dot) in expected.into_iter().enumerate() {
+                if index == 1 {
+                    table.style.insert("margin-left".into(), "3.35pt".into());
+                }
+                let grid = InlinePrintGrid::legacy(&table, 0.0, 712.0 / 15.0).unwrap();
+                let origin = grid.cell(2802.0 / 15.0, 13.0 / 15.0, 121.0 / 15.0, [0.0; 2]);
+                let start = 1701.0 / 15.0 + origin.offset_px;
+                let (x, _) = page
+                    .in_cell(start, origin.offset_px, origin.offset_units)
+                    .cell_clip(start, 100.0);
+                assert_eq!(
+                    (x * 600.0 / 96.0).round() as i32,
+                    dot,
+                    "{alignment}, {index}"
+                );
+            }
+        }
     }
 
     #[test]

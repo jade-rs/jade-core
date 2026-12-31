@@ -6644,6 +6644,10 @@ impl PartialEq for PreservedRunProps {
 #[derive(Debug, Clone, Default)]
 pub struct DirectRunFontProperties {
     pub known: bool,
+    /// Which editing languages were stated on this run before defaults
+    /// were applied. Clearing font formatting preserves language.
+    pub language: bool,
+    pub east_asia_language: bool,
     pub font_size: Option<f32>,
     pub font_size_complex: Option<f32>,
     pub kerning: Option<f32>,
@@ -6907,6 +6911,8 @@ impl RunProperties {
     pub fn capture_direct_font_properties(&mut self) {
         self.direct_font_properties = DirectRunFontProperties {
             known: true,
+            language: self.language.is_some(),
+            east_asia_language: self.east_asia_language.is_some(),
             font_size: self.font_size,
             font_size_complex: self.font_size_complex,
             kerning: self.kerning,

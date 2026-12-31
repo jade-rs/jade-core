@@ -436,6 +436,41 @@ where
         self.invalidate_context_state_tracking();
     }
 
+    /// A floating table belongs to its enclosing cell's paint order. Layout,
+    /// numbering and paragraph indexes still follow the source document.
+    pub(super) fn capture_cell_table<T>(
+        &mut self,
+        held: &mut Option<CaptureSink>,
+        draw: impl FnOnce(&mut Self) -> Result<T, JsValue>,
+    ) -> Result<T, JsValue> {
+        if !self.page_layers_available() {
+            return draw(self);
+        }
+        let sink = held.get_or_insert_with(capture::new_sink);
+        let depth = self.host.layers.stack.borrow().len();
+        self.host.layers.stack.borrow_mut().push(sink.clone());
+        self.invalidate_context_state_tracking();
+        let result = draw(self);
+        self.host.layers.stack.borrow_mut().truncate(depth);
+        self.invalidate_context_state_tracking();
+        result
+    }
+
+    pub(super) fn paint_cell_tables(&mut self, held: CaptureSink) -> Result<(), JsValue> {
+        // Stay inside any enclosing layer and the existing cell clip.
+        // Markers refer to the same page's host images in both sinks.
+        let result = if let Some(parent) = self.host.layers.active_sink() {
+            parent.borrow_mut().append(&mut held.borrow_mut());
+            Ok(())
+        } else {
+            self.host
+                .replay_onto_page(&held.borrow())
+                .map_err(PainterError::into_js_value)
+        };
+        self.invalidate_context_state_tracking();
+        result
+    }
+
     pub(super) fn begin_windows_table_layer(&mut self) -> bool {
         if !self.page_export_mode
             || !self.page_layers_supported()
@@ -720,6 +755,43 @@ mod tests {
         renderer.render(document, &Options::default()).unwrap();
         let painter = renderer.host.painter();
         painter.inner().ops()
+    }
+
+    #[test]
+    fn windows_nested_tables_keep_source_order_within_the_parent_cell_layer() {
+        let mut renderer = recording_renderer();
+        let outer = capture::new_sink();
+        renderer.host.layers.stack.borrow_mut().push(outer.clone());
+        let mut held = None;
+        for color in ["#101010", "#202020"] {
+            renderer
+                .capture_cell_table(&mut held, |r| {
+                    r.host.painter().set_fill_style_str(color);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(outer.borrow().is_empty());
+        }
+        renderer.host.painter().set_fill_style_str("#303030");
+        renderer.paint_cell_tables(held.unwrap()).unwrap();
+        assert_eq!(renderer.host.layers.stack.borrow().len(), 1);
+        renderer.host.layers.stack.borrow_mut().clear();
+        renderer.host.replay_onto_page(&outer.borrow()).unwrap();
+        let colors: Vec<_> = renderer
+            .host
+            .painter()
+            .inner()
+            .ops()
+            .into_iter()
+            .filter_map(|op| {
+                if let Op::SetFillStyle(color) = op {
+                    Some(color)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(colors, ["#303030", "#101010", "#202020"]);
     }
 
     #[test]

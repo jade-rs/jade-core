@@ -762,7 +762,8 @@ impl ParagraphStyle {
 
     /// Whether a half-width character counts as half of a full-width one: it
     /// takes half of the grid's character space and half the tracking.
-    pub(crate) fn balances_half_width_cells(&self) -> bool {
+    /// Whether the paragraph or its numbering marker balances half-width cells.
+    pub fn balances_half_width_cells(&self) -> bool {
         self.east_asian_rules.balance_single_byte_double_byte_width
             || self.doc_grid_balanced_numbering_marker
     }
@@ -991,6 +992,71 @@ const WORD_OVERFLOW_PUNCT_KOREAN: &str = "!%),.:;?]}¢°’”′″℃〉》」
 /// regression contains Japanese punctuation whose font hint differs from its
 /// East-Asian editing language; Word still applies the Japanese overflow set.
 /// See `explicit_default_font_hint_does_not_disable_japanese_overflow_punctuation`.
+/// Language-specific punctuation rules for line layout and table measurement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PunctuationLanguage {
+    #[default]
+    Other,
+    Japanese,
+    Korean,
+    TraditionalChinese,
+    SimplifiedChinese,
+}
+
+impl PunctuationLanguage {
+    /// Select the rules for a Word language tag.
+    pub fn for_tag(language: &str) -> Self {
+        let language = language.as_bytes();
+        let language_prefix = language.get(..2);
+        if language_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ja")) {
+            Self::Japanese
+        } else if language_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ko")) {
+            Self::Korean
+        } else if language.get(..5).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case(b"zh-tw")
+                || prefix.eq_ignore_ascii_case(b"zh-hk")
+                || prefix.eq_ignore_ascii_case(b"zh-mo")
+        }) || language
+            .windows(4)
+            .any(|window| window.eq_ignore_ascii_case(b"hant"))
+        {
+            Self::TraditionalChinese
+        } else if language_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"zh")) {
+            Self::SimplifiedChinese
+        } else {
+            Self::Other
+        }
+    }
+
+    // Windows kerns a different set of punctuation pairs for each
+    // East Asian language. Only bracket pairs share a blank by default.
+    /// Whether kerning a pair of full-width marks removes half a cell.
+    pub fn kerns_pair(self, left: &str, right: &str) -> bool {
+        if self == Self::Japanese {
+            return punctuation_pair_shares_blank(left, right);
+        }
+        if self == Self::Korean || !in_mark_block(left) || !in_mark_block(right) {
+            return false;
+        }
+        let close = |s: &str| punctuation_blank_after(s) && !matches!(s, "、" | "，" | "。" | "．");
+        let eligible = |s: &str| {
+            punctuation_blank_before(s)
+                || if self == Self::Other {
+                    close(s)
+                } else {
+                    punctuation_blank_after(s) || matches!(s, "：" | "；")
+                }
+        };
+        eligible(left)
+            && eligible(right)
+            && (punctuation_blank_before(right)
+                || close(left)
+                || self == Self::SimplifiedChinese
+                    && (punctuation_blank_after(left) || matches!(left, "：" | "；")))
+    }
+}
+
 fn word_overflow_punctuation_set(properties: Option<&RunProperties>) -> Option<&'static str> {
     let language = properties
         .and_then(|props| {
@@ -1000,27 +1066,13 @@ fn word_overflow_punctuation_set(properties: Option<&RunProperties>) -> Option<&
                 .or(props.language.as_deref())
         })
         .unwrap_or_default();
-    let language = language.as_bytes();
-    let language_prefix = language.get(..2);
-    let set = if language_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ja")) {
-        WORD_OVERFLOW_PUNCT_JAPANESE
-    } else if language_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ko")) {
-        WORD_OVERFLOW_PUNCT_KOREAN
-    } else if language.get(..5).is_some_and(|prefix| {
-        prefix.eq_ignore_ascii_case(b"zh-tw")
-            || prefix.eq_ignore_ascii_case(b"zh-hk")
-            || prefix.eq_ignore_ascii_case(b"zh-mo")
-    }) || language
-        .windows(4)
-        .any(|window| window.eq_ignore_ascii_case(b"hant"))
-    {
-        WORD_OVERFLOW_PUNCT_CHINESE_TRADITIONAL
-    } else if language_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"zh")) {
-        WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED
-    } else {
-        return None;
-    };
-    Some(set)
+    Some(match PunctuationLanguage::for_tag(language) {
+        PunctuationLanguage::Japanese => WORD_OVERFLOW_PUNCT_JAPANESE,
+        PunctuationLanguage::Korean => WORD_OVERFLOW_PUNCT_KOREAN,
+        PunctuationLanguage::TraditionalChinese => WORD_OVERFLOW_PUNCT_CHINESE_TRADITIONAL,
+        PunctuationLanguage::SimplifiedChinese => WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED,
+        PunctuationLanguage::Other => return None,
+    })
 }
 
 impl ParagraphStyle {
@@ -5319,8 +5371,21 @@ fn fixed_punctuation_pair_adjustment(
     if previous == "\u{3000}" || grapheme == "\u{3000}" {
         return Some(0.0);
     }
-    if !punctuation_pair_shares_blank(previous, grapheme) {
+    // The large majority of pairs are ordinary letters. No language
+    // shares a punctuation blank outside these Unicode blocks.
+    if !in_mark_block(previous) && previous != "・" {
         return None;
+    }
+    let language = if mac {
+        PunctuationLanguage::Japanese
+    } else {
+        style.punctuation_language
+    };
+    if !language.kerns_pair(previous, grapheme) {
+        // Suppress native kerning on pairs excluded by the language.
+        return (language != PunctuationLanguage::Japanese
+            && punctuation_pair_shares_blank(previous, grapheme))
+        .then_some(0.0);
     }
     if !mac && crate::line_metrics::is_proportional_japanese_face(font_descriptor) {
         // These faces supply their own punctuation advances. Word
@@ -5537,6 +5602,16 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
                 &style.font_descriptor_latin_hansi,
                 paragraph.word_platform,
             )
+            .or_else(|| {
+                if paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Windows {
+                    crate::line_metrics::word_windows_courier_symbol_advance_px(
+                        grapheme,
+                        &style.font_descriptor_latin_hansi,
+                    )
+                } else {
+                    None
+                }
+            })
         })
     {
         (Some(width), false)
@@ -10261,6 +10336,8 @@ pub enum WidthNote {
     /// of a proportional Japanese face: Meiryo UI has full-width brackets.
     /// Neither Word platform compresses these punctuation marks.
     ProportionalMark,
+    /// A Windows text language that does not compress punctuation.
+    FixedMark,
     /// A space that `w:balanceSingleByteDoubleByteWidth` has widened.
     WidenedSpace,
 }
@@ -10273,8 +10350,8 @@ pub struct InlineClusterLayout {
     /// What sets the width of a mark or a space on Word for Mac apart. One
     /// byte, which fits existing layout padding.
     pub width_note: WidthNote,
-    /// The average character width of an ASCII space's face, 0.0 where it is
-    /// not known: see [`mac_word_space`].
+    /// Average character width used for word spacing and for the Windows
+    /// gap after a Latin run, or zero when unavailable.
     pub space_average_width: f32,
     pub script: ScriptCategory,
     pub font_slot: ResolvedFontSlot,
@@ -12799,8 +12876,28 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         let caches_font_box = script_line_size.is_none()
             && !(paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
                 && text_scale.is_some_and(|scale| scale != 100.0));
+        // Character spacing control depends on the run's East Asian
+        // language. With English or Korean the punctuation stays at its
+        // natural width. A Japanese stop can still hang in an English
+        // run. A run with no language uses Japanese punctuation rules.
+        let language = run_properties
+            .as_deref()
+            .and_then(|props| props.east_asia_language.as_deref());
+        let fixed_marks = compresses_windows_punctuation
+            && language
+                .and_then(|s| s.as_bytes().get(..2))
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"en") || s.eq_ignore_ascii_case(b"ko"));
+        let hangs_fixed_marks = fixed_marks
+            && paragraph_style.allows_hanging_punctuation()
+            && is_justified_alignment(&paragraph_style.alignment);
+        let default_marks = hangs_windows_marks
+            || hangs_fixed_marks
+            || compresses_windows_punctuation
+                && run_properties.as_deref().is_none_or(|props| {
+                    props.east_asia_language.is_none() && props.language.is_none()
+                });
         let run_overflow_punctuation_set = word_overflow_punctuation_set(run_properties.as_deref())
-            .or(hangs_windows_marks.then_some(WORD_OVERFLOW_PUNCT_JAPANESE))
+            .or(default_marks.then_some(WORD_OVERFLOW_PUNCT_JAPANESE))
             .map(|set| {
                 if set == WORD_OVERFLOW_PUNCT_JAPANESE
                     && paragraph_style.word_platform
@@ -14599,6 +14696,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 // The word's last mark may hang instead of taking room.
                 let hanging_mark = if candidate_overflow > WRAP_FIT_TOLERANCE_PX
                     && (hangs_windows_marks
+                        || hangs_fixed_marks
                         || hangs_mark_of_narrowed_line(paragraph_style, &current_line_clusters))
                     && overflow_punctuation_set.is_some_and(|set| {
                         single_char(grapheme)
@@ -14636,6 +14734,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     && !(script == ScriptCategory::EastAsia
                         && can_squeeze_tab_field(&current_line_tab_stops, paragraph_style)
                         && windows_line_squeeze_enabled(paragraph_style)
+                        && (hanging_mark == 0.0 || (compresses_windows_punctuation && !fixed_marks))
                         && current_line_clusters.iter().any(is_shrinkable_word_space))
                     && justified_word_space_shrink_capacity(
                         &current_line_clusters,
@@ -14753,7 +14852,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                             }) && paragraph_style
                                 .allows_hanging_punctuation_at(LineBreakKind::Soft),
                             is_whitespace: false,
-                            plain: true,
+                            plain: !fixed_marks,
                         },
                         candidate_overflow,
                         effective_available - current_width,
@@ -14824,7 +14923,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                                 == crate::line_metrics::WordLayoutPlatform::Mac
                                 || (paragraph_end
                                     && !windows_weighs_digit_stop(paragraph_style, &current_line_clusters, grapheme)
-                                    || !windows_punctuation_squeeze_enabled(paragraph_style)
+                                    || (!windows_punctuation_squeeze_enabled(paragraph_style) || fixed_marks)
                                         && !text[grapheme_end_abs - base_offset..]
                                             .graphemes(true)
                                             .next()
@@ -15064,7 +15163,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 );
                 break InlineClusterLayout {
                     character_border_edges: 0,
-                    width_note: if proportional_mark {
+                    width_note: if fixed_marks && is_compressible_mark(grapheme) {
+                        WidthNote::FixedMark
+                    } else if proportional_mark {
                         WidthNote::ProportionalMark
                     } else if grapheme == " "
                         && (paragraph_style.word_platform
@@ -15105,6 +15206,20 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     {
                         crate::line_metrics::word_windows_average_character_width_px(font_desc)
                             .unwrap_or(0.0) as f32
+                    } else if grapheme.len() == 1
+                        && next_grapheme.is_none_or(|next| !next.is_ascii())
+                        && grapheme.as_bytes()[0].is_ascii_alphanumeric()
+                        && windows_punctuation_squeeze_enabled(paragraph_style)
+                        && (!paragraph_style.balances_half_width_cells()
+                            || matches!(
+                                style.ascii_metrics_for_descriptor(font_desc),
+                                Some(crate::line_metrics::WordAsciiMetrics::YuMincho(..))
+                            ))
+                    {
+                        crate::line_metrics::word_windows_legacy_justification_average_width_px(
+                            font_desc,
+                        )
+                        .unwrap_or(0.0) as f32
                     } else {
                         0.0
                     },
@@ -16360,7 +16475,7 @@ fn mac_squeeze_keeps_last_character(
 
 /// A comma or full stop, the marks Word hangs past the edge as such
 /// (burasage); a closing bracket that may not start a line does not hang.
-fn is_hanging_comma_or_full_stop(text: &str) -> bool {
+pub(crate) fn is_hanging_comma_or_full_stop(text: &str) -> bool {
     matches!(text, "、" | "。" | "，" | "．" | "､" | "｡" | "," | ".")
 }
 
@@ -16489,7 +16604,8 @@ impl<'a> WindowsSqueezeMark<'a> {
             auto_after: cluster.auto_space_trailing,
             hangs: hanging && cluster.can_hang_line_end,
             is_whitespace: cluster.is_whitespace,
-            plain: cluster.kind == InlineClusterKind::Grapheme,
+            plain: cluster.kind == InlineClusterKind::Grapheme
+                && !layout.is_some_and(|l| l.width_note == WidthNote::FixedMark),
         }
     }
 }
@@ -16530,18 +16646,21 @@ fn windows_punctuation_blank(
     // the first stop's trailing blank in 。） and the second opening
     // mark's leading blank in （「. Never squeeze the same side twice.
     let cell = (mark.width + mark.kern - mark.auto_before - mark.auto_after).max(0.0);
-    let before = if before == 0.5 && mark.kern > 0.0 {
+    // A font pair measured in design units can differ slightly from two
+    // printer cells (e.g. Yu Mincho 、②). Only a closed half-cell consumes
+    // a blank. Use the same midpoint as mark_cell_width.
+    let closed = |side: &WindowsSqueezeMark<'_>| side.kern > side.glyph * 0.25;
+    let before = if before == 0.5 && closed(mark) {
         0.0
     } else {
         before
     };
-    let after = if after == 0.5
-        && next.is_some_and(|m| m.kern > 0.0 && !punctuation_blank_before(m.text))
-    {
-        0.0
-    } else {
-        after
-    };
+    let after =
+        if after == 0.5 && next.is_some_and(|m| closed(m) && !punctuation_blank_before(m.text)) {
+            0.0
+        } else {
+            after
+        };
     let total = ((before + after) * cell).min(mark.width.max(0.0));
     (total, (after * cell).min(total))
 }
@@ -16949,6 +17068,13 @@ fn windows_squeeze_admits(
                 break;
             }
         }
+        // Pulling the preceding character off the shorter line may
+        // expose word spaces. They hang outside that line, but count
+        // toward the shrink capacity of the longer alternative below.
+        while characters > 0 && is_shrinkable_word_space(&clusters[characters - 1]) {
+            characters -= 1;
+            slack += clusters[characters].width;
+        }
     }
     // In compatibility modes before Word 2013 a blank immediately
     // before the candidate leaves a break between words. The narrower
@@ -16973,7 +17099,18 @@ fn windows_squeeze_admits(
         style,
     );
     let word_capacity = if budget.east_asian_em > 0.0 && !style.balances_half_width_cells() {
-        justified_word_space_shrink_capacity(clusters, style)
+        // The candidate turns trailing spaces into interior spaces on
+        // the longer line. They can contract there, but they stay beyond
+        // the measured end of the competing shorter line.
+        let end = if candidate.script == ScriptCategory::EastAsia
+            && !candidate.is_whitespace
+            && !is_before_word_2013_layout(style)
+        {
+            clusters.len()
+        } else {
+            clusters.len() - trailing_whitespace
+        };
+        word_space_shrink_through(clusters, style, end)
     } else {
         0.0
     };
@@ -17063,21 +17200,51 @@ fn windows_squeeze_admits(
         return within_capacity
             && (after_space || overflow <= slack + bound + WRAP_FIT_TOLERANCE_PX);
     }
-    // Two half-width digits in a fixed face occupy one cell. Counting
-    // them as two full cells makes the preceding break look too cheap.
     let line = &clusters[..characters];
-    let halves = line
-        .iter()
-        .filter(|c| {
-            let width = c.width - c.auto_space_leading - c.auto_space_trailing;
-            c.text.is_ascii()
-                && (2.0 * width - budget.east_asian_em).abs() <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
-        })
-        .count();
-    // An automatic space can grow by its own width, in place of the
-    // ordinary 1/64-cell opportunity at the same boundary. Only credit
-    // boundaries that would remain inside the shorter line.
-    let mut cells = (characters - 1) as f64 - halves as f64 * 0.5;
+    let mut cells = if budget.inner > 0.0
+        && budget.east_asian_em > 0.0
+        && word_capacity == 0.0
+        // A grid-balanced Yu Mincho run still uses proportional Roman
+        // letters. Count the boundaries of a number, not its inner digits.
+        && (!style.balances_half_width_cells()
+            || line.iter().any(|c| !c.is_whitespace && c.layout.as_ref().is_some_and(|l| l.space_average_width > 0.0)))
+    {
+        // The shorter line can expand on either side of a Japanese cell,
+        // never between two digits of the same number. As in fit_mixed_cells,
+        // an interval after Latin text uses twice the face's average width.
+        line.windows(2)
+            .map(|pair| {
+                let left = &pair[0];
+                if !left.text.is_ascii()
+                    || left.auto_space_trailing + pair[1].auto_space_leading > 0.0
+                {
+                    return 1.0;
+                }
+                if pair[1].text.is_ascii() {
+                    return 0.0;
+                }
+                left.layout
+                    .as_ref()
+                    .filter(|l| l.space_average_width > 0.0)
+                    .map_or(1.0, |l| {
+                        2.0 * f64::from(l.space_average_width) / budget.east_asian_em
+                    })
+            })
+            .sum()
+    } else {
+        // Two half-width digits on a balanced grid occupy one cell.
+        let halves = line
+            .iter()
+            .filter(|c| {
+                let width = c.width - c.auto_space_leading - c.auto_space_trailing;
+                c.text.is_ascii()
+                    && (2.0 * width - budget.east_asian_em).abs()
+                        <= FULL_WIDTH_NEIGHBOUR_TOLERANCE_PX
+            })
+            .count();
+        (characters - 1) as f64 - halves as f64 * 0.5
+    };
+    // An automatic space can grow by its own width in place of this gap.
     let mut auto = 0.0;
     let mut pitch = budget.east_asian_em;
     if budget.auto > 0.0 {
@@ -17594,12 +17761,19 @@ fn hangs_mark_of_narrowed_line(style: &ParagraphStyle, clusters: &[InlineCluster
 /// Width of the last mark that may hang past the edge of a justified Western
 /// line ([`hangs_mark_of_narrowed_line`]); 0.0 where none may.
 fn windows_hanging_mark_px(clusters: &[InlineCluster], style: &ParagraphStyle) -> f64 {
-    if !hangs_mark_of_narrowed_line(style, clusters) {
-        return 0.0;
-    }
     let mut content = clusters.iter().rev().skip_while(|c| c.is_whitespace);
     match (content.next(), content.next()) {
-        (Some(mark), Some(before)) if mark.can_hang_line_end && !before.is_whitespace => {
+        (Some(mark), Some(before))
+            if mark.can_hang_line_end
+                && !before.is_whitespace
+                && (hangs_mark_of_narrowed_line(style, clusters)
+                    || (mark
+                        .layout
+                        .as_ref()
+                        .is_some_and(|l| l.width_note == WidthNote::FixedMark)
+                        && style.allows_hanging_punctuation()
+                        && is_justified_alignment(&style.alignment))) =>
+        {
             // What pair kerning pulls the mark back by belongs to the line.
             let leading = mark.layout.as_ref().map_or(0.0, |l| l.leading_advance);
             mark.width - leading.min(0.0)
@@ -18102,11 +18276,19 @@ fn justified_word_space_shrink_capacity(
     clusters: &[InlineCluster],
     paragraph_style: &ParagraphStyle,
 ) -> f64 {
-    let shrink_ratio = justified_word_space_shrink_ratio(paragraph_style, clusters);
     let interior_end = clusters
         .iter()
         .rposition(|cluster| !cluster.is_whitespace)
         .map_or(0, |index| index + 1);
+    word_space_shrink_through(clusters, paragraph_style, interior_end)
+}
+
+fn word_space_shrink_through(
+    clusters: &[InlineCluster],
+    paragraph_style: &ParagraphStyle,
+    interior_end: usize,
+) -> f64 {
+    let shrink_ratio = justified_word_space_shrink_ratio(paragraph_style, clusters);
     clusters
         .get(justified_space_start(clusters, paragraph_style)..interior_end)
         .unwrap_or_default()
@@ -24803,13 +24985,25 @@ mod tests {
         }
     }
 
+    // TestContext returns its pre-resolved style. Pass through the same
+    // language slot as the measured Japanese runs, including when the
+    // Latin language is English.
+    fn japanese_punctuation_style(descriptor: &str, kerning: bool) -> ResolvedRunStyle {
+        ResolvedRunStyle::new(
+            descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, kerning, None,
+        )
+        .with_requested_font_slots(Some(&RunProperties {
+            language: Some(Rc::from("en-US")),
+            east_asia_language: Some(Rc::from("ja-JP")),
+            ..RunProperties::default()
+        }))
+    }
+
     #[test]
     fn windows_fixed_punctuation_pairs_recognize_realized_cells_without_changing_mac() {
         use crate::line_metrics::WordLayoutPlatform;
         for descriptor in ["10.50pt 'MS Mincho', serif", "10.50pt 'Yu Mincho', serif"] {
-            let style = ResolvedRunStyle::new(
-                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, true, None,
-            );
+            let style = japanese_punctuation_style(descriptor, true);
             let em = 14.0;
             let realized = em + style.windows_cjk_extra_px(descriptor, 0);
             assert!((realized - em).abs() > fixed_cjk_metric_tolerance_px(em));
@@ -24863,9 +25057,7 @@ mod tests {
                           control: Option<&str>,
                           alignment: &str| {
             let mut ctx = TestContext::new(14.0);
-            ctx.style = ResolvedRunStyle::new(
-                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, kerning, None,
-            );
+            ctx.style = japanese_punctuation_style(descriptor, kerning);
             let mut paragraph = ParagraphStyle {
                 word_platform: WordLayoutPlatform::Windows,
                 enable_line_break_rules: true,
@@ -24998,9 +25190,7 @@ mod tests {
                     alignment: &str,
                     column_twips: f64| {
             let mut ctx = TestContext::new(14.0);
-            ctx.style = ResolvedRunStyle::new(
-                descriptor, descriptor, descriptor, descriptor, 0.0, 1.0, kerning, None,
-            );
+            ctx.style = japanese_punctuation_style(descriptor, kerning);
             let mut paragraph = ParagraphStyle {
                 word_platform: WordLayoutPlatform::Windows,
                 enable_line_break_rules: true,
@@ -41682,6 +41872,173 @@ mod tests {
         assert!(fits(&style));
         style.east_asian_rules.wraps_like_word_6 = true;
         assert!(!fits(&style));
+    }
+
+    #[test]
+    fn windows_keeps_the_punctuation_blank_across_a_rounded_symbol_pair() {
+        let comma = WindowsSqueezeMark {
+            text: "、",
+            script: ScriptCategory::EastAsia,
+            glyph: 14.0,
+            measured_glyph: 14.0,
+            width: 14.0,
+            kern: 0.0,
+            auto_before: 0.0,
+            auto_after: 0.0,
+            hangs: false,
+            is_whitespace: false,
+            plain: true,
+        };
+        let following = |text: &'static str, kern: f64| WindowsSqueezeMark {
+            text,
+            width: comma.width - kern,
+            kern,
+            ..comma
+        };
+        let blank = |next| windows_punctuation_blank(&comma, Some(&next), false);
+        assert_eq!(blank(following("②", 0.015)), (7.0, 7.0));
+        assert_eq!(blank(following("）", 7.0)), (0.0, 0.0));
+        assert_eq!(blank(following("（", 7.0)), (7.0, 7.0));
+        let leading = |kern| windows_punctuation_blank(&following("（", kern), None, false);
+        assert_eq!(leading(0.015), (7.0, 0.0));
+        assert_eq!(leading(7.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn windows_punctuation_pairs_follow_the_east_asian_language_slot() {
+        // Full 12 by 12 pair matrix in Word 16.0.19127.20936. A set bit
+        // means the pair advance was reduced by half a cell.
+        let marks = [
+            "（", "「", "）", "」", "。", "、", "．", "，", "・", "：", "；", "秋",
+        ];
+        for (tag, rows) in [
+            (
+                "ja-JP",
+                [3, 3, 2047, 2047, 2047, 2047, 2047, 2047, 3, 3, 3, 0],
+            ),
+            (
+                "zh-CN",
+                [3, 3, 1791, 1791, 1791, 1791, 1791, 1791, 0, 1791, 1791, 0],
+            ),
+            ("zh-TW", [3, 3, 1791, 1791, 3, 3, 3, 3, 0, 3, 3, 0]),
+            ("ko-KR", [0; 12]),
+            ("en-US", [3, 3, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("", [3, 3, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let props = RunProperties {
+                language: Some(Rc::from("ja-JP")),
+                east_asia_language: (!tag.is_empty()).then(|| Rc::from(tag)),
+                ..Default::default()
+            };
+            let font = "10.50pt 'MS Mincho', serif";
+            let style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, true, None)
+                .with_requested_font_slots(Some(&props));
+            for (left, row) in marks.into_iter().zip(rows) {
+                for (i, right) in marks.into_iter().enumerate() {
+                    assert_eq!(
+                        style.punctuation_language.kerns_pair(left, right),
+                        row & (1 << i) != 0,
+                        "{tag} {left}{right}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_applies_compression_per_east_asian_language() {
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(15);
+            rules.balance_single_byte_double_byte_width = false;
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let font = "10.50pt 'MS Mincho', serif";
+        let mut ctx = TestContext::new(14.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let text = "春、風。";
+        let notes = |language: &str| {
+            let mut run = make_run(text);
+            run.properties = Some(Rc::new(RunProperties {
+                east_asia_language: Some(Rc::from(language)),
+                ..Default::default()
+            }));
+            let lines = wrap_text_into_lines(&ctx, text, &[run], 0.0, &style, 0, 1000.0).unwrap();
+            let clusters = &lines[0].clusters;
+            let mark = WindowsSqueezeMark::of(&clusters[1], true);
+            (
+                windows_punctuation_blank(&mark, None, false).0,
+                clusters[3].can_hang_line_end,
+            )
+        };
+        assert_eq!(notes("en-US"), (0.0, true));
+        // The fixed Windows full cell includes the printer correction.
+        let half_cell = 14.007272727272728 / 2.0;
+        assert_eq!(notes("ja-JP"), (half_cell, true));
+    }
+
+    #[test]
+    fn windows_excludes_the_new_trailing_space_at_the_alternative_kinsoku_break() {
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(15);
+            rules.balance_single_byte_double_byte_width = false;
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let font = "10.50pt 'MS Mincho', serif";
+        let mut ctx = TestContext::new(14.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let text = format!("{}、{} か、", "夏".repeat(16), "風".repeat(25));
+        let lines =
+            wrap_text_into_lines(&ctx, &text, &[make_run(&text)], 0.0, &style, 0, 1000.0).unwrap();
+        let mut line = lines[0].clusters.clone();
+        let space = 14.0 * 569.0 / 2048.0;
+        line[42].width = space;
+        let (next, before) = line.split_last().unwrap();
+        let mut mark = WindowsSqueezeMark::of(next, true);
+        mark.hangs = true;
+        let fits = |width: f64| {
+            let slack = width / 15.0 - 43.0 * 14.0 - space;
+            windows_squeeze_admits(before, mark, 14.0 - slack, slack, true, &style)
+        };
+        // The Word break at 8970 twips keeps the kana and the mark.
+        assert!(!fits(8950.0));
+        assert!(fits(8970.0));
+    }
+
+    #[test]
+    fn windows_counts_the_edges_of_a_number_when_comparing_justified_breaks() {
+        let mut style = japanese_paragraph(|rules| {
+            rules.character_spacing_control = Some("compressPunctuation".into());
+            rules.compatibility_mode = Some(15);
+            rules.balance_single_byte_double_byte_width = false;
+        });
+        style.word_platform = crate::line_metrics::WordLayoutPlatform::Windows;
+        style.alignment = "both".into();
+        let font = "10.50pt 'MS Mincho', serif";
+        let mut ctx = TestContext::new(14.0);
+        ctx.style = ResolvedRunStyle::new(font, font, font, font, 0.0, 1.0, false, None);
+        let text = "森森森森森森森森森、7777777、海海海海海海空";
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, 1000.0).unwrap();
+        let line = &lines[0].clusters;
+        let (next, before) = line.split_last().unwrap();
+        // In Word the final ideograph first fits at 4350 twips. The
+        // shorter line is 4305 twips, with no stretch inside the number.
+        let fits = |width: f64| {
+            windows_squeeze_admits(
+                before,
+                WindowsSqueezeMark::of(next, false),
+                (4515.0 - width) / 15.0,
+                (width - 4305.0) / 15.0,
+                false,
+                &style,
+            )
+        };
+        assert!(!fits(4349.0));
+        assert!(fits(4350.0));
     }
 
     #[test]

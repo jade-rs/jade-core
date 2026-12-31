@@ -40733,7 +40733,7 @@ impl WordDocument {
                 // derive the new sections and their inherited properties.
                 if path.len() == 1
                     && !removed_top_level.is_some_and(|body_index| {
-                        Self::shift_sections_after_body_removal(doc, body_index, previous_body_len)
+                        Self::shift_section_ranges(doc, body_index, previous_body_len, -1)
                     })
                 {
                     Self::rebuild_section_ranges(doc);
@@ -41854,8 +41854,13 @@ impl WordDocument {
                     let head_runs = Self::locate_paragraph(&body.elements, &original_path)
                         .map(Self::split_head_run_ids)
                         .unwrap_or_default();
-                    if result.body_insert_index.is_some() {
-                        Self::rebuild_section_ranges(doc);
+                    if let Some(inserted) = result.body_insert_index {
+                        // The original paragraph mark, including its section break,
+                        // moves to the tail. Extend the section containing the head.
+                        let previous_len = body.elements.len() - 1;
+                        if !Self::shift_section_ranges(doc, inserted - 1, previous_len, 1) {
+                            Self::rebuild_section_ranges(doc);
+                        }
                     }
 
                     (result.source_node_id, head_runs)
@@ -42660,10 +42665,11 @@ impl WordDocument {
         document.sync_page_settings_with_first_section();
     }
 
-    fn shift_sections_after_body_removal(
+    fn shift_section_ranges(
         document: &mut Document,
         body_index: usize,
         previous_body_len: usize,
+        delta: isize,
     ) -> bool {
         if document
             .sections
@@ -42682,13 +42688,13 @@ impl WordDocument {
         else {
             return false;
         };
-        if section.start > body_index || section.end - section.start == 1 {
+        if section.start > body_index || delta < 0 && section.end - section.start == 1 {
             return false;
         }
-        section.end -= 1;
+        section.end = section.end.saturating_add_signed(delta);
         for range in following {
-            range.start -= 1;
-            range.end -= 1;
+            range.start = range.start.saturating_add_signed(delta);
+            range.end = range.end.saturating_add_signed(delta);
         }
         document.sync_page_settings_with_first_section();
         true
@@ -71999,6 +72005,51 @@ mod tests {
             reopened.page_number_format(Some(1))
         );
         assert_eq!(reopened.export_docx().unwrap(), before_read);
+    }
+
+    #[test]
+    fn split_and_undo_keep_section_ranges_in_sync_with_the_body() {
+        use crate::commands::{
+            insert_paragraph_break::InsertParagraphBreakCommand, CommandContext, CommandExecutor,
+        };
+        use jade_docx_layout::selection::{SelectionRange, TextPosition};
+
+        for fixture in ["header-footer-sections.docx", "hello.docx"] {
+            let data = std::fs::read(fixture_path(fixture)).unwrap();
+            let mut edited =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            for index in 0..edited.paragraph_count() {
+                if !edited.is_top_level_body_paragraph_surface(index) {
+                    continue;
+                }
+                let check = |edited: &WordDocument| {
+                    let doc = edited.document.as_ref().unwrap();
+                    let expected = WordDocument::section_ranges(doc);
+                    assert_eq!(doc.sections.len(), expected.len(), "{fixture} {index}");
+                    for (actual, expected) in doc.sections.iter().zip(expected) {
+                        assert_eq!(
+                            (actual.start, actual.end, &actual.properties),
+                            (expected.start, expected.end, &expected.properties),
+                            "{fixture} {index}"
+                        );
+                    }
+                };
+                let mut history = CommandExecutor::new();
+                let caret = SelectionRange::collapsed(TextPosition::new(index, 0));
+                let mut selection = Some(caret);
+                history
+                    .execute(
+                        Box::new(InsertParagraphBreakCommand::new(caret)),
+                        &mut CommandContext::new(&mut edited, &mut selection),
+                    )
+                    .unwrap();
+                check(&edited);
+                assert!(history
+                    .undo(&mut CommandContext::new(&mut edited, &mut selection))
+                    .unwrap());
+                check(&edited);
+            }
+        }
     }
 
     #[test]

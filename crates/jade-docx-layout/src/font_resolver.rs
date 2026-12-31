@@ -1735,6 +1735,7 @@ pub struct ResolvedRunStyle {
     pub text_scale_x: f64,
     pub enable_pair_kerning: bool,
     pub font_hint: Option<FontHint>,
+    pub(crate) punctuation_language: crate::line_wrap::PunctuationLanguage,
     // Preserve requested script-slot identity before CJK font fallback replaces
     // a Latin East Asian face with MS Mincho.
     requested_latin_east_asia_face: Option<LatinEastAsiaFace>,
@@ -1780,6 +1781,13 @@ pub enum LatinEastAsiaFace {
 impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
+        if self.enable_pair_kerning {
+            // Word uses w:lang/@w:eastAsia, independent of the Latin language.
+            self.punctuation_language = properties
+                .and_then(|props| props.east_asia_language.as_deref())
+                .map(crate::line_wrap::PunctuationLanguage::for_tag)
+                .unwrap_or_default();
+        }
         self.fits_text_width = properties.is_some_and(|props| {
             props.fit_text.is_some()
                 || props
@@ -1982,6 +1990,7 @@ impl ResolvedRunStyle {
             text_scale_x,
             enable_pair_kerning,
             font_hint,
+            punctuation_language: crate::line_wrap::PunctuationLanguage::Other,
             requested_latin_east_asia_face: None,
             requested_east_asia_font_is_distinct: false,
             requested_east_asia_uses_latin_fallback: false,
@@ -2381,6 +2390,17 @@ pub fn apply_hint_to_script(
     let hinted = match (script, hint) {
         (ScriptCategory::Latin, Some(FontHint::EastAsia)) => ScriptCategory::EastAsia,
         (ScriptCategory::Latin, Some(FontHint::Complex)) => ScriptCategory::Complex,
+        // Windows Word uses the East Asian face for enclosed CJK and
+        // compatibility symbols even with no hint. Keep the Unicode script
+        // for spacing: ㈱A and ㎜A use different automatic gaps.
+        (ScriptCategory::Latin, None)
+            if grapheme.len() >= 3
+                && grapheme.starts_with(|ch| ('\u{3200}'..='\u{33ff}').contains(&ch))
+                && crate::line_metrics::word_layout_platform()
+                    == crate::line_metrics::WordLayoutPlatform::Windows =>
+        {
+            return ScriptCategory::EastAsia;
+        }
         _ => return script,
     };
     if is_ascii_grapheme(grapheme) {
@@ -2403,6 +2423,25 @@ fn is_ascii_grapheme(grapheme: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_enclosed_cjk_and_compatibility_symbols_use_the_east_asian_font() {
+        use crate::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        let slot = |s: &str| apply_hint_to_script(ScriptCategory::Latin, None, s);
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        for symbol in ["㈱", "㈲", "㈪", "㊤", "㍻", "㎜"] {
+            assert_eq!(slot(symbol), ScriptCategory::EastAsia);
+        }
+        for latin in ["A", "9", "①", "→"] {
+            assert_eq!(slot(latin), ScriptCategory::Latin);
+        }
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(slot("㈱"), ScriptCategory::Latin);
+        set_word_layout_platform(previous);
+    }
+
     #[test]
     fn windows_hangul_fallback_is_selected_per_grapheme_and_preserves_mac() {
         use crate::line_metrics::{set_word_layout_platform, WordLayoutPlatform};

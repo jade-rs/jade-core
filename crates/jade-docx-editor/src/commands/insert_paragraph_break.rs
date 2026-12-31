@@ -144,6 +144,17 @@ impl SplitUndo {
         let restore_body_xml = !relist
             && self.raw_xml_undo.restores_xml()
             && ctx.document.is_body_paragraph_surface(start);
+        let restore_section = count == 0
+            || paragraph
+                .properties
+                .as_ref()
+                .is_some_and(|p| p.section.is_some())
+            || !ctx.document.is_top_level_body_paragraph_surface(start)
+            || ctx
+                .document
+                .paragraph(start)
+                .and_then(|p| p.properties.as_ref())
+                .is_some_and(|p| p.section.is_some());
         self.raw_xml_undo.undo(ctx, |ctx| {
             // Each split-off paragraph is the body paragraph after the one
             // before it; merging the last first leaves the earlier indices.
@@ -172,12 +183,12 @@ impl SplitUndo {
         } else {
             ctx.document.mark_paragraph_text_metrics_dirty(start);
         }
-        // The merge rebuilt the section ranges before the original paragraph,
-        // with its section break, was put back: Enter then undo at the start
-        // of a section left every range one paragraph too long, and the
-        // sections laid out on screen were not the ones saved.
-        if let Some(document) = ctx.document.document_mut() {
-            WordDocument::rebuild_section_ranges(document);
+        // Removing each tail has already updated the section ranges.
+        // Rebuild when restoring the original mark changes a section break.
+        if restore_section {
+            if let Some(document) = ctx.document.document_mut() {
+                WordDocument::rebuild_section_ranges(document);
+            }
         }
         Ok(())
     }

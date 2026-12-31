@@ -5172,6 +5172,22 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
     emoji_advance_px(font_descriptor)
 }
 
+// In the high ANSI slot Word resolves the geometric symbols missing
+// from Calibri and Aptos to Courier New (1229 design units at 2048 upem).
+// An explicit East Asia hint selects a different slot before this lookup.
+#[inline]
+pub(crate) fn word_windows_courier_symbol_advance_px(
+    grapheme: &str,
+    high_ansi_descriptor: &str,
+) -> Option<f64> {
+    if !matches!(grapheme, "■" | "▲" | "▼" | "◘" | "◙") {
+        return None;
+    }
+    let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
+    matches!(family.trim_matches(['\'', '"']), "Calibri" | "Aptos")
+        .then(|| f64::from(size) * 96.0 / 72.0 * 1229.0 / 2048.0)
+}
+
 /// Word for Mac 16.118 and Windows 16.0.19127.20936 use Cambria Math
 /// (2459/2048 em) for circled numbers missing from the high-ANSI face.
 /// On Windows, Arial Unicode MS was unavailable and Aptos supplied ①..⑩.
@@ -8141,6 +8157,22 @@ mod tests {
                 word_observed_unicode_advance_px("10.5pt 'Noto Sans'", glyph),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn windows_geometric_substitution_is_limited_to_missing_high_ansi_glyphs() {
+        let advance = word_windows_courier_symbol_advance_px;
+        for font in ["10.5pt Calibri", "10.5pt 'Aptos', 'MS Gothic'"] {
+            for symbol in ["■", "▲", "▼", "◘", "◙"] {
+                assert_eq!(advance(symbol, font), Some(14.0 * 1229.0 / 2048.0));
+            }
+            for symbol in ["●", "○", "□", "◆", "■■", "A"] {
+                assert_eq!(advance(symbol, font), None);
+            }
+        }
+        for font in ["10.5pt Arial", "10.5pt 'Times New Roman'", "10.5pt Cambria"] {
+            assert_eq!(advance("■", font), None);
         }
     }
 
