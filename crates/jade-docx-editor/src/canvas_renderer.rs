@@ -4357,10 +4357,47 @@ fn resolve_page_borders(
     }
 }
 
+/// Borrow the model index only during the render of its own snapshot.
+#[derive(Clone)]
+pub(crate) struct RenderSource<'a> {
+    pub(crate) document: Rc<Document>,
+    pub(crate) model: Option<&'a WordDocument>,
+}
+
 /// Document-order paragraph and table membership, independent of rendered pages.
 struct TopLevelParagraphWindow<'a, const N: usize> {
     paragraphs: [Option<&'a Paragraph>; N],
     in_table: [bool; N],
+}
+
+/// Resolve only the requested body paragraphs. A surface index can include
+/// non-body stories, so translate each body ordinal before looking up its path.
+fn indexed_paragraph_window<'a, const N: usize>(
+    document: &'a Document,
+    model: &WordDocument,
+    first: usize,
+) -> Option<TopLevelParagraphWindow<'a, N>> {
+    if !std::ptr::eq(document, model.document.as_deref()?) {
+        return None;
+    }
+    let elements = &document.body.as_ref()?.elements;
+    let mut window = TopLevelParagraphWindow {
+        paragraphs: [None; N],
+        in_table: [false; N],
+    };
+    for offset in 0..N {
+        let index = first.checked_add(offset)?;
+        if index >= model.body_paragraph_count() {
+            break;
+        }
+        let surface = model.surface_index_for_body(index)?;
+        match elements.get(model.containing_body_index(surface)?)? {
+            BodyElement::Paragraph(paragraph) => window.paragraphs[offset] = Some(paragraph),
+            BodyElement::Table(_) => window.in_table[offset] = true,
+            BodyElement::Math(_) => return None,
+        }
+    }
+    Some(window)
 }
 
 /// Finds the top-level paragraphs in a small document-order window with one
@@ -18388,6 +18425,7 @@ where
     fn compute_band_redraw_plan(
         &self,
         document: &Document,
+        model: Option<&WordDocument>,
         trailing_join: Option<&TrailingJoinBandCandidate>,
     ) -> Option<BandRedrawPlan> {
         // Gate 1a: feature flag off.
@@ -18504,6 +18542,7 @@ where
                 let paragraph = window.paragraphs[edited - first]?;
                 is_terminal_target(paragraph).then_some(window)
             })
+            .or_else(|| model.and_then(|model| indexed_paragraph_window(document, model, first)))
             .unwrap_or_else(|| {
                 top_level_paragraph_window::<BAND_WINDOW_LEN>(&body.elements, first)
             });
@@ -21201,6 +21240,29 @@ where
         footer_lines: Option<&[HeaderLine]>,
         comments: Option<&HashMap<String, DocumentComment>>,
     ) -> Result<(), JsValue> {
+        self.render_with_numbering_source(
+            RenderSource {
+                document: document_rc,
+                model: None,
+            },
+            options,
+            numbering_part,
+            header_lines,
+            footer_lines,
+            comments,
+        )
+    }
+
+    pub(crate) fn render_with_numbering_source(
+        &mut self,
+        source: RenderSource<'_>,
+        options: &Options,
+        numbering_part: Option<&NumberingPart>,
+        header_lines: Option<&[HeaderLine]>,
+        footer_lines: Option<&[HeaderLine]>,
+        comments: Option<&HashMap<String, DocumentComment>>,
+    ) -> Result<(), JsValue> {
+        let document_rc = &source.document;
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -21210,7 +21272,7 @@ where
         } else {
             jade_docx_layout::font_resolver::set_host_face_line_boxes(self.host.face_line_boxes());
         }
-        self.reset_page_layers(&document_rc);
+        self.reset_page_layers(document_rc);
         let align_is_offset = |value| {
             matches!(
                 resolve_section_vertical_align(value),
@@ -21255,9 +21317,9 @@ where
         let measure_floating_tables = !self.pageless_mode
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
-            && self.horizontal_float_wrap_cache.get(&document_rc)
-            && floating_table_wrap::document_may_wrap_before_floating_tables(&document_rc);
-        self.page_drawing_wrap.forget_other_documents(&document_rc);
+            && self.horizontal_float_wrap_cache.get(document_rc)
+            && floating_table_wrap::document_may_wrap_before_floating_tables(document_rc);
+        self.page_drawing_wrap.forget_other_documents(document_rc);
         self.floating_table_wrap =
             measure_floating_tables.then(floating_table_wrap::FloatingTableWrap::start_measurement);
         if measure_first || measure_floating_tables {
@@ -21272,7 +21334,7 @@ where
             // keep theirs.
             self.valign_gaps_suspended = measure_first;
             let measured = self.render_with_numbering_rc_once(
-                Rc::clone(&document_rc),
+                source.clone(),
                 options,
                 numbering_part,
                 header_lines,
@@ -21305,14 +21367,14 @@ where
         } else {
             let relayout = self.needs_full_repaint() || self.force_full_repaint_once;
             self.page_drawing_wrap
-                .start(&document_rc, self.layout_page_limit, relayout)
+                .start(document_rc, self.layout_page_limit, relayout)
         };
         while measure_page_drawings {
             let saved_skip_draw = std::mem::replace(&mut self.render_skip_draw, true);
             self.force_full_repaint_once = true;
             self.disable_seek_replay_once = true;
             let measured = self.render_with_numbering_rc_once(
-                Rc::clone(&document_rc),
+                source.clone(),
                 options,
                 numbering_part,
                 header_lines,
@@ -21342,7 +21404,7 @@ where
         });
 
         let mut result = self.render_with_numbering_rc_once(
-            Rc::clone(&document_rc),
+            source.clone(),
             options,
             numbering_part,
             header_lines,
@@ -21376,7 +21438,7 @@ where
                 self.force_full_repaint_once = true;
                 self.disable_seek_replay_once = true;
                 result = self.render_with_numbering_rc_once(
-                    Rc::clone(&document_rc),
+                    source.clone(),
                     options,
                     numbering_part,
                     header_lines,
@@ -21391,7 +21453,7 @@ where
 
     fn render_with_numbering_rc_once(
         &mut self,
-        document_rc: Rc<Document>,
+        source: RenderSource<'_>,
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         header_lines: Option<&[HeaderLine]>,
@@ -21406,7 +21468,7 @@ where
         let compatible = self.last_options_match_for_replay(options);
         let previous = self.render_replay_options_compatible.replace(compatible);
         let result = self.render_with_numbering_rc_once_inner(
-            document_rc,
+            source,
             options,
             numbering_part,
             header_lines,
@@ -21436,13 +21498,17 @@ where
 
     fn render_with_numbering_rc_once_inner(
         &mut self,
-        document_rc: Rc<Document>,
+        source: RenderSource<'_>,
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         header_lines: Option<&[HeaderLine]>,
         footer_lines: Option<&[HeaderLine]>,
         comments: Option<&HashMap<String, DocumentComment>>,
     ) -> Result<(), JsValue> {
+        let RenderSource {
+            document: document_rc,
+            model,
+        } = source;
         self.active_keep_next_group_end = None;
         let trailing_join_band = self.trailing_join_band_once.take();
         let band_redraw_taken_before = self.band_redraw_taken.get();
@@ -21629,7 +21695,7 @@ where
                 .forced_dirty_from
                 .or_else(|| self.fast_replay_trigger.map(|(index, _)| index));
             self.band_redraw_plan =
-                self.compute_band_redraw_plan(document, trailing_join_band.as_ref());
+                self.compute_band_redraw_plan(document, model, trailing_join_band.as_ref());
             if self.band_redraw_plan.is_some() {
                 self.band_redraw_eligible
                     .set(self.band_redraw_eligible.get() + 1);
@@ -64190,7 +64256,9 @@ mod tests {
         renderer.set_incremental_dirty_from(0);
 
         renderer.set_band_redraw_suppressed_for_structural_edit(true);
-        assert!(renderer.compute_band_redraw_plan(&document, None).is_none());
+        assert!(renderer
+            .compute_band_redraw_plan(&document, None, None)
+            .is_none());
         let structural_count = |renderer: &CanvasRenderer| {
             renderer
                 .band_redraw_stats()
@@ -64205,7 +64273,9 @@ mod tests {
         // A non-structural render is rejected by a later gate instead, so the
         // counter attributes only the structural case.
         renderer.set_band_redraw_suppressed_for_structural_edit(false);
-        assert!(renderer.compute_band_redraw_plan(&document, None).is_none());
+        assert!(renderer
+            .compute_band_redraw_plan(&document, None, None)
+            .is_none());
         assert_eq!(structural_count(&renderer), 1);
     }
 
@@ -65075,7 +65145,9 @@ mod tests {
                     290.0,
                 ),
             );
-            assert!(renderer.compute_band_redraw_plan(&document, None).is_none());
+            assert!(renderer
+                .compute_band_redraw_plan(&document, None, None)
+                .is_none());
             assert_eq!(
                 multi_column_count(&renderer),
                 1,
@@ -65967,6 +66039,29 @@ mod tests {
             rows: vec![row],
             ..Default::default()
         }))
+    }
+
+    #[test]
+    fn indexed_paragraph_windows_match_scans_across_tables_and_document_end() {
+        let mut doc = doc_with_paragraph_texts(&["line"; 100]);
+        let elements = &mut doc.body.as_mut().unwrap().elements;
+        elements.insert(1, band_table_with_cell_paragraphs(2));
+        elements.insert(98, band_table_with_cell_paragraphs(12));
+        let model = WordDocument::from_document(doc);
+        let document = model.document.as_deref().unwrap();
+        let elements = &document.body.as_ref().unwrap().elements;
+        for first in 0..=115 {
+            let scanned = top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, first);
+            let indexed =
+                indexed_paragraph_window::<BAND_WINDOW_LEN>(document, &model, first).unwrap();
+            assert_eq!(indexed.in_table, scanned.in_table);
+            assert_eq!(
+                indexed.paragraphs.map(|p| p.map(std::ptr::from_ref)),
+                scanned.paragraphs.map(|p| p.map(std::ptr::from_ref))
+            );
+        }
+        let other = doc_with_paragraph_texts(&["other"]);
+        assert!(indexed_paragraph_window::<1>(&other, &model, 0).is_none());
     }
 
     #[test]
