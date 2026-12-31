@@ -1788,22 +1788,27 @@ impl ParagraphStyle {
             && single_char(text).is_some_and(crate::word_kinsoku::forbids_line_end)
     }
 
-    #[inline]
-    fn forbidden_line_edges(&self, text: &str) -> (bool, bool) {
-        if !self.kinsoku_enabled() {
-            return (false, false);
-        }
+    // Resolve the paragraph's default vs. custom kinsoku policy once.
+    // Shaping can substitute a grapheme, so test the measured text at use time.
+    fn line_edge_checks(&self) -> impl Fn(&str) -> (bool, bool) + '_ {
+        let enabled = self.kinsoku_enabled();
         let rules = &self.east_asian_rules;
-        if rules.no_line_break_before.is_empty()
+        let defaults = rules.no_line_break_before.is_empty()
             && rules.no_line_break_after.is_empty()
             && !rules.no_line_break_before_replaces_default
-            && !rules.no_line_break_after_replaces_default
-        {
-            return single_char(text).map_or((false, false), |c| {
-                crate::word_kinsoku::forbidden_edges(c, rules.strict_first_and_last_chars)
-            });
+            && !rules.no_line_break_after_replaces_default;
+        let strict = rules.strict_first_and_last_chars;
+        move |text| {
+            if !enabled {
+                (false, false)
+            } else if defaults {
+                single_char(text).map_or((false, false), |c| {
+                    crate::word_kinsoku::forbidden_edges(c, strict)
+                })
+            } else {
+                (self.forbids_line_start(text), self.forbids_line_end(text))
+            }
         }
-        (self.forbids_line_start(text), self.forbids_line_end(text))
     }
 
     /// 分割禁止: Word does not break between the two halves of `――` or `……`.
@@ -12682,6 +12687,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     // Gaps left out before characters that start a line, by character offset.
     let mut dropped_auto_space: Vec<(usize, f64)> = Vec::new();
     let mut blank_picture_line: Option<usize> = None;
+    let line_edge_checks = paragraph_style.line_edge_checks();
     let mut keep_picture_tab_spaces_on_wrap = false;
     let mut split_right_picture_tab_field = false;
     let mut signed_picture_field_before_tab = false;
@@ -15304,7 +15310,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 buffer.tail = rel_offset;
             }
 
-            let (forbid_start, forbid_end) = paragraph_style.forbidden_line_edges(metric_grapheme);
+            let (forbid_start, forbid_end) = line_edge_checks(metric_grapheme);
             let mut cluster = InlineCluster::grapheme_with_layout(
                 grapheme_start_abs,
                 grapheme_end_abs,
@@ -37979,6 +37985,35 @@ mod tests {
         let on = (Some(true), Some(true));
         assert_eq!(mac, [off, off, on]);
         assert_eq!(windows, [off, off, off, on]);
+    }
+
+    #[test]
+    fn wrapped_line_checks_follow_custom_and_default_paragraph_rules() {
+        let mut style = ParagraphStyle {
+            enable_line_break_rules: true,
+            ..ParagraphStyle::default()
+        };
+        for enabled in [true, false] {
+            style.enable_line_break_rules = enabled;
+            for custom in [false, true] {
+                style.east_asian_rules = EastAsianLineBreakingRules {
+                    no_line_break_before: if custom {
+                        vec!["海".into()]
+                    } else {
+                        Default::default()
+                    },
+                    no_line_break_after_replaces_default: custom,
+                    ..Default::default()
+                };
+                let check = style.line_edge_checks();
+                for text in ["海", "（", "。", "ぁ", "A", "e\u{301}"] {
+                    assert_eq!(
+                        check(text),
+                        (style.forbids_line_start(text), style.forbids_line_end(text))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
