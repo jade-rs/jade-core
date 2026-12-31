@@ -1482,14 +1482,33 @@ impl HeadlessWorkbook {
         sheet: &str,
         state: FilterRowState,
     ) -> Result<()> {
-        let written = jade_xlsx_writer::mark_for_recalculation(&written)?;
         let (written, workbook) =
             crate::sort::with_filter_row_state(written, sheet, &state.manual, &state.filtered)?;
+        let hides_as_before = shows_the_same_rows(&self.workbook, &workbook)
+            && self.filter_row_state.get(sheet).map_or(
+                state.manual.is_empty() && state.filtered.is_empty(),
+                |was| (&was.manual, &was.filtered) == (&state.manual, &state.filtered),
+            );
+        let print = jade_opc::package_fingerprint(&self.source)?;
         self.adopt(workbook);
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
         self.filter_row_state.insert(sheet.into(), state);
+        if hides_as_before && self.values_stand_since(&print)? {
+            return Ok(());
+        }
+        self.source = jade_xlsx_writer::mark_for_recalculation(&self.source)?;
+        self.workbook.full_calculation_on_load = true;
         self.recalculate_after_edit();
         Ok(())
     }
+}
+
+/// Whether two states of a workbook hold the same cells and hide the same
+/// rows.
+fn shows_the_same_rows(was: &Workbook, is: &Workbook) -> bool {
+    was.sheets.len() == is.sheets.len()
+        && was.sheets.iter().zip(&is.sheets).all(|(was, is)| {
+            was.rows == is.rows && was.default_rows_hidden == is.default_rows_hidden
+        })
 }
