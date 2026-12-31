@@ -811,7 +811,7 @@ pub fn execute_command_with_font_state<P: Painter>(
             baseline,
             style,
         } => {
-            execute_control_mark_with_font_state(
+            execute_control_mark_with_font_state::<true, _>(
                 context, symbol, *x, *baseline, style, font_state,
             )?;
         }
@@ -993,15 +993,18 @@ pub(crate) struct CachedDrawCommands {
     commands: Rc<[DrawCommand]>,
     simple_runs: u32,
     contains_selection_highlights: bool,
+    contains_control_marks: bool,
 }
 
 impl From<Vec<DrawCommand>> for CachedDrawCommands {
     fn from(commands: Vec<DrawCommand>) -> Self {
+        let mut contains_control_marks = false;
         let mut contains_selection_highlights = false;
         let mut simple_runs = 0;
         for (index, command) in commands.iter().enumerate() {
             contains_selection_highlights |=
                 matches!(command, DrawCommand::SelectionHighlight { .. });
+            contains_control_marks |= matches!(command, DrawCommand::ControlMark { .. });
             // One word fits beside the existing flag. Longer paragraphs
             // use the regular executor after the last bit.
             if index < u32::BITS as usize && simple_bmp_run(command) {
@@ -1012,6 +1015,7 @@ impl From<Vec<DrawCommand>> for CachedDrawCommands {
             commands: commands.into(),
             simple_runs,
             contains_selection_highlights,
+            contains_control_marks,
         }
     }
 }
@@ -1108,10 +1112,16 @@ impl CachedDrawCommands {
         skip_selection_highlights: bool,
     ) -> Result<(), P::Error> {
         let commands = self.for_replay(skip_selection_highlights);
-        if self.simple_runs == 0 || matches!(commands, std::borrow::Cow::Owned(_)) {
+        // Filtering changes the run indices. A mark still has its final
+        // position even when selection highlights have been removed.
+        let mut mask = if matches!(commands, std::borrow::Cow::Owned(_)) {
+            0
+        } else {
+            self.simple_runs
+        };
+        if mask == 0 && !self.contains_control_marks {
             return execute_commands_with_font_state(context, &commands, font_state);
         }
-        let mut mask = self.simple_runs;
         let mut rest = commands.as_ref();
         while let Some((command, tail)) = rest.split_first() {
             // A plain clipped line is self-contained. The clip and restore
@@ -1178,6 +1188,16 @@ impl CachedDrawCommands {
                     } else {
                         replay_mixed_glyphs(context, text, *x, *y, fonts, glyphs, font_state)?;
                     }
+                }
+                DrawCommand::ControlMark {
+                    symbol,
+                    x,
+                    baseline,
+                    style,
+                } => {
+                    execute_control_mark_with_font_state::<false, _>(
+                        context, symbol, *x, *baseline, style, font_state,
+                    )?;
                 }
                 _ => execute_command_with_font_state(context, command, font_state)?,
             }
@@ -3011,10 +3031,17 @@ fn execute_control_mark<P: Painter>(
     style: &TextStyle,
 ) -> Result<f64, P::Error> {
     let mut font_state = FontStateTracker::new();
-    execute_control_mark_with_font_state(context, symbol, x, baseline, style, &mut font_state)
+    execute_control_mark_with_font_state::<true, _>(
+        context,
+        symbol,
+        x,
+        baseline,
+        style,
+        &mut font_state,
+    )
 }
 
-fn execute_control_mark_with_font_state<P: Painter>(
+fn execute_control_mark_with_font_state<const MEASURE_WIDTH: bool, P: Painter>(
     context: &P,
     symbol: &str,
     x: f64,
@@ -3041,9 +3068,9 @@ fn execute_control_mark_with_font_state<P: Painter>(
         font_state.set_font_rc_if_changed(context, &scaled_descriptor);
     }
 
-    // Line-end commands already have their positions. Their width, when
-    // needed for an empty line, was measured while laying out that line.
-    let width = if line_end {
+    // Cached marks have absolute positions. Their advances do not affect
+    // the next command. Standalone dispatch keeps the width measurement.
+    let width = if line_end || !MEASURE_WIDTH {
         0.0
     } else {
         font_state.measure_text_cached(context, symbol, &scaled_descriptor)?
