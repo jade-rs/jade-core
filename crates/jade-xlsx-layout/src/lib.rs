@@ -1064,6 +1064,15 @@ fn layout_sheet_with_workbook(
 /// layout's instead.
 type ComputedAxes = (Vec<AxisEntry>, Vec<AxisEntry>);
 
+/// What cells are placed on in place of the axes and rules their own sheet
+/// would give them.
+#[derive(Clone, Copy)]
+struct KeptAxes<'a> {
+    columns: &'a [AxisEntry],
+    rows: &'a [AxisEntry],
+    conditional: &'a conditional_format::ConditionalStyles<'a>,
+}
+
 /// The layout, its cells placed on `kept`'s columns and rows when given,
 /// under the rules as the whole sheet decides them —
 /// with the axes this sheet would have had returned beside it, for the
@@ -1073,7 +1082,7 @@ fn layout_sheet_on_axes(
     styles: &StyleTable,
     options: &LayoutOptions,
     workbook: Option<&jade_xlsx_reader::Workbook>,
-    kept: Option<(&SheetLayout, &conditional_format::ConditionalStyles)>,
+    kept: Option<KeptAxes>,
     only: Option<&RestyledCells>,
 ) -> (SheetLayout, Option<ComputedAxes>) {
     let filter_definitions = filter_button::definitions(sheet);
@@ -1140,7 +1149,7 @@ fn layout_sheet_on_axes(
     );
     let own;
     let (conditional, rule_outcomes) = match kept {
-        Some((_, conditional)) => (conditional, Default::default()),
+        Some(kept) => (kept.conditional, Default::default()),
         None => {
             own = conditional_format::ConditionalStyles::with_formula_matches(
                 sheet,
@@ -1552,10 +1561,10 @@ fn layout_sheet_on_axes(
     }
 
     let mut rows = row_axis(sheet, row_count, &auto_heights);
-    let computed = kept.map(|(kept, _)| {
+    let computed = kept.map(|kept| {
         let computed = (columns.clone(), rows.clone());
-        columns = kept.columns.clone();
-        rows = kept.rows.clone();
+        columns = kept.columns.to_vec();
+        rows = kept.rows.to_vec();
         computed
     });
 
@@ -1861,7 +1870,7 @@ pub fn relayout_changes(
 
 /// [`relayout_changes`], leaving in `displaced` what turns the layout back
 /// into the one it was, where that is had for nothing: when only formats
-/// differ.
+/// or column widths differ.
 pub fn relayout_changes_keeping(
     layout: &mut SheetLayout,
     old: &jade_xlsx_reader::Workbook,
@@ -1887,7 +1896,6 @@ pub fn relayout_changes_keeping(
         || old.defined_names != new.defined_names
         || old.pivots != new.pivots
         || !styles_keep_their_meaning(&old.styles, &new.styles)
-        || was.comments != is.comments
         || was.sparkline_groups != is.sparkline_groups
     {
         return false;
@@ -1898,7 +1906,11 @@ pub fn relayout_changes_keeping(
         if let Some(mut rows) = differing_rows(was, is, (is.rows.len() / 2).max(16)) {
             differing_keys(&was.rich_text, &is.rich_text, &mut rows);
             differing_keys(&was.phonetic_readings, &is.phonetic_readings, &mut rows);
-            return relayout_rows(layout, new, index, options, &rows);
+            let relaid = relayout_rows(layout, new, index, options, &rows);
+            if relaid && was.comments != is.comments {
+                layout.notes = place_notes(is, &layout.columns, &layout.rows);
+            }
+            return relaid;
         }
     }
     // The columns' own formats can differ too: their widths are compared as
@@ -1907,13 +1919,26 @@ pub fn relayout_changes_keeping(
         columns: is_empty.columns.clone(),
         ..was_empty
     };
-    was_empty == is_empty
-        && was.rich_text == is.rich_text
-        && was.phonetic_readings == is.phonetic_readings
-        && RestyledCells::between(was, is, &new.styles).is_some_and(|cells| {
-            *displaced = relayout_restyled(layout, new, index, options, &cells);
-            displaced.is_some()
-        })
+    if was_empty != is_empty
+        || was.rich_text != is.rich_text
+        || was.phonetic_readings != is.phonetic_readings
+    {
+        return false;
+    }
+    let own_format = |sheet: &Sheet, column| {
+        let span = sheet.column_span(column);
+        span.and_then(|span| span.style_index)
+    };
+    if (0..layout.columns.len() as u32).all(|at| own_format(was, at) == own_format(is, at))
+        && was.rows == is.rows
+    {
+        *displaced = relayout_columns(layout, was, new, index, options);
+        return displaced.is_some();
+    }
+    RestyledCells::between(was, is, &new.styles).is_some_and(|cells| {
+        *displaced = relayout_restyled(layout, new, index, options, &cells);
+        displaced.is_some()
+    })
 }
 
 /// What an edit replaced in a layout: some of its cells, and all that is not
@@ -1937,6 +1962,17 @@ impl DisplacedLayout {
         std::mem::swap(&mut self.0.cells, &mut layout.cells);
         std::mem::swap(&mut self.0.cell_index, &mut layout.cell_index);
         std::mem::swap(&mut self.0.rule_outcomes, &mut layout.rule_outcomes);
+        if self.0.columns != layout.columns {
+            // The cells not exchanged moved with their columns.
+            for cell in &mut layout.cells {
+                let merge = cell.merge.as_ref();
+                if let Some(rect) =
+                    merged_rect(cell.reference, merge, &layout.columns, &layout.rows)
+                {
+                    cell.rect = rect;
+                }
+            }
+        }
     }
 }
 
@@ -2044,7 +2080,11 @@ fn relayout_restyled(
         styles,
         options,
         Some(workbook),
-        Some((layout, &conditional)),
+        Some(KeptAxes {
+            columns: &layout.columns,
+            rows: &layout.rows,
+            conditional: &conditional,
+        }),
         Some(cells),
     );
     // Drawings can reach past the grid's end.
@@ -2066,6 +2106,113 @@ fn relayout_restyled(
         return None;
     }
     fresh.cells.retain(|cell| cells.contains(cell.reference));
+    let mut displaced = DisplacedLayout(fresh);
+    displaced.swap(layout);
+    Some(displaced)
+}
+
+/// Lays out again, after nothing but column widths changed, the cells in those
+/// columns and those placed by more than their own column — text spilling out
+/// of its cell, bars and icons — and moves the rest. Returns what that
+/// replaced. `None`, leaving `layout` alone, when a column appears or goes,
+/// a row's height can change with a width, something is drawn over the grid,
+/// or so many cells are to be laid out that a full layout is as quick.
+fn relayout_columns(
+    layout: &mut SheetLayout,
+    was: &Sheet,
+    workbook: &jade_xlsx_reader::Workbook,
+    index: usize,
+    options: &LayoutOptions,
+) -> Option<DisplacedLayout> {
+    let (sheet, styles) = (&workbook.sheets[index], &workbook.styles);
+    let count = layout.columns.len() as u32;
+    let columns = column_axis(sheet, count, options);
+    let shown = |column: &AxisEntry| (column.hidden, column.size > 0.0);
+    if !layout.shapes.is_empty()
+        || !sheet.shapes.is_empty()
+        || !layout.cell_index.describes(&layout.cells)
+        || column_axis(was, count, options) != layout.columns
+        || !columns
+            .iter()
+            .map(shown)
+            .eq(layout.columns.iter().map(shown))
+    {
+        return None;
+    }
+    let resized: Vec<bool> = columns
+        .iter()
+        .zip(&layout.columns)
+        .map(|(is, was)| is.size != was.size)
+        .collect();
+    // Merged ranges without a cell of their own come last, and only move.
+    let (own, blank) = layout.cells.split_at(layout.cell_index.row_ordered());
+    let affected: Vec<&PlacedCell> = own
+        .iter()
+        .filter(|cell| {
+            let first = cell.reference.column;
+            let last = cell.merge.map_or(first, |merge| merge.end.column);
+            (first..=last).any(|column| resized.get(column as usize) == Some(&true))
+                || cell.text_clip.is_some()
+                || cell.data_bar.is_some()
+                || cell.icon.is_some()
+        })
+        .collect();
+    let in_order = |pair: &[CellRef]| (pair[0].row, pair[0].column) < (pair[1].row, pair[1].column);
+    let mut cells = RestyledCells {
+        cells: affected.iter().map(|cell| cell.reference).collect(),
+        columns: vec![false; columns.len()],
+    };
+    if cells.cells.len() > own.len() / 2
+        || affected.iter().any(|cell| cell.lines.len() > 1)
+        || blank.iter().any(|cell| cell.text_clip.is_some())
+        || !cells.cells.windows(2).all(in_order)
+    {
+        return None;
+    }
+    for at in &cells.cells {
+        cells.columns[at.column as usize] = true;
+    }
+    let conditional = if sheet.conditional_formats.is_empty() {
+        conditional_format::ConditionalStyles::new(sheet, styles)
+    } else {
+        // A rule can read a width, with CELL.
+        let extent = layout.rule_outcomes.extent;
+        let matches =
+            formula_rule_matches(sheet, styles, Some(workbook), extent.0, extent.1, options);
+        let rules =
+            conditional_format::ConditionalStyles::with_formula_matches(sheet, styles, matches);
+        let outcomes = rules.outcomes(sheet, extent);
+        let none = std::collections::BTreeSet::new();
+        if layout.rule_outcomes.changed_rows(&outcomes, &none)? != none {
+            return None;
+        }
+        rules
+    };
+    let (mut fresh, computed) = layout_sheet_on_axes(
+        sheet,
+        styles,
+        options,
+        Some(workbook),
+        Some(KeptAxes {
+            columns: &columns,
+            rows: &layout.rows,
+            conditional: &conditional,
+        }),
+        Some(&cells),
+    );
+    fresh.cells.retain(|cell| cells.contains(cell.reference));
+    if computed.is_none_or(|(computed, _)| computed != columns)
+        || fresh.columns != columns
+        || fresh.rows != layout.rows
+        || fresh.cells.iter().any(|cell| cell.lines.len() > 1)
+        || !fresh
+            .cells
+            .iter()
+            .map(|cell| cell.reference)
+            .eq(cells.cells.iter().copied())
+    {
+        return None;
+    }
     let mut displaced = DisplacedLayout(fresh);
     displaced.swap(layout);
     Some(displaced)
@@ -2262,7 +2409,11 @@ fn replace_rows(
         &workbook.styles,
         &options,
         Some(workbook),
-        Some((layout, conditional)),
+        Some(KeptAxes {
+            columns: &layout.columns,
+            rows: &layout.rows,
+            conditional,
+        }),
         None,
     );
     let Some((columns, row_axis)) = computed else {
