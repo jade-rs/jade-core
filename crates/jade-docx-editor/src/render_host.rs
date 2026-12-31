@@ -2123,18 +2123,17 @@ impl CanvasRenderHost for OffscreenRenderHost {
         let result = (|| {
             target.reset_transform()?;
             target.set_global_alpha(1.0);
-            target.set_global_composite_operation("copy")?;
             if !partial {
+                target.set_global_composite_operation("copy")?;
                 return target.draw_image_with_offscreen_canvas(source, 0.0, 0.0);
             }
-            // "copy" also clears transparent pixels outside the source rect.
-            // Restrict the composite itself to the repainted rows.
+            // Clear only the replaced rows so transparent source pixels erase old
+            // glyphs. A clipped "copy" also needs a new path on every keystroke.
             let y = f64::from(rows.0);
             let w = f64::from(source.width());
             let h = f64::from(bottom - rows.0);
-            target.begin_path();
-            target.rect(0.0, y, w, h);
-            target.clip();
+            target.set_global_composite_operation("source-over")?;
+            target.clear_rect(0.0, y, w, h);
             target.draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
                 source, 0.0, y, w, h, 0.0, y, w, h,
             )
