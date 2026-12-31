@@ -280,6 +280,9 @@ pub struct HeadlessWorkbook {
     /// The model the last write replaced, with the package it was read from:
     /// Undo and Redo go back to it rather than reading that package again.
     displaced: Option<(Vec<jade_opc::EntryFingerprint>, Workbook)>,
+    /// The rows or columns inserted or deleted since, when that is all the
+    /// recalculation about to run has to follow.
+    restructured: Option<StructureChange>,
     /// The package as it was when a view last asked for the typed changes,
     /// and so laid itself out.
     laid_out: Option<Vec<jade_opc::EntryFingerprint>>,
@@ -561,6 +564,7 @@ impl HeadlessWorkbook {
                 typed_changes: None,
                 recalculated: None,
                 displaced: None,
+                restructured: None,
                 laid_out: None,
                 calculation_time_zone: self.calculation_time_zone.clone(),
                 document: self.document.clone(),
@@ -1117,6 +1121,7 @@ impl HeadlessWorkbook {
             typed_changes: None,
             recalculated: None,
             displaced: None,
+            restructured: None,
             laid_out: None,
             calculation_time_zone: time_zone.to_string(),
             document: Default::default(),
@@ -1189,6 +1194,9 @@ impl HeadlessWorkbook {
         &mut self,
         manual: &BTreeMap<String, HashSet<u32>>,
     ) -> Result<Option<(jade_xlsx_calc::Recalculated, jade_xlsx_calc::Session)>> {
+        if let Some(change) = self.restructured.take() {
+            return self.evaluate_in_shifted_model(&change, manual);
+        }
         self.carry_calc_session_to(true)?;
         let Some((print, mut session)) = self.calc_session.take() else {
             return Ok(None);
@@ -1212,6 +1220,45 @@ impl HeadlessWorkbook {
         debug_assert!(
             self.answers_as_a_fresh_model(&outcome, manual),
             "the kept model answers as a model built afresh"
+        );
+        let outcome = jade_xlsx_calc::Recalculated {
+            cells: outcome.cells,
+            ..Default::default()
+        };
+        Ok(Some((outcome, session)))
+    }
+
+    /// [`Self::evaluate_in_kept_model`] after rows or columns were inserted
+    /// or deleted, in the model of the workbook as it was before.
+    fn evaluate_in_shifted_model(
+        &mut self,
+        change: &StructureChange,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> Result<Option<(jade_xlsx_calc::Recalculated, jade_xlsx_calc::Session)>> {
+        let (Some((print, mut session)), Some((left, was))) =
+            (self.calc_session.take(), &self.displaced)
+        else {
+            return Ok(None);
+        };
+        if print != *left {
+            return Ok(None);
+        }
+        let outcome = jade_xlsx_calc::with_document(self.calculation_document(), || {
+            jade_xlsx_calc::evaluate_shifted(
+                &mut session,
+                was,
+                &self.workbook,
+                change,
+                &self.calculation_time_zone,
+                manual,
+            )
+        });
+        let Ok(Some(outcome)) = outcome else {
+            return Ok(None);
+        };
+        debug_assert!(
+            self.answers_as_a_fresh_model(&outcome, manual),
+            "the moved model answers as a model built afresh"
         );
         let outcome = jade_xlsx_calc::Recalculated {
             cells: outcome.cells,
@@ -3600,7 +3647,9 @@ impl HeadlessWorkbook {
             }
         }
         self.persist_filter_row_state(sheet)?;
+        self.restructured = Some(change.clone());
         self.recalculate_after_edit();
+        self.restructured = None;
         Ok(StructureSummary {
             sheet: change.sheet,
             axis: match axis {

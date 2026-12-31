@@ -12,7 +12,7 @@ type Edit = (&'static str, fn(&mut HeadlessWorkbook, &str));
 
 #[test]
 fn typing_after_any_edit_answers_as_a_fresh_workbook() {
-    let edits: [Edit; 14] = [
+    let edits: [Edit; 16] = [
         ("format cells", |book, sheet| {
             let change = FormatChange {
                 bold: Some(true),
@@ -47,6 +47,12 @@ fn typing_after_any_edit_answers_as_a_fresh_workbook() {
         }),
         ("insert a column", |book, sheet| {
             book.insert_columns(sheet, "H", 1).unwrap();
+        }),
+        ("delete a row", |book, sheet| {
+            book.delete_rows(sheet, 59, 1).unwrap();
+        }),
+        ("delete a column", |book, sheet| {
+            book.delete_columns(sheet, "H", 1).unwrap();
         }),
         ("formula", |book, sheet| {
             let formula = CellInput::Formula("A41&\"円\"".into());
@@ -93,11 +99,12 @@ fn typing_after_any_edit_answers_as_a_fresh_workbook() {
     let set = |book: &mut HeadlessWorkbook, sheet: &str, at: &str, value: CellInput| {
         book.set(sheet, at, value).unwrap();
     };
-    for looks in [false, true] {
-        let mut book = HeadlessWorkbook::open_for_editing(include_bytes!(
-            "../../../public/fixtures/grid-operations-workbook.xlsx"
-        ))
-        .unwrap();
+    // The second has a table, which inserting rows and columns moves; the
+    // first is there for what happens without one.
+    let plain = include_bytes!("../../../public/fixtures/number-formats-workbook.xlsx").as_slice();
+    let table = include_bytes!("../../../public/fixtures/grid-operations-workbook.xlsx").as_slice();
+    for (bytes, looks) in [(plain, false), (table, false), (table, true)] {
+        let mut book = HeadlessWorkbook::open_for_editing(bytes).unwrap();
         let sheet = book.workbook().sheets[0].name.clone();
         for row in 41..=44 {
             let value = CellInput::Number(f64::from(row));
@@ -113,6 +120,17 @@ fn typing_after_any_edit_answers_as_a_fresh_workbook() {
         let mut typed = 100.0;
         for (first, one) in &edits {
             for (second, other) in &edits {
+                let moves = |edit: &str| edit.starts_with("insert") || edit.starts_with("delete");
+                let deletes = |edit: &str| edit.starts_with("delete");
+                let skips = if bytes == plain {
+                    !moves(first) && !moves(second)
+                } else {
+                    // As inserting there: the model is built again.
+                    deletes(first) || deletes(second)
+                };
+                if skips {
+                    continue;
+                }
                 one(&mut book, &sheet);
                 other(&mut book, &sheet);
                 typed += 1.0;
