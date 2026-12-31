@@ -431,6 +431,15 @@ pub trait CanvasRenderHost {
         true
     }
 
+    fn copy_page_rows_to(
+        &self,
+        page_index: usize,
+        target: &OffscreenCanvasRenderingContext2d,
+        _rows: (u32, u32),
+    ) -> Result<(), JsValue> {
+        self.copy_page_pixels_to(page_index, target)
+    }
+
     fn copy_page_pixels_to(
         &self,
         _page_index: usize,
@@ -2075,6 +2084,15 @@ impl CanvasRenderHost for OffscreenRenderHost {
         page_index: usize,
         target: &OffscreenCanvasRenderingContext2d,
     ) -> Result<(), JsValue> {
+        self.copy_page_rows_to(page_index, target, (0, u32::MAX))
+    }
+
+    fn copy_page_rows_to(
+        &self,
+        page_index: usize,
+        target: &OffscreenCanvasRenderingContext2d,
+        rows: (u32, u32),
+    ) -> Result<(), JsValue> {
         if self.pageless_mode || !self.page_has_rendered_pixels(page_index) {
             return Err(JsValue::from_str("Page has no rendered pixels to copy"));
         }
@@ -2089,6 +2107,12 @@ impl CanvasRenderHost for OffscreenRenderHost {
         if destination == *source {
             return Err(JsValue::from_str("Page copy requires a separate canvas"));
         }
+        let height = source.height();
+        let bottom = rows.1.min(height);
+        let partial = rows.0 < bottom
+            && (rows.0 > 0 || bottom < height)
+            && destination.width() == source.width()
+            && destination.height() == height;
         if destination.width() != source.width() {
             destination.set_width(source.width());
         }
@@ -2099,8 +2123,20 @@ impl CanvasRenderHost for OffscreenRenderHost {
         let result = (|| {
             target.reset_transform()?;
             target.set_global_alpha(1.0);
-            target.set_global_composite_operation("copy")?;
-            target.draw_image_with_offscreen_canvas(source, 0.0, 0.0)
+            if !partial {
+                target.set_global_composite_operation("copy")?;
+                return target.draw_image_with_offscreen_canvas(source, 0.0, 0.0);
+            }
+            // Clear only the replaced rows so transparent source pixels erase old
+            // glyphs. A clipped "copy" also needs a new path on every keystroke.
+            let y = f64::from(rows.0);
+            let w = f64::from(source.width());
+            let h = f64::from(bottom - rows.0);
+            target.set_global_composite_operation("source-over")?;
+            target.clear_rect(0.0, y, w, h);
+            target.draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                source, 0.0, y, w, h, 0.0, y, w, h,
+            )
         })();
         target.restore();
         result
