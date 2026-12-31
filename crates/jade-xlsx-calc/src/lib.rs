@@ -30,9 +30,11 @@
 pub mod conditional;
 pub mod formula_text;
 mod pivot;
+mod shift;
 pub mod validation;
 mod what_if;
 
+pub use shift::evaluate_shifted;
 pub use what_if::{what_if, WhatIf};
 
 use ironcalc_base::cell::CellValue as EngineValue;
@@ -318,7 +320,8 @@ pub fn reevaluate(
                 })
                 .collect();
             let model = &mut session.model;
-            let evaluate = || with_date_system(system, || model.evaluate_affected(reads, &changed));
+            let evaluate =
+                || with_date_system(system, || model.evaluate_affected(reads, &changed, &[]));
             // Hidden rows, formats and furigana matter only to formulas that
             // are evaluated every time.
             let affected = if reads.has_unconditional() {
@@ -868,6 +871,13 @@ fn set_formula(
     Ok(())
 }
 
+/// The formula of a cell as the engine is given it. A reference into a deleted
+/// sheet reads `#REF!B4` in the file; Excel evaluates it as `#REF!`.
+fn engine_formula(workbook: &Workbook, sheet: usize, at: CellRef, formula: &str) -> String {
+    let formula = table_formula(workbook, sheet, Some(at), formula);
+    format!("={}", jade_xlsx_reader::collapse_ref_errors(&formula))
+}
+
 /// Display identity is separate from the executable formula. Dynamic and
 /// unresolved array anchors must not inherit legacy CSE braces.
 fn source_formula_text(workbook: &Workbook, sheet: usize, at: CellRef, formula: &str) -> String {
@@ -1034,17 +1044,7 @@ fn project_with_epoch<'a>(
                 }
                 let held = skipped.get(&(index, cell.reference));
                 if let (Some(formula), None) = (&cell.formula, held) {
-                    // A reference into a deleted sheet reads `#REF!B4` in
-                    // the file; Excel evaluates it as `#REF!`.
-                    let text = format!(
-                        "={}",
-                        jade_xlsx_reader::collapse_ref_errors(&table_formula(
-                            workbook,
-                            index,
-                            Some(cell.reference),
-                            formula
-                        ))
-                    );
+                    let text = engine_formula(workbook, index, cell.reference, formula);
                     let set =
                         set_projected_formula(&mut model, workbook, index, cell.reference, text);
                     if set.is_ok() {
