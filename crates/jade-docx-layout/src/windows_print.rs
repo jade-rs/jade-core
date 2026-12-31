@@ -4124,7 +4124,7 @@ mod tests {
                                 _ => "森",
                             },
                             descriptor: "10pt 'MS Mincho', serif",
-                            starts_run: matches!(i, 0 | 1 | 2),
+                            starts_run: matches!(i, 0..=2),
                             offset_px: start,
                         }
                     }),
