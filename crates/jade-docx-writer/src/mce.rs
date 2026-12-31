@@ -326,17 +326,19 @@ fn choice_start_tags(xml: &[u8]) -> impl Iterator<Item = Span> + '_ {
     let needle = b"<mc:Choice";
     let finder = memchr::memmem::Finder::new(needle);
     let mut cursor = 0;
-    std::iter::from_fn(move || loop {
-        let start = cursor + finder.find(&xml[cursor..])?;
-        let after = xml.get(start + needle.len()).copied();
-        let is_boundary =
-            matches!(after, Some(c) if c.is_ascii_whitespace() || c == b'/' || c == b'>');
-        if is_boundary {
-            let end = start_tag_end(xml, start)?;
-            cursor = end;
-            return Some(Span { start, end });
+    std::iter::from_fn(move || {
+        loop {
+            let start = cursor + finder.find(&xml[cursor..])?;
+            let after = xml.get(start + needle.len()).copied();
+            let is_boundary =
+                matches!(after, Some(c) if c.is_ascii_whitespace() || c == b'/' || c == b'>');
+            if is_boundary {
+                let end = start_tag_end(xml, start)?;
+                cursor = end;
+                return Some(Span { start, end });
+            }
+            cursor = start + needle.len();
         }
-        cursor = start + needle.len();
     })
 }
 
