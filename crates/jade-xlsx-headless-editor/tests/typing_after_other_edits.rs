@@ -2,7 +2,7 @@
 //! are those of a workbook opened afresh, whatever that edit was. (Debug
 //! builds also check each answer against a model built anew.)
 
-use jade_xlsx_headless_api::CellInput;
+use jade_xlsx_headless_api::{CellInput, SortKey, SortRequest};
 use jade_xlsx_headless_editor::HeadlessWorkbook;
 use jade_xlsx_reader::Axis;
 use jade_xlsx_writer::FormatChange;
@@ -12,7 +12,7 @@ type Edit = (&'static str, fn(&mut HeadlessWorkbook, &str));
 
 #[test]
 fn typing_after_any_edit_answers_as_a_fresh_workbook() {
-    let edits: [Edit; 11] = [
+    let edits: [Edit; 14] = [
         ("format cells", |book, sheet| {
             let change = FormatChange {
                 bold: Some(true),
@@ -51,6 +51,37 @@ fn typing_after_any_edit_answers_as_a_fresh_workbook() {
         ("formula", |book, sheet| {
             let formula = CellInput::Formula("A41&\"円\"".into());
             book.set(sheet, "C44", formula).unwrap();
+        }),
+        ("several values", |book, sheet| {
+            let value = |at: &str, value| (at.to_string(), value);
+            let values = [
+                value("A42", CellInput::Number(7.5)),
+                value("A43", CellInput::Text("text".into())),
+                value("B44", CellInput::Bool(true)),
+            ];
+            book.set_cells(sheet, &values).unwrap();
+        }),
+        ("clear", |book, sheet| {
+            let blank = |at: &str| (at.to_string(), CellInput::Blank);
+            book.set_cells(sheet, &[blank("A42"), blank("B44")])
+                .unwrap();
+        }),
+        ("sort", |book, sheet| {
+            let request = SortRequest {
+                reference: "A41:A44".into(),
+                header: false,
+                case_sensitive: false,
+                locale: None,
+                phonetic: None,
+                keys: vec![SortKey {
+                    column: 0,
+                    descending: true,
+                    color: None,
+                    custom_list: None,
+                }],
+                by_columns: false,
+            };
+            book.sort_range(sheet, &request).unwrap();
         }),
         ("undo", |book, _| {
             book.undo().unwrap();
