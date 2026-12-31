@@ -2677,10 +2677,13 @@ pub(crate) struct BackgroundHeaderStories {
     pub(crate) without_header: Rc<Body>,
 }
 
-/// `a == b`, eight bytes at a time. The `memcmp` a slice comparison calls on
-/// wasm goes byte by byte, and Replace All compares the settings part several
-/// times for every replacement.
+/// `a == b`, eight bytes at a time on wasm. The `memcmp` a slice comparison
+/// calls there goes byte by byte, and Replace All compares the settings part
+/// several times for every replacement. A native `memcmp` is faster than this.
 fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if cfg!(not(target_arch = "wasm32")) {
+        return a == b;
+    }
     let (a_words, a_rest) = a.as_chunks::<8>();
     let (b_words, b_rest) = b.as_chunks::<8>();
     a.len() == b.len()

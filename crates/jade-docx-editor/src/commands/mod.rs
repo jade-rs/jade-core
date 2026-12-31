@@ -489,6 +489,9 @@ impl CommandExecutor {
     /// Records none of the commands executed from here on, and lets them skip
     /// their own backups. For a caller that keeps the document as it was
     /// before them all, and puts it back when one fails.
+    // The headless core compiles this file without the visual editor, the only
+    // caller.
+    #[allow(dead_code)]
     pub(crate) fn discard_history(&mut self, discard: bool) {
         self.discards_history = discard;
     }
