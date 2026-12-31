@@ -20104,6 +20104,19 @@ impl OffscreenDocumentView {
         renderer.create_page_bitmap(page_index)
     }
 
+    /// Update a target still showing the previous generation of this page.
+    /// Call only after pending images settle and before another render.
+    #[wasm_bindgen(js_name = copyEditPixelsTo)]
+    pub fn copy_edit_pixels_to(
+        &self,
+        page_index: usize,
+        target: &OffscreenCanvasRenderingContext2d,
+    ) -> Result<(), JsValue> {
+        self.renderer
+            .borrow()
+            .copy_edit_pixels_to(page_index, target)
+    }
+
     /// Copies a rendered page into a separate, dedicated offscreen 2D context.
     /// The caller must complete pending image draws before copying the page.
     #[wasm_bindgen(js_name = copyPagePixelsTo)]

@@ -7300,6 +7300,9 @@ where
     /// escalation the outer render returns early having reset it; the recursive
     /// full-repaint re-render then sets it as `Full`.
     last_edit_full_page_valid: Option<(usize, EditRenderKind)>,
+    // Exclusive device row bounds of the actual paint clip, including the
+    // antialiasing guard. Layout damage alone omits that guard.
+    last_edit_band_rows: Option<(u32, u32)>,
     edit_render_painted_pages: Vec<usize>,
     /// The edited paragraph captured at render entry for the edit-pixel-reuse
     /// signal. `forced_dirty_from` is cleared mid-render when a seek is active
@@ -13809,6 +13812,7 @@ where
             band_redraw_edited_paragraph: None,
             band_redraw_in_edited_paragraph: false,
             last_edit_full_page_valid: None,
+            last_edit_band_rows: None,
             edit_render_painted_pages: Vec::new(),
             edit_render_dirty_from: None,
             band_redraw_eligible: Cell::new(0),
@@ -16011,6 +16015,10 @@ where
                     plan.local_bottom,
                     dpr,
                 );
+                self.last_edit_band_rows = Some((
+                    (clip_top * dpr).floor() as u32,
+                    ((clip_top + clip_height) * dpr).ceil() as u32,
+                ));
                 let context = self.host.painter();
                 context.save();
                 context.begin_path();
@@ -21716,6 +21724,7 @@ where
         // snapshot the edited paragraph now — `forced_dirty_from` is cleared
         // mid-render when a seek is active, so it cannot be read at completion.
         self.last_edit_full_page_valid = None;
+        self.last_edit_band_rows = None;
         self.edit_render_painted_pages.clear();
         self.edit_render_dirty_from = self.forced_dirty_from;
         self.edit_render_this_pass = std::mem::take(&mut self.edit_render_pending);
@@ -56608,6 +56617,21 @@ where
         self.host.create_page_bitmap(page_index)
     }
 
+    /// Only the caller can establish that the destination still shows the
+    /// immediately preceding generation. Other callers must copy the full page.
+    pub fn copy_edit_pixels_to(
+        &self,
+        page_index: usize,
+        target: &OffscreenCanvasRenderingContext2d,
+    ) -> Result<(), JsValue> {
+        if self.last_edit_full_page_valid == Some((page_index, EditRenderKind::Band)) {
+            if let Some(rows) = self.last_edit_band_rows {
+                return self.host.copy_page_rows_to(page_index, target, rows);
+            }
+        }
+        self.copy_page_pixels_to(page_index, target)
+    }
+
     pub fn copy_page_pixels_to(
         &self,
         page_index: usize,
@@ -64407,6 +64431,11 @@ mod tests {
     }
 
     #[test]
+    fn final_join_band_tracks_fractional_device_rows() {
+        assert_final_join_band_matches_full_layout("Retained text", 1.25);
+    }
+
+    #[test]
     fn final_join_band_falls_back_to_full_paint_below_one_dpr() {
         assert_final_join_band_matches_full_layout("Retained text", 0.75);
     }
@@ -64643,6 +64672,17 @@ mod tests {
             renderer.last_edit_full_page_valid(),
             Some((0, expected_kind))
         );
+        if dpr >= 1.0 {
+            let (start, end) = renderer.last_edit_band_rows.unwrap();
+            assert!(start < end);
+            assert!(pages[0].ops().iter().any(|op| matches!(
+                op, Op::ClearRect(_, top, _, height)
+                    if (top * dpr).floor() as u32 == start
+                    && ((top + height) * dpr).ceil() as u32 == end
+            )));
+        } else {
+            assert_eq!(renderer.last_edit_band_rows, None);
+        }
         assert_eq!(renderer.band_redraw_stats().1, u64::from(dpr >= 1.0));
         assert_eq!(renderer.selection_range(), caret);
         let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
