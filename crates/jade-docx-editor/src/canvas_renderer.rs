@@ -4369,7 +4369,7 @@ pub(crate) struct RenderSource<'a> {
 /// Document-order paragraph and table membership, independent of rendered pages.
 struct TopLevelParagraphWindow<'a, const N: usize> {
     paragraphs: [Option<&'a Paragraph>; N],
-    in_table: [bool; N],
+    table_indices: [Option<usize>; N],
 }
 
 /// Resolve only the requested body paragraphs. A surface index can include
@@ -4385,7 +4385,7 @@ fn indexed_paragraph_window<'a, const N: usize>(
     let elements = &document.body.as_ref()?.elements;
     let mut window = TopLevelParagraphWindow {
         paragraphs: [None; N],
-        in_table: [false; N],
+        table_indices: [None; N],
     };
     for offset in 0..N {
         let index = first.checked_add(offset)?;
@@ -4393,9 +4393,10 @@ fn indexed_paragraph_window<'a, const N: usize>(
             break;
         }
         let surface = model.surface_index_for_body(index)?;
-        match elements.get(model.containing_body_index(surface)?)? {
+        let body_index = model.containing_body_index(surface)?;
+        match elements.get(body_index)? {
             BodyElement::Paragraph(paragraph) => window.paragraphs[offset] = Some(paragraph),
-            BodyElement::Table(_) => window.in_table[offset] = true,
+            BodyElement::Table(_) => window.table_indices[offset] = Some(body_index),
             BodyElement::Math(_) => return None,
         }
     }
@@ -4411,10 +4412,10 @@ fn top_level_paragraph_window<const N: usize>(
 ) -> TopLevelParagraphWindow<'_, N> {
     let mut window = TopLevelParagraphWindow {
         paragraphs: [None; N],
-        in_table: [false; N],
+        table_indices: [None; N],
     };
     let mut index = 0usize;
-    for element in elements {
+    for (body_index, element) in elements.iter().enumerate() {
         match element {
             BodyElement::Paragraph(paragraph) => {
                 if let Some(slot) = index
@@ -4427,9 +4428,11 @@ fn top_level_paragraph_window<const N: usize>(
             }
             BodyElement::Table(_) => {
                 let end = index + self::table::count_body_paragraphs(std::slice::from_ref(element));
-                for (offset, in_table) in window.in_table.iter_mut().enumerate() {
+                for (offset, slot) in window.table_indices.iter_mut().enumerate() {
                     let paragraph = first.saturating_add(offset);
-                    *in_table |= (index..end).contains(&paragraph);
+                    if (index..end).contains(&paragraph) {
+                        *slot = Some(body_index);
+                    }
                 }
                 index = end;
             }
@@ -7427,6 +7430,8 @@ impl EditRenderKind {
 struct BandRedrawPlan {
     /// 1-indexed page number carrying the edited paragraph's band.
     page: usize,
+    /// An adjacent table must paint under the clip before the band can commit.
+    pending_table: Option<usize>,
     retains_edited_line: bool,
     retain_chrome: bool,
     chrome_retained: bool,
@@ -15418,10 +15423,7 @@ where
     }
 
     #[inline]
-    fn should_draw_page_for_current_render(&self, page: usize) -> bool {
-        if self.render_skip_draw {
-            return false;
-        }
+    fn edit_paints_page(&self, page: usize) -> bool {
         // A lazy band render paints only the band page. Another page cannot
         // change: pages before the edit precede it, and pages after it keep
         // their layout because a geometry change escalates to a full repaint
@@ -15435,7 +15437,15 @@ where
         {
             return false;
         }
-        if !self.edit_paint.covers(page) {
+        self.edit_paint.covers(page)
+    }
+
+    #[inline]
+    fn should_draw_page_for_current_render(&self, page: usize) -> bool {
+        if self.render_skip_draw {
+            return false;
+        }
+        if !self.edit_paints_page(page) {
             return false;
         }
         if self
@@ -15868,8 +15878,10 @@ where
             }
         }
         let newly_promoted = self.mark_page_dirty_for_current_render(page);
-        if !self.edit_paint.covers(page) {
-            // The host's fetch paints this page, with what was deferred for it.
+        if !self.edit_paints_page(page) {
+            // A cache miss can promote a neighbor even during a lazy band edit.
+            // Keep the invalidation for its next fetch, but never flush text
+            // into a backing that this pass did not prepare or clear.
             if page == self.deferred_cached_draw_page {
                 self.deferred_cached_draw_commands.clear();
             }
@@ -18608,15 +18620,19 @@ where
         // paragraph band can clear those pixels without replaying the table.
         // Selection metadata only covers rendered pages. Use document-order
         // membership so an offscreen table cannot become invisible to this gate.
-        let is_table_paragraph = |index: usize| {
-            index
-                .checked_sub(first)
-                .and_then(|offset| window.in_table.get(offset))
+        let table_at = |index: usize| {
+            window
+                .table_indices
+                .get(index.checked_sub(first)?)
                 .copied()
-                .unwrap_or(false)
+                .flatten()
         };
-        if (!retains_edited_line && edited.checked_sub(1).is_some_and(is_table_paragraph))
-            || is_table_paragraph(edited + 1)
+        let is_table_paragraph = |index| table_at(index).is_some();
+        let preceding_table = edited
+            .checked_sub(1)
+            .and_then(table_at)
+            .filter(|_| !retains_edited_line);
+        if is_table_paragraph(edited + 1) || (preceding_table.is_some() && trailing_join.is_some())
         {
             self.band_redraw_fallback_neighbor_ink
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
@@ -18925,14 +18941,20 @@ where
             .chain(next_fill_top)
             .reduce(f64::min);
         let dpr = self.host.device_pixel_ratio();
-        let Some(first_repainted_paragraph) = self.band_preceding_repaint_start(
-            paragraph_at,
-            is_table_paragraph,
-            edited,
-            &layout,
-            local_top,
-            dpr,
-        ) else {
+        let first_repainted = if let Some(index) = preceding_table {
+            self.band_can_repaint_table(document, index, edited, &layout, local_top)
+                .then_some(edited)
+        } else {
+            self.band_preceding_repaint_start(
+                paragraph_at,
+                is_table_paragraph,
+                edited,
+                &layout,
+                local_top,
+                dpr,
+            )
+        };
+        let Some(first_repainted_paragraph) = first_repainted else {
             self.band_redraw_fallback_neighbor_ink
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
@@ -19035,6 +19057,7 @@ where
         }
         Some(BandRedrawPlan {
             page,
+            pending_table: preceding_table,
             retains_edited_line,
             retain_chrome: false,
             chrome_retained: false,
@@ -19660,6 +19683,54 @@ where
             last_paragraph = index;
         }
         None
+    }
+
+    /// A short inline table above the edit can repaint its borders and fills
+    /// under the clip. Keep every row within the ordinary drawing slack, with
+    /// the preceding body paragraph clear of the band. Check the actual pass
+    /// too, since a lazy layout can seek past even a visible table.
+    fn band_can_repaint_table(
+        &self,
+        document: &Document,
+        index: usize,
+        edited: usize,
+        layout: &ParagraphLayoutResult,
+        local_top: f64,
+    ) -> bool {
+        let Some(body) = document.body.as_ref() else {
+            return false;
+        };
+        let elements = &body.elements;
+        let Some(BodyElement::Table(table)) = elements.get(index) else {
+            return false;
+        };
+        if index == 0
+            || table::table_floats(table)
+            || !matches!(elements.get(index - 1), Some(BodyElement::Paragraph(_)))
+        {
+            return false;
+        }
+        let mut before = edited;
+        for row in &table.rows {
+            for cell in &row.cells {
+                let [BodyElement::Paragraph(p)] = cell.blocks.as_slice() else {
+                    return false;
+                };
+                if paragraph_has_floating_or_math(p) {
+                    return false;
+                }
+                before = before.saturating_sub(1);
+            }
+        }
+        let cache = self.paragraph_layout_cache.borrow();
+        let Some(prior) = before.checked_sub(1).and_then(|i| cache.get_entry(i)) else {
+            return false;
+        };
+        let top = prior.end_y - prior.end_page_offset_y;
+        prior.end_page == layout.start_page
+            && prior.end_column == layout.start_column
+            && top + BAND_TABLE_EDGE_REACH_PX < local_top
+            && top + BAND_ABOVE_SLACK > local_top
     }
 
     /// Whether every line before `edited` whose ink the band's device-aligned
@@ -23664,7 +23735,10 @@ where
                 self.band_redraw_escalate = true;
             }
         }
-        let escalate = self.band_redraw_escalate;
+        let escalate = self.band_redraw_escalate
+            || self
+                .band_redraw_plan
+                .is_some_and(|p| p.pending_table.is_some());
         let completed_band_plan = self.band_redraw_plan;
         self.band_redraw_plan = None;
         self.band_redraw_escalate = false;
@@ -24098,6 +24172,12 @@ where
             }
             BodyElement::Table(table) => {
                 let first_cell_paragraph = self.paragraph_counter;
+                let replay = self.band_redraw_plan.is_some_and(|plan| {
+                    plan.pending_table == Some(body_element_index)
+                        && self.band_redraw_clip_active
+                        && self.current_page_number == plan.page
+                        && self.should_draw_current_page_for_render()
+                });
                 let result = self.render_table_with_numbering(
                     table,
                     options,
@@ -24109,6 +24189,18 @@ where
                     && !self.rendering_header_footer_story
                     && !self.rendering_note_story
                 {
+                    if replay
+                        && self.band_redraw_clip_active
+                        && self.band_redraw_edited_paragraph == Some(self.paragraph_counter)
+                    {
+                        if let Some(plan) = &mut self.band_redraw_plan {
+                            if plan.page == self.current_page_number
+                                && self.current_y < plan.paint_bottom
+                            {
+                                plan.pending_table = None;
+                            }
+                        }
+                    }
                     self.drop_seek_snapshots_in(first_cell_paragraph..self.paragraph_counter);
                 }
                 result
@@ -32926,7 +33018,11 @@ where
                 // so escalate to be safe.
                 None => false,
             };
-            if stable {
+            if stable
+                && self
+                    .band_redraw_plan
+                    .is_some_and(|plan| plan.pending_table.is_none())
+            {
                 self.band_redraw_taken.set(self.band_redraw_taken.get() + 1);
             } else {
                 self.band_redraw_escalate = true;
@@ -64685,8 +64781,16 @@ mod tests {
             &elements[anchor.body_element_index..],
             first - anchor.paragraph_index,
         );
-        assert_eq!(anchored.in_table, full.in_table);
-        assert_eq!(anchored.in_table[..2], [true, true]);
+        assert_eq!(
+            anchored
+                .table_indices
+                .map(|slot| slot.map(|i| i + anchor.body_element_index)),
+            full.table_indices
+        );
+        assert_eq!(
+            anchored.table_indices.map(|slot| slot.is_some())[..2],
+            [true, true]
+        );
         assert_eq!(
             anchored.paragraphs.map(|slot| slot.map(std::ptr::from_ref)),
             full.paragraphs.map(|slot| slot.map(std::ptr::from_ref))
@@ -65559,6 +65663,7 @@ mod tests {
         renderer.visible_page_range = Some(1..=2);
         renderer.current_page_number = 1;
         renderer.band_redraw_plan = Some(BandRedrawPlan {
+            pending_table: None,
             retains_edited_line: false,
             retain_chrome: false,
             chrome_retained: false,
@@ -65617,6 +65722,7 @@ mod tests {
             renderer.visible_page_range = Some(1..=1);
             renderer.current_page_number = 1;
             renderer.band_redraw_plan = Some(BandRedrawPlan {
+                pending_table: None,
                 retains_edited_line: false,
                 retain_chrome: false,
                 chrome_retained: false,
@@ -65786,6 +65892,7 @@ mod tests {
         // paragraph drawing while still culling surrounding (non-edited) content.
         let mut renderer = test_renderer();
         renderer.band_redraw_plan = Some(BandRedrawPlan {
+            pending_table: None,
             retains_edited_line: false,
             retain_chrome: false,
             chrome_retained: false,
@@ -66075,7 +66182,7 @@ mod tests {
             let scanned = top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, first);
             let indexed =
                 indexed_paragraph_window::<BAND_WINDOW_LEN>(document, &model, first).unwrap();
-            assert_eq!(indexed.in_table, scanned.in_table);
+            assert_eq!(indexed.table_indices, scanned.table_indices);
             assert_eq!(
                 indexed.paragraphs.map(|p| p.map(std::ptr::from_ref)),
                 scanned.paragraphs.map(|p| p.map(std::ptr::from_ref))
@@ -66106,11 +66213,15 @@ mod tests {
             [false, false, true, false]
         );
         assert_eq!(
-            top_level_paragraph_window::<5>(&elements, 0).in_table,
+            top_level_paragraph_window::<5>(&elements, 0)
+                .table_indices
+                .map(|slot| slot.is_some()),
             [false, true, true, false, false]
         );
         assert_eq!(
-            top_level_paragraph_window::<4>(&elements, 1).in_table,
+            top_level_paragraph_window::<4>(&elements, 1)
+                .table_indices
+                .map(|slot| slot.is_some()),
             [true, true, false, false]
         );
     }
@@ -77489,12 +77600,13 @@ mod tests {
     /// or an eager session, keeps painting every dirty visible page.
     #[test]
     fn a_lazy_band_edit_paints_only_the_band_page() {
-        let mut renderer = renderer_measuring(&[]);
+        let (mut renderer, events) = touch_tracking_renderer();
         renderer.pageless_mode = false;
         renderer.render_full_repaint = false;
         renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1, 2, 3]));
         renderer.visible_page_range = Some(1..=3);
         renderer.band_redraw_plan = Some(BandRedrawPlan {
+            pending_table: None,
             retains_edited_line: false,
             retain_chrome: false,
             chrome_retained: false,
@@ -77515,6 +77627,27 @@ mod tests {
         assert_eq!(drawn(&renderer), [1, 2, 3], "not an edit render");
         renderer.edit_render_this_pass = true;
         assert_eq!(drawn(&renderer), [2]);
+
+        // A cache miss promotes the preceding page while walking to the band.
+        // TouchTrackingHost rejects any attempt to flush into its painter.
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([2, 3]));
+        renderer.deferred_cached_draw_page = 1;
+        renderer
+            .deferred_cached_draw_commands
+            .push(DeferredCachedDrawEntry {
+                command_sets: vec![CachedDrawCommands::from(vec![DrawCommand::SetFont {
+                    font: Rc::from("12pt serif"),
+                }])],
+                y_offset: 0.0,
+            });
+        renderer
+            .promote_page_to_dirty_for_current_render(1)
+            .unwrap();
+        assert!(events.borrow().is_empty());
+        assert!(renderer.deferred_cached_draw_commands.is_empty());
+        assert!(renderer.dirty_regions().iter().any(|rect| rect.page == 0));
+        assert_eq!(drawn(&renderer), [2]);
+
         renderer.band_redraw_plan = None;
         assert_eq!(drawn(&renderer), [1, 2, 3], "no band");
     }
