@@ -537,7 +537,11 @@ impl DocxXmlDocument {
             .try_for_each(|entry| match entry {
                 JournalEntry::Modified { id, before } => self.restore_element(id, before),
                 JournalEntry::Inserted { parent, index } => {
-                    self.remove_child_nodes(parent, &[index]).map(|_| ())
+                    let mut positions = [0; 8];
+                    let path = self
+                        .validated_path_with_scratch(parent, &mut positions)
+                        .ok_or(DocxXmlError::UnknownNode(parent))?;
+                    self.remove_child_at(path.as_ref(), index).map(drop)
                 }
                 JournalEntry::Removed {
                     parent,
@@ -582,10 +586,13 @@ impl DocxXmlDocument {
 
     fn restore_element(&mut self, id: XmlNodeId, before: XmlElement) -> Result<(), DocxXmlError> {
         self.mark_changed(id);
-        let path = self.path(id).ok_or(DocxXmlError::UnknownNode(id))?;
-        let Self { root, index, .. } = self;
-        let element = Self::element_by_path_mut(root, path.as_slice())
+        let mut positions = [0; 8];
+        let path = self
+            .validated_path_with_scratch(id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(id))?;
+        let Self { root, index, .. } = self;
+        let element =
+            Self::element_by_path_mut(root, path.as_ref()).ok_or(DocxXmlError::UnknownNode(id))?;
         let current = std::mem::replace(element, before);
         Self::remove_subtree_from_index_recursive(&current, index);
         Self::index_descendants(element, index);
@@ -641,10 +648,11 @@ impl DocxXmlDocument {
         index: usize,
         node: XmlNode,
     ) -> Result<(), DocxXmlError> {
+        let mut positions = [0; 8];
         let parent_path = self
-            .path(parent_id)
+            .validated_path_with_scratch(parent_id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_ref())
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
         if index > parent.children.len() {
             return Err(DocxXmlError::InvalidInsertion(format!(
@@ -654,7 +662,7 @@ impl DocxXmlDocument {
         }
         parent.children.insert(index, node);
         self.mark_changed(parent_id);
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path.as_ref(), index);
         Ok(())
     }
 
@@ -871,8 +879,9 @@ impl DocxXmlDocument {
         mut node: XmlNode,
         mut record: impl FnMut(XmlNodeId, XmlNodeId),
     ) -> Result<Option<XmlNodeId>, DocxXmlError> {
+        let mut positions = [0; 8];
         let parent_path = self
-            .path(parent_id)
+            .validated_path_with_scratch(parent_id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
 
         let inserted_id = if let XmlNode::Element(element) = &mut node {
@@ -882,7 +891,7 @@ impl DocxXmlDocument {
             None
         };
 
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_ref())
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
 
         if index > parent.children.len() {
@@ -894,7 +903,7 @@ impl DocxXmlDocument {
 
         parent.children.insert(index, node);
         self.mark_changed(parent_id);
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path.as_ref(), index);
         self.record(|| JournalEntry::Inserted {
             parent: parent_id,
             index,
@@ -997,6 +1006,14 @@ impl DocxXmlDocument {
             .as_slice()
             .split_last()
             .ok_or_else(|| DocxXmlError::InvalidInsertion("empty path".into()))?;
+        self.remove_child_at(parent_path, index)
+    }
+
+    fn remove_child_at(
+        &mut self,
+        parent_path: &[usize],
+        index: usize,
+    ) -> Result<XmlNode, DocxXmlError> {
         let parent = Self::element_by_path_mut(&mut self.root, parent_path)
             .ok_or_else(|| DocxXmlError::Malformed("parent not found".into()))?;
         let parent_id = parent.id;
@@ -3791,6 +3808,41 @@ pub(crate) mod tests {
         );
         assert!(document.element(paragraph_ids[0]).is_some());
         assert!(document.element(paragraph_ids[3]).is_some());
+    }
+
+    #[test]
+    fn undo_insert_keeps_shallow_and_deep_child_paths_and_marks_the_parent() {
+        for depth in [0usize, 2, 8, 12] {
+            let xml = format!(
+                "{}<p><a/><!-- keep --><b/></p>{}",
+                "<x>".repeat(depth),
+                "</x>".repeat(depth)
+            );
+            let mut doc = DocxXmlDocument::parse(&xml).unwrap();
+            let original = doc.to_string().unwrap();
+            let parent = DocxXmlDocument::element_by_path(doc.root(), &vec![0; depth])
+                .unwrap()
+                .id;
+            let subtree = DocxXmlDocument::parse("<item><child/></item>")
+                .unwrap()
+                .root()
+                .clone();
+            doc.begin_edit_journal();
+            let inserted = doc
+                .insert_node(parent, 1, XmlNode::Element(subtree))
+                .unwrap()
+                .unwrap();
+            doc.insert_node(parent, 2, XmlNode::Text("after".into()))
+                .unwrap();
+            assert_index_matches_tree(&doc);
+            let journal = doc.finish_edit_journal().unwrap();
+            doc.track_changes();
+            doc.roll_back(journal).unwrap();
+            assert_eq!(doc.changed_elements().unwrap(), vec![parent]);
+            assert!(doc.element(inserted).is_none());
+            assert_eq!(doc.to_string().unwrap(), original);
+            assert_index_matches_tree(&doc);
+        }
     }
 
     #[test]
