@@ -39627,7 +39627,38 @@ impl WordDocument {
         ))
     }
 
+    // On ordinary body text both coordinate systems count the same UTF-8
+    // bytes. Check once instead of collecting marks, objects and field spans
+    // separately (including the lock on the field display cache).
+    fn plain_body_text_len(&self, index: usize) -> Option<usize> {
+        if !matches!(
+            self.paragraph_surfaces.get(index),
+            Some(ParagraphSurface::Body { .. })
+        ) {
+            return None;
+        }
+        let mut len = 0;
+        for run in &self.paragraph(index)?.runs {
+            if run.field.is_some()
+                || run.math.is_some()
+                || run.image.is_some()
+                || run.text_box.is_some()
+                || !run.footnote_reference_ids.is_empty()
+                || !run.endnote_reference_ids.is_empty()
+            {
+                return None;
+            }
+            len += run.text.len();
+        }
+        Some(len)
+    }
+
     pub fn rendered_to_model_text_position(&self, position: TextPosition) -> TextPosition {
+        if position.offset <= isize::MAX as usize
+            && self.plain_body_text_len(position.paragraph).is_some()
+        {
+            return position;
+        }
         self.rendered_to_model_base(self.without_field_display(position).0)
     }
 
@@ -40094,6 +40125,9 @@ impl WordDocument {
     /// the very end ("Hello¹"), which `model_to_rendered_text_position` keeps
     /// in front of the caret, so the caret Word puts after the mark is valid.
     pub fn rendered_paragraph_len(&self, index: usize) -> usize {
+        if let Some(len) = self.plain_body_text_len(index) {
+            return len;
+        }
         let Some(len) = self.paragraph(index).map(paragraph_text_len) else {
             return 0;
         };
@@ -40122,6 +40156,11 @@ impl WordDocument {
     }
 
     pub fn model_to_rendered_text_position(&self, position: TextPosition) -> TextPosition {
+        if position.offset <= isize::MAX as usize
+            && self.plain_body_text_len(position.paragraph).is_some()
+        {
+            return position;
+        }
         let base = self.model_to_rendered_base(position);
         let extra = self.field_display_extra(position.paragraph, position.offset, false);
         TextPosition::new(
@@ -75722,6 +75761,24 @@ mod tests {
             text_box_surfaces[2],
             ParagraphSurface::TextBox { .. }
         ));
+    }
+
+    #[test]
+    fn plain_body_positions_count_utf8_bytes_across_runs() {
+        let mut paragraph = make_paragraph("aあ");
+        paragraph.runs.extend(make_paragraph("🦀z").runs);
+        let doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(paragraph)],
+            }),
+            ..Document::default()
+        });
+        assert_eq!(doc.rendered_paragraph_len(0), 9);
+        for offset in [0, 1, 4, 8, 9, 12] {
+            let point = TextPosition::new(0, offset);
+            assert_eq!(doc.rendered_to_model_text_position(point), point);
+            assert_eq!(doc.model_to_rendered_text_position(point), point);
+        }
     }
 
     #[test]
