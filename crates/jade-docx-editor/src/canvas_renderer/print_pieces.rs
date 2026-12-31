@@ -30,11 +30,20 @@ impl PrintPieces {
         self.source.as_ptr() == std::rc::Rc::as_ptr(document)
     }
 
-    pub(super) fn new(document: &Document, printing: bool) -> Self {
+    #[cfg(test)]
+    fn new(document: &Document, printing: bool) -> Self {
+        Self::for_paint(document, printing, None)
+    }
+
+    pub(super) fn for_paint(
+        document: &Document,
+        printing: bool,
+        styles: Option<&crate::styles::StylesPart>,
+    ) -> Self {
         // Only a Windows print pass needs the later text pieces. Avoid
         // scanning the entire story during interactive layout.
         if printing {
-            if let Some(pieces) = Self::body_pieces(document, None, false) {
+            if let Some(pieces) = Self::body_pieces(document, styles, false) {
                 return pieces;
             }
         }

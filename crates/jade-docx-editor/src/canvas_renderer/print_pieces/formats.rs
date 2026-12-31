@@ -305,6 +305,20 @@ impl<'a> CharacterFormat<'a> {
         m
     }
 
+    // Word omits a language entry when the paragraph mark repeats the
+    // default for that script. Text runs still encode both explicit entries.
+    fn omit_default_languages(&mut self, base: &RunProperties) {
+        for (value, inherited) in self
+            .language
+            .iter_mut()
+            .zip([base.language.as_deref(), base.east_asia_language.as_deref()])
+        {
+            if *value == inherited {
+                *value = None;
+            }
+        }
+    }
+
     fn raw_bytes(&self) -> usize {
         let mut size = usize::from(self.mark) * 6;
         size += self.fonts.iter().flatten().count() * 4;
@@ -555,6 +569,8 @@ impl PrintPieces {
         let mut field_end = None;
         let empty = ParagraphProperties::default();
         let plain = RunProperties::default();
+        let mark_defaults = styles.and_then(StylesPart::doc_default_run_properties);
+        let styles = styles.filter(|_| header);
         let normal =
             styles.and_then(|s| s.resolve_paragraph_properties(s.default_paragraph_style_id()?));
         let alignment = normal
@@ -595,8 +611,11 @@ impl PrintPieces {
                     .and_then(|s| s.resolve_effective_run_properties(pr.style.as_deref(), None))
                     .unwrap_or_default()
             });
-            let mark =
+            let mut mark =
                 CharacterFormat::mark(pr.mark_run_properties.as_ref().unwrap_or(&plain), base);
+            if let Some(defaults) = mark_defaults {
+                mark.omit_default_languages(defaults);
+            }
             // A blank paragraph and the mark that follows it form a
             // single character span if the two mark formats agree.
             let mut mark_page = previous_empty != Some(mark) && characters.record(mark);
@@ -691,6 +710,31 @@ mod tests {
             assert!(!characters.record(CharacterFormat::text(value)));
             assert_eq!(characters.left, remaining);
         }
+    }
+
+    #[test]
+    fn paragraph_mark_languages_are_relative_to_each_script_default() {
+        let mut props = RunProperties {
+            language: Some("en-US".into()),
+            east_asia_language: Some("ja-JP".into()),
+            ..Default::default()
+        };
+        props.capture_direct_font_properties();
+        let mut defaults = RunProperties {
+            language: Some("en-US".into()),
+            east_asia_language: Some("en-US".into()),
+            ..Default::default()
+        };
+        let bytes = |base: &RunProperties| {
+            let mut mark = CharacterFormat::mark(&props, base);
+            mark.omit_default_languages(base);
+            mark.raw_bytes()
+        };
+        assert_eq!(bytes(&RunProperties::default()), 6 + 16);
+        assert_eq!(bytes(&defaults), 6 + 8);
+        defaults.east_asia_language = Some("ja-JP".into());
+        assert_eq!(bytes(&defaults), 6);
+        assert_eq!(CharacterFormat::text(&props).raw_bytes(), 8);
     }
 
     #[test]

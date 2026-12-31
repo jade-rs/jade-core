@@ -21677,11 +21677,12 @@ where
                 self.print_pieces = if jade_docx_layout::line_metrics::word_layout_platform()
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 {
-                    print_pieces::PrintPieces::new(
+                    print_pieces::PrintPieces::for_paint(
                         document,
                         self.host
                             .windows_print_page(self.page_width, self.page_height)
                             .is_some(),
+                        self.styles_part.as_deref(),
                     )
                 } else {
                     print_pieces::PrintPieces::default()
