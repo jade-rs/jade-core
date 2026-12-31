@@ -1650,11 +1650,7 @@ enum ParagraphSurface {
         path: Vec<PathEntry>,
     },
     /// A display equation in the body, a text box or a note.
-    Math {
-        path: Option<Vec<PathEntry>>,
-        text_box: Option<TextBoxMathLocation>,
-        note: Option<NoteMathLocation>,
-    },
+    Math(MathLocation),
     TextBox {
         host_path: Vec<PathEntry>,
         run_index: usize,
@@ -1665,6 +1661,16 @@ enum ParagraphSurface {
         note_id: String,
         path: Vec<PathEntry>,
     },
+}
+
+/// Only one story owns a display equation. Keeping its location in one
+/// variant also keeps unrelated body surfaces small when a split shifts
+/// the rest of the surface list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MathLocation {
+    Body(Vec<PathEntry>),
+    TextBox(TextBoxMathLocation),
+    Note(NoteMathLocation),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6500,11 +6506,7 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math {
-                        path: Some(path.clone()),
-                        text_box: None,
-                        note: None,
-                    });
+                    out.push(ParagraphSurface::Math(MathLocation::Body(path.clone())));
                     path.pop();
                 }
             }
@@ -6552,15 +6554,13 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math {
-                        path: None,
-                        text_box: None,
-                        note: Some(NoteMathLocation {
+                    out.push(ParagraphSurface::Math(MathLocation::Note(
+                        NoteMathLocation {
                             kind,
                             note_id: note_id.to_string(),
                             path: path.clone(),
-                        }),
-                    });
+                        },
+                    )));
                     path.pop();
                 }
             }
@@ -6626,15 +6626,13 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math {
-                        path: None,
-                        text_box: Some(TextBoxMathLocation {
+                    out.push(ParagraphSurface::Math(MathLocation::TextBox(
+                        TextBoxMathLocation {
                             host_path: host_path.clone(),
                             run_index,
                             block_path: path.clone(),
-                        }),
-                        note: None,
-                    });
+                        },
+                    )));
                     path.pop();
                 }
             }
@@ -8241,7 +8239,7 @@ impl WordDocument {
         surface_index: usize,
     ) -> Option<ParagraphStoryPosition> {
         match self.paragraph_surfaces.get(surface_index)? {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { .. } => Some(ParagraphStoryPosition {
                 story: "body",
                 index: self.body_index_for_surface(surface_index)?,
@@ -8294,7 +8292,7 @@ impl WordDocument {
     /// equation outside any paragraph and past the last surface.
     pub fn paragraph_story(&self, surface: usize) -> Option<ParagraphStory> {
         match self.paragraph_surfaces.get(surface)? {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { .. } => Some(ParagraphStory::Body {
                 index: self.body_index_for_surface(surface)?,
             }),
@@ -11026,7 +11024,7 @@ impl WordDocument {
     /// A note with no body reference has no section context.
     pub fn section_index_for_paragraph(&self, paragraph_index: usize) -> Option<usize> {
         let path = match self.paragraph_surfaces.get(paragraph_index)? {
-            ParagraphSurface::Math { .. } => return None,
+            ParagraphSurface::Math(_) => return None,
             ParagraphSurface::Body { path } => path,
             ParagraphSurface::TextBox { host_path, .. } => host_path,
             ParagraphSurface::Note { kind, note_id, .. } => self
@@ -18551,26 +18549,15 @@ impl WordDocument {
         raw_omml: &str,
     ) -> Result<(), String> {
         match (self.paragraph_surfaces.get(paragraph).cloned(), run_index) {
-            (
-                Some(ParagraphSurface::Math {
-                    path: Some(path), ..
-                }),
-                _,
-            ) => self.replace_display_equation(paragraph, &path, raw_omml),
-            (
-                Some(ParagraphSurface::Math {
-                    text_box: Some(location),
-                    ..
-                }),
-                _,
-            ) => self.replace_text_box_display_equation(&location, raw_omml),
-            (
-                Some(ParagraphSurface::Math {
-                    note: Some(location),
-                    ..
-                }),
-                _,
-            ) => self.replace_note_display_equation(paragraph, &location, raw_omml),
+            (Some(ParagraphSurface::Math(MathLocation::Body(path))), _) => {
+                self.replace_display_equation(paragraph, &path, raw_omml)
+            }
+            (Some(ParagraphSurface::Math(MathLocation::TextBox(location))), _) => {
+                self.replace_text_box_display_equation(&location, raw_omml)
+            }
+            (Some(ParagraphSurface::Math(MathLocation::Note(location))), _) => {
+                self.replace_note_display_equation(paragraph, &location, raw_omml)
+            }
             (
                 Some(
                     ParagraphSurface::Body { .. }
@@ -18691,7 +18678,7 @@ impl WordDocument {
         // of its XML.
         let ordinal = self.paragraph_surfaces[..surface]
             .iter()
-            .filter(|s| matches!(s, ParagraphSurface::Math { path: Some(_), .. }))
+            .filter(|s| matches!(s, ParagraphSurface::Math(MathLocation::Body(_))))
             .count();
         let raw = self
             .raw_document
@@ -18797,7 +18784,7 @@ impl WordDocument {
         let ordinal = self.paragraph_surfaces[..surface]
             .iter()
             .filter(|candidate| {
-                matches!(candidate, ParagraphSurface::Math { note: Some(other), .. }
+                matches!(candidate, ParagraphSurface::Math(MathLocation::Note(other))
                 if other.kind == location.kind && other.note_id == location.note_id)
             })
             .count();
@@ -23470,7 +23457,7 @@ impl WordDocument {
                     note_id,
                     path,
                 } => Some(Key::Note(*kind, note_id, path)),
-                ParagraphSurface::Math { .. } => None,
+                ParagraphSurface::Math(_) => None,
             }
         }
         let indices: HashMap<_, _> = (0..after.paragraph_count())
@@ -23553,10 +23540,12 @@ impl WordDocument {
                     run_index,
                     ..
                 } => Story::TextBox(host_path, *run_index),
-                ParagraphSurface::Math { text_box, note, .. } => match (text_box, note) {
-                    (Some(location), _) => Story::TextBox(&location.host_path, location.run_index),
-                    (None, Some(location)) => Story::Note(location.kind, &location.note_id),
-                    (None, None) => Story::Main,
+                ParagraphSurface::Math(location) => match location {
+                    MathLocation::TextBox(location) => {
+                        Story::TextBox(&location.host_path, location.run_index)
+                    }
+                    MathLocation::Note(location) => Story::Note(location.kind, &location.note_id),
+                    MathLocation::Body(_) => Story::Main,
                 },
             }
         }
@@ -23585,8 +23574,8 @@ impl WordDocument {
     pub fn story_neighbor(&self, index: usize, forward: bool) -> Option<usize> {
         let hosted = |surface: &ParagraphSurface| match surface {
             ParagraphSurface::Note { .. } | ParagraphSurface::TextBox { .. } => true,
-            ParagraphSurface::Math { text_box, note, .. } => text_box.is_some() || note.is_some(),
-            ParagraphSurface::Body { .. } => false,
+            ParagraphSurface::Math(MathLocation::TextBox(_) | MathLocation::Note(_)) => true,
+            ParagraphSurface::Body { .. } | ParagraphSurface::Math(MathLocation::Body(_)) => false,
         };
         let mut neighbor = index;
         loop {
@@ -27037,7 +27026,7 @@ impl WordDocument {
                 .cloned()
                 .ok_or_else(|| "anchor paragraph is unavailable".to_string())?
             {
-                ParagraphSurface::Math { .. } => {
+                ParagraphSurface::Math(_) => {
                     return Err("insert_table does not support math blocks".to_string())
                 }
                 ParagraphSurface::Body { path } => Some(path),
@@ -38658,12 +38647,14 @@ impl WordDocument {
     /// with the paragraph it hangs from; `None` for a note.
     fn surface_body_element(surface: &ParagraphSurface) -> Option<usize> {
         let path = match surface {
-            ParagraphSurface::Body { path } => path,
+            ParagraphSurface::Body { path } | ParagraphSurface::Math(MathLocation::Body(path)) => {
+                path
+            }
             ParagraphSurface::TextBox { host_path, .. } => host_path,
-            ParagraphSurface::Math { path, text_box, .. } => path
-                .as_ref()
-                .or_else(|| text_box.as_ref().map(|location| &location.host_path))?,
-            ParagraphSurface::Note { .. } => return None,
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => &location.host_path,
+            ParagraphSurface::Note { .. } | ParagraphSurface::Math(MathLocation::Note(_)) => {
+                return None
+            }
         };
         match path.first() {
             Some(PathEntry::Element(index)) => Some(*index),
@@ -38876,21 +38867,15 @@ impl WordDocument {
     pub fn math_paragraph(&self, surface: usize) -> Option<&MathParagraph> {
         let document = self.document.as_ref()?;
         match self.paragraph_surfaces.get(surface)? {
-            ParagraphSurface::Math {
-                path: Some(path), ..
-            } => Self::locate_math(&document.body.as_ref()?.elements, path),
-            ParagraphSurface::Math {
-                text_box: Some(location),
-                ..
-            } => {
+            ParagraphSurface::Math(MathLocation::Body(path)) => {
+                Self::locate_math(&document.body.as_ref()?.elements, path)
+            }
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => {
                 let text_box =
                     Self::locate_text_box(document, &location.host_path, location.run_index)?;
                 Self::locate_math(&text_box.blocks, &location.block_path)
             }
-            ParagraphSurface::Math {
-                note: Some(location),
-                ..
-            } => {
+            ParagraphSurface::Math(MathLocation::Note(location)) => {
                 let note = location.kind.notes(document).get(&location.note_id)?;
                 Self::locate_math(&note.body, &location.path)
             }
@@ -38925,7 +38910,7 @@ impl WordDocument {
     pub(crate) fn is_math_surface(&self, index: usize) -> bool {
         matches!(
             self.paragraph_surfaces.get(index),
-            Some(ParagraphSurface::Math { .. })
+            Some(ParagraphSurface::Math(_))
         )
     }
 
@@ -40518,7 +40503,7 @@ impl WordDocument {
                 .any(|entry| matches!(entry, PathEntry::TableCell { .. }))
         };
         match surface {
-            ParagraphSurface::Math { .. } => false,
+            ParagraphSurface::Math(_) => false,
             ParagraphSurface::Body { path } => contains_table_path(path),
             ParagraphSurface::TextBox { host_path, .. } => contains_table_path(host_path),
             ParagraphSurface::Note { path, .. } => contains_table_path(path),
@@ -40591,7 +40576,7 @@ impl WordDocument {
         surface: &ParagraphSurface,
     ) -> Option<&'a Paragraph> {
         match surface {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { path } => {
                 let body = doc.body.as_ref()?;
                 Self::locate_paragraph(&body.elements, path)
@@ -40618,7 +40603,7 @@ impl WordDocument {
     pub fn paragraph_mut(&mut self, index: usize) -> Option<&mut Paragraph> {
         let surface = self.paragraph_surfaces.get(index)?;
         match surface {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { path } => {
                 let doc = self.document.as_mut().map(Rc::make_mut)?;
                 let body = doc.body.as_mut()?;
@@ -40654,10 +40639,7 @@ impl WordDocument {
     fn surface_text_box_host(surface: &ParagraphSurface) -> Option<&[PathEntry]> {
         match surface {
             ParagraphSurface::TextBox { host_path, .. } => Some(host_path),
-            ParagraphSurface::Math {
-                text_box: Some(location),
-                ..
-            } => Some(&location.host_path),
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => Some(&location.host_path),
             _ => None,
         }
     }
@@ -40693,7 +40675,7 @@ impl WordDocument {
 
         let mut removed_top_level = None;
         let removed = match surface {
-            ParagraphSurface::Math { .. } => false,
+            ParagraphSurface::Math(_) => false,
             ParagraphSurface::Body { path } => {
                 // A plain top-level removal leaves the existing surface order
                 // intact. Notes may change their placement or cross-references,
@@ -41796,7 +41778,7 @@ impl WordDocument {
         };
 
         match surface {
-            ParagraphSurface::Math { .. } => false,
+            ParagraphSurface::Math(_) => false,
             ParagraphSurface::Body { .. } => {
                 let Some(body_index) = self.body_index_for_surface(index) else {
                     return false;
@@ -42294,15 +42276,13 @@ impl WordDocument {
 
     fn surface_body_path_mut(surface: &mut ParagraphSurface) -> Option<&mut [PathEntry]> {
         match surface {
-            ParagraphSurface::Body { path }
-            | ParagraphSurface::Math {
-                path: Some(path), ..
-            } => Some(path),
+            ParagraphSurface::Body { path } | ParagraphSurface::Math(MathLocation::Body(path)) => {
+                Some(path)
+            }
             ParagraphSurface::TextBox { host_path, .. } => Some(host_path),
-            ParagraphSurface::Math {
-                text_box: Some(location),
-                ..
-            } => Some(&mut location.host_path),
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => {
+                Some(&mut location.host_path)
+            }
             _ => None,
         }
     }
@@ -44995,14 +44975,8 @@ impl WordDocument {
         let same_boxes = !another_box_follows
             && current.iter().zip(&hosted).all(|pair| match pair {
                 (
-                    ParagraphSurface::Math {
-                        text_box: Some(current),
-                        ..
-                    },
-                    ParagraphSurface::Math {
-                        text_box: Some(updated),
-                        ..
-                    },
+                    ParagraphSurface::Math(MathLocation::TextBox(current)),
+                    ParagraphSurface::Math(MathLocation::TextBox(updated)),
                 ) => {
                     current.host_path == updated.host_path
                         && current.block_path == updated.block_path
@@ -45116,7 +45090,7 @@ impl WordDocument {
         };
 
         match surface {
-            ParagraphSurface::Math { .. } => return,
+            ParagraphSurface::Math(_) => return,
             ParagraphSurface::Body { .. } => {
                 let paragraph_ptr = match self.paragraph_mut(paragraph_index) {
                     Some(paragraph) => paragraph as *mut Paragraph,
@@ -75687,6 +75661,15 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_surface_only_reserves_space_for_one_equation_location() {
+        use std::mem::size_of;
+        assert!(
+            size_of::<ParagraphSurface>()
+                <= size_of::<TextBoxMathLocation>() + 2 * size_of::<usize>()
+        );
+    }
+
+    #[test]
     fn math_blocks_reserve_surfaces_in_notes_and_text_boxes() {
         let blocks = vec![
             BodyElement::from_paragraph(make_paragraph("Before")),
@@ -75702,7 +75685,8 @@ mod tests {
             &mut note_surfaces,
         );
         assert_eq!(note_surfaces.len(), 3);
-        assert!(matches!(note_surfaces[1], ParagraphSurface::Math { .. }));
+        assert!(matches!(&note_surfaces[1],
+        ParagraphSurface::Math(MathLocation::Note(location)) if location.kind == NoteKind::Footnote && location.note_id == "1" && location.path == [PathEntry::Element(1)]));
         assert!(matches!(note_surfaces[2], ParagraphSurface::Note { .. }));
 
         let mut text_box_surfaces = Vec::new();
@@ -75715,8 +75699,10 @@ mod tests {
         );
         assert_eq!(text_box_surfaces.len(), 3);
         assert!(matches!(
-            text_box_surfaces[1],
-            ParagraphSurface::Math { .. }
+            &text_box_surfaces[1],
+            ParagraphSurface::Math(MathLocation::TextBox(location))
+                if location.run_index == 0 && location.host_path.is_empty()
+                    && location.block_path == [PathEntry::Element(1)]
         ));
         assert!(matches!(
             text_box_surfaces[2],

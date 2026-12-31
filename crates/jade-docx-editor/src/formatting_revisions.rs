@@ -374,7 +374,7 @@ impl WordDocument {
                     let bound = Box::new(bind_note_paragraph(paragraph, raw, id));
                     Some((index, OriginalParagraph::Note(*kind, bound)))
                 }
-                ParagraphSurface::Math { .. } => None,
+                ParagraphSurface::Math(_) => None,
                 _ => Some((index, OriginalParagraph::Surface(surface.clone()))),
             })
             .collect();
