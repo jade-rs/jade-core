@@ -164,10 +164,12 @@ impl CellFloatWrap {
             return None;
         }
         let windows = platform == WordLayoutPlatform::Windows;
-        // Facing alignment needs the page number. Keep its placement in
-        // the renderer, as well as anchors above the current paragraph.
+        // Word's cell-relative margin frame applies to imported w:tblpPr.
+        // Programmatic tables use the renderer's page margin frame. Facing
+        // anchors and negative offsets also need the final page geometry.
         if windows
-            && (floating_table_facing_alignment(table).is_some()
+            && (!table.style.contains_key("ooxml-table")
+                || floating_table_facing_alignment(table).is_some()
                 || windows_floating_y_twips(table) < 0)
         {
             return None;
