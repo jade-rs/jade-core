@@ -63,6 +63,7 @@ mod cut_paste;
 mod functions;
 mod implicit_intersection;
 mod model;
+mod shift;
 mod styles;
 mod tz;
 mod units;
@@ -77,6 +78,7 @@ mod test;
 pub mod mock_time;
 
 pub use affected::FormulaReads;
+pub use shift::{Shift, Shifted};
 
 mod anchored_formula;
 pub use anchored_formula::{AnchoredColumns, AnchoredFormula, AnchoredReads, AnchoredValue};

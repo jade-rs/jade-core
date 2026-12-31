@@ -11,7 +11,7 @@ use crate::{
     expressions::{parser::Node, types::CellReferenceIndex},
     functions::Function,
     model::{CellState, Model, ParsedDefinedName},
-    types::Cell,
+    types::{BuildIndexHasher, Cell},
 };
 use std::collections::HashMap;
 
@@ -20,17 +20,17 @@ const BLOCK: i32 = 64;
 /// A range over more blocks than this is looked through for every cell.
 const BLOCKS_PER_RANGE: i32 = 4;
 /// Defined names followed through the names they are made of.
-const NAME_DEPTH: usize = 8;
+pub(crate) const NAME_DEPTH: usize = 8;
 
 /// A corner of a reference, relative to the formula's cell unless absolute.
 #[derive(Clone, Copy)]
-struct Corner {
-    row: (i32, bool),
-    column: (i32, bool),
+pub(crate) struct Corner {
+    pub(crate) row: (i32, bool),
+    pub(crate) column: (i32, bool),
 }
 
 impl Corner {
-    fn at(self, cell: CellReferenceIndex) -> (i32, i32) {
+    pub(crate) fn at(self, cell: CellReferenceIndex) -> (i32, i32) {
         let resolve = |(value, absolute): (i32, bool), base: i32| {
             if absolute {
                 value
@@ -46,10 +46,10 @@ impl Corner {
 }
 
 #[derive(Clone, Copy)]
-struct Reference {
+pub(crate) struct Reference {
     sheet: u32,
-    first: Corner,
-    last: Corner,
+    pub(crate) first: Corner,
+    pub(crate) last: Corner,
 }
 
 impl Reference {
@@ -112,7 +112,7 @@ impl Reference {
 }
 
 #[derive(Clone, Copy)]
-enum Read {
+pub(crate) enum Read {
     Area(Reference),
     /// The value range of `SUMIF` and `AVERAGEIF`: from its first cell, as
     /// large as the criteria range.
@@ -121,7 +121,7 @@ enum Read {
 }
 
 impl Read {
-    fn area(self, cell: CellReferenceIndex) -> ReadArea {
+    pub(crate) fn area(self, cell: CellReferenceIndex) -> ReadArea {
         match self {
             Read::Area(reference) => reference.area(cell),
             Read::Fixed(area) => area,
@@ -301,8 +301,8 @@ pub struct FormulaReads {
     formulas: Vec<CellReferenceIndex>,
     /// The formulas evaluated every time.
     always: Vec<u32>,
-    cells: HashMap<(u32, i32, i32), Vec<u32>>,
-    blocks: HashMap<(u32, i32), Vec<(ReadArea, u32)>>,
+    cells: HashMap<(u32, i32, i32), Vec<u32>, BuildIndexHasher>,
+    blocks: HashMap<(u32, i32), Vec<(ReadArea, u32)>, BuildIndexHasher>,
     tall: Vec<(ReadArea, u32)>,
 }
 
@@ -333,17 +333,28 @@ impl FormulaReads {
         }
     }
 
-    /// The formulas to evaluate again after the values of `changed` changed,
+    /// The formulas to evaluate again after the values of `changed` changed
+    /// and for `formulas` to be answered again,
     /// in evaluation order; `None` when finding them or evaluating them comes
     /// near the work of evaluating everything.
-    fn affected(&self, changed: &[CellReferenceIndex]) -> Option<Vec<u32>> {
+    fn affected(
+        &self,
+        changed: &[CellReferenceIndex],
+        formulas: &[CellReferenceIndex],
+    ) -> Option<Vec<u32>> {
         let limit = self.formulas.len() / 2;
         let mut budget = self.formulas.len() * 4 + 1000;
         let mut reached = vec![false; self.formulas.len()];
         let mut found: Vec<u32> = Vec::new();
-        for &formula in &self.always {
-            reached[formula as usize] = true;
-            found.push(formula);
+        let place = |cell: &CellReferenceIndex| (cell.sheet, cell.row, cell.column);
+        let asked = formulas.iter().filter_map(|cell| {
+            let found = self.formulas.binary_search_by_key(&place(cell), place);
+            found.ok().map(|formula| formula as u32)
+        });
+        for formula in self.always.iter().copied().chain(asked) {
+            if !std::mem::replace(&mut reached[formula as usize], true) {
+                found.push(formula);
+            }
         }
         let mut next = 0;
         let mut seeds = changed.iter().copied();
@@ -405,8 +416,8 @@ impl Model<'_> {
         let mut reads = FormulaReads {
             formulas: Vec::new(),
             always: Vec::new(),
-            cells: HashMap::new(),
-            blocks: HashMap::new(),
+            cells: HashMap::default(),
+            blocks: HashMap::default(),
             tall: Vec::new(),
         };
         for (sheet, worksheet) in self.workbook.worksheets.iter().enumerate() {
@@ -456,7 +467,7 @@ impl Model<'_> {
 
     /// Adds every reference in `node` to `reads`; `false` when it may read
     /// anything else.
-    fn collect_reads(&self, node: &Node, names: usize, reads: &mut Vec<Read>) -> bool {
+    pub(crate) fn collect_reads(&self, node: &Node, names: usize, reads: &mut Vec<Read>) -> bool {
         match node {
             Node::BooleanKind(_)
             | Node::NumberKind(_)
@@ -535,6 +546,8 @@ impl Model<'_> {
     /// must describe the formulas as they are, and only the values of cells
     /// without one may have changed.
     ///
+    /// `formulas` are evaluated whatever they read.
+    ///
     /// `None` when it gives up — most formulas are reached, or a circular
     /// reference was met, where the values depend on where the evaluation
     /// starts — and [`Self::evaluate`] has to follow.
@@ -542,9 +555,10 @@ impl Model<'_> {
         &mut self,
         reads: &FormulaReads,
         changed: &[CellReferenceIndex],
+        formulas: &[CellReferenceIndex],
     ) -> Option<Vec<CellReferenceIndex>> {
         let affected: Vec<CellReferenceIndex> = reads
-            .affected(changed)?
+            .affected(changed, formulas)?
             .into_iter()
             .map(|formula| reads.formulas[formula as usize])
             .collect();
