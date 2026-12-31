@@ -351,6 +351,8 @@ struct PageStartSeekSnapshot {
     floats: SeekFloatState,
     /// Footnote/endnote state at the resume point; see [`NoteSeekState`].
     notes: NoteSeekState,
+    /// The margin line number reached before the resume point.
+    line_number: LineNumberState,
 }
 
 /// The note state a body walk has accumulated at a seek snapshot, as
@@ -5176,7 +5178,7 @@ struct CachedNumberingIncrement {
     has_start_override: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LineNumberState {
     counter: u32,
     page: usize,
@@ -8293,6 +8295,20 @@ where
         self.deferred_vertical_margins.is_some()
     }
 
+    fn line_number_state(&self) -> LineNumberState {
+        LineNumberState {
+            counter: self.line_number_counter,
+            page: self.line_number_page,
+            section: self.line_number_section,
+        }
+    }
+
+    fn restore_line_number_state(&mut self, state: LineNumberState) {
+        self.line_number_counter = state.counter;
+        self.line_number_page = state.page;
+        self.line_number_section = state.section;
+    }
+
     fn record_page_start_seek_snapshot(
         &self,
         paragraph_index: usize,
@@ -8350,6 +8366,7 @@ where
             table_counter: self.table_counter,
             floats: self.seek_float_state(),
             notes,
+            line_number: self.line_number_state(),
         };
         self.page_start_seek_cache
             .borrow_mut()
@@ -8366,39 +8383,57 @@ where
         }
         // Keep a page lookup as well, but only for true page-start snapshots.
         if snapshot.column_index == 0 {
-            // A paragraph-final page break can paint its floating text box
-            // on the next page. Starting at the following body paragraph would
-            // omit that box, so keep a spanning resume at its anchor instead.
-            let floating_anchor = self
-                .text_box_debug_regions
-                .borrow()
-                .iter()
-                .filter(|region| {
-                    region.page == snapshot.page_number && region.paragraph_index < paragraph_index
-                })
-                .map(|region| region.paragraph_index)
-                .min()
-                .and_then(|anchor_index| {
-                    self.paragraph_seek_cache
+            let mut by_page = self.page_start_seek_cache_by_page.borrow_mut();
+            let page_snapshot =
+                match self.earlier_float_on_page(snapshot.page_number, paragraph_index) {
+                    None => Some(snapshot.clone()),
+                    Some(resume_before) => self
+                        .paragraph_seek_cache
                         .borrow()
-                        .get(&anchor_index)
+                        .range(..resume_before)
+                        .rev()
+                        .map(|(_, anchor)| anchor)
+                        .find(|anchor| anchor.page_number < snapshot.page_number)
                         .cloned()
-                })
-                .filter(|anchor| anchor.page_number < snapshot.page_number);
-            let page_snapshot = if let Some(mut anchor) = floating_anchor {
-                anchor.spanning = true;
-                anchor
-            } else {
-                snapshot.clone()
-            };
-            self.page_start_seek_cache_by_page
-                .borrow_mut()
-                .insert(snapshot.page_number, page_snapshot);
+                        .map(|anchor| PageStartSeekSnapshot {
+                            spanning: true,
+                            ..anchor
+                        }),
+                };
+            match page_snapshot {
+                Some(page_snapshot) => {
+                    by_page.insert(snapshot.page_number, page_snapshot);
+                }
+                None => {
+                    by_page.remove(&snapshot.page_number);
+                }
+            }
         }
         // Keep a (page, column) lookup; the latest snapshot for the page/column wins.
         self.page_column_seek_cache
             .borrow_mut()
             .insert((snapshot.page_number, snapshot.column_index), snapshot);
+    }
+
+    /// Whether `page` shows a float that an element before `paragraph_index`
+    /// owns, as the paragraph a walk has to resume before to paint it.
+    ///
+    /// A paragraph-final page break can paint its text box on the next page.
+    /// A floating table does not move the text below it, so the paragraph
+    /// after one that breaks across pages starts at the top of the page its
+    /// last rows are on.
+    fn earlier_float_on_page(&self, page: usize, paragraph_index: usize) -> Option<usize> {
+        let text_boxes = self.text_box_debug_regions.borrow();
+        let text_boxes = text_boxes
+            .iter()
+            .filter(|region| region.page == page && region.paragraph_index < paragraph_index)
+            .map(|region| region.paragraph_index + 1);
+        let tables = self
+            .floating_table_frames
+            .iter()
+            .filter(|frame| frame.page_number == page && frame.first_paragraph < paragraph_index)
+            .map(|frame| frame.first_paragraph);
+        text_boxes.chain(tables).min()
     }
 
     /// The note state for a seek snapshot taken now, or `None` while a note
@@ -8610,6 +8645,7 @@ where
             table_counter: self.table_counter,
             floats: self.seek_float_state(),
             notes,
+            line_number: self.line_number_state(),
         };
         self.paragraph_seek_cache
             .borrow_mut()
@@ -22445,6 +22481,7 @@ where
                 // before them is drawn (`note_seek_state`).
                 self.rendered_footnote_count = self.footnote_order.len();
                 self.last_body_line_px = seek.notes.last_body_line_px;
+                self.restore_line_number_state(seek.line_number);
                 self.deferred_vertical_margins = None;
                 self.page_width = seek.page_width;
                 self.page_height = seek.page_height;
@@ -51556,7 +51593,8 @@ where
         {
             return Ok(());
         }
-        if text_style.outline
+        if text_style.text_scale_x != 1.0
+            || text_style.outline
             || text_style.shadow
             || text_style.emboss
             || text_style.imprint
@@ -51600,73 +51638,52 @@ where
             self.reset_fill_style_state();
             return result;
         }
-        let text_scale_x = text_style.text_scale_x;
         context.set_text_baseline("alphabetic");
-        // Hoist the scale check out of the per-glyph loop.  The vast majority
-        // of runs use text_scale_x == 1.0, so we avoid branching and the
-        // expensive save/translate/scale/restore calls per glyph.
-        if (text_scale_x - 1.0).abs() > f64::EPSILON {
-            self.record_glyph_fallback_run(glyph_steps.len() as u64);
-            for step in glyph_steps {
-                self.set_font_if_changed_rc(
-                    context,
-                    resolved_style.descriptor_for_slot(step.font_slot),
-                );
-                let draw_x = x + step.x_offset;
-                context.save();
-                context.translate(draw_x, y)?;
-                context.scale(text_scale_x, 1.0)?;
-                context.fill_text(step.text(segment_text), 0.0, 0.0)?;
-                context.restore();
-            }
-        } else {
-            if resolved_style.joins_characters
-                || resolved_style.has_font_features
-                || crate::draw_command::executor::text_has_arabic(segment_text)
-            {
-                let characters: Vec<crate::draw_command::executor::PlacedCharacter<'_>> =
-                    glyph_steps
-                        .iter()
-                        .map(|step| crate::draw_command::executor::PlacedCharacter {
-                            start: step.text_start as usize,
-                            end: step.text_end as usize,
-                            font: resolved_style.descriptor_for_slot(step.font_slot).as_ref(),
-                            x_offset: step.x_offset,
-                        })
-                        .collect();
-                if crate::draw_command::executor::try_fill_featured_text(
-                    context,
-                    segment_text,
-                    x,
-                    y,
-                    &characters,
-                    &mut |context, font| {
-                        self.set_font_if_changed(context, font);
-                    },
-                )? {
-                    self.record_glyph_batch_run(glyph_steps.len() as u64);
-                    return Ok(());
-                }
-            }
-            if self.try_draw_planned_text_batch(
+        if resolved_style.joins_characters
+            || resolved_style.has_font_features
+            || crate::draw_command::executor::text_has_arabic(segment_text)
+        {
+            let characters: Vec<crate::draw_command::executor::PlacedCharacter<'_>> = glyph_steps
+                .iter()
+                .map(|step| crate::draw_command::executor::PlacedCharacter {
+                    start: step.text_start as usize,
+                    end: step.text_end as usize,
+                    font: resolved_style.descriptor_for_slot(step.font_slot).as_ref(),
+                    x_offset: step.x_offset,
+                })
+                .collect();
+            if crate::draw_command::executor::try_fill_featured_text(
                 context,
+                segment_text,
                 x,
                 y,
-                segment_text,
-                resolved_style,
-                glyph_steps,
+                &characters,
+                &mut |context, font| {
+                    self.set_font_if_changed(context, font);
+                },
             )? {
                 self.record_glyph_batch_run(glyph_steps.len() as u64);
                 return Ok(());
             }
-            self.record_glyph_fallback_run(glyph_steps.len() as u64);
-            for step in glyph_steps {
-                self.set_font_if_changed_rc(
-                    context,
-                    resolved_style.descriptor_for_slot(step.font_slot),
-                );
-                context.fill_text(step.text(segment_text), x + step.x_offset, y)?;
-            }
+        }
+        if self.try_draw_planned_text_batch(
+            context,
+            x,
+            y,
+            segment_text,
+            resolved_style,
+            glyph_steps,
+        )? {
+            self.record_glyph_batch_run(glyph_steps.len() as u64);
+            return Ok(());
+        }
+        self.record_glyph_fallback_run(glyph_steps.len() as u64);
+        for step in glyph_steps {
+            self.set_font_if_changed_rc(
+                context,
+                resolved_style.descriptor_for_slot(step.font_slot),
+            );
+            context.fill_text(step.text(segment_text), x + step.x_offset, y)?;
         }
         Ok(())
     }
@@ -62898,7 +62915,9 @@ fn prefix_paragraph_layout_is_skippable(
 /// would have global/cross-paragraph side effects the layout cache does NOT
 /// capture (numbering counters, footnote/endnote/comment state, floats, math,
 /// fields, tracked-change marks, forced page break). Such paragraphs must be
-/// rendered normally so downstream state stays correct.
+/// rendered normally so downstream state stays correct. A manual break that
+/// ends a section stays on its paragraph's page and is spent by the section
+/// that follows, so the cached geometry does not show it.
 fn paragraph_skip_unsafe(paragraph: &Paragraph) -> bool {
     if let Some(props) = paragraph.properties.as_ref() {
         if props.numbering.is_some() || props.page_break_before == Some(true) {
@@ -62916,6 +62935,7 @@ fn paragraph_skip_unsafe(paragraph: &Paragraph) -> bool {
             || run.revision.is_some()
             || run.has_footnote_ref
             || run.has_endnote_ref
+            || run.text.contains(PAGE_BREAK_CHAR)
             || !run.comment_reference_ids.is_empty()
             || !run.footnote_reference_ids.is_empty()
             || !run.endnote_reference_ids.is_empty()
@@ -63615,6 +63635,7 @@ mod tests {
     mod numbering_region_replay;
     mod numbering_snapshot_histories;
     mod numbering_width_histories;
+    mod page_export_tests;
     mod pageless_height;
     mod paragraph_render_hash_tests;
     mod revision_snapshot_histories;
@@ -88947,6 +88968,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         let options = options_for_seek_tests();
@@ -89056,6 +89078,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         assert!(renderer
@@ -89090,6 +89113,7 @@ mod tests {
             table_counter: 0,
             floats: SeekFloatState::default(),
             notes: NoteSeekState::default(),
+            line_number: LineNumberState::default(),
         }
     }
 
@@ -90432,6 +90456,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90479,6 +90504,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90525,6 +90551,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90569,6 +90596,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -90655,6 +90683,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92211,6 +92240,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92257,6 +92287,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92287,6 +92318,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92353,6 +92385,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92405,6 +92438,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92453,6 +92487,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92505,6 +92540,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92552,6 +92588,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92610,6 +92647,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92670,6 +92708,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         // Fallback candidates (page start) for page 3.
@@ -92699,6 +92738,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         // Old cached layout for dirty paragraph to estimate its page (page 3 is 0-indexed=2).
@@ -92771,6 +92811,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92888,6 +92929,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
@@ -92935,6 +92977,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         renderer.page_start_seek_cache_by_page.borrow_mut().insert(
@@ -92963,6 +93006,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         renderer.paragraph_layout_cache.borrow_mut().insert(
@@ -93326,6 +93370,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
         renderer.page_start_seek_cache_by_page.borrow_mut().insert(
@@ -93354,6 +93399,7 @@ mod tests {
                 table_counter: 0,
                 floats: SeekFloatState::default(),
                 notes: NoteSeekState::default(),
+                line_number: LineNumberState::default(),
             },
         );
 
