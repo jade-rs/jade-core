@@ -20043,6 +20043,49 @@ fn has_internal_arabic_nbsp(clusters: &[InlineCluster]) -> bool {
     })
 }
 
+// A line may have changed during kinsoku repair. When it is a single run
+// of unspaced full cells, neither neighbour can change the advance. Check
+// the repaired text itself and keep the printer's fit correction separate
+// from the displayed cell width, just as in the general measurement.
+fn windows_full_cell_fit_width(
+    text: &str,
+    style: &ResolvedRunStyle,
+    paragraph: &ParagraphStyle,
+) -> Option<f64> {
+    if paragraph.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+        || paragraph.oracle_advance_px_by_text_offset.is_some()
+        || paragraph.doc_grid_balanced_numbering_marker
+        || paragraph.applies_top_line_punctuation_half_width()
+        || paragraph.keeps_regular_cjk_cell()
+        || style.measures_letter_pairs()
+        || style.text_scale_x != 1.0
+        || style.letter_spacing_px != 0.0
+        || style.snap_to_grid
+            && (paragraph.doc_grid_snap_to_chars || paragraph.doc_grid_char_space_px.is_some())
+    {
+        return None;
+    }
+    let descriptor = &style.font_descriptor_east_asia;
+    let em = style.monospace_em_px(descriptor)?;
+    let mut cell = None;
+    let mut width = 0.;
+    for (_, text) in crate::graphemes::grapheme_indices(text) {
+        if !is_fixed_fullwidth_cjk_scalar(text)
+            || text == "　"
+            || crate::line_metrics::word_monospace_cell_em(text) != Some(1.0)
+            || classify_script(text) != ScriptCategory::EastAsia
+        {
+            return None;
+        }
+        let advance = *cell.get_or_insert_with(|| {
+            let (weight, fit) = style.windows_cjk_realized_advance_px(descriptor, text, Some(1.0));
+            adjusted_glyph_advance_width(ScriptCategory::EastAsia, em + weight, 1.).max(0.) - fit
+        });
+        width += advance;
+    }
+    Some(width)
+}
+
 fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     ctx: &C,
     line: &WrappedLine,
@@ -20082,6 +20125,12 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         }
         width += segment.leading_width;
         let style = ctx.resolve_run_style_rc(segment.properties.as_ref())?;
+        if line.segments.len() == 1 && !segment.text.as_bytes()[0].is_ascii() {
+            if let Some(cells) = windows_full_cell_fit_width(&segment.text, &style, paragraph_style)
+            {
+                return Ok(width + cells);
+            }
+        }
         let next_grapheme_after_segment = line
             .segments
             .iter()
@@ -38684,6 +38733,67 @@ mod tests {
                 );
                 assert!((advance.total_advance - expected - 2.0).abs() < 1e-9);
             }
+        }
+    }
+
+    #[test]
+    fn fixed_cell_fit_recheck_matches_general_advance_measurement() {
+        use crate::line_metrics::WordLayoutPlatform;
+        let mut ctx = TestContext::new(9.);
+        let paragraph = ParagraphStyle {
+            word_platform: WordLayoutPlatform::Windows,
+            ..Default::default()
+        };
+        for desc in ["10.50pt 'MS Mincho', serif", "12pt 'ＭＳ ゴシック', serif"] {
+            let face: Rc<str> = Rc::from(desc);
+            ctx.style = ResolvedRunStyle::new(
+                face.clone(),
+                face.clone(),
+                face.clone(),
+                face,
+                0.,
+                1.,
+                false,
+                None,
+            );
+            for text in [
+                "春夏秋冬",
+                "空の向こうに、海が見える。",
+                "東京の桜".repeat(22).as_str(),
+            ] {
+                let mut expected = 0.;
+                walk_text_advance_steps_at_offset(
+                    &ctx,
+                    text,
+                    &ctx.style,
+                    Some(&paragraph),
+                    &TextAdvanceState::default(),
+                    None,
+                    Some(0),
+                    &mut FxHashMap::default(),
+                    |step| {
+                        expected += step.advance.glyph_box_width - step.printer_fit_correction_px;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    windows_full_cell_fit_width(text, &ctx.style, &paragraph),
+                    Some(expected)
+                );
+            }
+            for text in ["春のA", "海上 風", "春ｱ", "春…", "は\u{3099}"] {
+                assert_eq!(
+                    windows_full_cell_fit_width(text, &ctx.style, &paragraph),
+                    None
+                );
+            }
+            let grid = ParagraphStyle {
+                doc_grid_snap_to_chars: true,
+                ..paragraph.clone()
+            };
+            ctx.style.snap_to_grid = true;
+            assert_eq!(windows_full_cell_fit_width("海", &ctx.style, &grid), None);
         }
     }
 
