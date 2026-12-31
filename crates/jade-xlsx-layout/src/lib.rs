@@ -1893,7 +1893,7 @@ pub fn relayout_changes_keeping(
         is.used_column_count(),
         options.min_column_count,
     ) || old.date_system != new.date_system
-        || old.defined_names != new.defined_names
+        || !names_formulas_read(old).eq(names_formulas_read(new))
         || old.pivots != new.pivots
         || !styles_keep_their_meaning(&old.styles, &new.styles)
         || was.sparkline_groups != is.sparkline_groups
@@ -1902,13 +1902,28 @@ pub fn relayout_changes_keeping(
     }
     let none = std::collections::BTreeSet::new();
     let (was_empty, is_empty) = (rows_only(was, &none), rows_only(is, &none));
-    if was_empty == is_empty {
+    let buttons = filter_button::definitions(is);
+    let refiltered = was_empty != is_empty;
+    // The rows where a filter's button comes or goes, which text makes room for.
+    let filtered = if !refiltered {
+        Some(none)
+    } else if without_filters(was_empty.clone()) == without_filters(is_empty.clone()) {
+        rows_gaining_or_losing_buttons(was, is, &buttons, options)
+    } else {
+        None
+    };
+    if let Some(filtered) = filtered {
         if let Some(mut rows) = differing_rows(was, is, (is.rows.len() / 2).max(16)) {
             differing_keys(&was.rich_text, &is.rich_text, &mut rows);
             differing_keys(&was.phonetic_readings, &is.phonetic_readings, &mut rows);
+            rows.extend(filtered);
             let relaid = relayout_rows(layout, new, index, options, &rows);
             if relaid && was.comments != is.comments {
                 layout.notes = place_notes(is, &layout.columns, &layout.rows);
+            }
+            if relaid && refiltered {
+                layout.filter_buttons =
+                    filter_button::place(buttons, &layout.columns, &layout.rows);
             }
             return relaid;
         }
@@ -1939,6 +1954,52 @@ pub fn relayout_changes_keeping(
         *displaced = relayout_restyled(layout, new, index, options, &cells);
         displaced.is_some()
     })
+}
+
+/// The defined names a formula can read: not the one Excel keeps for itself of
+/// the list last filtered.
+fn names_formulas_read(
+    workbook: &jade_xlsx_reader::Workbook,
+) -> impl Iterator<Item = &jade_xlsx_reader::DefinedName> {
+    let names = workbook.defined_names.iter();
+    names.filter(|defined| !defined.name.eq_ignore_ascii_case("_xlnm._FilterDatabase"))
+}
+
+fn without_filters(mut sheet: Sheet) -> Sheet {
+    sheet.auto_filter = None;
+    sheet.filter_mode = None;
+    sheet.filter_row_state = None;
+    for table in &mut sheet.tables {
+        table.filter = None;
+        table.auto_filter = false;
+    }
+    sheet
+}
+
+/// The rows with a filter button in one of two sheets and not the other,
+/// `buttons` being those of `is`; `None` when one lies past the cells used,
+/// where it decides how far the grid goes.
+fn rows_gaining_or_losing_buttons(
+    was: &Sheet,
+    is: &Sheet,
+    buttons: &filter_button::Definitions,
+    options: &LayoutOptions,
+) -> Option<std::collections::BTreeSet<u32>> {
+    let old = filter_button::definitions(was);
+    let columns = is.used_column_count().max(options.min_column_count);
+    let rows = is.used_row_count().max(options.min_row_count);
+    let mut found = std::collections::BTreeSet::new();
+    for (ours, others) in [(&old, buttons), (buttons, &old)] {
+        for at in ours.keys() {
+            if at.0 >= rows || at.1 >= columns {
+                return None;
+            }
+            if !others.contains_key(at) {
+                found.insert(at.0);
+            }
+        }
+    }
+    Some(found)
 }
 
 /// What an edit replaced in a layout: some of its cells, and all that is not
