@@ -232,8 +232,13 @@ pub(crate) fn tag_end(xml: &str) -> Option<usize> {
     None
 }
 
+/// `contains`, for the few words looked for through a whole sheet.
+fn mentions(xml: &str, word: &str) -> bool {
+    memchr::memmem::find(xml.as_bytes(), word.as_bytes()).is_some()
+}
+
 fn check_formula_regions(xml: &str, range: CellRange) -> Result<()> {
-    if !xml.contains("array") && !xml.contains("dataTable") {
+    if !mentions(xml, "array") && !mentions(xml, "dataTable") {
         return Ok(());
     }
     let mut reader = NsReader::from_str(xml);
@@ -388,7 +393,7 @@ fn permute(
     }) {
         return Err(error("protected/pivot sheets cannot yet be sorted"));
     }
-    let expanded = if xml.contains("shared") {
+    let expanded = if mentions(&xml, "shared") {
         let touched: Vec<_> = cells(&xml, range, false)?
             .iter()
             .map(|cell| CellEdit {
@@ -483,7 +488,7 @@ fn permuted_in_place(
     order: &[u32],
 ) -> Result<Option<String>> {
     // Outlined sheets are refused by the full path.
-    if xml.contains("outlineLevel") {
+    if mentions(xml, "outlineLevel") {
         return Ok(None);
     }
     let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
@@ -498,17 +503,26 @@ fn permuted_in_place(
         }
     }
     // The cells of the row last asked for are kept: a move of rows asks for a
-    // whole row at a time.
-    let find = |kept: &mut Option<(u32, std::ops::Range<usize>)>, at: CellRef| {
-        if kept.as_ref().is_none_or(|(row, _)| *row != at.row) {
+    // whole row at a time, mostly one cell after the other.
+    type Kept = Option<(u32, std::ops::Range<usize>, usize)>;
+    let find = |kept: &mut Kept, at: CellRef| {
+        if kept.as_ref().is_none_or(|(row, ..)| *row != at.row) {
             let row = rows.binary_search_by_key(&at.row, |(row, _)| *row).ok()?;
-            *kept = Some(rows[row].clone());
+            let (row, cells) = rows[row].clone();
+            *kept = Some((row, cells.clone(), cells.start));
         }
-        let cells = kept.as_ref()?.1.clone();
+        let (_, cells, next) = kept.as_mut()?;
+        if cells.contains(next) && spans[*next].at == at {
+            *next += 1;
+            return Some(*next - 1);
+        }
         spans[cells.clone()]
             .binary_search_by_key(&at.column, |span| span.at.column)
             .ok()
-            .map(|index| cells.start + index)
+            .map(|index| {
+                *next = cells.start + index + 1;
+                *next - 1
+            })
     };
     let (mut from_row, mut to_row) = (None, None);
     let mut placed = Vec::with_capacity(spans.len());
@@ -525,12 +539,21 @@ fn permuted_in_place(
     let mut copied = 0;
     let (mut reference, mut style_text) = (String::new(), String::new());
     let mut styled = None;
+    // The row last read from, and where its next cell is.
+    let (mut read, mut next) = (None::<&jade_xlsx_reader::Row>, 0);
     for (target, source, from, to) in placed {
         written.push_str(&xml[copied..spans[target].start]);
         copied = spans[target].end;
-        let cell = sheet.row(from.row).and_then(|row| row.cell(from.column));
+        if read.is_none_or(|row| row.index != from.row) {
+            (read, next) = (sheet.row(from.row), 0);
+        }
+        let cell = read.and_then(|row| {
+            let beside = row.cells.get(next).filter(|cell| cell.reference == from);
+            beside.or_else(|| row.cell(from.column))
+        });
+        next += 1;
         let style = sheet
-            .effective_style_index(from, cell.and_then(|cell| cell.style_index))
+            .effective_style_index_in_row(from, cell.and_then(|cell| cell.style_index), read)
             .unwrap_or(0);
         let formula = cell
             .and_then(|cell| cell.formula.as_ref())
@@ -566,11 +589,25 @@ fn permuted_in_place(
                 written.push_str(&style_text);
                 written.push_str(rest);
             }
-            None => push_head(
-                &mut written,
-                &raw[..head],
-                [(" r=\"", &reference), (" s=\"", &style_text)],
-            ),
+            None => match after_place_unstyled(&raw[..head]) {
+                Some((rest, close)) => {
+                    let parts = [
+                        "<c r=\"",
+                        &reference,
+                        rest,
+                        " s=\"",
+                        &style_text,
+                        "\"",
+                        close,
+                    ];
+                    parts.iter().for_each(|part| written.push_str(part));
+                }
+                None => push_head(
+                    &mut written,
+                    &raw[..head],
+                    [(" r=\"", &reference), (" s=\"", &style_text)],
+                ),
+            },
         }
         written.push_str(&raw[head..formula_range.start]);
         if let Some(formula) = &formula {
@@ -590,6 +627,18 @@ fn after_place_and_style(head: &str) -> Option<&str> {
     let (_, rest) = head.strip_prefix("<c r=\"")?.split_once('"')?;
     let rest = rest.strip_prefix(" s=\"")?;
     rest.find('"').map(|at| &rest[at..])
+}
+
+/// What follows the place of a cell's tag written `<c r="…"` and without a
+/// style, from the quote on, and how the tag closes; `None` for any other.
+fn after_place_unstyled(head: &str) -> Option<(&str, &str)> {
+    let from = head.strip_prefix("<c r=\"")?;
+    let rest = &from[from.find('"')?..];
+    if rest.as_bytes().windows(3).any(|part| part == b" s=") {
+        return None;
+    }
+    let close = if rest.ends_with("/>") { 2 } else { 1 };
+    Some(rest.split_at(rest.len() - close))
 }
 
 /// The sheet with the cells of `range` in the places `order` gives them.
@@ -722,7 +771,7 @@ fn relocate_comments(xml: &str, range: CellRange, order: &Moved<'_>) -> Result<S
     Ok(apply(xml, splices))
 }
 fn relocate_hyperlinks(xml: &str, range: CellRange, order: &Moved<'_>) -> Result<String> {
-    if !xml.contains("hyperlink") {
+    if !mentions(xml, "hyperlink") {
         return Ok(xml.into());
     }
     let mut reader = NsReader::from_str(xml);
@@ -922,7 +971,7 @@ struct SavedSort {
     xml: String,
 }
 fn saved_sorts(xml: &str) -> Result<Vec<SavedSort>> {
-    if !xml.contains("sortState") {
+    if !mentions(xml, "sortState") {
         return Ok(Vec::new());
     }
     let mut reader = NsReader::from_str(xml);
