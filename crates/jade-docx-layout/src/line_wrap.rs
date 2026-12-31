@@ -5595,7 +5595,12 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
     let (mut requested_face_width, monospace_cell) = if measured_width_is_oracle {
         (None, false)
     } else if let Some(width) = paragraph_style
-        .filter(|_| style.font_hint != Some(FontHint::EastAsia))
+        // Both alternate advances below apply only to single symbols
+        // encoded with E2. Skip the font lookup for ordinary text.
+        .filter(|_| {
+            matches!(grapheme.as_bytes(), [0xe2, _, _])
+                && style.font_hint != Some(FontHint::EastAsia)
+        })
         .and_then(|paragraph| {
             crate::line_metrics::word_circled_number_advance_px(
                 grapheme,

@@ -6908,6 +6908,7 @@ pub struct RunProperties {
 }
 
 impl RunProperties {
+    #[inline]
     pub fn capture_direct_font_properties(&mut self) {
         self.direct_font_properties = DirectRunFontProperties {
             known: true,
