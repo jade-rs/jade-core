@@ -15387,10 +15387,7 @@ where
     }
 
     #[inline]
-    fn should_draw_page_for_current_render(&self, page: usize) -> bool {
-        if self.render_skip_draw {
-            return false;
-        }
+    fn edit_paints_page(&self, page: usize) -> bool {
         // A lazy band render paints only the band page. Another page cannot
         // change: pages before the edit precede it, and pages after it keep
         // their layout because a geometry change escalates to a full repaint
@@ -15404,7 +15401,15 @@ where
         {
             return false;
         }
-        if !self.edit_paint.covers(page) {
+        self.edit_paint.covers(page)
+    }
+
+    #[inline]
+    fn should_draw_page_for_current_render(&self, page: usize) -> bool {
+        if self.render_skip_draw {
+            return false;
+        }
+        if !self.edit_paints_page(page) {
             return false;
         }
         if self
@@ -15837,8 +15842,10 @@ where
             }
         }
         let newly_promoted = self.mark_page_dirty_for_current_render(page);
-        if !self.edit_paint.covers(page) {
-            // The host's fetch paints this page, with what was deferred for it.
+        if !self.edit_paints_page(page) {
+            // A cache miss can promote a neighbor even during a lazy band edit.
+            // Keep the invalidation for its next fetch, but never flush text
+            // into a backing that this pass did not prepare or clear.
             if page == self.deferred_cached_draw_page {
                 self.deferred_cached_draw_commands.clear();
             }
@@ -77572,7 +77579,7 @@ mod tests {
     /// or an eager session, keeps painting every dirty visible page.
     #[test]
     fn a_lazy_band_edit_paints_only_the_band_page() {
-        let mut renderer = renderer_measuring(&[]);
+        let (mut renderer, events) = touch_tracking_renderer();
         renderer.pageless_mode = false;
         renderer.render_full_repaint = false;
         renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1, 2, 3]));
@@ -77599,6 +77606,27 @@ mod tests {
         assert_eq!(drawn(&renderer), [1, 2, 3], "not an edit render");
         renderer.edit_render_this_pass = true;
         assert_eq!(drawn(&renderer), [2]);
+
+        // A cache miss promotes the preceding page while walking to the band.
+        // TouchTrackingHost rejects any attempt to flush into its painter.
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([2, 3]));
+        renderer.deferred_cached_draw_page = 1;
+        renderer
+            .deferred_cached_draw_commands
+            .push(DeferredCachedDrawEntry {
+                command_sets: vec![CachedDrawCommands::from(vec![DrawCommand::SetFont {
+                    font: Rc::from("12pt serif"),
+                }])],
+                y_offset: 0.0,
+            });
+        renderer
+            .promote_page_to_dirty_for_current_render(1)
+            .unwrap();
+        assert!(events.borrow().is_empty());
+        assert!(renderer.deferred_cached_draw_commands.is_empty());
+        assert!(renderer.dirty_regions().iter().any(|rect| rect.page == 0));
+        assert_eq!(drawn(&renderer), [2]);
+
         renderer.band_redraw_plan = None;
         assert_eq!(drawn(&renderer), [1, 2, 3], "no band");
     }
