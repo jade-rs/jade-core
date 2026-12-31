@@ -4675,6 +4675,7 @@ pub struct LocalTextEditCache {
     no_behind_text_objects: bool,
     no_horizontal_float_wrap: bool,
     horizontal_float_wrap_witness: Option<usize>,
+    no_floating_tables: bool,
     no_page_relative_drawings: bool,
 }
 
@@ -4810,6 +4811,7 @@ enum DeletedRunsWitness {
 struct HorizontalFloatWrapCache {
     document: std::rc::Weak<Document>,
     witness: Option<usize>,
+    no_floating_tables: bool,
     /// Square wraps still guard seek replay, but only a page-relative
     /// top/bottom drawing needs the section-wide search for preceding breaks.
     no_page_relative_drawings: bool,
@@ -4829,16 +4831,28 @@ impl HorizontalFloatWrapCache {
         let identity = Rc::downgrade(document);
         if !self.document.ptr_eq(&identity) {
             self.witness = horizontal_float_wrap_witness(document);
-            // The first wrapping element is also the earliest possible such anchor.
-            self.no_page_relative_drawings = self.witness.is_none_or(|first| {
-                !document.body.as_ref().is_some_and(|body| {
-                    body.elements[first..].iter().any(|element| {
-                        element
-                            .as_paragraph()
-                            .is_some_and(float_lookahead::has_page_relative_drawing)
-                    })
-                })
-            });
+            // No wrapping table or page-relative drawing precedes the first
+            // wrapping element. Check both in one pass so a square drawing
+            // alone never triggers a body-wide table search on each edit.
+            self.no_page_relative_drawings = true;
+            self.no_floating_tables = true;
+            if let (Some(first), Some(body)) = (self.witness, document.body.as_ref()) {
+                for element in &body.elements[first..] {
+                    match element {
+                        BodyElement::Paragraph(p) if self.no_page_relative_drawings => {
+                            self.no_page_relative_drawings =
+                                !float_lookahead::has_page_relative_drawing(p);
+                        }
+                        BodyElement::Table(t) if self.no_floating_tables => {
+                            self.no_floating_tables = !table::table_floats(t);
+                        }
+                        _ => continue,
+                    }
+                    if !self.no_page_relative_drawings && !self.no_floating_tables {
+                        break;
+                    }
+                }
+            }
             self.document = identity;
             #[cfg(test)]
             {
@@ -8358,11 +8372,7 @@ where
         section_index: usize,
         numbering_counter: &NumberingCounter,
     ) {
-        if self.pageless_mode
-            || self.measuring_keep_next
-            || self.rendering_header_footer_story
-            || self.paragraph_frame_snapshot_unsafe()
-        {
+        if self.pageless_mode || self.measuring_keep_next || self.rendering_header_footer_story {
             return;
         }
         // Only the main document body participates in seeking; notes/other auxiliary rendering
@@ -8374,7 +8384,9 @@ where
         // A tall header can move the body below the section's top margin.
         // Use the same body edge as page advancement when identifying that top.
         const EPS: f64 = 0.5;
-        if (self.current_y - self.effective_body_top()).abs() > EPS {
+        if (self.current_y - self.effective_body_top()).abs() > EPS
+            || self.paragraph_frame_snapshot_unsafe()
+        {
             return;
         }
         let Some(notes) = self
@@ -19911,6 +19923,7 @@ where
             no_horizontal_float_wrap: float_cache.is_some_and(|cache| cache.witness.is_none()),
             horizontal_float_wrap_witness: float_cache.and_then(|cache| cache.witness),
             no_page_relative_drawings: float_cache.is_some_and(|c| c.no_page_relative_drawings),
+            no_floating_tables: float_cache.is_some_and(|c| c.no_floating_tables),
         }
     }
 
@@ -20159,6 +20172,9 @@ where
         {
             self.horizontal_float_wrap_cache.document = Rc::downgrade(document);
             self.horizontal_float_wrap_cache.witness = witness;
+            // A certified text edit can change drawing anchors and move a
+            // table, but cannot add or convert a top-level table.
+            self.horizontal_float_wrap_cache.no_floating_tables = cache.no_floating_tables;
             // Recheck every changed paragraph even when an unchanged square
             // wrap elsewhere still proves the positive horizontal-wrap fact.
             self.horizontal_float_wrap_cache.no_page_relative_drawings = cache
@@ -21425,6 +21441,7 @@ where
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
             && self.horizontal_float_wrap_cache.get(document_rc)
+            && !self.horizontal_float_wrap_cache.no_floating_tables
             && floating_table_wrap::document_may_wrap_before_floating_tables(document_rc);
         self.page_drawing_wrap.forget_other_documents(document_rc);
         self.floating_table_wrap =
@@ -21731,11 +21748,12 @@ where
                 self.print_pieces = if jade_docx_layout::line_metrics::word_layout_platform()
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                 {
-                    print_pieces::PrintPieces::new(
+                    print_pieces::PrintPieces::for_paint(
                         document,
                         self.host
                             .windows_print_page(self.page_width, self.page_height)
                             .is_some(),
+                        self.styles_part.as_deref(),
                     )
                 } else {
                     print_pieces::PrintPieces::default()
@@ -24224,6 +24242,19 @@ where
         section_index: usize,
         options: &Options,
     ) -> bool {
+        // A reusable prefix entry must start on the current page and
+        // finish on that same page, strictly before the visible range.
+        let Some(visible) = self.visible_page_range.as_ref() else {
+            return false;
+        };
+        let visible_start = *visible.start();
+        if self.current_page_number >= visible_start
+            || self
+                .forced_dirty_from
+                .is_some_and(|from| paragraph_index >= from)
+        {
+            return false;
+        }
         // Only the main document body participates (notes/aux pass sentinels).
         if body_element_index == usize::MAX || section_index == usize::MAX {
             return false;
@@ -24264,10 +24295,6 @@ where
         ) {
             return false;
         }
-        let visible_start = match self.visible_page_range.as_ref() {
-            Some(range) => *range.start(),
-            None => return false,
-        };
         if paragraph_skip_unsafe(paragraph) {
             return false;
         }
@@ -27951,7 +27978,7 @@ where
             windows_grouped_border,
             windows_open_bottom,
             wraps_future_table,
-            print_run,
+            mut print_run,
             cache_eligible,
             layout_content_hash,
             cache_render_hash,
@@ -29130,7 +29157,13 @@ where
             run_layout_starts.push(layout_text.len());
             // Equal styles may share a text matrix across runs. A change
             // in either editing session resets its origin on Windows.
-            if print_run == Some(run_index)
+            let piece_start = print_run == Some(run_index);
+            if piece_start {
+                print_run = self
+                    .print_pieces
+                    .run_from(body_element_index, run_index + 1);
+            }
+            if piece_start
                 || (paragraph_style.word_platform
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                     && run.starts_print_record())
@@ -32306,13 +32339,30 @@ where
                     if paragraph_style.word_platform
                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
                         && slice_origin + text.len() == layout_text.len()
-                        && !self.contextual_suppresses_spacing_after(body_element_index)
                     {
-                        jade_docx_layout::text_extract::spacing_after_px_on_grid(
-                            paragraph,
-                            line_height_points,
-                            self.paragraph_spacing_grid_pitch_pt(paragraph),
-                        )
+                        let after = if self.contextual_suppresses_spacing_after(body_element_index)
+                        {
+                            0.0
+                        } else {
+                            jade_docx_layout::text_extract::spacing_after_px_on_grid(
+                                paragraph,
+                                line_height_points,
+                                self.paragraph_spacing_grid_pitch_pt(paragraph),
+                            )
+                        };
+                        // For printer rounding, a shared horizontal border starts
+                        // the next paragraph. Only its near padding belongs to
+                        // this last line. A closing border belongs here in full.
+                        if exact_line_baseline_share.is_none()
+                            || layout_text.ends_with(PAGE_BREAK_CHAR)
+                        {
+                            after
+                        } else if windows_border_continues {
+                            after
+                                + outgoing_border.map_or(0.0, ParagraphBorderAfter::divider_padding)
+                        } else {
+                            after + bottom_border
+                        }
                     } else {
                         0.0
                     },
@@ -39744,6 +39794,15 @@ where
                 None
             };
             let printed_line = print_page.map(|page| {
+                // The cursor already includes this edge. Attribute its width
+                // and padding to the first exact line before rounding to dots.
+                let border_before = if line_index == 0 && exact_line_baseline_share.is_some() {
+                    paragraph_borders
+                        .as_deref()
+                        .map_or(0.0, ResolvedParagraphBorders::incoming_divider_extent)
+                } else {
+                    0.0
+                };
                 (
                     page,
                     jade_docx_layout::windows_print::PrintLine {
@@ -39764,11 +39823,11 @@ where
                                 // points at the bottom of the line.
                                 || (spacing_before == 0.0 && self.is_page_body_top(top)))
                         {
-                            requested_before
+                            requested_before + border_before
                         } else if line_index == 0
                             && (self.current_page_number, self.column_index) == entry_flow
                         {
-                            spacing_before
+                            spacing_before + border_before
                         } else {
                             0.0
                         },
@@ -40887,17 +40946,40 @@ where
                         .east_asian_rules
                         .character_spacing_control
                         .as_deref();
-                    let compress = jade_docx_layout::line_wrap::compresses_punctuation(spacing);
                     // Full-cell hanging uses the explicit East Asian spacing mode.
                     // A Western comma still takes the justified space-fitting path.
                     let last_mark = wrapped_line.clusters.iter().rfind(|c| !c.is_whitespace);
+                    let fixed_mark = last_mark.and_then(|c| c.layout.as_ref()).is_some_and(|l| {
+                        l.width_note == jade_docx_layout::line_wrap::WidthNote::FixedMark
+                    });
+                    let compress =
+                        !fixed_mark && jade_docx_layout::line_wrap::compresses_punctuation(spacing);
                     let bracket_first = compress
                         && last_mark
                             .is_some_and(|c| paragraph_style.takes_bracket_blank_first(&c.text));
+                    let legacy = paragraph_style
+                        .east_asian_rules
+                        .compatibility_mode
+                        .is_some_and(|mode| mode < 15);
+                    // When the old formatter shortens a stop beside a
+                    // balanced number on a left-aligned line, Word keeps
+                    // the automatic gaps and spreads spare dots from the
+                    // right as it does on the last line.
+                    let left_number = legacy
+                        && compress
+                        && (bracket_first || hung_terminal_blank)
+                        && matches!(paragraph_style.alignment.as_str(), "left" | "start")
+                        && paragraph_style.balances_half_width_cells()
+                        && paragraph_style.east_asian_rules.auto_space_dn != Some(false)
+                        && wrapped_line
+                            .clusters
+                            .iter()
+                            .any(|c| c.text.as_bytes().first().is_some_and(u8::is_ascii_digit));
                     let alignment = if wrapped_line.tab_stops.is_empty()
                         && (break_kind == LineBreakKind::ParagraphEnd
                             || (break_kind == LineBreakKind::Soft
                                 && (bracket_first
+                                    || left_number
                                     || is_justified_alignment(&paragraph_style.alignment))))
                         && matches!(
                             paragraph_style.alignment.as_str(),
@@ -40908,7 +40990,7 @@ where
                                 && last_mark.is_some_and(|c| {
                                     c.can_hang_line_end
                                         && (compress
-                                            || (spacing == Some("doNotCompress")
+                                            || ((fixed_mark || spacing == Some("doNotCompress"))
                                                 && matches!(
                                                     c.text.chars().next(),
                                                     Some(
@@ -40920,16 +41002,13 @@ where
                         PrintAlignment::TerminalStop {
                             compress,
                             bracket_first,
-                            soft_wrap: break_kind == LineBreakKind::Soft,
+                            soft_wrap: break_kind == LineBreakKind::Soft && !left_number,
                             right: jade_docx_layout::windows_print::justified_right_edge_px(
                                 column_origin_x,
                                 right_limit,
                                 paragraph_style.right_indent,
                             ),
-                            legacy: paragraph_style
-                                .east_asian_rules
-                                .compatibility_mode
-                                .is_some_and(|mode| mode < 15),
+                            legacy,
                         }
                     // Beside a float, Word expands interior spaces to
                     // place a hanging Western mark at the text edge, even
@@ -47204,16 +47283,7 @@ where
                     Cow::Borrowed(wrapped_line.segments.as_slice())
                 };
                 let mut fragments: Vec<SelectionFragmentLayout> = Vec::new();
-                type DrawSegment<'a> = (
-                    &'a TextSegment,
-                    f64,
-                    BumpVec<'a, PlannedGlyphLayoutStep>,
-                    f64,
-                    f64,
-                    f64,
-                    bool,
-                );
-                let mut draw_segments: BumpVec<'_, DrawSegment<'_>> =
+                let mut draw_segments: BumpVec<'_, PreparedSegment<'_, '_>> =
                     BumpVec::with_capacity_in(wrapped_line.segments.len(), &render_pass_arena);
                 let mut cursor_x = line_origin;
                 let mut min_top_offset: f64 = 0.0;
@@ -47311,16 +47381,18 @@ where
                         )?
                     };
                     planned.fragment.x = cursor_x;
-                    fragments.push(planned.fragment);
-                    draw_segments.push((
+                    draw_segments.push(PreparedSegment {
                         segment,
-                        cursor_x,
-                        planned.glyph_steps,
-                        planned.width,
-                        planned.top_offset,
-                        planned.bottom_offset,
-                        planned.has_soft_hyphen,
-                    ));
+                        fragment: planned.fragment,
+                        style,
+                        glyph_steps: planned.glyph_steps,
+                        width: planned.width,
+                        top_offset: planned.top_offset,
+                        bottom_offset: planned.bottom_offset,
+                        has_soft_hyphen: planned.has_soft_hyphen,
+                        has_print_origins: false,
+                        text_alignment_shift: 0.0,
+                    });
                     cursor_x += planned.width;
                     build_state = planned.end_state;
 
@@ -47359,9 +47431,12 @@ where
                             + (max_bottom_offset - (bottom - raise)) * share
                     })
                 };
-                for (fragment, entry) in fragments.iter_mut().zip(&draw_segments) {
-                    fragment.baseline_shift_px +=
-                        alignment_shift_for(entry.4, entry.5, fragment.baseline_shift_px);
+                for entry in &mut draw_segments {
+                    entry.fragment.baseline_shift_px += alignment_shift_for(
+                        entry.top_offset,
+                        entry.bottom_offset,
+                        entry.fragment.baseline_shift_px,
+                    );
                 }
 
                 for (offset, _, _, x, top, bottom, width) in &inline_picture_draws {
@@ -47398,9 +47473,6 @@ where
                         .into(),
                     });
                 }
-                if has_objects {
-                    fragments.sort_by(|a, b| a.start.cmp(&b.start));
-                }
                 let line_width = (cursor_x - line_origin).max(0.0);
                 // Centre / right alignment shifts the planned fragments as a
                 // block; the wrap engine already sized the line for it.
@@ -47421,7 +47493,7 @@ where
                         fragment.x += alignment_shift;
                     }
                     for entry in draw_segments.iter_mut() {
-                        entry.1 += alignment_shift;
+                        entry.fragment.x += alignment_shift;
                     }
                 }
 
@@ -47445,33 +47517,64 @@ where
                     None
                 };
                 let baseline = if let Some(page) = print_page {
-                    for (fragment, (segment, x, steps, width, _, _, soft)) in
-                        fragments.iter_mut().zip(draw_segments.iter_mut())
+                    // Word snaps the inset edge of a text box and the paragraph
+                    // indent separately. A new font or tracking value starts
+                    // another print record without resetting the line advance.
+                    let page = page.in_column(content_left, format.indent_left_px);
+                    if draw_segments
+                        .iter()
+                        .all(|p| !p.has_soft_hyphen && p.supports_print_positions())
                     {
-                        if *soft || steps.len() != fragment.glyphs.len() || steps.is_empty() {
-                            continue;
-                        }
-                        let style = self.apply_run_style_rc(segment.properties.as_ref())?;
-                        if let Some(origins) = page.glyph_origins(
-                            *x,
-                            *width,
+                        position_windows_text(
+                            page,
+                            &paragraph_style,
                             jade_docx_layout::windows_print::PrintAlignment::Start,
-                            windows_print_glyphs(
-                                &paragraph_style,
-                                &style,
-                                steps,
-                                &segment.text,
-                                0.0,
-                                Some(segment.start),
-                            ),
-                        ) {
-                            apply_windows_print_origins(fragment, steps, *x, *x + *width, &origins);
+                            None,
+                            &[],
+                            &mut draw_segments,
+                            None,
+                        );
+                    } else {
+                        for part in &mut draw_segments {
+                            let steps = &mut part.glyph_steps;
+                            let x = part.fragment.x;
+                            if part.has_soft_hyphen
+                                || steps.len() != part.fragment.glyphs.len()
+                                || steps.is_empty()
+                            {
+                                continue;
+                            }
+                            if let Some(origins) = page.glyph_origins(
+                                x,
+                                part.width,
+                                jade_docx_layout::windows_print::PrintAlignment::Start,
+                                windows_print_glyphs(
+                                    &paragraph_style,
+                                    &part.style,
+                                    steps,
+                                    &part.segment.text,
+                                    0.0,
+                                    Some(part.segment.start),
+                                ),
+                            ) {
+                                apply_windows_print_origins(
+                                    &mut part.fragment,
+                                    steps,
+                                    x,
+                                    x + part.width,
+                                    &origins,
+                                );
+                            }
                         }
                     }
                     page.drawing_baseline(baseline)
                 } else {
                     baseline
                 };
+                fragments.extend(draw_segments.iter().map(|entry| entry.fragment.clone()));
+                if has_objects {
+                    fragments.sort_by(|a, b| a.start.cmp(&b.start));
+                }
                 let content_top = baseline + min_top_offset;
                 let content_height = (max_bottom_offset - min_top_offset).max(1.0);
 
@@ -47561,19 +47664,14 @@ where
                         plan: Rc::clone(plan),
                     });
                 }
-                for (
-                    segment_index,
-                    (
-                        segment,
-                        start_x,
-                        glyph_steps,
-                        width,
-                        top_offset,
-                        bottom_offset,
-                        has_soft_hyphen,
-                    ),
-                ) in draw_segments.iter().enumerate()
-                {
+                for (segment_index, entry) in draw_segments.iter().enumerate() {
+                    let segment = entry.segment;
+                    let start_x = &entry.fragment.x;
+                    let glyph_steps = &entry.glyph_steps;
+                    let width = &entry.width;
+                    let top_offset = &entry.top_offset;
+                    let bottom_offset = &entry.bottom_offset;
+                    let has_soft_hyphen = &entry.has_soft_hyphen;
                     if segment.text.is_empty() {
                         continue;
                     }
@@ -47683,7 +47781,7 @@ where
                                 .iter()
                                 .take_while(|entry| {
                                     entry
-                                        .0
+                                        .segment
                                         .properties
                                         .as_ref()
                                         .and_then(|p| p.ruby.as_ref())
@@ -47701,25 +47799,21 @@ where
                         } else {
                             baseline + *top_offset
                         };
-                        for (next, next_x, next_glyphs, next_width, next_top, next_bottom, _) in
-                            continuations
-                        {
-                            base_end = *next_x + *next_width;
+                        for next in continuations {
+                            base_end = next.fragment.x + next.width;
                             if ruby.raise_pt.is_none() {
-                                let next_style = self
-                                    .resolve_applied_run_style_cached_rc(next.properties.as_ref());
                                 base_top = base_top.min(
                                     line_layout.baseline
                                         + alignment_shift_for(
-                                            *next_top,
-                                            *next_bottom,
-                                            next_style.baseline_shift_px,
+                                            next.top_offset,
+                                            next.bottom_offset,
+                                            next.style.baseline_shift_px,
                                         )
-                                        + next_style.baseline_shift_px
+                                        + next.style.baseline_shift_px
                                         + self.ruby_base_top_offset(
-                                            next,
-                                            &next_style,
-                                            next_glyphs,
+                                            next.segment,
+                                            &next.style,
+                                            &next.glyph_steps,
                                             paragraph_style.word_east_asian_font_line_box,
                                         )?,
                                 );
@@ -49692,6 +49786,17 @@ where
     ) -> EastAsianLineBreakingRules {
         let overrides = properties.and_then(|props| props.east_asian_settings.as_ref());
         let mut rules = merge_east_asian_rules(&self.document_east_asian_rules, overrides);
+        // Windows Word treats the paragraph's right border as the limit
+        // for a hanging mark. Even a zero-width "nil" edge sets that
+        // limit. An explicit "none" leaves punctuation overflow enabled.
+        if properties
+            .and_then(|p| p.borders.as_ref()?.right.as_ref()?.val.as_deref())
+            .is_some_and(|edge| edge != "none")
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            rules.overflow_punctuation = Some(false);
+        }
 
         // Some documents (e.g. converted fixtures) omit explicit East Asian compat
         // flags even though Word applies CJK wrapping behavior. When CJK text is
@@ -62008,6 +62113,7 @@ fn windows_print_glyphs<'a>(
             style.resolved.uses_requested_latin_east_asia_fallback()
                 || style.resolved.requested_latin_east_asia_face().is_some(),
         )
+        .with_run_punctuation(&style.resolved)
         .with_east_asian_hint(style.resolved.font_hint == Some(FontHint::EastAsia));
     let fields = layout_start.filter(|_| !paragraph.unspaced_field_results.is_empty());
     steps.iter().enumerate().map(move |(i, s)| {
@@ -62421,7 +62527,13 @@ fn opening_print_record(document: &Document) -> Option<(usize, usize)> {
     for (block, element) in document.body.as_ref()?.elements.iter().enumerate() {
         let paragraph = element.as_paragraph()?;
         for (index, run) in paragraph.runs.iter().enumerate() {
-            if run.field.is_some() || run.image.is_some() || run.text_box.is_some() {
+            // A hyperlink opens a field in Word. Its displayed text alone
+            // cannot extend the initial contiguous piece.
+            if run.field.is_some()
+                || run.hyperlink.is_some()
+                || run.image.is_some()
+                || run.text_box.is_some()
+            {
                 return None;
             }
             let count = run.text.encode_utf16().take(CAPACITY).count();
@@ -66705,6 +66817,30 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_float_wrap_cache_tracks_tables_after_a_drawing() {
+        let mut doc = Rc::new(horizontal_wrap_textbox_document(WrapMode::Square));
+        let mut cache = HorizontalFloatWrapCache::default();
+        assert!(cache.get(&doc));
+        assert!(cache.no_floating_tables);
+        let mut table = jade_docx_reader::document::Table::default();
+        table
+            .style
+            .insert("table-position".into(), "floating".into());
+        assert!(table::table_floats(&table));
+        let undo = Rc::clone(&doc);
+        Rc::make_mut(&mut doc)
+            .body
+            .as_mut()
+            .unwrap()
+            .elements
+            .push(BodyElement::from_table(table));
+        assert!(cache.get(&doc));
+        assert!(!cache.no_floating_tables);
+        assert!(cache.get(&undo));
+        assert!(cache.no_floating_tables);
+    }
+
+    #[test]
     fn horizontal_float_wrap_cache_scans_positive_and_negative_snapshots_once() {
         let mut cache = HorizontalFloatWrapCache::default();
         let plain = Rc::new(doc_with_paragraph_texts(&vec!["plain"; 3_000]));
@@ -67330,6 +67466,7 @@ mod tests {
                 .horizontal_float_wrap_cache
                 .no_page_relative_drawings
         );
+        assert!(renderer.horizontal_float_wrap_cache.no_floating_tables);
         let mut fresh = HorizontalFloatWrapCache::default();
         assert!(fresh.get(doc));
         assert!(!fresh.no_page_relative_drawings);
@@ -99459,6 +99596,40 @@ mod tests {
         assert!(merged.character_spacing_control.is_none());
         assert_eq!(merged.no_line_break_before, vec!["、"]);
         assert_eq!(merged.no_line_break_after, vec!["。"]);
+    }
+
+    #[test]
+    fn windows_right_border_limits_hanging_punctuation_even_when_nil() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        use jade_docx_reader::document::{BorderEdge, ParagraphBorders};
+        let mut renderer = test_renderer();
+        renderer.document_east_asian_rules.overflow_punctuation = Some(true);
+        let paragraph = band_test_paragraph(vec![build_run(None)]);
+        let probe = |value: &str| {
+            let props = ParagraphProperties {
+                borders: Some(ParagraphBorders {
+                    right: Some(BorderEdge {
+                        val: Some(value.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            renderer
+                .paragraph_east_asian_rules(Some(&props), &paragraph)
+                .overflow_punctuation
+        };
+        let saved = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let windows = ["nil", "none", "single"].map(probe);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = probe("nil");
+        set_word_layout_platform(saved);
+        assert_eq!(windows, [Some(false), Some(true), Some(false)]);
+        assert_eq!(mac, Some(true));
     }
 
     #[test]

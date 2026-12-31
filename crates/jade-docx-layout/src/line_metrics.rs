@@ -3847,6 +3847,18 @@ fn is_cp932_double_byte_symbol(scalar: u32) -> bool {
 /// return `None` and keep the host measurement.
 #[inline]
 pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
+    // ASCII, kana (U+3000..=U+30FF) and the most frequent CJK ideographs
+    // (U+4E00..=U+9FFF) need no scalar decoding. Exact slice lengths keep
+    // combining sequences and variation selectors on the shaping path.
+    match grapheme.as_bytes() {
+        [b' '..=b'~'] => Some(0.5),
+        [_] | [] => None,
+        [0xe3, 0x80..=0x83, _] | [0xe4, 0xb8..=0xbf, _] | [0xe5..=0xe9, _, _] => Some(1.0),
+        _ => other_monospace_cell_em(grapheme),
+    }
+}
+
+fn other_monospace_cell_em(grapheme: &str) -> Option<f64> {
     // A multi-scalar cluster still needs host shaping. Check its byte
     // length against the first scalar without decoding a second one.
     let ch = grapheme.chars().next()?;
@@ -3854,13 +3866,11 @@ pub fn word_monospace_cell_em(grapheme: &str) -> Option<f64> {
         return None;
     }
     match ch as u32 {
-        0x20..=0x7E | 0xFF61..=0xFF9F => Some(0.5),
+        0xFF61..=0xFF9F => Some(0.5),
         0x2010 // JIS hyphen, a full cell in MS Mincho (Word math.docx).
-        | 0x3000..=0x30FF
         | 0x31F0..=0x31FF
         | 0x3200..=0x33FF
         | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
         | 0xF900..=0xFAFF
         | 0xFF01..=0xFF60
         | 0xFFE0..=0xFFE6
@@ -5170,6 +5180,22 @@ pub fn word_mac_emoji_advance_px(grapheme: &str, font_descriptor: &str) -> Optio
         return None;
     }
     emoji_advance_px(font_descriptor)
+}
+
+// In the high ANSI slot Word resolves the geometric symbols missing
+// from Calibri and Aptos to Courier New (1229 design units at 2048 upem).
+// An explicit East Asia hint selects a different slot before this lookup.
+#[inline]
+pub(crate) fn word_windows_courier_symbol_advance_px(
+    grapheme: &str,
+    high_ansi_descriptor: &str,
+) -> Option<f64> {
+    if !matches!(grapheme, "■" | "▲" | "▼" | "◘" | "◙") {
+        return None;
+    }
+    let (size, family) = split_font_descriptor(high_ansi_descriptor)?;
+    matches!(family.trim_matches(['\'', '"']), "Calibri" | "Aptos")
+        .then(|| f64::from(size) * 96.0 / 72.0 * 1229.0 / 2048.0)
 }
 
 /// Word for Mac 16.118 and Windows 16.0.19127.20936 use Cambria Math
@@ -7998,6 +8024,14 @@ mod tests {
             ("ς", None),
             ("\t", None),
             ("か\u{3099}", None),
+            ("\u{30ff}", Some(1.0)),
+            ("\u{3100}", None),
+            ("\u{4dff}", None),
+            ("\u{4e00}", Some(1.0)),
+            ("\u{9fff}", Some(1.0)),
+            ("\u{a000}", None),
+            ("中\u{e0100}", None),
+            ("AB", None),
         ] {
             assert_eq!(word_monospace_cell_em(grapheme), cell, "{grapheme:?}");
         }
@@ -8141,6 +8175,22 @@ mod tests {
                 word_observed_unicode_advance_px("10.5pt 'Noto Sans'", glyph),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn windows_geometric_substitution_is_limited_to_missing_high_ansi_glyphs() {
+        let advance = word_windows_courier_symbol_advance_px;
+        for font in ["10.5pt Calibri", "10.5pt 'Aptos', 'MS Gothic'"] {
+            for symbol in ["■", "▲", "▼", "◘", "◙"] {
+                assert_eq!(advance(symbol, font), Some(14.0 * 1229.0 / 2048.0));
+            }
+            for symbol in ["●", "○", "□", "◆", "■■", "A"] {
+                assert_eq!(advance(symbol, font), None);
+            }
+        }
+        for font in ["10.5pt Arial", "10.5pt 'Times New Roman'", "10.5pt Cambria"] {
+            assert_eq!(advance("■", font), None);
         }
     }
 

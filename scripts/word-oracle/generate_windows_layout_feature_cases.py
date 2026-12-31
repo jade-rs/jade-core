@@ -6050,6 +6050,432 @@ def print_wrap_inside_cases():
         yield from _vertical_offsets(1644, origin, 'bt')
 
 
+def print_opening_priority_cases():
+    """Cover the allocation of fractional cuts to openings, interiors and the final bracket."""
+    for width in (8425, 8443, 8460, 8479, 8480, 8481, 8532, 8538, 8556, 8584,
+                  8590, 8598, 8608, 8628, 8634, 8640, 8652, 8658, 8664, 8676):
+        lines = []
+        for offsets in ((4, 7, 10, 13, 14, 17), (4, 7, 10, 13, 16, 19),
+                        (4, 7, 10, 13, 14, 24)):
+            for marks in ('、、、、、、', '、、、、、「', '、「、、、、', '、、、「、、', '「、、、、、',
+                          '、、、、「、', '、、、、「」', '、、、、」「', '、、、、、」', '、、、「「、'):
+                text = ['風'] * 43 + ['）']
+                for offset, mark in zip(offsets, marks):
+                    text[offset] = mark
+                lines.append(''.join(text))
+        yield f'20-{width}', print_bracket_document(width, 20, lines)
+
+
+def print_bracket_document(width, size, lines):
+    """Leave enough text after each line to force a soft wrap through the bracket."""
+    settings = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+                '<w:balanceSingleByteDoubleByteWidth/><w:lineWrapLikeWord6/><w:usePrinterMetrics/>'
+                '<w:useWord97LineBreakRules/><w:doNotUseEastAsianBreakRules/><w:useFELayout/>'
+                '<w:useAltKinsokuLineBreakRules/><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    page = section(size=f'<w:pgSz w:w="{width + 3402}" w:h="24000"/>',
+                   margins='<w:pgMar w:top="1418" w:right="1701" w:bottom="1134" w:left="1701"/>')
+    fmt = ('<w:rFonts w:ascii="Times New Roman" w:eastAsia="ＭＳ 明朝" '
+           'w:hAnsi="Times New Roman" w:cs="Times New Roman" w:hint="eastAsia"/>'
+           f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    paragraph = ('<w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="exact"/>'
+                 '<w:overflowPunct w:val="0"/><w:jc w:val="both"/><w:textAlignment w:val="baseline"/>'
+                 f'<w:rPr>{fmt}</w:rPr>')
+    body = ''.join(para(run(text + '春夏秋冬森山川空海雪', fmt), paragraph) for text in lines)
+    return package(body, page, settings=settings)
+
+
+def print_inner_priority_cases():
+    """Vary the number and distance of stops before a closing bracket at the measure."""
+    widths = {
+        20: (8064, 8202, 8232, 8293, 8298, 8372, 8389, 8394, 8408, 8480,
+             8538, 8556, 8581, 8628, 8634, 8652, 8658, 8664, 8676, 8682),
+        21: (8357, 8453, 8530, 8537, 8573, 8609, 8613, 8677, 8842, 9017,
+             9021, 9063, 9067, 9077, 9088, 9093, 9095, 9096, 9101, 9111),
+    }
+    for size, measures in widths.items():
+        for width in measures:
+            # Each punctuation blank supplies half a cell, in twips.
+            full = size * 10
+            deficit = 43 * full + full // 2 - width
+            lines = []
+            for count in range(3, 11):
+                if count * (full // 2) <= deficit:
+                    continue
+                for start, step in ((1, 2), (2, 3), (4, 3), (5, 4)):
+                    text = ['風'] * 43 + ['）']
+                    for index in range(count):
+                        text[start + step * index] = '、'
+                    lines.append(''.join(text))
+            yield f'{size}-{width}', print_bracket_document(width, size, lines)
+
+
+def print_body_piece_cases():
+    """Control the initial text offset, blank spacing, and equal adjacent character formats."""
+    for kind in ('base', 'identical', 'three', 'constant', 'short', 'split', 'unsplit'):
+        for count in (0, 1, 2, 6):
+            yield f'{kind}-{count}', print_piece_document(kind, count, 'Z')
+
+
+def print_piece_format(east, latin, size, spacing):
+    return (f'<w:rFonts w:ascii="{latin}" w:eastAsia="{east}" w:hAnsi="{latin}" w:hint="eastAsia"/>'
+            f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:kern w:val="2"/>'
+            f'<w:lang w:val="en-US" w:eastAsia="ja-JP"/><w:spacing w:val="{spacing}"/>')
+
+
+def print_piece_flow(rows, before=''):
+    page = section(size='<w:pgSz w:w="11906" w:h="16838"/>',
+                   margins='<w:pgMar w:top="851" w:right="851" w:bottom="851" w:left="1474"/>')
+    settings = ('<w:characterSpacingControl w:val="compressPunctuation"/><w:compat>'
+                '<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    paragraph = ('<w:snapToGrid w:val="0"/><w:spacing w:after="0" w:line="400" w:lineRule="exact"/>'
+                 '<w:ind w:left="720" w:hanging="766"/><w:jc w:val="left"/>')
+    body = before + ''.join(para(text, paragraph) for text in rows)
+    return package(body, page, settings=settings)
+
+
+def print_piece_document(kind, count, lead):
+    before = f'<w:p><w:r><w:t>{lead}</w:t></w:r></w:p>' * count
+    middle = '山' if kind == 'short' else '山空海春夏秋冬森'
+    suffix = '春夏秋冬' if kind == 'short' else '春夏秋冬の海と空に咲く桜の森の景色を歩く道'
+    spacing = (3, 0, 1, 2, 4, 5, 6, -1, -2, -3)
+    rows = []
+    for index in range(60):
+        length = 4 if kind == 'identical' else (4, 3, 6)[index % 3]
+        tracking = 3 if kind in ('identical', 'three', 'constant') else spacing[index // 3 % 10]
+        first = print_piece_format('ＭＳ ゴシック', 'ＭＳ ゴシック', 18, tracking)
+        other = print_piece_format('ＭＳ 明朝', 'Times New Roman', 18, tracking)
+        text = run('第１２号山森'[:length], first)
+        if kind == 'unsplit':
+            text += run(middle + suffix, other)
+        elif kind == 'split':
+            split = suffix.index('桜')
+            text += run(middle, other) + run(suffix[:split], other) + run(suffix[split:], other)
+        else:
+            text += run(middle, other) + run(suffix, other)
+        rows.append(text)
+    return print_piece_flow(rows, before)
+
+
+def print_piece_format_cases():
+    """Make character formatting pages fill at different offsets from the paragraph pages."""
+    mincho = 'ＭＳ 明朝'
+    tail = '春夏秋冬の海と空に咲く桜の森の景色を歩く道に続く石の橋を渡る風'
+    for length in (9, 16, 22):
+        for kind in ('font', 'times', 'size', 'space'):
+            east = mincho if kind in ('size', 'space') else 'ＭＳ ゴシック'
+            first_latin = 'Times New Roman' if kind == 'times' else east
+            other_latin = 'Times New Roman' if kind == 'times' else mincho
+            for period in (1, 2, 3, 100):
+                rows = []
+                for index in range(84):
+                    spacing = 1 + (index // period) % 9
+                    first = print_piece_format(east, first_latin, 19 if kind == 'size' else 18,
+                                               spacing + 1 if kind == 'space' else spacing)
+                    other = print_piece_format(mincho, other_latin, 18, spacing)
+                    text = (run('山海春風雪月'[:3 + index % 4], first)
+                            + run('春風と夕陽静かな海辺'[:5 + index % 5], other)
+                            + run(tail[:length], other))
+                    rows.append(text)
+                yield f'{kind}-{period}-{length}', print_piece_flow(rows)
+
+
+def print_piece_prefix_cases():
+    """Vary the length and count of plain paragraphs before changes of tracking."""
+    for count in (1, 3, 4, 5, 6, 7, 8, 9):
+        for length in (1, 2, 3, 4, 5, 6, 9, 12, 15):
+            yield f'split-{count}-{length}', print_piece_document('split', count, '山' * length)
+
+
+def print_piece_object_cases():
+    """Measure the first text boundary after a paragraph, a table, a picture or a link."""
+    _, _, paragraph, _, table, picture = print_piece_parts()
+    link = para('<w:hyperlink w:anchor="field">' + run('z') + '</w:hyperlink>', paragraph)
+    for label, prefix in (('plain', para('', paragraph)), ('tab', table),
+                          ('image', picture), ('link', link)):
+        lengths = (15, 55, 92, 104, 109, 113, 117, 122, 125, 126, 127, 132, 150) if label == 'link' else range(119, 125)
+        yield from print_piece_lengths(label, prefix, lengths)
+
+
+def print_piece_parts():
+    size = '<w:pgSz w:w="11906" w:h="16838"/>'
+    margins = '<w:pgMar w:top="900" w:right="750" w:bottom="900" w:left="1350"/>'
+    paragraph = '<w:spacing w:line="300" w:lineRule="exact" w:after="0"/>'
+    continuous = section('<w:type w:val="continuous"/>', size=size, margins=margins)
+    table = ('<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="3000"/></w:tblPr>'
+             '<w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr>'
+             '<w:tcW w:type="dxa" w:w="3000"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>')
+    picture = para(_inline_shape(1, 97800, 101600, 0, 0, ''), paragraph)
+    return size, margins, paragraph, continuous, table, picture
+
+
+def print_piece_lengths(label, prefix, lengths):
+    size, margins, paragraph, _, _, _ = print_piece_parts()
+    page = section(size=size, margins=margins)
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    fmt = '<w:rFonts w:ascii="Cambria" w:hAnsi="Cambria"/><w:sz w:val="20"/>'
+    for lead in (8, 9):
+        for length in lengths:
+            body = prefix + para(run('b' * lead, fmt) + run('a' * length, fmt), paragraph)
+            yield f'{label}-{lead}-{length}', package(body, page, settings=settings)
+
+
+def print_piece_controls_cases():
+    """Count row and cell ends and compare repeated inline and section controls."""
+    _, _, paragraph, continuous, table, picture = print_piece_parts()
+    cell = '<w:tc>' + table.split('<w:tc>')[1].split('</w:tc>')[0] + '</w:tc>'
+    row = '<w:tr>' + cell + '</w:tr>'
+    grid = '<w:gridCol w:w="3000"/>'
+    pairs = (('row', table.replace(row, row * 2)),
+             ('col', table.replace(grid, grid * 2).replace(cell, cell * 2)),
+             ('box', picture + para(_inline_shape(2, 97800, 101600, 0, 0, ''), paragraph)))
+    for name, prefix in pairs:
+        yield from print_piece_lengths(name, prefix, range(119, 125))
+    yield from print_piece_lengths('sect', para('', paragraph + continuous), range(111, 121))
+
+
+def print_piece_section_cases():
+    """Apply the same section before, after, and within a five-character paragraph."""
+    _, _, paragraph, continuous, _, _ = print_piece_parts()
+    mark = para('', paragraph + continuous)
+    text = para(run('fghij'), paragraph)
+    yield from print_piece_lengths('double', mark * 2, (105, 107, 108, 109, 110))
+    yield from print_piece_lengths('new', mark.replace('continuous', 'nextPage'), range(115, 118))
+    yield from print_piece_lengths('words', mark.replace('</w:p>', run('fghij') + '</w:p>'), range(112, 116))
+    for name, prefix in (('before', text + mark), ('after', mark + text)):
+        yield from print_piece_lengths(name, prefix, range(111, 115))
+
+
+def print_space_before_stop_cases():
+    """Move a Western blank immediately before the final Japanese word through the wrap edge."""
+    mincho = 'ＭＳ 明朝'
+    fallback = 'Arial Unicode MS'
+    for key, latin, east in (('uni', fallback, fallback), ('times', 'Times New Roman', mincho),
+                             ('ms', mincho, mincho), ('arial', 'Arial', mincho)):
+        for width in (8990, 9029, 9030, 9050, 9070, 9080, 9088, 9090, 9100,
+                      9110, 9120, 9130, 9140, 9149, 9150, 9160, 9180, 9210):
+            yield f'{key}-{width}', print_space_before_stop(width, latin, east)
+
+
+def print_space_before_stop(width, latin='Arial', east='ＭＳ 明朝', *, size=21, mode=15,
+                            borders='', overflow='auto', control='default',
+                            continuation=False, fractional=False):
+    fmt = (f'<w:rFonts w:ascii="{latin}" w:eastAsia="{east}" w:hAnsi="{latin}" w:cs="{latin}"/>'
+           f'<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>')
+    settings = '' if control == 'default' else f'<w:characterSpacingControl w:val="{control}"/>'
+    settings += ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                 f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+    left, right = ('496.8', '879.016') if fractional else ('497', '879')
+    page = section(size='<w:pgSz w:w="11900" w:h="16820"/>',
+                   margins=f'<w:pgMar w:top="1500" w:right="{right}" w:bottom="1500" w:left="{left}"/>')
+    # Vary only the right indent, keeping the printed column origin fixed.
+    indent = '1276.185' if fractional else '1276'
+    end = '99.063' if fractional and width == 9149 else str(9248 - width)
+    hanging = ''
+    prefix = ''
+    if continuation:
+        hanging = 'w:hanging="1064.985" ' if fractional else 'w:hanging="1065" '
+        prefix = ' １ ' + '春' * 11 + '、' + '森' * 16 + '、' + '川' * 15 + ' 空空'
+    rule = 'w:line="340.962" w:lineRule="auto"' if fractional else 'w:line="340" w:lineRule="exact"'
+    punct = '' if overflow == 'auto' else f'<w:overflowPunct w:val="{overflow}"/>'
+    paragraph = (f'<w:widowControl w:val="0"/>{borders}{punct}'
+                 f'<w:spacing w:before="0" w:after="0" {rule}/>'
+                 f'<w:ind {hanging}w:left="{indent}" w:right="{end}"/>'
+                 f'<w:jc w:val="both"/><w:rPr>{fmt}</w:rPr>')
+    body = ''
+    for mark in ('春', '。', '、'):
+        lead = prefix + '夏' * 16 + mark + '風' * 25
+        for ending in (' か、', ' か。', ' か春', '空か、', ' か）', ' ゆき、'):
+            body += para(run(lead + ending + '月の出の森を渡る風の音', fmt), paragraph)
+    return package(body, page, settings=settings)
+
+
+def print_exact_border_cases():
+    """Offset the top of a sequence of bordered paragraphs by individual twips."""
+    for edge in ('zero', 'top', 'bottom', 'between', 'box'):
+        rules = ((4, 1),) if edge == 'zero' else ((4, 1), (4, 0), (6, 2), (8, 1), (12, 1))
+        for thickness, pad in rules:
+            for origin in (1500, 1501, 1504, 1511):
+                key = f'{edge}-{thickness}-{pad}-{origin}'
+                yield key, print_exact_border(edge, thickness, pad, origin)
+
+
+def print_exact_border(edge, thickness, pad, origin, before=0, after=0):
+    page = section(size='<w:pgSz w:w="11900" w:h="16820"/>',
+                   margins=f'<w:pgMar w:top="{origin}" w:right="879" w:bottom="1200" w:left="497"/>')
+    face = 'ＭＳ 明朝'
+    props = (f'<w:rFonts w:ascii="{face}" w:eastAsia="{face}" w:hAnsi="{face}"/>'
+             '<w:sz w:val="21"/><w:szCs w:val="21"/>')
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    sides = {'box': ('top', 'bottom', 'between'), 'zero': ()}.get(edge, (edge,))
+    rules = ''.join(f'<w:{side} w:val="single" w:sz="{thickness}" w:space="{pad}"/>' for side in sides)
+    border = f'<w:pBdr>{rules}</w:pBdr>' if rules else ''
+    content = (f'<w:r><w:rPr>{props}</w:rPr><w:t xml:space="preserve">山</w:t>'
+               '<w:br/><w:t>木</w:t></w:r>')
+    body = ''
+    for line in (340, 340, 340, 319, 327, 360, 318, 311, 329, 310, 337, 345, 350, 363, 343, 340):
+        pr = (f'<w:widowControl w:val="0"/>{border}'
+              f'<w:spacing w:before="{before}" w:after="{after}" w:line="{line}" w:lineRule="exact"/>'
+              f'<w:jc w:val="left"/><w:rPr>{props}</w:rPr>')
+        body += para(content, pr)
+    return package(body, page, settings=settings)
+
+
+def print_border_spacing_cases():
+    """Vary which side contributes the larger spacing at a shared paragraph border."""
+    for edge in ('zero', 'bottom', 'top', 'box', 'between'):
+        for origin in (1500, 1505, 1511):
+            for before, after in ((0, 13), (17, 0), (15, 21), (28, 12), (60, 60)):
+                key = f'{edge}-4-1-{origin}-{before}-{after}'
+                yield key, print_exact_border(edge, 4, 1, origin, before, after)
+
+
+def print_border_sides_cases():
+    """Check visible, omitted and disabled sides with a hanging ideographic stop."""
+    edges = ('top', 'left', 'bottom', 'right', 'between')
+    specs = {
+        'nil': 'w:val="nil" w:sz="0" w:space="0"',
+        'none': 'w:val="none" w:sz="0" w:space="0"',
+        'off': 'w:val="nil"',
+        'single': 'w:val="single" w:sz="4" w:space="1"',
+        'wide': 'w:val="nil" w:sz="8" w:space="4"',
+    }
+    for width in (9070, 9149):
+        for key in ('empty', *edges, 'bar', 'all', 'allbar'):
+            sides = {'empty': (), 'all': edges, 'allbar': (*edges, 'bar')}.get(key, (key,))
+            for kind in (('nil',) if key in ('empty', 'allbar') else specs):
+                rules = ''.join(f'<w:{side} {specs[kind]}/>' for side in sides)
+                yield f'{key}-{kind}-{width}', print_space_before_stop(width, borders=f'<w:pBdr>{rules}</w:pBdr>')
+
+
+def print_kern_after_comma_cases():
+    """Move Japanese commas and adjacent symbols across a 38-cell wrap boundary."""
+    page = section('<w:docGrid w:type="lines" w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11900" w:h="16840"/>',
+                   margins='<w:pgMar w:top="1985" w:right="1701" w:bottom="1701" w:left="1701"/>')
+    variants = {
+        'digits': '②③④⑤', 'kanji': '地山川森', 'kana': 'かなから', 'circle': '☆◎○●',
+        'kata': 'アイウエ', 'roman': 'ⅠⅡⅢⅣ', 'ordinary': '木雪天日', 'boxes': '◇□■◆',
+    }
+    for key, symbols in variants.items():
+        line = '森か、②空と、③海の上の秋の風、④春の光とかぜ、⑤朝と花に、か'
+        line = line.translate(str.maketrans(variants['digits'], symbols))
+        if key == 'ordinary':
+            line = ''.join('雨' if c != '、' else c for c in line)
+        text = '春' * 38 + line + '7風の空の森とみどりと梅の花'
+        for split, kern in ((0, 0), (0, 1), (1, 1)):
+            for balanced in (0, 1):
+                balance = '<w:balanceSingleByteDoubleByteWidth/>' if balanced else ''
+                settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                            f'<w:compat>{balance}<w:useFELayout/>'
+                            '<w:compatSetting w:name="compatibilityMode" '
+                            'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+                for i, font in enumerate(('游明朝', 'ＭＳ 明朝')):
+                    props = (f'<w:rFonts w:ascii="{font}" w:eastAsia="{font}" w:hAnsi="{font}" w:hint="eastAsia"/>'
+                             '<w:sz w:val="21"/><w:szCs w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+                    if kern:
+                        props += '<w:kern w:val="2"/>'
+                    content = ''.join(run(c, props) for c in text) if split else run(text, props)
+                    body = ''
+                    for width in (8020, 8030, 8040, 8050, 8060, 8068, 8078, 8088, 8098, 8120, 8160):
+                        pr = ('<w:widowControl w:val="0"/>'
+                              '<w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="exact"/>'
+                              f'<w:ind w:left="{8498 - width}"/><w:jc w:val="both"/><w:rPr>{props}</w:rPr>')
+                        body += para(content, pr)
+                    yield f'{key}-{split}{kern}{balanced}{i}', package(body, page, settings=settings)
+
+
+def print_piece_highlight_cases():
+    """Exercise alternating run highlights across successive Word format pages."""
+    for length in (9, 16, 22):
+        for kind in ('tint', 'alternate', 'accent', 'shade'):
+            for period in (1, 2, 3, 100):
+                yield f'{kind}-{period}-{length}', highlighted_body(kind, period, length)
+
+
+def highlighted_body(kind, period, length, pivot=None, adjustment=0):
+    mincho = 'ＭＳ 明朝'
+    tail = '春夏秋冬の海と空に咲く桜の森の景色を歩く道に続く石の橋を渡る風'
+    rows = []
+    for index in range(84):
+        spacing = 1 + (index // period) % 9
+        color = ('yellow', 'cyan', 'green')[index % 3]
+        other = print_piece_format(mincho, mincho, 18, spacing)
+        first = other + f'<w:highlight w:val="{color}"/>'
+        if kind == 'tint':
+            other = first
+        elif kind == 'accent':
+            other += '<w:highlight w:val="magenta"/>'
+        elif kind == 'shade':
+            other += '<w:color w:val="204060"/>'
+        size = length + (adjustment if index == pivot else 0)
+        rows.append(run('山海春風雪月'[:3 + index % 4], first)
+                    + run('春風と夕陽静かな海辺'[:5 + index % 5], other)
+                    + run(tail[:size], other))
+    return print_piece_flow(rows)
+
+
+def print_piece_mark_cases():
+    """Move a paragraph mark one code unit at a time across a format boundary."""
+    for offset in range(-8, 10):
+        for pivot in (38, 41, 42, 43):
+            yield f'p{pivot}-a{offset + 8}', highlighted_body('accent', 100, 22, pivot, offset)
+
+
+def print_box_inset_cases():
+    """Shift each box by one twip to expose the two stages of printer rounding."""
+    offsets = ((0, 0, 0), (0, 20, 0), (0, 34, 0), (0, 0, 20),
+               (20, 0, 0), (40, 20, 0), (41, 19, 36), (144, 41, -5))
+    for story in (0, 1):
+        for style in ('pg', 'ms', 'latin'):
+            for inset, left, first in offsets:
+                name = f'{style}-{story}-{inset}-{left}-{first}'
+                yield name, print_box_inset_document(inset, left, first, style, story)
+
+
+def print_box_inset_document(inside, indent, extra, style, story):
+    from generate_windows_shape_wrap_distance_cases import SHAPE_NS, shape_graphic
+
+    page = section(
+        '', size='<w:pgSz w:w="11900" w:h="16840"/>',
+        margins='<w:pgMar w:top="1320" w:right="620" w:bottom="580" w:left="660" w:header="720" w:footer="311"/>',
+        references='<w:footerReference w:type="default" r:id="foot"/>' if story else '')
+    settings = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+              'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
+    font = 'ＭＳ Ｐゴシック' if style == 'pg' else 'ＭＳ 明朝' if style == 'ms' else 'Cambria'
+    face = (f'<w:rFonts w:ascii="{font}" w:eastAsia="{font}" w:hAnsi="{font}" w:hint="eastAsia"/>'
+          '<w:spacing w:val="-2"/><w:sz w:val="16"/><w:szCs w:val="16"/>')
+    t = '春日と月と夏の海辺の砂丘（空の光と波（風の音）秋冬' if style != 'latin' else 'The winter light glows'
+    text = run(t, face) + run('）' if style != 'latin' else 'Z', face.replace('w:val="-2"', 'w:val="-10"'))
+    pr = ('<w:spacing w:line="201" w:lineRule="exact" w:before="0" w:after="0"/>'
+        f'<w:ind w:left="{indent}" w:firstLine="{extra}"/>')
+    template = shape_graphic('textbox')
+    left = template.index('<w:txbxContent>') + len('<w:txbxContent>')
+    template = template[:left] + para(text, pr) + template[template.index('</w:txbxContent>'):]
+    template = template.replace('cx="1219200" cy="609600"', 'cx="3302000" cy="203200"')
+    template = template.replace('lIns="127000" tIns="88900" rIns="127000" bIns="88900"', f'lIns="{inside * 635}" tIns="0" rIns="0" bIns="0"')
+    boxes = ''
+    for i in range(28):
+        x = (1184 + i) * 635
+        y = (1350 + i * 465) * 635
+        boxes += (f'<w:r><w:drawing xmlns:wp="{wp}" xmlns:wps="{SHAPE_NS}">'
+            f'<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{i + 10}" '
+             'behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>'
+            f'<wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH>'
+            f'<wp:positionV relativeFrom="page"><wp:posOffset>{y}</wp:posOffset></wp:positionV>'
+             '<wp:extent cx="3302000" cy="203200"/><wp:effectExtent l="0" t="0" r="0" b="0"/>'
+            f'<wp:wrapNone/><wp:docPr id="{i + 1}" name="Box {i}"/><wp:cNvGraphicFramePr/>'
+            f'{template}</wp:anchor></w:drawing></w:r>')
+    anchors = para(boxes, '<w:spacing w:line="41" w:lineRule="exact"/>')
+    return package(para('') if story else anchors, page, settings=settings,
+                   stories={'foot': ('footer', anchors)} if story else None)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -6295,6 +6721,22 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-box-inset': ('print-box-inset-', print_box_inset_cases),
+    'feature-print-piece-mark': ('print-piece-mark-', print_piece_mark_cases),
+    'feature-print-piece-highlight': ('print-piece-highlight-', print_piece_highlight_cases),
+    'feature-print-kern-after-comma': ('print-kern-after-comma-', print_kern_after_comma_cases),
+    'feature-print-border-sides': ('print-border-sides-', print_border_sides_cases),
+    'feature-print-border-spacing': ('print-border-spacing-', print_border_spacing_cases),
+    'feature-print-exact-border': ('print-exact-border-', print_exact_border_cases),
+    'feature-print-space-before-stop': ('print-space-before-stop-', print_space_before_stop_cases),
+    'feature-print-piece-section': ('print-piece-section-', print_piece_section_cases),
+    'feature-print-piece-controls': ('print-piece-controls-', print_piece_controls_cases),
+    'feature-print-piece-object': ('print-piece-object-', print_piece_object_cases),
+    'feature-print-piece-prefix': ('print-piece-prefix-', print_piece_prefix_cases),
+    'feature-print-piece-format': ('print-piece-format-', print_piece_format_cases),
+    'feature-print-body-piece': ('print-body-piece-', print_body_piece_cases),
+    'feature-print-inner-priority': ('print-inner-priority-', print_inner_priority_cases),
+    'feature-print-opening-priority': ('print-opening-priority-', print_opening_priority_cases),
     'feature-print-wrap-inside': ('print-wrap-inside-', print_wrap_inside_cases),
     'feature-print-wrap-outside': ('print-wrap-outside-', print_wrap_outside_cases),
     'feature-print-wrap-vertical': ('print-wrap-vertical-', print_wrap_vertical_cases),

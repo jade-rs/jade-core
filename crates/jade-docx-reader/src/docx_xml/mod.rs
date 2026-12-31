@@ -1760,9 +1760,13 @@ impl XmlElement {
         parent: Option<&str>,
     ) -> Result<(), DocxXmlError> {
         fn push_attribute(buffer: &mut String, name: &str, value: &str) {
-            buffer.push(' ');
-            buffer.push_str(name);
-            buffer.push_str("=\"");
+            if name == "w:val" {
+                buffer.push_str(" w:val=\"");
+            } else {
+                buffer.push(' ');
+                buffer.push_str(name);
+                buffer.push_str("=\"");
+            }
             push_escaped_attribute(buffer, value);
             buffer.push('"');
         }
@@ -1921,19 +1925,32 @@ impl XmlAttribute {
     /// hanging on whether the optimizer inlines quick-xml's attribute
     /// iterator here. Anything else returns `None` for the checked path.
     fn parse_plain_attributes(raw: &[u8]) -> Option<Vec<Self>> {
+        // A quoted value ends at its own quote. References and the three
+        // normalized whitespace bytes need quick-xml. Form feed stays literal.
+        const fn stops(quote: u8) -> [bool; 256] {
+            let mut stop = [false; 256];
+            stop[quote as usize] = true;
+            stop[b'&' as usize] = true;
+            stop[b'\t' as usize] = true;
+            stop[b'\n' as usize] = true;
+            stop[b'\r' as usize] = true;
+            stop
+        }
+        const DOUBLE: [bool; 256] = stops(b'"');
+        const SINGLE: [bool; 256] = stops(b'\'');
+        if raw.is_empty() {
+            return Some(Vec::new());
+        }
         // Many run and paragraph properties consist of a single w:val.
         // A second attribute would put another quote inside this slice.
         if let Some(value) = raw
             .strip_prefix(b" w:val=\"")
             .and_then(|v| v.strip_suffix(b"\""))
         {
-            if !value
-                .iter()
-                .any(|&b| matches!(b, b'"' | b'&' | b'\t' | b'\r' | b'\n'))
-            {
+            if !value.iter().any(|&byte| DOUBLE[byte as usize]) {
                 return Some(vec![Self {
                     name: "w:val".to_owned(),
-                    value: std::str::from_utf8(value).ok()?.to_owned(),
+                    value: String::from_utf8(value.to_vec()).ok()?,
                 }]);
             }
         }
@@ -1941,30 +1958,37 @@ impl XmlAttribute {
         // XML whitespace excludes form feed, unlike trim_ascii_*.
         let mut rest = quick_xml::utils::trim_xml_start(raw);
         while !rest.is_empty() {
-            let eq = rest.iter().position(|&byte| byte == b'=')?;
-            let name = quick_xml::utils::trim_xml_end(&rest[..eq]);
+            // Locate the name and check its delimiters in the same pass.
+            // Leave unusual whitespace or quotes for quick-xml.
+            let end = rest
+                .iter()
+                .position(|&byte| matches!(byte, 0..=b' ' | b'=' | b'"' | b'\''))?;
+            let name = &rest[..end];
             if name.is_empty()
-                || name
-                    .iter()
-                    .any(|&byte| byte.is_ascii_whitespace() || byte == b'"' || byte == b'\'')
                 || attributes
                     .iter()
                     .any(|previous| previous.name.as_bytes() == name)
             {
                 return None;
             }
-            let after = quick_xml::utils::trim_xml_start(&rest[eq + 1..]);
-            let quote = *after
-                .first()
-                .filter(|&&byte| byte == b'"' || byte == b'\'')?;
+            let sep = &rest[end..];
+            let after = if sep[0] == b'=' {
+                &sep[1..]
+            } else {
+                quick_xml::utils::trim_xml_start(sep).strip_prefix(b"=")?
+            };
+            let after = quick_xml::utils::trim_xml_start(after);
+            let quote = *after.first()?;
+            let stop = match quote {
+                b'"' => &DOUBLE,
+                b'\'' => &SINGLE,
+                _ => return None,
+            };
             let body = &after[1..];
-            let end = body
-                .iter()
-                .position(|&byte| byte == quote || matches!(byte, b'&' | b'\t' | b'\r' | b'\n'))?;
+            let end = body.iter().position(|&byte| stop[byte as usize])?;
             if body[end] != quote {
                 return None;
             }
-            let value = &body[..end];
             rest = &body[end + 1..];
             // Attributes are separated by whitespace.
             if rest
@@ -1982,7 +2006,7 @@ impl XmlAttribute {
             }
             attributes.push(Self {
                 name: String::from_utf8(name.to_vec()).ok()?,
-                value: String::from_utf8(value.to_vec()).ok()?,
+                value: String::from_utf8(body[..end].to_vec()).ok()?,
             });
             rest = quick_xml::utils::trim_xml_start(rest);
         }
@@ -2107,37 +2131,45 @@ impl std::error::Error for DocxXmlError {}
 /// grown a character at a time; on a large `document.xml` that was a sizeable
 /// share of each export. Unescaped stretches are copied as whole slices.
 fn push_escaped_text(buffer: &mut String, value: &str) {
-    push_escaped(buffer, value, |byte| match byte {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
+    const TEXT: [&str; 64] = {
+        let mut entries = [""; 64];
+        entries[b'&' as usize] = "&amp;";
+        entries[b'<' as usize] = "&lt;";
+        entries[b'>' as usize] = "&gt;";
         // XML 1.0 normalizes literal CR/CRLF before parsing text.
-        b'\r' => Some("&#13;"),
-        _ => None,
-    });
+        entries[b'\r' as usize] = "&#13;";
+        entries
+    };
+    push_escaped(buffer, value, &TEXT);
 }
 
-/// Appends `value` with `&`, `<`, `"` and `'` escaped.
 fn push_escaped_attribute(buffer: &mut String, value: &str) {
-    push_escaped(buffer, value, |byte| match byte {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'"' => Some("&quot;"),
-        b'\'' => Some("&apos;"),
-        // XML 属性の空白正規化で値が変わらないよう、制御文字は文字参照にする。
-        b'\n' => Some("&#10;"),
-        b'\r' => Some("&#13;"),
-        b'\t' => Some("&#9;"),
-        _ => None,
-    });
+    const ATTRIBUTE: [&str; 64] = {
+        let mut entries = [""; 64];
+        entries[b'&' as usize] = "&amp;";
+        entries[b'<' as usize] = "&lt;";
+        entries[b'"' as usize] = "&quot;";
+        entries[b'\'' as usize] = "&apos;";
+        // Character references preserve whitespace through XML normalization.
+        entries[b'\n' as usize] = "&#10;";
+        entries[b'\r' as usize] = "&#13;";
+        entries[b'\t' as usize] = "&#9;";
+        entries
+    };
+    push_escaped(buffer, value, &ATTRIBUTE);
 }
 
-fn push_escaped(buffer: &mut String, value: &str, entity: impl Fn(u8) -> Option<&'static str>) {
-    // Every escaped character is ASCII, and ASCII bytes never occur inside a
-    // multi-byte UTF-8 sequence, so each match is also a char boundary.
+#[inline(always)]
+fn push_escaped(buffer: &mut String, value: &str, escapes: &[&str; 64]) {
+    // Every escaped character is below '@'. The remaining bytes, including
+    // every byte of non-ASCII text, can pass through without a lookup.
     let mut start = 0;
     for (index, byte) in value.bytes().enumerate() {
-        if let Some(entity) = entity(byte) {
+        if byte >= 64 {
+            continue;
+        }
+        let entity = escapes[usize::from(byte)];
+        if !entity.is_empty() {
             buffer.push_str(&value[start..index]);
             buffer.push_str(entity);
             start = index + 1;
@@ -2148,6 +2180,18 @@ fn push_escaped(buffer: &mut String, value: &str, entity: impl Fn(u8) -> Option<
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn xml_escapes_preserve_wide_characters_and_attribute_whitespace() {
+        let value = "前&<>\"'\n\r\t@後😺";
+        let mut text = String::new();
+        let mut attr = String::new();
+        super::push_escaped_text(&mut text, value);
+        super::push_escaped_attribute(&mut attr, value);
+        assert_eq!(text, "前&amp;&lt;&gt;\"'\n&#13;\t@後😺");
+        assert_eq!(attr, "前&amp;&lt;>&quot;&apos;&#10;&#13;&#9;@後😺");
+        assert!(super::XmlAttribute::parse_plain_attributes(b" a=\"ok\" b=\"\xff\"").is_none());
+    }
+
     #[test]
     fn plain_attributes_read_as_quick_xml_reads_them() {
         use quick_xml::events::Event;

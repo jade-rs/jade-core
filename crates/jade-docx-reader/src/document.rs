@@ -4512,6 +4512,39 @@ impl TextBoxBorderStyle {
 mod tests {
 
     #[test]
+    fn direct_font_capture_refreshes_sizes_languages_and_removed_faces() {
+        use super::{RunFonts, RunProperties};
+        let mut props = RunProperties {
+            fonts: Some(RunFonts {
+                ascii: Some("Arial".into()),
+                east_asia_theme: Some("minorEastAsia".into()),
+                ..Default::default()
+            }),
+            font_size: Some(11.0),
+            language: Some("en-US".into()),
+            ..Default::default()
+        };
+        props.capture_direct_font_properties();
+        let first = &props.direct_font_properties;
+        assert!(first.known && first.language && !first.east_asia_language);
+        assert_eq!(first.fonts, props.fonts);
+        assert_eq!(first.font_size, Some(11.0));
+
+        props.fonts = None;
+        props.font_size = None;
+        props.language = None;
+        props.east_asia_language = Some("ja-JP".into());
+        props.capture_direct_font_properties();
+        let next = &props.direct_font_properties;
+        assert!(next.known && !next.language && next.east_asia_language);
+        assert!(next.fonts.is_none() && next.font_size.is_none());
+
+        props.kerning = Some(7.0);
+        props.capture_direct_font_properties();
+        assert_eq!(props.direct_font_properties.kerning, Some(7.0));
+    }
+
+    #[test]
     fn text_snapshots_include_computed_fields_without_changing_editable_text() {
         use super::{Run, RunField, RunFieldKind};
         let mut run: Run = serde_json::from_value(serde_json::json!({
@@ -6644,6 +6677,10 @@ impl PartialEq for PreservedRunProps {
 #[derive(Debug, Clone, Default)]
 pub struct DirectRunFontProperties {
     pub known: bool,
+    /// Which editing languages were stated on this run before defaults
+    /// were applied. Clearing font formatting preserves language.
+    pub language: bool,
+    pub east_asia_language: bool,
     pub font_size: Option<f32>,
     pub font_size_complex: Option<f32>,
     pub kerning: Option<f32>,
@@ -6904,15 +6941,21 @@ pub struct RunProperties {
 }
 
 impl RunProperties {
+    #[inline]
     pub fn capture_direct_font_properties(&mut self) {
-        self.direct_font_properties = DirectRunFontProperties {
-            known: true,
-            font_size: self.font_size,
-            font_size_complex: self.font_size_complex,
-            kerning: self.kerning,
-            text_scale: self.text_scale,
-            fonts: self.fonts.clone(),
-        };
+        let direct = &mut self.direct_font_properties;
+        direct.known = true;
+        direct.language = self.language.is_some();
+        direct.east_asia_language = self.east_asia_language.is_some();
+        direct.font_size = self.font_size;
+        direct.font_size_complex = self.font_size_complex;
+        direct.kerning = self.kerning;
+        direct.text_scale = self.text_scale;
+        // A run often specifies only the point size. Avoid moving the eight
+        // font slots in that case, but clear any previously captured faces.
+        if self.fonts.is_some() || direct.fonts.is_some() {
+            direct.fonts.clone_from(&self.fonts);
+        }
     }
 
     /// Drops the inherited font values a load filled in, keeping only those
