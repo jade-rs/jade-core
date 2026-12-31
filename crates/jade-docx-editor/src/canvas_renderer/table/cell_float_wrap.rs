@@ -222,6 +222,7 @@ impl CellFloatWrap {
             table,
             FloatingTableFrame {
                 page_number: 1,
+                first_paragraph: 0,
                 left,
                 right: left + frame_width,
                 top: top + y,
