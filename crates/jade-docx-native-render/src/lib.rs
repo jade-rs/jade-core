@@ -748,6 +748,10 @@ impl CanvasRenderHost for SkiaRenderHost {
         }))
     }
 
+    fn face_line_boxes(&self) -> Rc<jade_docx_layout::font_resolver::FaceLineBoxes> {
+        self.measurer.face_line_boxes()
+    }
+
     fn measure_text_metrics(&self, text: &str) -> Result<TextMetrics, JsValue> {
         let descriptor = self.painter().font_descriptor();
         let width = self.measure_text_width(text)?;

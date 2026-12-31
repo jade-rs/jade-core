@@ -11111,6 +11111,10 @@ pub trait LineWrapContext {
     fn registered_font_families(&self) -> Option<Vec<String>> {
         None
     }
+    /// Line boxes of the faces this backend has loaded, when it can read them.
+    fn face_line_boxes(&self) -> Rc<crate::font_resolver::FaceLineBoxes> {
+        Rc::default()
+    }
     /// Returns the resolved run style that provides descriptors and letter spacing.
     fn resolve_run_style(
         &self,

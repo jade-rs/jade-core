@@ -21216,6 +21216,8 @@ where
             jade_docx_layout::font_resolver::set_host_font_families(
                 self.host.painter().registered_font_families(),
             );
+        } else {
+            jade_docx_layout::font_resolver::set_host_face_line_boxes(self.host.face_line_boxes());
         }
         self.reset_page_layers(&document_rc);
         let align_is_offset = |value| {
@@ -61070,6 +61072,10 @@ where
 
     fn registered_font_families(&self) -> Option<Vec<String>> {
         self.host.painter().registered_font_families()
+    }
+
+    fn face_line_boxes(&self) -> Rc<jade_docx_layout::font_resolver::FaceLineBoxes> {
+        self.host.face_line_boxes()
     }
 
     fn measure_arabic_clusters(&self, text: &str, font: &str) -> Option<Vec<(usize, f64)>> {

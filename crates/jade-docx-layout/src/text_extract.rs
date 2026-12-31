@@ -3899,6 +3899,8 @@ fn layout_parsed_docx_lines_from_package_with_oracle_advances<C: LineWrapContext
         // Each backend owns its font inventory. Clear a previous renderer's
         // inventory when the current headless context cannot report one.
         crate::font_resolver::set_host_font_families(context.registered_font_families());
+    } else {
+        crate::font_resolver::set_host_face_line_boxes(context.face_line_boxes());
     }
     layout_document_lines_with_styles_and_oracle(
         &document,

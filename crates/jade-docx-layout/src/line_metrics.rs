@@ -4850,6 +4850,22 @@ fn word_latin_font_vertical_units(
         // the generic 1.3em fallback. Keep the existing Mac metrics exact.
         "Courier New" | "'Courier New'" => Some((1705.0, 615.0)),
         "Aptos" | "Aptos Display" => Some((1923.0, 577.0)),
+        // Word for Mac 16.118 sizes lines in these from hhea, in all four styles.
+        "Georgia" if word_layout_platform() == WordLayoutPlatform::Mac => Some((1878.0, 449.0)),
+        "Trebuchet MS" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((1923.0, 455.0))
+        }
+        // Word for Mac 16.118 adds 0.2em above Helvetica's hhea box (0.77/0.23em).
+        "Helvetica" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            Some((0.97 * 2048.0, 0.23 * 2048.0))
+        }
+        // Word for Mac 16.118 sets these in Times New Roman and Courier New.
+        "Times" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            word_latin_font_vertical_units("Times New Roman", font_descriptor)
+        }
+        "Courier" if word_layout_platform() == WordLayoutPlatform::Mac => {
+            word_latin_font_vertical_units("Courier New", font_descriptor)
+        }
         _ if word_layout_platform() == WordLayoutPlatform::Windows => {
             // Word resolves family names without ASCII case sensitivity.
             // Keep exact names on the existing fast path and leave Mac's
@@ -4872,7 +4888,11 @@ fn word_latin_font_vertical_units(
             .find(|known| family.eq_ignore_ascii_case(known))
             .and_then(|known| word_latin_font_vertical_units(known, font_descriptor))
         }
-        _ => None,
+        _ => {
+            let (bold, italic) = font_descriptor.map_or((false, false), font_descriptor_style);
+            crate::font_resolver::host_face_line_box(family, bold, italic)
+                .map(|face| (face.ascent * 2048.0, face.descent * 2048.0))
+        }
     }
 }
 
@@ -6624,6 +6644,31 @@ mod tests {
                     "{platform:?} {face}"
                 );
             }
+        }
+        set_word_layout_platform(previous);
+    }
+
+    /// First baseline and pitch of 20pt lines in Word for Mac 16.118 PDFs, whose
+    /// coordinates are rounded to 0.24pt.
+    #[test]
+    fn mac_lines_in_common_latin_faces_match_word() {
+        use super::*;
+        let previous = word_layout_platform();
+        for (family, baseline, pitch) in [
+            ("Georgia", 18.48, 22.68),
+            ("Trebuchet MS", 18.72, 23.16),
+            ("Helvetica", 19.44, 24.0),
+            ("Times", 18.72, 22.92),
+            ("Courier", 16.56, 22.68),
+        ] {
+            let descriptor = format!("20.00pt '{family}'");
+            set_word_layout_platform(WordLayoutPlatform::Mac);
+            let (ascent, _) = word_font_vertical_metrics_px(&descriptor).unwrap();
+            let line = word_latin_font_line_height_pt(&descriptor).unwrap();
+            assert!((ascent * 0.75 - baseline).abs() < 0.15, "{family} {ascent}");
+            assert!((f64::from(line) - pitch).abs() < 0.15, "{family} {line}");
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            assert!(word_font_vertical_metrics_px(&descriptor).is_none());
         }
         set_word_layout_platform(previous);
     }

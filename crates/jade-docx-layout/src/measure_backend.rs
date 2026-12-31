@@ -128,6 +128,14 @@ impl<H: LineWrapContext> LineWrapContext for WrapBackend<H> {
         }
     }
 
+    fn face_line_boxes(&self) -> std::rc::Rc<crate::font_resolver::FaceLineBoxes> {
+        match self {
+            Self::Host(host) => host.face_line_boxes(),
+            #[cfg(feature = "native-shaping")]
+            Self::Shaping(context) => context.face_line_boxes(),
+        }
+    }
+
     fn measure_arabic_clusters(&self, text: &str, font: &str) -> Option<Vec<(usize, f64)>> {
         match self {
             Self::Host(host) => host.measure_arabic_clusters(text, font),

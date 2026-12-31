@@ -284,6 +284,11 @@ pub trait CanvasRenderHost {
         None
     }
 
+    /// Line boxes of the faces the host has loaded. A browser cannot read them.
+    fn face_line_boxes(&self) -> Rc<jade_docx_layout::font_resolver::FaceLineBoxes> {
+        Rc::default()
+    }
+
     /// The host's own text measurement, when it does not ask its painter.
     fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
         None
