@@ -1934,10 +1934,7 @@ impl XmlAttribute {
             .strip_prefix(b" w:val=\"")
             .and_then(|v| v.strip_suffix(b"\""))
         {
-            if !value
-                .iter()
-                .any(|&b| matches!(b, b'"' | b'&' | b'\t' | b'\r' | b'\n'))
-            {
+            if !value.iter().any(|&b| matches!(b, 0..=0x1f | b'"' | b'&')) {
                 return Some(vec![Self {
                     name: "w:val".to_owned(),
                     value: String::from_utf8(value.to_vec()).ok()?,
@@ -1974,7 +1971,7 @@ impl XmlAttribute {
             let body = &after[1..];
             let end = body
                 .iter()
-                .position(|&byte| byte == quote || matches!(byte, b'&' | b'\t' | b'\r' | b'\n'))?;
+                .position(|&byte| byte == quote || matches!(byte, 0..=0x1f | b'&'))?;
             if body[end] != quote {
                 return None;
             }
