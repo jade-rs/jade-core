@@ -8046,6 +8046,9 @@ impl WordDocument {
     }
 
     pub(crate) fn body_index_for_surface(&self, surface_index: usize) -> Option<usize> {
+        if self.body_surface_indices.len() == self.paragraph_surfaces.len() {
+            return (surface_index < self.paragraph_surfaces.len()).then_some(surface_index);
+        }
         self.body_surface_indices.binary_search(&surface_index).ok()
     }
 
@@ -40879,34 +40882,26 @@ impl WordDocument {
         surface_index: usize,
         body_index: usize,
     ) -> bool {
-        let Ok(body_surface) = self.body_surface_indices.binary_search(&surface_index) else {
+        let Some(body_surface) = self.body_index_for_surface(surface_index) else {
             return false;
         };
+        let only_body = self.body_surface_indices.len() == self.paragraph_surfaces.len();
         self.paragraph_surfaces.remove(surface_index);
         for surface in &mut self.paragraph_surfaces[surface_index..] {
-            let path = match surface {
-                ParagraphSurface::Body { path }
-                | ParagraphSurface::Math {
-                    path: Some(path),
-                    text_box: None,
-                    note: None,
-                } => path,
-                ParagraphSurface::TextBox { host_path, .. } => host_path,
-                ParagraphSurface::Math {
-                    text_box: Some(location),
-                    ..
-                } => &mut location.host_path,
-                _ => continue,
-            };
-            if let Some(PathEntry::Element(index)) = path.first_mut() {
+            if let Some([PathEntry::Element(index), ..]) = Self::surface_body_path_mut(surface) {
                 if *index > body_index {
                     *index -= 1;
                 }
             }
         }
-        self.body_surface_indices.remove(body_surface);
-        for index in &mut self.body_surface_indices[body_surface..] {
-            *index -= 1;
+        if only_body {
+            // In a body-only document the ordinal map is 0..len.
+            self.body_surface_indices.pop();
+        } else {
+            self.body_surface_indices.remove(body_surface);
+            for index in &mut self.body_surface_indices[body_surface..] {
+                *index -= 1;
+            }
         }
         self.text_metrics_cache.get_mut().invalidate_all();
         true
@@ -42229,15 +42224,6 @@ impl WordDocument {
             &original_host_path,
             &mut original_text_boxes,
         );
-        // An equation in a text box is listed as a math surface, which names
-        // no host: the patch below cannot tell it from what follows the
-        // paragraph, kept it, and listed it twice.
-        if original_text_boxes
-            .iter()
-            .any(|surface| matches!(surface, ParagraphSurface::Math { .. }))
-        {
-            return false;
-        }
 
         let Some(body_index) = self.body_index_for_surface(surface_index) else {
             return false;
@@ -42245,10 +42231,7 @@ impl WordDocument {
         let start = surface_index + 1;
         let suffix = self.paragraph_surfaces[start..]
             .iter()
-            .position(|surface| {
-                !matches!(surface, ParagraphSurface::TextBox { host_path, .. }
-                    if host_path.as_slice() == original_path)
-            })
+            .position(|surface| Self::surface_text_box_host(surface) != Some(original_path))
             .map(|offset| start + offset)
             .unwrap_or(self.paragraph_surfaces.len());
         let mut new_text_boxes = Vec::new();
@@ -42257,12 +42240,40 @@ impl WordDocument {
         let tail_surface = start + original_text_boxes.len();
         let removed = suffix - start;
         let added = original_text_boxes.len() + 1 + new_text_boxes.len();
-        for surface in &mut self.paragraph_surfaces[suffix..] {
-            Self::bump_surface_path_after_insert(surface, prefix, insert_index);
+        // Every later top-level host moves by one. In a table only
+        // siblings in the same cell and their descendants move.
+        let rest = &mut self.paragraph_surfaces[suffix..];
+        if prefix.is_empty() {
+            for surface in rest {
+                if let Some([PathEntry::Element(index), ..]) = Self::surface_body_path_mut(surface)
+                {
+                    debug_assert!(*index >= insert_index);
+                    *index += 1;
+                }
+            }
+        } else {
+            for surface in rest {
+                if let Some(path) = Self::surface_body_path_mut(surface) {
+                    if !path.starts_with(prefix) {
+                        continue;
+                    }
+                    if let Some(PathEntry::Element(index)) = path.get_mut(prefix.len()) {
+                        if *index >= insert_index {
+                            *index += 1;
+                        }
+                    }
+                }
+            }
         }
         let tail = ParagraphSurface::Body { path: new_path };
         if removed == 0 && added == 1 {
+            let len = self.paragraph_surfaces.len();
             self.paragraph_surfaces.insert(start, tail);
+            if self.body_surface_indices.len() == len {
+                // A split without auxiliary stories extends the identity map.
+                self.body_surface_indices.push(len);
+                return true;
+            }
         } else {
             let replacement = original_text_boxes
                 .into_iter()
@@ -42281,36 +42292,20 @@ impl WordDocument {
         true
     }
 
-    fn bump_surface_path_after_insert(
-        surface: &mut ParagraphSurface,
-        prefix: &[PathEntry],
-        insert_index: usize,
-    ) {
+    fn surface_body_path_mut(surface: &mut ParagraphSurface) -> Option<&mut [PathEntry]> {
         match surface {
-            ParagraphSurface::Math { .. } => {}
-            ParagraphSurface::Body { path } => {
-                Self::bump_path_after_insert(path, prefix, insert_index);
-            }
-            ParagraphSurface::TextBox { host_path, .. } => {
-                Self::bump_path_after_insert(host_path, prefix, insert_index);
-            }
-            ParagraphSurface::Note { .. } => {}
+            ParagraphSurface::Body { path }
+            | ParagraphSurface::Math {
+                path: Some(path), ..
+            } => Some(path),
+            ParagraphSurface::TextBox { host_path, .. } => Some(host_path),
+            ParagraphSurface::Math {
+                text_box: Some(location),
+                ..
+            } => Some(&mut location.host_path),
+            _ => None,
         }
     }
-
-    fn bump_path_after_insert(path: &mut [PathEntry], prefix: &[PathEntry], insert_index: usize) {
-        // Top-level paragraphs share the empty prefix. Nested splits must
-        // only move paths belonging to the same table cell.
-        if !prefix.is_empty() && !path.starts_with(prefix) {
-            return;
-        }
-        if let Some(PathEntry::Element(idx)) = path.get_mut(prefix.len()) {
-            if *idx >= insert_index {
-                *idx = idx.saturating_add(1);
-            }
-        }
-    }
-
     /// Locates the mutable container that owns the paragraph referenced by the
     /// zero-based `remaining` counter, returning both the owning vector pointer
     /// and the element index.
@@ -78491,6 +78486,32 @@ mod tests {
     }
 
     #[test]
+    fn split_updates_equations_in_the_body_and_in_following_text_boxes() {
+        let mut host = make_paragraph("box");
+        host.runs[0].text_box = Some(crate::document::RunTextBox {
+            blocks: vec![BodyElement::from_math_paragraph(MathParagraph::default())],
+            ..Default::default()
+        });
+        let mut doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: vec![
+                    BodyElement::from_paragraph(make_paragraph("abcd")),
+                    BodyElement::from_math_paragraph(MathParagraph::default()),
+                    BodyElement::from_paragraph(host),
+                ],
+            }),
+            ..Default::default()
+        });
+        assert!(doc.math_paragraph(1).is_some() && doc.math_paragraph(3).is_some());
+        assert!(doc.split_paragraph_at(0, 2));
+        assert_eq!(doc.body_surface_indices, [0, 1, 3]);
+        assert!(doc.math_paragraph(2).is_some() && doc.math_paragraph(4).is_some());
+        let updated = doc.paragraph_surfaces.clone();
+        doc.rebuild_paragraph_surfaces();
+        assert_eq!(updated, doc.paragraph_surfaces);
+    }
+
+    #[test]
     fn split_body_paragraph_updates_surface_paths_for_table() {
         use crate::document::{StyleMap, Table, TableCell, TableRow};
 
@@ -78570,6 +78591,16 @@ mod tests {
         assert_eq!(paragraph_text(second), "World");
         assert_eq!(paragraph_text(table_paragraph), "Cell");
         assert_eq!(paragraph_text(last), "After");
+        assert_eq!(word_doc.body_surface_indices, [0, 1, 2, 3]);
+        assert!(word_doc.split_paragraph_at(2, 2));
+        assert_eq!(word_doc.body_surface_indices, [0, 1, 2, 3, 4]);
+        assert_eq!(
+            word_doc.paragraph(4).map(paragraph_text).as_deref(),
+            Some("After")
+        );
+        let updated = word_doc.paragraph_surfaces.clone();
+        word_doc.rebuild_paragraph_surfaces();
+        assert_eq!(updated, word_doc.paragraph_surfaces);
     }
 
     #[test]
