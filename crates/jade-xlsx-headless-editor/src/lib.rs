@@ -1232,7 +1232,8 @@ impl HeadlessWorkbook {
             // tables, which wait for Calculate Now.
             self.data_tables_wait =
                 self.workbook.calculation_mode == jade_xlsx_reader::CalculationMode::AutoNoTable;
-            let _ = self.recalculate();
+            // The model stays, for the next edit to evaluate in.
+            let _ = self.recalculate_with_dependencies(false, true);
             self.data_tables_wait = false;
         }
     }
@@ -2475,6 +2476,57 @@ impl HeadlessWorkbook {
             }
         }
         self.source_time_zone = self.calculation_time_zone.clone();
+        Ok(true)
+    }
+
+    /// Whether every formula holds its value still, after a write to the
+    /// package `before` that left the cells and the hidden rows as they were:
+    /// the model kept in step with that package says so, and stays in step.
+    /// `false` when there is none, or a formula now gives something else.
+    pub(crate) fn values_stand_since(
+        &mut self,
+        before: &[jade_opc::EntryFingerprint],
+    ) -> Result<bool> {
+        let Some((print, mut session)) = self.calc_session.take() else {
+            return Ok(false);
+        };
+        if print != before
+            || !self.workbook.calculation_mode.calculates_on_edit()
+            || self.workbook.full_calculation_on_load
+            || self
+                .workbook
+                .sheets
+                .iter()
+                .any(|sheet| sheet.shapes.iter().any(|shape| shape.chart.is_some()))
+        {
+            return Ok(false);
+        }
+        let manual = self.manual_filter_rows();
+        let document = self.calculation_document();
+        let outcome = jade_xlsx_calc::with_document(document, || {
+            jade_xlsx_calc::reevaluate(
+                &mut session,
+                &self.workbook,
+                &self.calculation_time_zone,
+                &manual,
+                &[],
+                false,
+            )
+        });
+        let Ok(Some(outcome)) = outcome else {
+            return Ok(false);
+        };
+        let stands = |cell: &jade_xlsx_calc::ComputedCell| {
+            self.cached_value(cell.sheet, cell.reference) == cell.value
+        };
+        if !outcome.cells.iter().all(stands) {
+            return Ok(false);
+        }
+        debug_assert!(
+            self.answers_as_a_fresh_model(&outcome, &manual),
+            "the kept model answers as a model built afresh"
+        );
+        self.calc_session = Some((jade_opc::package_fingerprint(&self.source)?, session));
         Ok(true)
     }
 

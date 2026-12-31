@@ -536,8 +536,11 @@ fn permuted_in_place(
             .and_then(|cell| cell.formula.as_ref())
             .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
         let raw = &xml[spans[source].start..spans[source].end];
+        let head = tag_end(raw);
         // Where the formula is, when the cell has one: a plain `<f>`, alone.
-        let formula_range = match (formula_at(raw), &formula) {
+        let inside = head.unwrap_or(0);
+        let found = formula_at(&raw[inside..]).map(|at| inside + at);
+        let formula_range = match (found, &formula) {
             (None, None) => Some(raw.len()..raw.len()),
             (Some(at), Some(_)) if raw[at..].starts_with("<f>") => raw[at..]
                 .find("</f>")
@@ -545,7 +548,7 @@ fn permuted_in_place(
                 .filter(|range| formula_at(&raw[range.end..]).is_none()),
             _ => None,
         };
-        let (Some(head), Some(formula_range)) = (tag_end(raw), formula_range) else {
+        let (Some(head), Some(formula_range)) = (head, formula_range) else {
             written.push_str(&relocate_cell(raw, to, style, formula.as_deref())?);
             continue;
         };
@@ -555,11 +558,20 @@ fn permuted_in_place(
             styled = Some(style);
             style_text = style.to_string();
         }
-        push_head(
-            &mut written,
-            &raw[..head],
-            [(" r=\"", &reference), (" s=\"", &style_text)],
-        );
+        match after_place_and_style(&raw[..head]) {
+            Some(rest) => {
+                written.push_str("<c r=\"");
+                written.push_str(&reference);
+                written.push_str("\" s=\"");
+                written.push_str(&style_text);
+                written.push_str(rest);
+            }
+            None => push_head(
+                &mut written,
+                &raw[..head],
+                [(" r=\"", &reference), (" s=\"", &style_text)],
+            ),
+        }
         written.push_str(&raw[head..formula_range.start]);
         if let Some(formula) = &formula {
             written.push_str("<f>");
@@ -570,6 +582,14 @@ fn permuted_in_place(
     }
     written.push_str(&xml[copied..]);
     Ok(Some(written))
+}
+
+/// What follows the style of a cell's tag written `<c r="…" s="…`, as Excel
+/// writes them; `None` for any other.
+fn after_place_and_style(head: &str) -> Option<&str> {
+    let (_, rest) = head.strip_prefix("<c r=\"")?.split_once('"')?;
+    let rest = rest.strip_prefix(" s=\"")?;
+    rest.find('"').map(|at| &rest[at..])
 }
 
 /// The sheet with the cells of `range` in the places `order` gives them.
