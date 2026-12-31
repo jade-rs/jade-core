@@ -957,7 +957,7 @@ impl HeadlessWorkbook {
         if visibility_changed {
             self.recalculate_after_edit();
         }
-        Ok(())
+        self.carry_calc_session()
     }
 
     /// Applies an automatic row fit without pinning future wrapped content.
@@ -1147,6 +1147,20 @@ impl HeadlessWorkbook {
         self.displaced = jade_opc::package_fingerprint(&self.source)
             .ok()
             .map(|print| (print, replaced));
+    }
+
+    /// Keeps the calculation model in step after `source` followed
+    /// [`Self::adopt`], when the package changed in what no formula reads —
+    /// formats, sizes, notes — so that typing next need not build it again.
+    fn carry_calc_session(&mut self) -> Result<()> {
+        let (Some((print, _)), Some((left, was))) = (&mut self.calc_session, &self.displaced)
+        else {
+            return Ok(());
+        };
+        if print == left && formulas_read_the_same(was, &self.workbook) {
+            *print = jade_opc::package_fingerprint(&self.source)?;
+        }
+        Ok(())
     }
 
     pub fn calculation_time_zone(&self) -> &str {
@@ -1385,6 +1399,7 @@ impl HeadlessWorkbook {
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
+        self.carry_calc_session()?;
         Ok(true)
     }
 
@@ -1524,6 +1539,7 @@ impl HeadlessWorkbook {
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
+        self.carry_calc_session()?;
         Ok(true)
     }
 
@@ -2178,6 +2194,12 @@ impl HeadlessWorkbook {
             jade_xlsx_reader::read_xlsx(&written).ok().as_ref(),
             "formats taken in place read as the written package does"
         );
+        // No formula reads formats here, unless values are as displayed.
+        if let Some((kept, _)) = &mut self.calc_session {
+            if *kept == print && self.workbook.full_precision {
+                kept.clone_from(&after);
+            }
+        }
         self.typed_changes = Some(TypedChanges {
             before: print,
             after,
@@ -3045,7 +3067,7 @@ impl HeadlessWorkbook {
         self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
-        Ok(())
+        self.carry_calc_session()
     }
 
     /// Puts `text` in the shape called `shape` (its name, `TextBox 1`, or
@@ -3323,6 +3345,7 @@ impl HeadlessWorkbook {
             self.adopt_written(&result.bytes)?;
             let before_bytes = std::mem::replace(&mut self.source, result.bytes);
             self.remember(before_bytes);
+            self.carry_calc_session()?;
             return Ok(SetFormatSummary {
                 sheet: self.workbook.sheets[index].name.clone(),
                 range: format_range(range),
@@ -4864,4 +4887,58 @@ fn shape_view(shape: &Shape) -> ShapeView {
         },
         text: shape.text.clone(),
     }
+}
+
+/// Whether every formula reads in `is` what it read in `was`: the two differ
+/// in no value, name, hidden row or setting. Not known, and so `false`, where
+/// one asks for how a cell looks.
+fn formulas_read_the_same(was: &Workbook, is: &Workbook) -> bool {
+    let settings = |book: &Workbook| {
+        (
+            book.date_system,
+            book.calculation_mode,
+            book.full_precision,
+            book.full_calculation_on_load,
+        )
+    };
+    let asks_for_looks = |formula: &str| formula.to_ascii_uppercase().contains("CELL(");
+    settings(was) == settings(is)
+        && is.full_precision
+        && !is.full_calculation_on_load
+        && was.iteration == is.iteration
+        && was.defined_names == is.defined_names
+        && was.pivots == is.pivots
+        && was.sheets.len() == is.sheets.len()
+        && was.sheets.iter().zip(&is.sheets).all(|(was, is)| {
+            was.name == is.name
+                && was.default_rows_hidden == is.default_rows_hidden
+                && was.filter_row_state == is.filter_row_state
+                && was.tables == is.tables
+                && was.array_formulas == is.array_formulas
+                && was.data_tables == is.data_tables
+                && was.phonetic_readings == is.phonetic_readings
+                && hidden_rows(was).eq(hidden_rows(is))
+                && holding_cells(was).eq(holding_cells(is))
+        })
+        && !is
+            .sheets
+            .iter()
+            .flat_map(holding_cells)
+            .filter_map(|(_, _, formula)| formula.as_deref())
+            .any(asks_for_looks)
+}
+
+fn hidden_rows(sheet: &Sheet) -> impl Iterator<Item = (u32, bool)> + '_ {
+    let rows = sheet.rows.iter().map(|row| (row.index, row.hidden));
+    rows.filter(|(_, hidden)| *hidden != sheet.default_rows_hidden)
+}
+
+/// The cells with something in them, and not only a format.
+fn holding_cells(
+    sheet: &Sheet,
+) -> impl Iterator<Item = (CellRef, &CellValue, &Option<String>)> + '_ {
+    let cells = sheet.rows.iter().flat_map(|row| &row.cells);
+    cells
+        .map(|cell| (cell.reference, &cell.value, &cell.formula))
+        .filter(|(_, value, formula)| !value.is_empty() || formula.is_some())
 }
