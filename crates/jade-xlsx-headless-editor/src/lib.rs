@@ -1150,17 +1150,74 @@ impl HeadlessWorkbook {
     }
 
     /// Keeps the calculation model in step after `source` followed
-    /// [`Self::adopt`], when the package changed in what no formula reads —
-    /// formats, sizes, notes — so that typing next need not build it again.
+    /// [`Self::adopt`] and nothing is to be recalculated: formats, sizes and
+    /// notes, which no formula reads, and Undo, whose values the model takes
+    /// with the next ones typed.
     fn carry_calc_session(&mut self) -> Result<()> {
-        let (Some((print, _)), Some((left, was))) = (&mut self.calc_session, &self.displaced)
+        self.carry_calc_session_to(false)
+    }
+
+    /// [`Self::carry_calc_session`], or with `evaluates` for an evaluation
+    /// that follows at once and sees to what formulas read besides cells.
+    fn carry_calc_session_to(&mut self, evaluates: bool) -> Result<()> {
+        let (Some((print, session)), Some((left, was))) = (&mut self.calc_session, &self.displaced)
         else {
             return Ok(());
         };
-        if print == left && formulas_read_the_same(was, &self.workbook) {
-            *print = jade_opc::package_fingerprint(&self.source)?;
+        if print != left {
+            return Ok(());
         }
+        let cells: usize = {
+            let rows = self.workbook.sheets.iter().flat_map(|sheet| &sheet.rows);
+            rows.map(|row| row.cells.len()).sum()
+        };
+        // Past a quarter of the cells a model built anew takes no longer, and
+        // Undo of a large change is not to wait on what the next edit needs.
+        let most = (cells / if evaluates { 4 } else { 50 }).max(1000);
+        let room = most.saturating_sub(session.waiting());
+        let Some(changes) = changed_values(was, &self.workbook, evaluates, room) else {
+            return Ok(());
+        };
+        session.put_back(changes.values, changes.formulas);
+        *print = jade_opc::package_fingerprint(&self.source)?;
         Ok(())
+    }
+
+    /// Evaluates in the model kept from before the last write, given the
+    /// values that write changed. `None` when there is none to do it in.
+    fn evaluate_in_kept_model(
+        &mut self,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> Result<Option<(jade_xlsx_calc::Recalculated, jade_xlsx_calc::Session)>> {
+        self.carry_calc_session_to(true)?;
+        let Some((print, mut session)) = self.calc_session.take() else {
+            return Ok(None);
+        };
+        if print != jade_opc::package_fingerprint(&self.source)? {
+            return Ok(None);
+        }
+        let outcome = jade_xlsx_calc::with_document(self.calculation_document(), || {
+            jade_xlsx_calc::reevaluate(
+                &mut session,
+                &self.workbook,
+                &self.calculation_time_zone,
+                manual,
+                &[],
+                true,
+            )
+        });
+        let Ok(Some(outcome)) = outcome else {
+            return Ok(None);
+        };
+        debug_assert!(
+            self.answers_as_a_fresh_model(&outcome, manual),
+            "the kept model answers as a model built afresh"
+        );
+        let outcome = jade_xlsx_calc::Recalculated {
+            cells: outcome.cells,
+            ..Default::default()
+        };
+        Ok(Some((outcome, session)))
     }
 
     pub fn calculation_time_zone(&self) -> &str {
@@ -2553,12 +2610,23 @@ impl HeadlessWorkbook {
     }
 
     /// Whether the kept model's answer is what evaluating the workbook from
-    /// its cells gives, the formulas it left alone holding their values.
+    /// its cells gives, the formulas it left alone holding their values. Where
+    /// one gives something else every time, there is nothing to compare.
     fn answers_as_a_fresh_model(
         &self,
         outcome: &jade_xlsx_calc::Reevaluated,
         manual: &BTreeMap<String, HashSet<u32>>,
     ) -> bool {
+        let changes_by_itself = |(_, _, formula): (_, _, &Option<String>)| {
+            formula.as_deref().is_some_and(|formula| {
+                let formula = formula.to_ascii_uppercase();
+                formula.contains("RAND") || formula.contains("NOW(")
+            })
+        };
+        let mut cells = self.workbook.sheets.iter().flat_map(holding_cells);
+        if cells.any(changes_by_itself) {
+            return true;
+        }
         let Ok(fresh) = jade_xlsx_calc::evaluate_with_manual_filter_rows(
             &self.workbook,
             &self.calculation_time_zone,
@@ -3580,9 +3648,16 @@ impl HeadlessWorkbook {
         Option<jade_xlsx_calc::ValueDependencies>,
     )> {
         let manual = self.manual_filter_rows();
+        let kept = if keep && !trace {
+            self.evaluate_in_kept_model(&manual)?
+        } else {
+            None
+        };
         let document = self.calculation_document();
         let (outcome, session) = jade_xlsx_calc::with_document(document, || {
-            jade_xlsx_calc::Result::Ok(if trace {
+            jade_xlsx_calc::Result::Ok(if let Some((outcome, session)) = kept {
+                (outcome, Some(session))
+            } else if trace {
                 let outcome = jade_xlsx_calc::evaluate_with_value_dependencies(
                     &self.workbook,
                     &self.calculation_time_zone,
@@ -4889,46 +4964,97 @@ fn shape_view(shape: &Shape) -> ShapeView {
     }
 }
 
-/// Whether every formula reads in `is` what it read in `was`: the two differ
-/// in no value, name, hidden row or setting. Not known, and so `false`, where
-/// one asks for how a cell looks.
-fn formulas_read_the_same(was: &Workbook, is: &Workbook) -> bool {
-    let settings = |book: &Workbook| {
-        (
-            book.date_system,
-            book.calculation_mode,
-            book.full_precision,
-            book.full_calculation_on_load,
-        )
-    };
-    let asks_for_looks = |formula: &str| {
-        let mut parts = formula.as_bytes().windows(5);
-        parts.any(|part| part.eq_ignore_ascii_case(b"CELL("))
-    };
-    settings(was) == settings(is)
+/// What an edit changed, for the calculation model to take: see
+/// [`changed_values`].
+struct ChangedValues {
+    values: Vec<(usize, CellRef, CellValue)>,
+    /// The formulas holding another cached value.
+    formulas: Vec<(usize, CellRef)>,
+}
+
+/// The plain values that differ between `was` and `is`; `None` when a formula
+/// or anything else they read does too. An evaluation that follows
+/// (`evaluates`) takes hidden rows, furigana and formats as they are then, so
+/// those may differ. `None` too when more than `most` values changed.
+fn changed_values(
+    was: &Workbook,
+    is: &Workbook,
+    evaluates: bool,
+    most: usize,
+) -> Option<ChangedValues> {
+    let settings = |book: &Workbook| (book.date_system, book.calculation_mode, book.full_precision);
+    let same = settings(was) == settings(is)
         && is.full_precision
-        && !is.full_calculation_on_load
+        && (evaluates || !(was.full_calculation_on_load || is.full_calculation_on_load))
         && was.iteration == is.iteration
+        && was.compatibility_version == is.compatibility_version
         && was.defined_names == is.defined_names
         && was.pivots == is.pivots
         && was.sheets.len() == is.sheets.len()
         && was.sheets.iter().zip(&is.sheets).all(|(was, is)| {
             was.name == is.name
-                && was.default_rows_hidden == is.default_rows_hidden
-                && was.filter_row_state == is.filter_row_state
                 && was.tables == is.tables
                 && was.array_formulas == is.array_formulas
                 && was.data_tables == is.data_tables
-                && was.phonetic_readings == is.phonetic_readings
-                && hidden_rows(was).eq(hidden_rows(is))
-                && holding_cells(was).eq(holding_cells(is))
-        })
-        && !is
-            .sheets
-            .iter()
-            .flat_map(holding_cells)
-            .filter_map(|(_, _, formula)| formula.as_deref())
-            .any(asks_for_looks)
+                && was.merges == is.merges
+                && (evaluates
+                    || was.default_rows_hidden == is.default_rows_hidden
+                        && was.filter_row_state == is.filter_row_state
+                        && was.phonetic_readings == is.phonetic_readings
+                        && hidden_rows(was).eq(hidden_rows(is)))
+        });
+    if !same {
+        return None;
+    }
+    let mut changes = ChangedValues {
+        values: Vec::new(),
+        formulas: Vec::new(),
+    };
+    for (index, (was, is)) in was.sheets.iter().zip(&is.sheets).enumerate() {
+        let plain = is.array_formulas.is_empty() && is.data_tables.is_empty();
+        let place = |at: CellRef| (at.row, at.column);
+        let (mut before, mut after) = (holding_cells(was).peekable(), holding_cells(is).peekable());
+        let mut last = None;
+        loop {
+            let at = match (before.peek(), after.peek()) {
+                (None, None) => break,
+                (Some(one), None) | (None, Some(one)) => one.0,
+                (Some(one), Some(other)) if place(one.0) <= place(other.0) => one.0,
+                (Some(_), Some(other)) => other.0,
+            };
+            // Cells out of order in the file cannot be told apart this way.
+            if last.is_some_and(|last| last >= place(at)) {
+                return None;
+            }
+            last = Some(place(at));
+            let left = before.next_if(|cell| cell.0 == at);
+            let right = after.next_if(|cell| cell.0 == at);
+            let value = right.map_or(&CellValue::Empty, |(_, value, _)| value);
+            let differs = left.map_or(&CellValue::Empty, |(_, value, _)| value) != value;
+            let reads = right.and_then(|(_, _, formula)| formula.as_deref());
+            if left.and_then(|(_, _, formula)| formula.as_deref()) != reads {
+                return None;
+            }
+            if !evaluates && reads.is_some_and(asks_for_looks) {
+                return None;
+            }
+            if differs && reads.is_some() {
+                changes.formulas.push((index, at));
+            } else if differs {
+                if !plain || changes.values.len() == most {
+                    return None;
+                }
+                changes.values.push((index, at, value.clone()));
+            }
+        }
+    }
+    Some(changes)
+}
+
+/// Whether a formula asks how a cell looks, or where the book is.
+fn asks_for_looks(formula: &str) -> bool {
+    let mut parts = formula.as_bytes().windows(5);
+    parts.any(|part| part.eq_ignore_ascii_case(b"CELL("))
 }
 
 fn hidden_rows(sheet: &Sheet) -> impl Iterator<Item = (u32, bool)> + '_ {
