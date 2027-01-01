@@ -710,3 +710,107 @@ fn a_replacement_with_paragraph_marks_keeps_its_order_around_deleted_text() {
         }
     }
 }
+
+/// The text of every paragraph, with what it is in when that is no body text.
+fn all_text(document: &WordDocument) -> String {
+    let text: Vec<String> = (0..document.paragraph_count())
+        .map(|index| {
+            let kind = if document.is_note_paragraph_surface(index) {
+                "N:"
+            } else if document.is_text_box_paragraph_surface(index) {
+                "B:"
+            } else {
+                ""
+            };
+            let runs = &document.paragraph(index).unwrap().runs;
+            let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+            format!("{kind}{text}")
+        })
+        .collect();
+    text.join("/")
+}
+
+/// What a replacement puts behind a paragraph mark is in the same cell, text
+/// box or note as the mark.
+#[test]
+fn a_replacement_behind_a_paragraph_mark_stays_where_the_mark_is() {
+    let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{}</w:tc>"#,
+            paragraph(text)
+        )
+    };
+    let table = format!(
+        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl>"#,
+        cell("甲"),
+        cell("乙")
+    );
+    let boxed = r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:90pt;height:60pt"><v:textbox><w:txbxContent><w:p><w:r><w:t>箱</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r><w:r><w:t>図</w:t></w:r></w:p>"#;
+    let tabled = format!("{}{table}{}", paragraph("表1"), paragraph("末"));
+    let boxes = format!("{boxed}{}", paragraph("次"));
+    let plain = format!("{}{}", paragraph("表1"), paragraph("次"));
+    let bold = SearchOptions {
+        replace_format: FormatFilter {
+            bold: Some(true),
+            ..Default::default()
+        },
+        ..SearchOptions::default()
+    };
+    for (body, query, template, expected) in [
+        (&plain, "1^p", "1^p注", "表1/注次"),
+        (&plain, "1^p", "1^p注^p", "表1/注/次"),
+        (&plain, "1^p", "^&注^p^p記", "表1/注//記次"),
+        (&tabled, "1^p", "1^p注", "表1/注/甲/乙/末"),
+        (&tabled, "1^p", "1^p注^p", "表1/注/甲/乙/末"),
+        (&tabled, "甲^p", "^&注", "表1/甲/注/乙/末"),
+        (&tabled, "乙^p", "乙^p注", "表1/甲/乙/注/末"),
+        (&tabled, "乙^p", "乙^p", "表1/甲/乙/末"),
+        (&boxes, "箱^p", "箱^p注", "図/B:箱/B:注/次"),
+        (&boxes, "図^p", "図^p注", "図/B:箱/注次"),
+    ] {
+        for options in [&SearchOptions::default(), &bold] {
+            let mut session = Session::with(&[]);
+            session.document = common::load(&common::package(&format!("{body}<w:sectPr/>"), &[]));
+            assert_eq!(session.replace_every(query, template, options), Ok(1));
+            assert_eq!(all_text(&session.document), expected, "{query} {template}");
+        }
+    }
+}
+
+/// A paragraph with a note is followed by the paragraph behind it, and not by
+/// the note.
+#[test]
+fn a_replacement_behind_a_paragraph_mark_leaves_the_notes_of_its_paragraph() {
+    for bold in [None, Some(true)] {
+        let options = SearchOptions {
+            replace_format: FormatFilter {
+                bold,
+                ..Default::default()
+            },
+            ..SearchOptions::default()
+        };
+        let mut session = Session::with(&["本文です。", "次の段落。", "末"]);
+        session
+            .apply_command(
+                HeadlessCommand::InsertFootnote {
+                    paragraph: 0,
+                    offset: "本文".len(),
+                    text: "注記。".into(),
+                },
+                false,
+            )
+            .unwrap();
+        let before = all_text(&session.document);
+        assert_eq!(session.replace_every("。^p", "。^p・", &options), Ok(2));
+        let expected = (before.replace("次の", "・次の")).replace("/末", "/・末");
+        assert_eq!(all_text(&session.document), expected);
+        let note = (0..session.document.paragraph_count())
+            .filter(|&index| session.document.is_note_paragraph_surface(index))
+            .flat_map(|index| session.document.paragraph(index).unwrap().runs.clone());
+        for run in note {
+            let run = run.properties.and_then(|properties| properties.bold);
+            assert_ne!(run, Some(true));
+        }
+    }
+}

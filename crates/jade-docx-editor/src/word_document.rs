@@ -25201,8 +25201,13 @@ impl WordDocument {
     /// Whether deleting the mark of paragraph `index` joins it with the next
     /// paragraph of its story ([`Self::story_neighbor`]).
     pub(crate) fn joins_next_paragraph(&self, index: usize) -> bool {
+        self.joined_paragraph(index).is_some()
+    }
+
+    /// The paragraph that deleting the mark of paragraph `index` joins to it.
+    pub(crate) fn joined_paragraph(&self, index: usize) -> Option<usize> {
         self.story_neighbor(index, true)
-            .is_some_and(|next| self.paragraphs_share_a_container(index, next))
+            .filter(|&next| self.paragraphs_share_a_container(index, next))
     }
 
     /// The paragraph that `index` joins with when its mark (`forward`) or the

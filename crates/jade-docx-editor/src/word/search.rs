@@ -1162,13 +1162,13 @@ pub trait WordSearch: WordSession {
         template: &str,
         options: &SearchOptions,
     ) -> Result<Position, String> {
-        let commands = replace_commands(hit, template, options)?;
-        let end = ReplacementEnd::of(self.word_document(), hit.end);
+        let (commands, end) = replace_commands(self.word_document(), hit, template, options)?;
+        let end = ReplacementEnd::of(self.word_document(), end);
         if !commands.is_empty() {
             self.apply_commands(commands, false)?;
         }
         let at = end.place(self.word_document());
-        let format = format_commands(hit, template, options, at);
+        let format = format_commands(self.word_document(), hit, template, options, at);
         if !format.is_empty() {
             self.apply_commands(format, false)?;
         }
@@ -1212,7 +1212,7 @@ pub trait WordSearch: WordSession {
         let hits = self.search(query, options).map_err(|error| error.0)?;
         let mut commands = Vec::new();
         for hit in hits.iter().rev() {
-            commands.extend(replace_commands(hit, template, options)?);
+            commands.extend(replace_commands(self.word_document(), hit, template, options)?.0);
         }
         Ok((hits.len(), commands))
     }
@@ -1310,8 +1310,10 @@ pub fn formats_replacement(template: &str, options: &SearchOptions) -> bool {
     !template.is_empty() && !options.replace_format.is_empty()
 }
 
-/// The commands that format what replaced `hit` and ends at `end`.
+/// The commands that format what replaced `hit` and ends at `end`, and not the
+/// notes and text boxes of the paragraphs it is in.
 fn format_commands(
+    document: &WordDocument,
     hit: &SearchHit,
     template: &str,
     options: &SearchOptions,
@@ -1321,7 +1323,24 @@ fn format_commands(
         return Vec::new();
     }
     let paragraph_style = hit.start.0 != end.0 || (hit.start.1 == 0 && hit.found.ends_with('\r'));
-    (options.replace_format).commands(hit.start, end, paragraph_style)
+    let story = ReplacementEnd::story_of(document, hit.start.0);
+    // Nothing of a paragraph that it ends in front of is its own.
+    let last = end.0 - usize::from(end.1 == 0 && end.0 > hit.start.0);
+    let paragraphs: Vec<usize> = (hit.start.0..=last)
+        .filter(|&index| ReplacementEnd::story_of(document, index) == story)
+        .collect();
+    (paragraphs.chunk_by(|left, right| left + 1 == *right))
+        .flat_map(|paragraphs| {
+            let (first, last) = (paragraphs[0], paragraphs[paragraphs.len() - 1]);
+            let from = if first == hit.start.0 { hit.start.1 } else { 0 };
+            let to = if last == end.0 {
+                end.1
+            } else {
+                document.rendered_paragraph_len(last)
+            };
+            (options.replace_format).commands((first, from), (last, to), paragraph_style)
+        })
+        .collect()
 }
 
 /// Where a replacement ends, by what is behind it, which it leaves alone.
@@ -1366,17 +1385,18 @@ impl ReplacementEnd {
 }
 
 /// The commands that replace `hit`, each at a place the ones before it leave
-/// as it was.
+/// as it was, and where the text begins that the replacement is in front of.
 fn replace_commands(
+    document: &WordDocument,
     hit: &SearchHit,
     template: &str,
     options: &SearchOptions,
-) -> Result<Vec<HeadlessCommand>, String> {
+) -> Result<(Vec<HeadlessCommand>, Position), String> {
     // 書式 alone: the text stays as it is.
     if template.is_empty() && !options.replace_format.is_empty() {
         let commands =
             (options.replace_format).commands(hit.start, hit.end, hit.found.contains('\r'));
-        return Ok(commands);
+        return Ok((commands, hit.end));
     }
     let mut objects = 0;
     let found: Vec<char> = hit
@@ -1420,14 +1440,27 @@ fn replace_commands(
             }
         }
     }
-    // A paragraph mark at the end of both is the same one.
+    let mut commands = Vec::new();
+    let mut behind = hit.end;
+    // The paragraph mark that ends the match stays as the last one of the
+    // replacement: the text after it is the next paragraph's. Where there is
+    // none to go on in, as at the end of a cell, all of it goes in front.
     if let (Some(mark), Some((_, end, text))) = (hit.last_mark, pieces.last_mut()) {
-        if text.ends_with('\r') {
-            text.pop();
-            *end = mark;
+        if let Some((lines, last)) = text.rsplit_once('\r') {
+            let next = document.joined_paragraph(mark.0).map(|next| (next, 0));
+            (*end, behind) = (mark, next.unwrap_or(mark));
+            if next.is_some() || last.is_empty() {
+                if !last.is_empty() {
+                    commands.push(HeadlessCommand::InsertText {
+                        paragraph: behind.0,
+                        offset: 0,
+                        text: last.to_string(),
+                    });
+                }
+                *text = lines.to_string();
+            }
         }
     }
-    let mut commands = Vec::new();
     for (start, end, text) in pieces.iter().rev() {
         let mut lines = text.split('\r');
         let first = lines.next().unwrap_or_default();
@@ -1464,7 +1497,7 @@ fn replace_commands(
             });
         }
     }
-    Ok(commands)
+    Ok((commands, behind))
 }
 
 #[cfg(test)]
@@ -1613,19 +1646,5 @@ mod tests {
             Some(((0, 1), (1, 1))),
         );
         assert_eq!(within.chars.iter().collect::<String>(), "b\rc");
-    }
-
-    #[test]
-    fn a_replacement_with_paragraph_marks_splits() {
-        let hit = SearchHit {
-            start: (2, 3),
-            end: (2, 5),
-            found: "xy".to_string(),
-            groups: vec![None],
-            objects: Vec::new(),
-            last_mark: None,
-        };
-        let commands = replace_commands(&hit, "1^p2", &SearchOptions::default()).unwrap();
-        assert_eq!(commands.len(), 3);
     }
 }
