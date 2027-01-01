@@ -602,3 +602,29 @@ fn a_new_table_does_not_style_one_that_names_an_undefined_style() {
         assert_eq!(table(1).style_name, table(2).style_name);
     }
 }
+
+#[test]
+fn a_merged_cell_turned_into_text_leaves_a_line_with_the_default_spacing() {
+    let body = table(&[2000], "", &[&[(2000, "a")], &[(2000, "b")]]);
+    let mut session = open_styled(&body, TABLE_STYLE, "");
+    apply(
+        &mut session,
+        json!({"type": "merge_table_cells", "table_order_index": 0, "selected_cells": [
+            {"row": 0, "column": 0, "column_span": 1}, {"row": 1, "column": 0, "column_span": 1}]}),
+    );
+    apply(
+        &mut session,
+        json!({"type": "convert_table_to_text", "table_order_index": 0, "separator": "tab"}),
+    );
+    let spacing = |document: &WordDocument| -> Vec<Option<f64>> {
+        (0..document.paragraph_count())
+            .map(|index| {
+                let properties = document.paragraph(index)?.properties.as_ref()?;
+                properties.spacing.as_ref()?.after.map(f64::from)
+            })
+            .collect()
+    };
+    let live = spacing(&session.document);
+    assert!(live.iter().all(|after| *after == Some(10.0)), "{live:?}");
+    assert_eq!(live, spacing(&session.reopened()));
+}

@@ -17,6 +17,7 @@
 //! view shows: a match runs across a deletion the view hides, and none is in
 //! one.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::document::RunProperties;
@@ -987,6 +988,16 @@ pub struct SearchHit {
     pub last_mark: Option<Position>,
 }
 
+impl SearchHit {
+    fn move_paragraphs(&mut self, moved: impl Fn(usize) -> usize) {
+        let places = [&mut self.start, &mut self.end].into_iter();
+        let objects = (self.objects.iter_mut()).flat_map(|(start, end)| [start, end]);
+        for place in places.chain(objects).chain(&mut self.last_mark) {
+            place.0 = moved(place.0);
+        }
+    }
+}
+
 /// The paragraphs of a document a scope searches.
 pub fn scope_paragraphs(document: &WordDocument, scope: Scope) -> Vec<usize> {
     (0..document.paragraph_count())
@@ -998,6 +1009,27 @@ pub fn scope_paragraphs(document: &WordDocument, scope: Scope) -> Vec<usize> {
             Scope::Notes => document.is_note_paragraph_surface(index),
         })
         .collect()
+}
+
+/// `paragraphs` in the runs that join when their marks are deleted: a match
+/// goes on from one paragraph to the next within a cell, a text box, a note or
+/// the body between two tables, and not out of it.
+fn joined_runs(document: &WordDocument, paragraphs: &[usize]) -> Vec<Vec<usize>> {
+    let mut left: BTreeSet<usize> = paragraphs.iter().copied().collect();
+    let mut runs = Vec::new();
+    while let Some(first) = left.pop_first() {
+        let mut run = vec![first];
+        let mut last = first;
+        while let Some(next) = document.joined_paragraph(last) {
+            if !left.remove(&next) {
+                break;
+            }
+            run.push(next);
+            last = next;
+        }
+        runs.push(run);
+    }
+    runs
 }
 
 /// The run properties of the character at document `offset` of a paragraph.
@@ -1038,7 +1070,7 @@ pub trait WordSearch: WordSession {
             }),
             _ => None,
         };
-        let mut paragraphs = scope_paragraphs(document, options.scope);
+        let paragraphs = scope_paragraphs(document, options.scope);
         // 書式 alone: the runs that have it.
         if query.is_empty() {
             if options.format.is_empty() {
@@ -1047,35 +1079,53 @@ pub trait WordSearch: WordSession {
             return Ok(format_runs(self, &paragraphs, &options.format, within));
         }
         let pattern = Pattern::compile(query, options)?;
-        if let Some(first) = pattern
-            .first_char()
-            .filter(|_| pattern.stays_in_a_paragraph())
-        {
-            let fold = Fold::of(options);
-            let normal = fold.normal(first);
-            // Paragraphs joined by hidden marks read as one: a match can run
-            // on into the next, and a word begin in the one before.
-            paragraphs = paragraphs
-                .chunk_by(|&index, _| self.paragraph_mark_hidden(index))
-                .filter(|joined| {
-                    joined.iter().any(|&index| {
-                        let shown = self.shown_text(index);
-                        let text = shown.as_str();
-                        text.contains(first) || text.chars().any(|ch| fold.normal(ch) == normal)
+        let first = (pattern.first_char()).filter(|_| pattern.stays_in_a_paragraph());
+        let fold = Fold::of(options);
+        let normal = first.map(|first| fold.normal(first));
+        let mut hits = Vec::new();
+        for mut paragraphs in joined_runs(document, &paragraphs) {
+            if let (Some(first), Some(normal)) = (first, normal) {
+                // Paragraphs joined by hidden marks read as one: a match can
+                // run on into the next, and a word begin in the one before.
+                paragraphs = paragraphs
+                    .chunk_by(|&index, _| self.paragraph_mark_hidden(index))
+                    .filter(|joined| {
+                        joined.iter().any(|&index| {
+                            let shown = self.shown_text(index);
+                            let text = shown.as_str();
+                            text.contains(first) || text.chars().any(|ch| fold.normal(ch) == normal)
+                        })
                     })
-                })
-                .flatten()
-                .copied()
-                .collect();
+                    .flatten()
+                    .copied()
+                    .collect();
+            }
+            if !paragraphs.is_empty() {
+                hits.extend(self.search_run(&paragraphs, &pattern, options, within));
+            }
         }
+        hits.sort_by_key(|hit| hit.start);
+        Ok(hits)
+    }
+
+    /// The matches in `paragraphs`, which join into one.
+    fn search_run(
+        &self,
+        paragraphs: &[usize],
+        pattern: &Pattern,
+        options: &SearchOptions,
+        within: Option<(Position, Position)>,
+    ) -> Vec<SearchHit> {
+        let document = self.word_document();
         let flat = FlatText::build_joined(
-            &paragraphs,
+            paragraphs,
             |index| self.shown_text(index),
-            |index| self.paragraph_mark_hidden(index),
+            // What ends a cell is no paragraph mark to Word's search.
+            |index| self.paragraph_mark_hidden(index) || document.ends_a_cell(index),
             options,
             within,
         );
-        let hits = find_in(&flat.chars, &pattern, options)
+        find_in(&flat.chars, pattern, options)
             .into_iter()
             .map(|found| SearchHit {
                 start: flat.places[found.start],
@@ -1123,8 +1173,7 @@ pub trait WordSearch: WordSession {
                     })
                 }
             })
-            .collect();
-        Ok(hits)
+            .collect()
     }
 
     /// The match 次を検索 goes to from `from` (the caret, or the end of the
@@ -1186,35 +1235,82 @@ pub trait WordSearch: WordSession {
         template: &str,
         options: &SearchOptions,
     ) -> Result<usize, String> {
-        if formats_replacement(template, options) {
-            let hits = self.search(query, options).map_err(|error| error.0)?;
-            for hit in hits.iter().rev() {
-                self.replace_hit(hit, template, options)?;
+        let hits = self.search(query, options).map_err(|error| error.0)?;
+        let count = hits.len();
+        // A match in the body can have text boxes between its paragraphs: what
+        // is added there moves the paragraphs behind, and not the other way.
+        let (boxed, mut others): (Vec<_>, Vec<_>) = (hits.into_iter())
+            .partition(|hit| (self.word_document()).is_text_box_paragraph_surface(hit.start.0));
+        let unboxed = |document: &WordDocument| -> Vec<usize> {
+            (0..document.paragraph_count())
+                .filter(|&index| !document.is_text_box_paragraph_surface(index))
+                .collect()
+        };
+        if !boxed.is_empty() && !others.is_empty() {
+            let before = unboxed(self.word_document());
+            self.replace_hits(&boxed, template, options)?;
+            let after = unboxed(self.word_document());
+            for hit in &mut others {
+                hit.move_paragraphs(|index| {
+                    (before.binary_search(&index).ok())
+                        .and_then(|at| after.get(at).copied())
+                        .unwrap_or(index)
+                });
             }
-            return Ok(hits.len());
+        } else {
+            others.extend(boxed);
         }
-        let (count, commands) = self.replace_every_commands(query, template, options)?;
-        if !commands.is_empty() {
-            self.apply_final_commands(commands)?;
-        }
+        self.replace_hits(&others, template, options)?;
         Ok(count)
     }
 
+    /// Replaces `hits`, none of which is inside another, last first.
+    fn replace_hits(
+        &mut self,
+        hits: &[SearchHit],
+        template: &str,
+        options: &SearchOptions,
+    ) -> Result<(), String> {
+        if formats_replacement(template, options) {
+            for hit in hits.iter().rev() {
+                self.replace_hit(hit, template, options)?;
+            }
+            return Ok(());
+        }
+        let mut commands = Vec::new();
+        for hit in hits.iter().rev() {
+            commands.extend(replace_commands(self.word_document(), hit, template, options)?.0);
+        }
+        if !commands.is_empty() {
+            self.apply_final_commands(commands)?;
+        }
+        Ok(())
+    }
+
     /// How many matches [`Self::replace_every`] replaces, and the commands it
-    /// does it with, for a replacement that is not formatted
-    /// ([`formats_replacement`]).
+    /// does it with, when those of one go by the document as it is.
     fn replace_every_commands(
         &self,
         query: &str,
         template: &str,
         options: &SearchOptions,
-    ) -> Result<(usize, Vec<HeadlessCommand>), String> {
+    ) -> Result<Option<(usize, Vec<HeadlessCommand>)>, String> {
+        if formats_replacement(template, options) {
+            return Ok(None);
+        }
+        let document = self.word_document();
         let hits = self.search(query, options).map_err(|error| error.0)?;
+        let boxed = (hits.iter())
+            .filter(|hit| document.is_text_box_paragraph_surface(hit.start.0))
+            .count();
+        if boxed > 0 && boxed < hits.len() {
+            return Ok(None);
+        }
         let mut commands = Vec::new();
         for hit in hits.iter().rev() {
-            commands.extend(replace_commands(self.word_document(), hit, template, options)?.0);
+            commands.extend(replace_commands(document, hit, template, options)?.0);
         }
-        Ok((hits.len(), commands))
+        Ok(Some((hits.len(), commands)))
     }
 }
 
@@ -1306,7 +1402,7 @@ fn object_char(n: usize) -> char {
 
 /// Whether the text that replaces a match is formatted. Where it is shows
 /// only once it is in: text the view hides can stay in the match.
-pub fn formats_replacement(template: &str, options: &SearchOptions) -> bool {
+fn formats_replacement(template: &str, options: &SearchOptions) -> bool {
     !template.is_empty() && !options.replace_format.is_empty()
 }
 
@@ -1338,7 +1434,20 @@ fn format_commands(
             } else {
                 document.rendered_paragraph_len(last)
             };
-            (options.replace_format).commands((first, from), (last, to), paragraph_style)
+            if (first, from) < (last, to) {
+                return (options.replace_format).commands(
+                    (first, from),
+                    (last, to),
+                    paragraph_style,
+                );
+            }
+            // Of an empty paragraph only the style.
+            let style = (options.replace_format.style.clone()).filter(|_| paragraph_style);
+            FormatFilter {
+                style,
+                ..FormatFilter::default()
+            }
+            .commands((first, from), (last, to), true)
         })
         .collect()
 }
@@ -1442,13 +1551,21 @@ fn replace_commands(
     }
     let mut commands = Vec::new();
     let mut behind = hit.end;
-    // The paragraph mark that ends the match stays as the last one of the
-    // replacement: the text after it is the next paragraph's. Where there is
-    // none to go on in, as at the end of a cell, all of it goes in front.
     if let (Some(mark), Some((_, end, text))) = (hit.last_mark, pieces.last_mut()) {
+        let next = document.joined_paragraph(mark.0);
+        behind = next.map_or(mark, |next| (next, 0));
+        // The mark goes where the next paragraph can be joined: not at the end
+        // of the document or a text box, or in front of a table or its notes.
+        *end = if next == Some(mark.0 + 1) {
+            behind
+        } else {
+            mark
+        };
+        // The last mark of the replacement is the one that is there: the text
+        // after it is the next paragraph's. Where there is none to go on in,
+        // all of it goes in front.
         if let Some((lines, last)) = text.rsplit_once('\r') {
-            let next = document.joined_paragraph(mark.0).map(|next| (next, 0));
-            (*end, behind) = (mark, next.unwrap_or(mark));
+            *end = mark;
             if next.is_some() || last.is_empty() {
                 if !last.is_empty() {
                     commands.push(HeadlessCommand::InsertText {
@@ -1459,6 +1576,8 @@ fn replace_commands(
                 }
                 *text = lines.to_string();
             }
+        } else if *end == mark && next.is_some() {
+            behind = mark;
         }
     }
     for (start, end, text) in pieces.iter().rev() {

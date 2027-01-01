@@ -850,6 +850,21 @@ impl WordDocument {
             }
         }
 
+        // The empty paragraph a merge left in a cell has no properties yet.
+        // Out of the table it is a line of its own, spaced by the defaults.
+        for body in body_index..body_index + counts.iter().flatten().sum::<usize>() {
+            let Some(index) = self.surface_of_top_level_element(body).filter(|&index| {
+                self.paragraph(index)
+                    .is_some_and(|paragraph| paragraph.properties.is_none())
+            }) else {
+                continue;
+            };
+            let inherited = self.inherited_paragraph_properties(index, None);
+            if let Some(paragraph) = self.paragraph_mut(index) {
+                paragraph.properties = inherited;
+            }
+        }
+
         // Each row's cells become one paragraph, last row first so the body
         // positions before it hold.
         let Separator::Text(separator) = separator else {

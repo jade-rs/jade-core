@@ -454,7 +454,8 @@ fn a_language_is_set_and_detected() {
 }
 
 /// The search leaves out the paragraphs that cannot hold a match; it finds
-/// what a search of the whole text does.
+/// what a search of the whole text does, but for the marks that end a cell or
+/// are in front of one.
 #[test]
 fn a_search_finds_what_is_in_the_whole_text() {
     let bytes = include_bytes!("../../../public/fixtures/yokohama.docx");
@@ -495,12 +496,22 @@ fn a_search_finds_what_is_in_the_whole_text() {
         };
         let flat = FlatText::build(&paragraphs, text_of, &options, None);
         let pattern = Pattern::compile(query, &options).expect("a query");
+        let at_a_table = |start: usize, end: usize| {
+            let next = (start + 1).min(document.paragraph_count() - 1);
+            query.contains("^p")
+                && [start, end, next]
+                    .into_iter()
+                    .any(|index| document.paragraph_is_in_table(index))
+        };
         let expected: Vec<_> = find_in(&flat.chars, &pattern, &options)
             .iter()
             .map(|found| (flat.places[found.start], flat.end_place(found.end)))
+            .filter(|(start, end)| !at_a_table(start.0, end.0))
             .collect();
         let hits = session.search(query, &options).expect("a query");
-        let found: Vec<_> = hits.iter().map(|hit| (hit.start, hit.end)).collect();
+        let found: Vec<_> = (hits.iter().map(|hit| (hit.start, hit.end)))
+            .filter(|(start, end)| !at_a_table(start.0, end.0))
+            .collect();
         assert_eq!(found, expected, "{query}");
         assert_eq!(found.is_empty(), query == "存在しない語", "{query}");
     }
@@ -763,9 +774,6 @@ fn a_replacement_behind_a_paragraph_mark_stays_where_the_mark_is() {
         (&plain, "1^p", "^&注^p^p記", "表1/注//記次"),
         (&tabled, "1^p", "1^p注", "表1/注/甲/乙/末"),
         (&tabled, "1^p", "1^p注^p", "表1/注/甲/乙/末"),
-        (&tabled, "甲^p", "^&注", "表1/甲/注/乙/末"),
-        (&tabled, "乙^p", "乙^p注", "表1/甲/乙/注/末"),
-        (&tabled, "乙^p", "乙^p", "表1/甲/乙/末"),
         (&boxes, "箱^p", "箱^p注", "図/B:箱/B:注/次"),
         (&boxes, "図^p", "図^p注", "図/B:箱/注次"),
     ] {
@@ -813,4 +821,129 @@ fn a_replacement_behind_a_paragraph_mark_leaves_the_notes_of_its_paragraph() {
             assert_ne!(run, Some(true));
         }
     }
+}
+
+/// The end of a table cell is no paragraph mark to a search, and a match does
+/// not go on from one cell to the next.
+#[test]
+fn a_search_does_not_leave_the_cell_it_is_in() {
+    let paragraph = |text: &str| match text {
+        "" => "<w:p/>".to_string(),
+        _ => format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"),
+    };
+    let cell = |texts: &[&str]| {
+        let paragraphs: String = texts.iter().map(|text| paragraph(text)).collect();
+        format!(r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{paragraphs}</w:tc>"#)
+    };
+    let body = format!(
+        r#"{}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl>{}{}<w:sectPr/>"#,
+        paragraph("前"),
+        cell(&["甲", "", "乙"]),
+        cell(&[""]),
+        paragraph("後"),
+        paragraph("")
+    );
+    let wildcards = SearchOptions {
+        wildcards: true,
+        ..SearchOptions::default()
+    };
+    let plain = SearchOptions::default();
+    for (query, template, options, count, expected) in [
+        ("^p^p", "^p", &plain, 2, "前/甲/乙//後/"),
+        ("^13{2,}", "^p", &wildcards, 2, "前/甲/乙//後/"),
+        ("乙^p", "丙", &plain, 0, "前/甲//乙//後/"),
+        ("乙^p^p", "丙", &plain, 0, "前/甲//乙//後/"),
+        ("前^p甲", "丙", &plain, 0, "前/甲//乙//後/"),
+        ("甲^p^p乙", "丙", &plain, 1, "前/丙//後/"),
+    ] {
+        let mut session = Session::with(&[]);
+        session.document = common::load(&common::package(&body, &[]));
+        assert_eq!(
+            session.replace_every(query, template, options),
+            Ok(count),
+            "{query}"
+        );
+        assert_eq!(all_text(&session.document), expected, "{query}");
+    }
+}
+
+/// A replacement that leaves a paragraph empty can have a format too.
+#[test]
+fn a_formatted_replacement_can_leave_no_text_in_a_paragraph() {
+    let bold = SearchOptions {
+        replace_format: FormatFilter {
+            bold: Some(true),
+            ..Default::default()
+        },
+        ..SearchOptions::default()
+    };
+    for (query, template, expected) in [
+        ("^p^p", "^p", "本。/次"),
+        ("。^p", "^p", "本//次"),
+        ("^p", "^p", "本。//次"),
+        ("^p", "^&", "本。//次"),
+    ] {
+        let mut session = Session::with(&["本。", "", "次"]);
+        assert!(session.replace_every(query, template, &bold).is_ok());
+        assert_eq!(
+            all_text(&session.document),
+            expected,
+            "{query} -> {template}"
+        );
+    }
+}
+
+/// What a match in the body gets stays out of a text box of the same paragraph
+/// that has a match of its own.
+#[test]
+fn replacements_in_a_text_box_and_around_it_keep_apart() {
+    let body = r#"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:90pt;height:60pt"><v:textbox><w:txbxContent><w:p><w:r><w:t>箱。</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r><w:r><w:t>図。</w:t></w:r></w:p><w:p><w:r><w:t>次</w:t></w:r></w:p><w:sectPr/>"#;
+    for bold in [None, Some(true)] {
+        let options = SearchOptions {
+            replace_format: FormatFilter {
+                bold,
+                ..Default::default()
+            },
+            ..SearchOptions::default()
+        };
+        let mut session = Session::with(&[]);
+        session.document = common::load(&common::package(body, &[]));
+        assert_eq!(session.replace_every("。^p", "。^p・", &options), Ok(2));
+        assert_eq!(all_text(&session.document), "図。/B:箱。/B:・/・次");
+    }
+}
+
+/// The caret stays where the replacement ends.
+#[test]
+fn the_caret_stays_in_front_of_a_mark_that_a_replacement_keeps() {
+    let mut session = Session::with(&["本文。", "次"]);
+    session
+        .apply_command(
+            HeadlessCommand::InsertFootnote {
+                paragraph: 0,
+                offset: "本".len(),
+                text: "注記".into(),
+            },
+            false,
+        )
+        .unwrap();
+    let options = SearchOptions::default();
+    let hit = session.search("。^p", &options).unwrap().remove(0);
+    let at = session.replace_hit(&hit, "Z", &options).unwrap();
+    assert!(!session.document.is_note_paragraph_surface(at.0), "{at:?}");
+    session
+        .apply_command(
+            HeadlessCommand::InsertText {
+                paragraph: at.0,
+                offset: at.1,
+                text: "K".into(),
+            },
+            false,
+        )
+        .unwrap();
+    assert!(
+        all_text(&session.document).contains("ZK"),
+        "{}",
+        all_text(&session.document)
+    );
 }

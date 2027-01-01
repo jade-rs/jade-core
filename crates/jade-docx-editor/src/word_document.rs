@@ -25210,6 +25210,33 @@ impl WordDocument {
             .filter(|&next| self.paragraphs_share_a_container(index, next))
     }
 
+    /// Whether the mark of paragraph `index` is the end of a table cell.
+    pub(crate) fn ends_a_cell(&self, index: usize) -> bool {
+        let path = |index: usize| match self.paragraph_surfaces.get(index)? {
+            ParagraphSurface::Body { path }
+            | ParagraphSurface::Note { path, .. }
+            | ParagraphSurface::TextBox {
+                block_path: path, ..
+            } => Some(path),
+            ParagraphSurface::Math(location) => match location {
+                MathLocation::Body(path) => Some(path),
+                MathLocation::TextBox(location) => Some(&location.block_path),
+                MathLocation::Note(location) => Some(&location.path),
+            },
+        };
+        let Some((_, cell)) = path(index).and_then(|path| path.split_last()) else {
+            return false;
+        };
+        // A table in the cell can follow the paragraph.
+        let goes_on = || {
+            self.story_neighbor(index, true).is_some_and(|next| {
+                self.paragraphs_share_a_story(index, next)
+                    && path(next).is_some_and(|next| next.starts_with(cell))
+            })
+        };
+        matches!(cell.last(), Some(PathEntry::TableCell { .. })) && !goes_on()
+    }
+
     /// The paragraph that `index` joins with when its mark (`forward`) or the
     /// previous paragraph's mark is deleted: the neighbouring surface, past
     /// the stories other paragraphs host between the two — the footnotes
@@ -51194,16 +51221,64 @@ impl WordDocument {
                         children,
                     )));
                 }
-                BodyElement::Table(table) => {
-                    for row in &table.rows {
-                        for cell in &row.cells {
-                            Self::append_text_box_content_elements(doc, &cell.blocks, out);
-                        }
-                    }
-                }
+                BodyElement::Table(table) => out.push(XmlNode::Element(
+                    Self::create_text_box_table_element(doc, table),
+                )),
                 BodyElement::Math(_) => {}
             }
         }
+    }
+
+    /// A table in a text box written anew. Its cells take their content the
+    /// way the box does, with the list, indent and alignment of a paragraph.
+    fn create_text_box_table_element(doc: &mut DocxXmlDocument, table: &Table) -> XmlElement {
+        let mut frame = table.clone();
+        // No XML is left to take its borders and margins back from.
+        frame.node_id = None;
+        for cell in frame.rows.iter_mut().flat_map(|row| &mut row.cells) {
+            cell.blocks.clear();
+        }
+        let mut element = Self::create_table_element(doc, &mut frame);
+        if let (Some(style), Some(XmlNode::Element(properties))) =
+            (table.style_name.as_ref(), element.children.first_mut())
+        {
+            let style = doc.create_element(
+                "w:tblStyle",
+                vec![XmlAttribute {
+                    name: "w:val".to_string(),
+                    value: style.clone(),
+                }],
+                Vec::new(),
+            );
+            properties.children.insert(0, XmlNode::Element(style));
+        }
+        fn elements_named<'a>(
+            children: &'a mut [XmlNode],
+            name: &'static str,
+        ) -> impl Iterator<Item = &'a mut XmlElement> {
+            children.iter_mut().filter_map(move |child| match child {
+                XmlNode::Element(element) if element.name == name => Some(element),
+                _ => None,
+            })
+        }
+        let cells = elements_named(&mut element.children, "w:tr")
+            .flat_map(|row| elements_named(&mut row.children, "w:tc"));
+        for (element, cell) in cells.zip(table.rows.iter().flat_map(|row| &row.cells)) {
+            let mut content = Vec::new();
+            Self::append_text_box_content_elements(doc, &cell.blocks, &mut content);
+            // A cell ends with a paragraph: the empty one it was made with
+            // stays when the model has none there.
+            if matches!(content.last(), Some(XmlNode::Element(last)) if last.name == "w:p") {
+                element.children.pop();
+            }
+            let end = element
+                .children
+                .iter()
+                .position(|child| matches!(child, XmlNode::Element(p) if p.name == "w:p"))
+                .unwrap_or(element.children.len());
+            element.children.splice(end..end, content);
+        }
+        element
     }
 
     fn build_run_reference_nodes(doc: &mut DocxXmlDocument, run: &Run) -> Vec<XmlNode> {
