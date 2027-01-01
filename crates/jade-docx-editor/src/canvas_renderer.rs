@@ -26478,6 +26478,12 @@ where
                 .borrow_mut()
                 .forget(paragraph_index);
         }
+        // Everything the edited paragraph paints goes into the cleared band,
+        // also a floating object it paints after its lines and the space
+        // below them, when `current_y` is already past the band.
+        let saved_band_in_edited = self.band_redraw_in_edited_paragraph;
+        self.band_redraw_in_edited_paragraph |= self.band_redraw_plan.is_some()
+            && self.band_redraw_edited_paragraph == Some(paragraph_index);
         let result = self.render_paragraph_with_numbering_inner(
             paragraph,
             options,
@@ -26488,6 +26494,7 @@ where
             body_element_index,
             section_index,
         );
+        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
         if std::mem::take(&mut self.paragraph_replayed) {
             // The replay set its own fonts and colours on the painter. Without
             // this, the next painted paragraph trusts the ones set before it,
