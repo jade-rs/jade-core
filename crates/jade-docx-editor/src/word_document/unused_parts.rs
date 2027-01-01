@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use jade_docx_reader::OpenXmlPackage;
 use quick_xml::events::Event;
+use rustc_hash::FxHashSet;
 
 /// The relationships a part names by id, by the last segment of their type.
 /// Others (styles, comments, settings, custom XML data) are used without being
@@ -54,19 +55,27 @@ pub(super) fn drop_unused(
     let mut candidates = Vec::new();
     for source in sources {
         let rels_path = jade_opc::rels_part_name(&source);
-        let Some(rels) = text(package, overrides, &rels_path).map(Cow::into_owned) else {
+        let (Some(rels), Some(content)) = (
+            bytes(package, overrides, &rels_path),
+            bytes(package, overrides, &source),
+        ) else {
             continue;
         };
-        let Some(content) = text(package, overrides, &source) else {
+        if names_every_relationship(content, rels) {
+            continue;
+        }
+        let (Ok(rels), Ok(content)) = (std::str::from_utf8(rels), std::str::from_utf8(content))
+        else {
             continue;
         };
+        let rels = rels.to_string();
         let relationships = relationships(package, &rels);
         let ids: HashSet<&str> = relationships
             .iter()
             .filter(|relationship| NAMED.contains(&relationship.kind.as_str()))
             .map(|relationship| relationship.id.as_str())
             .collect();
-        let mut used = named_ids(&content, &ids);
+        let mut used = named_ids(content, &ids);
         used.extend(diagram_drawings(&relationships, &source, &used, |path| {
             text(package, overrides, path)
         }));
@@ -105,6 +114,69 @@ pub(super) fn drop_unused(
         overrides.insert(rels_path, kept.into_bytes());
     }
     unreachable_parts(package, overrides, removed, candidates)
+}
+
+/// Whether `content` plainly names every relationship in `rels` that has to be
+/// named, which leaves nothing to drop. Nearly every export asks this of a long
+/// part, so it reads neither file as XML: `false` also stands for what it cannot
+/// tell, and the full check follows.
+fn names_every_relationship(content: &[u8], rels: &[u8]) -> bool {
+    let Some(mut unseen) = plain_named_ids(rels) else {
+        return false;
+    };
+    let Some(&first) = unseen.iter().next() else {
+        return true;
+    };
+    // One search for what all the ids start with (`"rId`) finds each.
+    let shared = unseen.iter().fold(first.len(), |shared, id| {
+        let same = id.iter().zip(first).take_while(|(a, b)| a == b).count();
+        shared.min(same)
+    });
+    let start = [b"\"", &first[..shared]].concat();
+    for at in memchr::memmem::find_iter(content, &start) {
+        let value = &content[at + 1..];
+        let Some(end) = value[shared..].iter().position(|&byte| byte == b'"') else {
+            return false;
+        };
+        if unseen.remove(&value[..shared + end]) && unseen.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The ids of the [`NAMED`] relationships in `rels`, or none if it has anything
+/// but tags with the attributes of a relationship in double quotes.
+fn plain_named_ids(rels: &[u8]) -> Option<FxHashSet<&[u8]>> {
+    let mut ids = FxHashSet::default();
+    let (mut id, mut is_named): (Option<&[u8]>, _) = (None, false);
+    let mut quotes = memchr::memchr_iter(b'"', rels);
+    let mut after = 0;
+    while let Some(open) = quotes.next() {
+        let value = &rels[open + 1..quotes.next()?];
+        let mut name = &rels[after..open];
+        after = open + value.len() + 2;
+        if let Some(tag) = memchr::memrchr(b'<', name) {
+            if name.contains(&b'\'') {
+                return None;
+            }
+            ids.extend(id.take().filter(|_| is_named));
+            is_named = false;
+            name = &name[tag + name[tag..].iter().position(|&byte| byte == b' ')?..];
+        }
+        match name {
+            b" Id=" if !value.contains(&b'&') => id = Some(value),
+            b" Type=" if !value.contains(&b'&') => {
+                let kind = memchr::memrchr(b'/', value).map_or(value, |at| &value[at + 1..]);
+                is_named = NAMED.iter().any(|named| named.as_bytes() == kind);
+            }
+            b" Target=" | b" TargetMode=" | b" xmlns=" | b" version=" | b" encoding="
+            | b" standalone=" => {}
+            _ => return None,
+        }
+    }
+    ids.extend(id.filter(|_| is_named));
+    (!rels[after..].contains(&b'\'')).then_some(ids)
 }
 
 /// The drawings of the diagrams whose data is `used`. A story has the
@@ -366,12 +438,21 @@ fn text<'a>(
     overrides: &'a HashMap<String, Vec<u8>>,
     path: &str,
 ) -> Option<Cow<'a, str>> {
-    let bytes = overrides
+    let bytes = bytes(package, overrides, path)?;
+    std::str::from_utf8(bytes).ok().map(Cow::Borrowed)
+}
+
+fn bytes<'a>(
+    package: &'a OpenXmlPackage,
+    overrides: &'a HashMap<String, Vec<u8>>,
+    path: &str,
+) -> Option<&'a [u8]> {
+    overrides
         .get(path)
         .or_else(|| package.files.get(path))
         .or_else(|| named_otherwise(overrides, path))
-        .or_else(|| named_otherwise(&package.files, path))?;
-    std::str::from_utf8(bytes).ok().map(Cow::Borrowed)
+        .or_else(|| named_otherwise(&package.files, path))
+        .map(Vec::as_slice)
 }
 
 fn original_text<'a>(package: &'a OpenXmlPackage, path: &str) -> Option<Cow<'a, str>> {
@@ -466,5 +547,100 @@ mod tests {
         let xml = r#"<a r:id="rId10"/><b it's r:id='rId2' x="1"/>rId3<c v="see rId1"/>"#;
 
         assert_eq!(named_ids(xml, &ids), ["rId10", "rId2"].into());
+    }
+
+    /// The ids `rels` keeps when a document that named each of its
+    /// relationships is saved as `content`.
+    fn kept_ids(rels: &str, content: &str) -> Vec<String> {
+        let ids: Vec<_> = relationships(&package([]), rels)
+            .into_iter()
+            .map(|relationship| relationship.id)
+            .collect();
+        let named: String = ids.iter().map(|id| format!("<a r:id='{id}'/>")).collect();
+        let package = package([
+            ("word/document.xml", named),
+            ("word/_rels/document.xml.rels", rels.to_string()),
+        ]);
+        let edited = ("word/document.xml".to_string(), content.as_bytes().to_vec());
+        let mut overrides = [edited].into();
+        drop_unused(&package, &mut overrides, &HashSet::new());
+        let written = text(&package, &overrides, "word/_rels/document.xml.rels").unwrap();
+        relationships(&package, &written)
+            .into_iter()
+            .map(|relationship| relationship.id)
+            .collect()
+    }
+
+    fn links(ids: &[&str]) -> String {
+        let links: String = (ids.iter())
+            .map(|id| format!(r#"<Relationship Id="{id}" Type="t/hyperlink" Target="u"/>"#))
+            .collect();
+        format!(r#"<Relationships xmlns="n">{links}</Relationships>"#)
+    }
+
+    #[test]
+    fn a_saved_document_keeps_the_links_its_text_has() {
+        let rels = links(&["rId1", "rId12", "rId2"]);
+        for (content, kept) in [
+            // All of them, in any order and in either quote.
+            (
+                r#"<a r:id="rId12"/><a r:id="rId2"/><a r:id="rId1"/>"#,
+                vec!["rId1", "rId12", "rId2"],
+            ),
+            (
+                r#"<a r:id="rId12"/><a r:id='rId2'/><a r:id="rId1"/>"#,
+                vec!["rId1", "rId12", "rId2"],
+            ),
+            // One that only begins another, or is in the text, is not there.
+            (
+                r#"<a r:id="rId12"/><a r:id="rId2"/>"#,
+                vec!["rId12", "rId2"],
+            ),
+            (r#"<a r:id="rId12"/>"rId1, rId2"#, vec!["rId12"]),
+            (r#"<w:p/>"#, vec![]),
+        ] {
+            assert_eq!(kept_ids(&rels, content), kept, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_relationship_is_read_however_its_file_writes_it() {
+        let (named, unnamed) = (r#"<a r:id="a"/>"#, "<w:p/>");
+        for link in [
+            r#"<Relationship Id="a" Type="t/hyperlink" Target="u" TargetMode="External"/>"#,
+            r#"<Relationship Target="u" Type="t/hyperlink" Id="a"></Relationship>"#,
+            r#"<Relationship Target="it's" Type="t/hyperlink" Id="a"/>"#,
+            r#"<Relationship Id='a' Type='t/hyperlink' Target='u'/>"#,
+            "<Relationship\n  Id=\"a\"\n  Type=\"t/hyperlink\" Target=\"u\"/>",
+            r#"<Relationship Id="&#97;" Type="t/hyperlink" Target="u"/>"#,
+        ] {
+            // What the text does not name by id stays.
+            let style = r#"<Relationship Id="s" Type="t/styles" Target="s.xml"/>"#;
+            for rels in [format!("{style}{link}"), format!("{link}{style}")] {
+                let rels = format!("<Relationships>{rels}</Relationships>");
+                let mut kept = kept_ids(&rels, named);
+                kept.sort();
+                assert_eq!(kept, ["a", "s"], "{rels}");
+                // Only a tag of its own with a plain id is taken out.
+                if link.ends_with("/>") && !link.contains("&#97;") {
+                    assert_eq!(kept_ids(&rels, unnamed), ["s"], "{rels}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_document_that_names_every_link_is_not_read_as_xml() {
+        let ids: Vec<_> = (0..40).map(|n| format!("rId{n}")).collect();
+        let rels = links(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let content: String = ids
+            .iter()
+            .map(|id| format!(r#"<a r:id="{id}"/>"#))
+            .collect();
+        assert!(names_every_relationship(
+            content.as_bytes(),
+            rels.as_bytes()
+        ));
+        assert!(names_every_relationship(b"", links(&[]).as_bytes()));
     }
 }

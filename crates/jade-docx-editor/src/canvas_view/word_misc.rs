@@ -353,6 +353,7 @@ impl OffscreenDocumentView {
         }
         let selection = self.current_selection();
         let start = selection.normalized().0;
+        let len = text.len();
         let command = {
             let state = self.state.borrow();
             let document = state
@@ -363,14 +364,31 @@ impl OffscreenDocumentView {
             let shown = renderer.shown_text(document, start.paragraph, &state.options);
             overtype_command(&shown, selection, text)
         };
-        self.apply_paragraph_style_headless_many_with(
-            move |_, _| vec![command],
-            HeadlessApplyOverrides {
-                dirty_from: Some(start.paragraph),
-                dirty_to: None,
-                selection_after: Some(Box::new(|_| None)),
-            },
-        )
+        let format = self.take_pending_format(&selection);
+        let overtype = || {
+            self.apply_paragraph_style_headless_many_with(
+                move |_, _| vec![command],
+                HeadlessApplyOverrides {
+                    dirty_from: Some(start.paragraph),
+                    dirty_to: None,
+                    selection_after: Some(Box::new(|_| None)),
+                    ..Default::default()
+                },
+            )
+        };
+        let Some(format) = format else {
+            return overtype();
+        };
+        self.state.borrow_mut().command_executor.begin_group();
+        let result = overtype().and_then(|typed| {
+            let end = (self.state.borrow().selection).map(|range| range.focus);
+            end.map_or(Ok(typed), |end| {
+                let start = TextPosition::new(end.paragraph, end.offset.saturating_sub(len));
+                self.format_inserted_text(&format, start, end)
+            })
+        });
+        self.state.borrow_mut().command_executor.end_group();
+        result
     }
 
     /// Whether the point (`x` page-local, `y` down the pages, as pointer

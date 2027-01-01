@@ -1877,10 +1877,19 @@ fn resolve_fields_in_element(
     }
 }
 
+/// Whether a field's result takes several runs, which few paragraphs have.
+fn has_split_result(runs: &[Run]) -> bool {
+    runs.iter()
+        .any(|run| run.field.as_ref().is_some_and(|field| field.continues))
+}
+
 /// Takes the first runs of a field's result out of the field when they hold
 /// nothing and later ones hold its text: a value is worked out for a field
 /// without a result, not for the place where the start of one was.
 pub fn leave_empty_result_runs_out(runs: &mut [Run]) {
+    if !has_split_result(runs) {
+        return;
+    }
     let is_empty = |run: &Run| {
         run.saved_result().is_empty()
             && run.image.is_none()
@@ -1918,6 +1927,9 @@ pub fn leave_empty_result_runs_out(runs: &mut [Run]) {
 /// Leaves a result of several runs that already says what was worked out for
 /// its field to its own runs, whose formats and offsets the value has not.
 pub fn keep_split_results_that_agree(runs: &mut [Run]) {
+    if !has_split_result(runs) {
+        return;
+    }
     let mut from = 0;
     while from < runs.len() {
         let rest = runs[from + 1..]
@@ -3261,6 +3273,9 @@ pub enum RunFieldKind {
 pub struct EqEnclosedFormats {
     pub text: EqArgumentFormat,
     pub enclosure: EqArgumentFormat,
+    /// Order of the two arguments in the original overstrike instruction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_first: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -3289,10 +3304,14 @@ pub enum EqOverstrikeAlign {
 }
 
 impl RunFieldKind {
-    /// Marks `properties` to spread an `EQ \o\ad` field's text over its guide.
-    /// Word for Mac 16.118 keeps the characters at their own size, as
-    /// `w:fitText` does, and leaves text wider than its guide alone.
+    /// Retained for callers using the original Mac field layout API.
     pub fn fit_mac_eq_distributed(&self, properties: &mut RunProperties) {
+        self.fit_eq_distributed(properties);
+    }
+
+    /// Spread the letters of one equation field over the measured guide.
+    /// The transient settings belong to the layout copy of the run.
+    pub fn fit_eq_distributed(&self, properties: &mut RunProperties) {
         if let Self::EqDistributed { guide, .. } = self {
             if !guide.is_empty() {
                 properties.fit_text = Some(RunFitText { val: 0, id: None });
@@ -3326,6 +3345,12 @@ impl RunFieldKind {
     /// size and position, centred in a box as wide as the wider one, and the
     /// line holds them both.
     pub fn set_mac_enclosure(&self, properties: &mut RunProperties) -> bool {
+        self.set_eq_enclosure(properties)
+    }
+
+    /// Keep the two EQ arguments in their own fonts and on their own baselines.
+    /// Both Word platforms include the larger argument in line measurement.
+    pub fn set_eq_enclosure(&self, properties: &mut RunProperties) -> bool {
         let Self::EqEnclosed {
             enclosure,
             formats: Some(formats),
@@ -3362,6 +3387,7 @@ impl RunFieldKind {
             raise_half_points: Some(0),
             fonts: (!enclosure_fonts.is_empty()).then_some(enclosure_fonts),
             overstrike: Some(((position(&formats.enclosure) - text_position) * 2.0).round() as i32),
+            enclosure_text_first: Some(formats.text_first),
             ..RubyAnnotation::default()
         }));
         true
@@ -4533,6 +4559,10 @@ pub struct RunTextBox {
     pub layout: RunImageLayout,
     /// Parsed block elements (paragraphs/tables) contained within the text box.
     pub blocks: Vec<BodyElement>,
+    /// The editor added an insertion point to a shape with no source text story.
+    /// A real empty paragraph in w:txbxContent has different print boundaries.
+    #[serde(skip)]
+    pub editing_placeholder: bool,
     #[serde(default)]
     pub border: TextBoxBorder,
     /// Shape-level outer shadow authored in DrawingML `a:effectLst`.
@@ -6755,6 +6785,17 @@ pub struct Indent {
 }
 
 impl Indent {
+    /// Whether the paragraph has a nonzero indent expressed in character units.
+    pub fn has_character_indent(&self) -> bool {
+        [
+            self.physical_left_chars(false),
+            self.physical_right_chars(false),
+            self.first_line_chars,
+            self.hanging_chars,
+        ]
+        .into_iter()
+        .any(|v| v.is_some_and(|n| n != 0))
+    }
     pub fn physical_left(&self, bidi: bool) -> Option<f32> {
         if bidi {
             self.end.or(self.left)
@@ -7187,9 +7228,7 @@ pub struct RunProperties {
     /// Fit-text width metadata (`w:fitText`, ECMA-376 Part 1 §17.3.2.14).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fit_text: Option<RunFitText>,
-    /// Text whose width takes the place of `fit_text`'s when it is wider than
-    /// the run: the guide of an `EQ \o\ad` field on Word for Mac. Set while
-    /// laying out.
+    /// The guide sets the minimum width of one distributed equation field.
     #[serde(skip)]
     pub fit_guide: Option<Rc<str>>,
     pub font_size: Option<f32>,
@@ -7693,6 +7732,10 @@ pub struct RubyAnnotation {
     /// in the base's own formatting, this many half-points above its baseline.
     #[serde(skip)]
     pub overstrike: Option<i32>,
+    /// A one-character EQ enclosure has two separately positioned glyphs.
+    /// Other overstrikes and phonetic guides have no enclosure order.
+    #[serde(skip)]
+    pub enclosure_text_first: Option<bool>,
 }
 
 /// Run-level fixed-width fit text property (`w:fitText`).
@@ -7932,6 +7975,26 @@ pub struct PageSettings {
 }
 
 impl SectionProperties {
+    /// Return referenced parts in the order in which Word opens their stories.
+    pub fn print_story_references(&self) -> impl Iterator<Item = &str> {
+        let ids = [
+            self.header_reference.as_deref(),
+            self.footer_reference.as_deref(),
+            self.header_reference_first.as_deref(),
+            self.footer_reference_first.as_deref(),
+            self.header_reference_even.as_deref(),
+            self.footer_reference_even.as_deref(),
+        ];
+        let mut order = [0, 1, 2, 3, 4, 5];
+        if self.print_story_order != [0; 6] {
+            order.sort_unstable_by_key(|&i| match self.print_story_order[i] {
+                0 => 7 + i as u8,
+                n => n,
+            });
+        }
+        order.into_iter().filter_map(move |i| ids[i])
+    }
+
     /// The section Word lays a body out with when the document gives no
     /// `w:sectPr` at all: Japanese Word's default page setup (its Normal
     /// template). A4 (11906 × 16838 twips), margins of 35 mm at the top and
@@ -7987,6 +8050,10 @@ pub struct SectionProperties {
     /// document-level `evenAndOddHeaders` setting is enabled.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub footer_reference_even: Option<String>,
+    /// One-based source order of the six story references during the Windows
+    /// print pass. Editing and serialization use the relationship fields.
+    #[serde(skip)]
+    pub print_story_order: [u8; 6],
     /// Mirrors `<w:titlePg/>` — when true, the first page of the section uses
     /// the `*_first` header/footer references rather than the default pair.
     #[serde(default)]

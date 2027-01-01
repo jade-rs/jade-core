@@ -137,7 +137,7 @@ impl Command for ClearFormattingCommand {
     }
 }
 
-fn clear_visual_formatting(props: &mut RunProperties) {
+pub(crate) fn clear_visual_formatting(props: &mut RunProperties) {
     // Keep semantic/preservation-only properties (language, hidden control
     // runs, ruby, and raw unknown rPr children) intact. Clear the character
     // style and every modeled property exposed as visual direct formatting —

@@ -3,7 +3,9 @@ use super::paragraph_property_sync::{
     snapshot_paragraph_properties_xml, sync_paragraph_numbering_xml, sync_paragraph_style_xml,
 };
 use super::raw_xml_undo::RawXmlUndo;
-use super::set_numbering::{tracked_change_supplies_numbering, NUMBERING_OFF};
+use super::set_numbering::{
+    numbering_under_style, tracked_change_supplies_numbering, NUMBERING_OFF,
+};
 use super::text_edit::append_runs;
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Numbering, Paragraph, Run};
@@ -25,18 +27,18 @@ fn next_story_paragraph(ctx: &CommandContext<'_>, paragraph_index: usize) -> Opt
 /// Whether `paragraph` carries text boxes or note references, whose own
 /// paragraphs are listed by where it stands and which of its runs holds them.
 fn places_other_stories(paragraph: &Paragraph) -> bool {
-    placed_stories(paragraph) > 0
+    placed_stories(&paragraph.runs) > 0
 }
 
 /// How many text boxes and notes `paragraph` places, whose paragraphs follow
 /// it in the document's order.
-pub(crate) fn placed_stories(paragraph: &Paragraph) -> usize {
+pub(crate) fn placed_stories(runs: &[Run]) -> usize {
     let placed = |run: &Run| {
         usize::from(run.text_box.is_some())
             + run.footnote_reference_ids.len()
             + run.endnote_reference_ids.len()
     };
-    paragraph.runs.iter().map(placed).sum()
+    runs.iter().map(placed).sum()
 }
 
 fn merge_paragraph_with_next(
@@ -456,18 +458,21 @@ pub(crate) fn apply_next_style_from(
     // The new paragraph has the source's mark, with any pending property
     // change on it. The reader numbers a paragraph by the list such a change
     // records, so a next style without numbering has to turn it off.
+    let properties_xml = snapshot_paragraph_properties_xml(document, paragraph_index);
     let tracked_numbering = !is_declared("w:numPr")
         && style_numbering.is_none()
-        && tracked_change_supplies_numbering(
-            snapshot_paragraph_properties_xml(document, paragraph_index).as_ref(),
-        );
+        && tracked_change_supplies_numbering(properties_xml.as_ref());
     if let Some(paragraph) = document.paragraph_mut(paragraph_index) {
         let before = paragraph.properties.clone().unwrap_or_default();
         let mut props = style_paragraph_props.unwrap_or_default();
         props.style = Some(next_style.as_str().into());
         keep_declared_paragraph_properties(&mut props, &before, is_declared, is_declared_attribute);
         props.numbering = if is_declared("w:numPr") {
-            before.numbering
+            numbering_under_style(
+                properties_xml.as_ref(),
+                before.numbering,
+                style_numbering.as_ref(),
+            )
         } else if tracked_numbering {
             Some(Numbering {
                 id: Some(NUMBERING_OFF.to_string()),

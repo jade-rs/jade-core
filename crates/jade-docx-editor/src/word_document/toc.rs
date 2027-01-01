@@ -231,6 +231,7 @@ fn text_runs_xml(text: &str, properties: &str) -> String {
 /// The `w:sym` of each symbol in `paragraph`, by the character it reads as.
 fn symbol_elements(paragraph: &Paragraph) -> HashMap<char, String> {
     (paragraph.runs.iter().flat_map(|run| run.symbols()))
+        .filter(|symbol| symbol.element_name() == "w:sym")
         .map(|symbol| {
             let attributes: String = (symbol.attributes.iter())
                 .map(|(name, value)| format!(" {name}=\"{}\"", xml_escape_attr(value)))

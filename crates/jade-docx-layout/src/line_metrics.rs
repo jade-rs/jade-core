@@ -1494,6 +1494,37 @@ fn metric_family_for_platform(family: &str) -> &str {
     }
 }
 
+// Windows Word 16.0, compatibility modes 12 and 15, 9–18pt Latin
+// letters and digits between MS Mincho glyphs. The right gap is half
+// the selected face's OS/2 xAvgCharWidth, or a quarter em with balancing.
+// Index faces as regular, italic, bold, bold italic. Lato uses a 2000-unit em.
+fn windows_mixed_script_spacing(
+    family: &str,
+    size_pt: f32,
+    style: (bool, bool),
+    balanced: bool,
+) -> Option<WordAutoSpace> {
+    let (averages, units) = match family {
+        "Cambria" => ([1260, 1111, 1228, 1198], 2048.0),
+        "Segoe UI" => ([1103, 1113, 1208, 1206], 2048.0),
+        "Tahoma" => ([910, 910, 1036, 1036], 2048.0),
+        "Verdana" => ([1041, 1041, 1163, 1163], 2048.0),
+        "Garamond" => ([793, 664, 865, 865], 2048.0),
+        "Courier New" => ([1229; 4], 2048.0),
+        "Lato" => ([1108, 1045, 1127, 1065], 2000.0),
+        _ => return None,
+    };
+    let index = usize::from(style.0) * 2 + usize::from(style.1);
+    Some(WordAutoSpace {
+        em_px: f64::from(size_pt) * 96.0 / 72.0,
+        trailing_share: if balanced {
+            1.0
+        } else {
+            2.0 * f64::from(averages[index]) / units
+        },
+    })
+}
+
 /// Windows Word 16.0.19127 EMF origins in contract.docx leave a quarter em
 /// on both sides of balanced Times New Roman letters next to Japanese text.
 /// Without balancing, the trailing gap uses half the face's OS/2 average width.
@@ -1530,6 +1561,9 @@ pub(crate) fn word_windows_latin_auto_space_metrics(
             | "メイリオ"
             | "Meiryo"
             | "Meiryo UI"
+            | "Microsoft YaHei"
+            | "微软雅黑"
+            | "Microsoft YaHei UI"
     ) || (is_word_monospace_family(family) && !font_descriptor_style(font_descriptor).1)
     {
         return Some(WordAutoSpace {
@@ -1584,7 +1618,7 @@ pub(crate) fn word_windows_latin_auto_space_metrics(
         });
     }
     if family != "Times New Roman" {
-        return None;
+        return windows_mixed_script_spacing(family, size_pt, style, balanced);
     }
     let trailing_share = if balanced {
         1.0
@@ -1836,7 +1870,7 @@ pub(crate) fn word_windows_numeric_auto_space_metrics(descriptor: &str) -> Optio
     let average = match family {
         "Aptos" => [1148.0, 1150.0, 1202.0, 1204.0][style],
         "Aptos Display" => [1105.0, 1105.0, 1161.0, 1161.0][style],
-        _ => return None,
+        _ => return windows_mixed_script_spacing(family, size_pt, (bold, italic), false),
     };
     Some(WordAutoSpace {
         em_px: f64::from(size_pt) * 96.0 / 72.0,
@@ -4020,15 +4054,30 @@ const MS_PGOTHIC_WIDTH_FORMS_UNITS: [u16; 159] = [
     145, 143, 151, 144, 64, 59,
 ];
 
+fn is_ms_pgothic(family: &str) -> bool {
+    matches!(
+        family,
+        "ＭＳ Ｐゴシック" | "ＭＳＰゴシック" | "MS P Gothic" | "MS PGothic" | "MS-PGothic"
+    )
+}
+
 fn ms_pgothic_size_pt(font_descriptor: &str) -> Option<f32> {
     let (size_pt, family) = split_font_descriptor(font_descriptor)?;
-    (size_pt.is_finite()
-        && size_pt > 0.0
-        && matches!(
-            family.trim_matches(['\'', '"']),
-            "ＭＳ Ｐゴシック" | "ＭＳＰゴシック" | "MS P Gothic" | "MS PGothic" | "MS-PGothic"
-        ))
-    .then_some(size_pt)
+    (size_pt.is_finite() && size_pt > 0.0 && is_ms_pgothic(family.trim_matches(['\'', '"'])))
+        .then_some(size_pt)
+}
+
+/// Word's PDF and XPS subsets can retain U+0020 but omit U+3000. Both
+/// layout and the printer need the original advance for that blank.
+pub(crate) fn windows_ideographic_space_em(family: &str) -> Option<f64> {
+    if family.eq_ignore_ascii_case("Meiryo UI") {
+        // Meiryo UI 6.51, all four styles. Meiryo itself uses a full em.
+        Some(1360.0 / 2048.0)
+    } else if is_ms_pgothic(family) {
+        Some(f64::from(MS_PGOTHIC_PUNCTUATION_UNITS[0]) / 256.0)
+    } else {
+        None
+    }
 }
 
 fn ms_pgothic_advance_px(font_descriptor: &str, grapheme: &str) -> Option<f64> {
@@ -4136,6 +4185,9 @@ pub(crate) fn word_fixed_east_asian_em_px(font_descriptor: &str) -> Option<f64> 
                 | "HGMaruGothicMPRO"
                 | "SimSun"
                 | "宋体"
+                | "Microsoft YaHei"
+                | "微软雅黑"
+                | "Microsoft YaHei UI"
                 | "Gungsuh"
                 // The Windows substitute for the CJK family is MS Mincho.
                 | "Noto Sans CJK JP"
@@ -4563,6 +4615,15 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         }
         // Windows Word uses OS/2 usWinAscent/Descent, matching the hhea
         // box in the Noto Sans JP subset embedded by Word for Mac.
+        // Both faces in each Windows BIZ UD collection use these hhea and
+        // OS/2 extents, including the proportional versions.
+        "BIZ UDGothic" | "BIZ UDゴシック"
+        | "BIZ UDPGothic" | "BIZ UDPゴシック"
+        | "BIZ UDMincho Medium" | "BIZ UD明朝 Medium"
+        | "BIZ UDPMincho Medium" | "BIZ UDP明朝 Medium"
+        | "BIZ UDMincho" | "BIZ UD明朝"
+        | "BIZ UDPMincho" | "BIZ UDP明朝"
+            if word_layout_platform()==WordLayoutPlatform::Windows => Some((1802.0,246.0,2048.0)),
         "Noto Sans JP" | "NotoSansJP" => Some((1160.0, 288.0, 1000.0)),
         // Both captured Word installations substitute MS Mincho for this
         // missing face. Its 12pt lines are 15.6pt apart.
@@ -4597,9 +4658,9 @@ pub fn word_east_asian_font_vertical_units(family: &str) -> Option<(f32, f32, f3
         // The embedded hhea boxes and line advances agree on both platforms.
         "メイリオ" | "Meiryo" => Some((2171.0, 901.0, 2048.0)),
         "Meiryo UI" => Some((2171.0, 430.0, 2048.0)),
-        "Microsoft YaHei" => Some((2167.0, 536.0, 2048.0)),
-        "微软雅黑" if word_layout_platform() == WordLayoutPlatform::Mac => {
-            Some((2167.0, 536.0, 2048.0))
+        "Microsoft YaHei" | "微软雅黑" => Some((2167.0, 536.0, 2048.0)),
+        "Microsoft YaHei UI" if word_layout_platform() == WordLayoutPlatform::Windows => {
+            Some((2080.0, 521.0, 2048.0))
         }
         "Osaka" if word_layout_platform() == WordLayoutPlatform::Mac => Some((256.0, 64.0, 256.0)),
         "Gungsuh" => Some((879.0, 145.0, 1024.0)),
@@ -4871,7 +4932,7 @@ fn word_latin_font_vertical_units(
             Some((1829.0 + external_leading(100.0), 475.0))
         }
         // Unchanged Word Mac Noto PDF: hhea 2189/-600, no gap, 2048 upem.
-        "Noto Sans" if word_layout_platform() == WordLayoutPlatform::Mac => Some((2189.0, 600.0)),
+        "Noto Sans" => Some((2189.0, 600.0)),
         // Word for Mac uses the Angsana New hhea line box for both
         // Angsana New and Thai text requested in Thonburi.
         "Angsana New" | "Thonburi" if word_layout_platform() == WordLayoutPlatform::Mac => {
@@ -5260,21 +5321,20 @@ pub(crate) fn word_substitute_advance_px(
     mac_paragraph: bool,
 ) -> Option<f64> {
     let mac = word_layout_platform() == WordLayoutPlatform::Mac;
-    // A Windows PDF may encode a full-width space as a WinAnsi
-    // space, leaving U+3000 out of the embedded subset. Its advance in
-    // MS PGothic is still 170/256 em, the same as on Mac.
-    if mac || grapheme == "　" {
+    if mac {
         if let Some(width) = ms_pgothic_advance_px(font_descriptor, grapheme) {
             return Some(width);
         }
-    }
-    if mac {
         if is_emoji_presentation_cluster(grapheme) {
             return emoji_advance_px(font_descriptor);
         }
         if let Some(width) = word_mac_angsana_advance_px(font_descriptor, grapheme) {
             return Some(width);
         }
+    } else if grapheme == "　" {
+        let (size, family) = split_font_descriptor(font_descriptor)?;
+        let em = windows_ideographic_space_em(family.trim_matches(['\'', '"']))?;
+        return (size.is_finite() && size > 0.0).then_some(f64::from(size) * 96.0 / 72.0 * em);
     }
     // Word measures this symbol in the authored high-ANSI Cambria Math
     // face even when the paragraph classifies it as East Asian.
@@ -5375,6 +5435,12 @@ pub fn word_vertical_glyph_metrics_px(font_descriptor: &str) -> Option<(f64, f64
         return Some((f64::from(ascent) * scale, f64::from(descent) * scale));
     }
     word_font_vertical_metrics_px(font_descriptor)
+}
+
+/// The Windows Word vertical track has extra leading compared with its
+/// horizontal single-spaced line, across the measured Arial sizes.
+pub fn windows_turned_cell_pitch(line_height: f64) -> f64 {
+    line_height * 1.0275
 }
 
 /// Windows Word's turned table columns include leading across the vertical
@@ -6837,6 +6903,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_latin_and_digit_gaps_follow_the_selected_face() {
+        use super::*;
+        for (face, avg, units) in [
+            ("Cambria", 1260.0, 2048.0),
+            ("Segoe UI", 1103.0, 2048.0),
+            ("Tahoma", 910.0, 2048.0),
+            ("Verdana", 1041.0, 2048.0),
+            ("Garamond", 793.0, 2048.0),
+            ("Courier New", 1229.0, 2048.0),
+            ("Lato", 1108.0, 2000.0),
+        ] {
+            let descriptor = format!("12pt '{face}'");
+            let latin = word_windows_latin_auto_space_metrics(&descriptor, false).unwrap();
+            let numeric = word_windows_numeric_auto_space_metrics(&descriptor).unwrap();
+            let balanced = word_windows_latin_auto_space_metrics(&descriptor, true).unwrap();
+            for metrics in [latin, numeric] {
+                assert_eq!(metrics.leading_gap_px(), 4.0);
+                assert!((metrics.trailing_gap_px(false) - 8.0 * avg / units).abs() < 1e-10);
+            }
+            assert_eq!(balanced.trailing_gap_px(false), 4.0);
+        }
+        let styled =
+            word_windows_latin_auto_space_metrics("bold italic 12pt 'Cambria'", false).unwrap();
+        assert_eq!(styled.trailing_gap_px(false), 8.0 * 1198.0 / 2048.0);
+        assert!(word_windows_numeric_auto_space_metrics("12pt 'Unknown Font'").is_none());
+    }
+
+    #[test]
     fn windows_century_bookman_gaps_use_original_font_averages() {
         use super::*;
         let previous = word_layout_platform();
@@ -7066,6 +7160,28 @@ mod tests {
                     assert!(cached_word_fixed_east_asian_em_px(&descriptor).is_none());
                 }
             }
+        }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_yahei_keeps_full_punctuation_and_proportional_latin() {
+        use super::*;
+        let previous = word_layout_platform();
+        // Word 16.0.19127.20936 at 600 dpi. At 12 pt, the punctuation in
+        // 春：春 and 1、春 advances 100 dots. The gap in 1春 is 25 dots.
+        for family in ["Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI"] {
+            let descriptor = format!("12pt '{family}'");
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            assert_eq!(cached_word_fixed_east_asian_em_px(&descriptor), Some(16.0));
+            assert!(word_ascii_metrics(&descriptor).is_none());
+            for balanced in [true, false] {
+                let spacing = word_windows_latin_auto_space_metrics(&descriptor, balanced).unwrap();
+                assert_eq!(spacing.leading_gap_px(), 4.0);
+                assert_eq!(spacing.trailing_gap_px(false), 4.0);
+            }
+            set_word_layout_platform(WordLayoutPlatform::Mac);
+            assert!(cached_word_fixed_east_asian_em_px(&descriptor).is_none());
         }
         set_word_layout_platform(previous);
     }
@@ -7763,6 +7879,24 @@ mod tests {
                 );
             }
         }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_proportional_ideographic_space_uses_the_requested_face() {
+        let previous = word_layout_platform();
+        let width = |font, text| word_substitute_advance_px(font, text, "10.5pt Arial", false);
+        let ui = "10.5pt 'Meiryo UI', sans-serif";
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(width(ui, "　"), Some(9.296875));
+        assert_eq!(width("bold italic 12pt meiryo ui", "　"), Some(10.625));
+        assert_eq!(width("12pt 'ＭＳ Ｐゴシック'", "　"), Some(10.625));
+        assert_eq!(width("12pt Meiryo, 'Meiryo UI'", "　"), None);
+        assert_eq!(width(ui, " "), None);
+        assert_eq!(width(ui, "。"), None);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(width(ui, "　"), None);
+        assert_eq!(width("12pt 'MS PGothic'", "　"), Some(10.625));
         set_word_layout_platform(previous);
     }
 
@@ -9610,7 +9744,8 @@ mod tests {
     }
 
     #[test]
-    fn noto_sans_latin_box_matches_the_word_mac_pdf_subset() {
+    fn noto_sans_latin_box_matches_the_mac_and_windows_word_pdf_subsets() {
+        let previous = word_layout_platform();
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let descriptor = "10.50pt 'Noto Sans', sans-serif";
         let (ascent, descent) = word_font_vertical_metrics_px(descriptor).expect("Noto Sans box");
@@ -9619,7 +9754,38 @@ mod tests {
         assert!((word_latin_font_line_height_pt(descriptor).unwrap() - 14.299072).abs() < 0.0001);
         assert_eq!(word_east_asian_font_line_height_pt(descriptor), None);
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert_eq!(word_font_vertical_metrics_px(descriptor), None);
+        assert_eq!(
+            word_font_vertical_metrics_px(descriptor),
+            Some((ascent, descent))
+        );
+        assert_eq!(word_east_asian_font_line_height_pt(descriptor), None);
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn biz_ud_fonts_use_the_windows_japanese_line_box() {
+        let previous = word_layout_platform();
+        for family in [
+            "BIZ UDPゴシック",
+            "BIZ UDGothic",
+            "BIZ UD明朝 Medium",
+            "BIZ UDPMincho",
+        ] {
+            set_word_layout_platform(WordLayoutPlatform::Mac);
+            assert_eq!(word_east_asian_font_vertical_units(family), None);
+            set_word_layout_platform(WordLayoutPlatform::Windows);
+            let font = format!("10.5pt '{family}'");
+            assert_eq!(
+                word_east_asian_font_vertical_units(family),
+                Some((1802., 246., 2048.))
+            );
+            let em = 14.0 / 2048.0;
+            assert_eq!(
+                word_font_vertical_metrics_px(&font),
+                Some((2109. * em, 553. * em))
+            );
+        }
+        set_word_layout_platform(previous);
     }
 
     #[test]

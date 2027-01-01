@@ -391,10 +391,18 @@ impl WordDocument {
         }
         let styles_path = self.styles_part_path()?;
         let content = self.read_xml_part_content(&styles_path)?;
+        // A table may name a style the package never defined, and so shows
+        // without one. Defining it under that id would restyle the table.
+        let mut named = HashSet::new();
+        if let Some(raw) = self.raw_document.as_ref() {
+            collect_named_table_styles(raw.root(), &mut named);
+        }
         let taken = |id: &str| {
-            self.styles_part
-                .as_ref()
-                .is_some_and(|styles| styles.get_style(id).is_some())
+            named.contains(id)
+                || self
+                    .styles_part
+                    .as_ref()
+                    .is_some_and(|styles| styles.get_style(id).is_some())
         };
         let style_id = if taken(builtin.id) {
             (1u32..)
@@ -423,11 +431,7 @@ impl WordDocument {
         // Through the XML document, so the part stays well formed text.
         let serialized = DocxXmlDocument::parse(&serialized).ok()?.to_string().ok()?;
         self.upsert_xml_part_content(&styles_path, serialized.clone());
-        match self.styles_part.as_mut() {
-            Some(styles) => styles.parse(&serialized).ok()?,
-            None => self.styles_part = StylesPart::from_xml(&serialized).ok(),
-        }
-        Some(style_id)
+        self.reparse_styles_part(&serialized).then_some(style_id)
     }
 
     // ---- converting ----------------------------------------------------------
@@ -2518,6 +2522,24 @@ impl BuiltinTableStyle {
             }
         }
         out
+    }
+}
+
+/// The ids in the `w:tblStyle` of every table under `element`.
+fn collect_named_table_styles(element: &XmlElement, ids: &mut HashSet<String>) {
+    if element.name == "w:tblStyle" {
+        ids.extend(
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == "w:val")
+                .map(|attribute| attribute.value.clone()),
+        );
+    }
+    for child in &element.children {
+        if let XmlNode::Element(child) = child {
+            collect_named_table_styles(child, ids);
+        }
     }
 }
 

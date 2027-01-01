@@ -250,7 +250,7 @@ impl SchemaOrder {
         self.indices()[at]
     }
 
-    fn indices(&self) -> &[usize] {
+    pub(super) fn indices(&self) -> &[usize] {
         match self {
             Self::Inline { indices, len } => &indices[..*len],
             Self::Heap(indices) => indices.as_slice(),

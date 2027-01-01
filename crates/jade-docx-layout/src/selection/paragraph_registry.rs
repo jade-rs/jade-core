@@ -125,6 +125,7 @@ impl ParagraphRegistry {
                 .map(|(text, lines)| storage(text.capacity(), lines.capacity()))
                 .sum::<usize>();
             let mut remaining = MAX_REUSABLE_BYTES.saturating_sub(retained);
+            self.reusable.reserve(end - len);
             // Registration normally walks the same range in document
             // order. Pop the corresponding buffers first, so a long
             // paragraph doesn't get a short neighbour's allocation.

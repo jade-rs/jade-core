@@ -428,6 +428,42 @@ impl Command for TrackedParagraphFormats {
     }
 }
 
+/// Formats the text that the same step put in. That it is new is what there is
+/// to record of it.
+struct NewTextFormat {
+    inner: Box<dyn Command>,
+}
+
+impl Command for NewTextFormat {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn tracks_formatting(&self) -> bool {
+        false
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let selection = &mut *ctx.selection;
+        ctx.document.without_recording(|document| {
+            self.inner
+                .apply(&mut CommandContext::new(document, selection))
+        })
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.inner.undo(ctx)
+    }
+
+    fn redo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let selection = &mut *ctx.selection;
+        ctx.document.without_recording(|document| {
+            self.inner
+                .redo(&mut CommandContext::new(document, selection))
+        })
+    }
+}
+
 /// A command that wrote a notes part, and what it replaced there. The part is
 /// written from paragraphs that do not hold all of it, so undoing the command
 /// alone left what the model does not know as the edit had it.
@@ -661,6 +697,8 @@ pub struct CommandExecutor {
     group_depth: usize,
     /// Set while a group puts something in place of what it takes out.
     is_replacing: bool,
+    /// See [`CommandExecutor::formatting_new_text`].
+    formats_new_text: bool,
     /// Counts history entries ever recorded. Unlike the stack depth it moves
     /// even once the history is full and the oldest entry falls off.
     recorded: u64,
@@ -682,6 +720,15 @@ pub struct CommandExecutor {
 impl CommandExecutor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Runs `edits`, whose formatting commands are for the text that the open
+    /// group put in.
+    pub fn formatting_new_text<R>(&mut self, edits: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.formats_new_text, true);
+        let result = edits(self);
+        self.formats_new_text = outer;
+        result
     }
 
     /// Executes a command and clears the redo stack.
@@ -801,6 +848,12 @@ impl CommandExecutor {
     ) -> CommandResult<()> {
         self.caret_in_result = None;
         ensure_roundtrip_xml(ctx)?;
+        if self.formats_new_text
+            && command.tracks_formatting()
+            && ctx.document.revision_session().is_some()
+        {
+            command = Box::new(NewTextFormat { inner: command });
+        }
         let before = if command.tracks_formatting() && ctx.document.revision_session().is_some() {
             ctx.document.snapshot_including_package().map(|snapshot| {
                 let paragraphs = ctx.document.formatting_before();

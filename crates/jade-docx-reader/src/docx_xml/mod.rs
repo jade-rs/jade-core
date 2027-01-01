@@ -1973,8 +1973,12 @@ impl XmlElement {
         };
         if let [only] = self.children.as_slice() {
             write_child(only)?;
+        } else if let Some(order) = schema::schema_order(self, parent) {
+            for &index in order.indices() {
+                write_child(&self.children[index])?;
+            }
         } else {
-            for child in self.children_in(ChildOrder::Written, parent) {
+            for child in &self.children {
                 write_child(child)?;
             }
         }
@@ -2266,51 +2270,71 @@ impl std::error::Error for DocxXmlError {}
 /// grown a character at a time; on a large `document.xml` that was a sizeable
 /// share of each export. Unescaped stretches are copied as whole slices.
 fn push_escaped_text(buffer: &mut String, value: &str) {
-    const TEXT: [&str; 64] = {
-        let mut entries = [""; 64];
-        entries[b'&' as usize] = "&amp;";
-        entries[b'<' as usize] = "&lt;";
-        entries[b'>' as usize] = "&gt;";
+    static TEXT: Escapes = Escapes::new(&[
+        (b'&', "&amp;"),
+        (b'<', "&lt;"),
+        (b'>', "&gt;"),
         // XML 1.0 normalizes literal CR/CRLF before parsing text.
-        entries[b'\r' as usize] = "&#13;";
-        entries
-    };
+        (b'\r', "&#13;"),
+    ]);
     push_escaped(buffer, value, &TEXT);
 }
 
 fn push_escaped_attribute(buffer: &mut String, value: &str) {
-    const ATTRIBUTE: [&str; 64] = {
-        let mut entries = [""; 64];
-        entries[b'&' as usize] = "&amp;";
-        entries[b'<' as usize] = "&lt;";
-        entries[b'"' as usize] = "&quot;";
-        entries[b'\'' as usize] = "&apos;";
+    static ATTRIBUTE: Escapes = Escapes::new(&[
+        (b'&', "&amp;"),
+        (b'<', "&lt;"),
+        (b'"', "&quot;"),
+        (b'\'', "&apos;"),
         // Character references preserve whitespace through XML normalization.
-        entries[b'\n' as usize] = "&#10;";
-        entries[b'\r' as usize] = "&#13;";
-        entries[b'\t' as usize] = "&#9;";
-        entries
-    };
+        (b'\n', "&#10;"),
+        (b'\r', "&#13;"),
+        (b'\t', "&#9;"),
+    ]);
     push_escaped(buffer, value, &ATTRIBUTE);
 }
 
-#[inline(always)]
-fn push_escaped(buffer: &mut String, value: &str, escapes: &[&str; 64]) {
-    // Every escaped character is below '@'. The remaining bytes, including
-    // every byte of non-ASCII text, can pass through without a lookup.
-    let mut start = 0;
-    for (index, byte) in value.bytes().enumerate() {
-        if byte >= 64 {
-            continue;
+/// What to write for the characters that cannot stand for themselves.
+struct Escapes {
+    /// For each byte, 0 or one more than the place of its entity.
+    places: [u8; 256],
+    pairs: &'static [(u8, &'static str)],
+}
+
+impl Escapes {
+    const fn new(pairs: &'static [(u8, &'static str)]) -> Self {
+        let mut places = [0; 256];
+        let mut at = 0;
+        while at < pairs.len() {
+            places[pairs[at].0 as usize] = at as u8 + 1;
+            at += 1;
         }
-        let entity = escapes[usize::from(byte)];
-        if !entity.is_empty() {
-            buffer.push_str(&value[start..index]);
-            buffer.push_str(entity);
-            start = index + 1;
-        }
+        Self { places, pairs }
     }
-    buffer.push_str(&value[start..]);
+
+    /// The first byte of `bytes` to escape, and its entity. An export asks
+    /// this of everything a part holds, so it looks at eight at a time.
+    #[inline(always)]
+    fn find(&self, bytes: &[u8]) -> Option<(usize, &'static str)> {
+        let place = |byte: &u8| self.places[usize::from(*byte)];
+        let clean = (bytes.chunks_exact(8))
+            .take_while(|chunk| chunk.iter().fold(0, |any, byte| any | place(byte)) == 0)
+            .count()
+            * 8;
+        let at = clean + bytes[clean..].iter().position(|byte| place(byte) != 0)?;
+        Some((at, self.pairs[usize::from(place(&bytes[at])) - 1].1))
+    }
+}
+
+#[inline(always)]
+fn push_escaped(buffer: &mut String, value: &str, escapes: &Escapes) {
+    let mut rest = value;
+    while let Some((at, entity)) = escapes.find(rest.as_bytes()) {
+        buffer.push_str(&rest[..at]);
+        buffer.push_str(entity);
+        rest = &rest[at + 1..];
+    }
+    buffer.push_str(rest);
 }
 
 #[cfg(test)]
@@ -2324,6 +2348,15 @@ pub(crate) mod tests {
         super::push_escaped_attribute(&mut attr, value);
         assert_eq!(text, "前&amp;&lt;&gt;\"'\n&#13;\t@後😺");
         assert_eq!(attr, "前&amp;&lt;>&quot;&apos;&#10;&#13;&#9;@後😺");
+        // Wherever one is in a longer value, and however many there are.
+        for at in 0..20 {
+            for entity in ["&", "&&", "&1&"] {
+                let value = format!("{}{entity}234567890", "前a".repeat(at));
+                let mut text = String::new();
+                super::push_escaped_text(&mut text, &value);
+                assert_eq!(text, value.replace('&', "&amp;"));
+            }
+        }
         assert!(super::XmlAttribute::parse_plain_attributes(b" a=\"ok\" b=\"\xff\"").is_none());
     }
 

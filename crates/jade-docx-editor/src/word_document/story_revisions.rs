@@ -114,12 +114,23 @@ impl WordDocument {
         edit: StoryTextEdit<'_>,
     ) -> Result<Option<TextPosition>, String> {
         let (start, _) = range.normalized();
+        let has_caret_format = match self.hf_caret_format.clone() {
+            Some((path, caret)) if range.is_collapsed() && caret == start => {
+                path == self.resolve_header_footer_part_path_for(role, variant)?
+            }
+            _ => false,
+        };
         self.edit_hf_story(role, variant, range, |story, selection| {
             let range = selection.ok_or("the story caret is unavailable")?;
             let command: Box<dyn Command> = match edit {
                 StoryTextEdit::Replace(text) => {
-                    let caret_format = story.take_caret_format_run(range.anchor);
-                    Box::new(InsertTextCommand::new(range, text.into(), caret_format))
+                    let waiting = story.take_caret_format_run(range.anchor, has_caret_format);
+                    Box::new(match waiting {
+                        Some(format) if has_caret_format => {
+                            InsertTextCommand::new(range, text.into(), None).formatted_as(format)
+                        }
+                        waiting => InsertTextCommand::new(range, text.into(), waiting.flatten()),
+                    })
                 }
                 StoryTextEdit::Delete(direction) => {
                     Box::new(DeleteTextCommand::new(range, direction))
@@ -419,8 +430,12 @@ impl WordDocument {
     }
 
     /// Formatting picked at the caret waits there on an empty run; typing
-    /// takes it.
-    fn take_caret_format_run(&mut self, caret: TextPosition) -> Option<RunProperties> {
+    /// takes it. `plain`: also when it is no formatting at all.
+    fn take_caret_format_run(
+        &mut self,
+        caret: TextPosition,
+        plain: bool,
+    ) -> Option<Option<RunProperties>> {
         let mut offset = 0;
         let at = self
             .paragraph(caret.paragraph)?
@@ -429,7 +444,7 @@ impl WordDocument {
             .position(|run| {
                 let here = offset == caret.offset
                     && run.text.is_empty()
-                    && run.properties.is_some()
+                    && (plain || run.properties.is_some())
                     && !Self::run_holds_an_object(run)
                     && !self.run_holds_more_than_text(run);
                 offset += run.text.len();
@@ -438,9 +453,9 @@ impl WordDocument {
         let paragraph = self.paragraph_mut(caret.paragraph)?;
         // The last run of an empty paragraph also keeps its formatting.
         if paragraph.runs.len() > 1 {
-            return paragraph.runs.remove(at).properties;
+            return Some(paragraph.runs.remove(at).properties);
         }
-        paragraph.runs[at].properties.clone()
+        Some(paragraph.runs[at].properties.clone())
     }
 
     /// Whether the file has something in the run that the model does not carry

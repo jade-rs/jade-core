@@ -754,10 +754,7 @@ impl InsertTextCommand {
             // not hold and leaves the elements with other ids than the older
             // history entries know. A note keeps its XML in its own part.
             let in_place = if !ctx.document.is_note_paragraph_surface(start.paragraph) {
-                Some(ParagraphRangeUndo::begin(
-                    ctx,
-                    Some((start.paragraph, start.paragraph)),
-                )?)
+                Some(ParagraphRangeUndo::begin_text(ctx, start.paragraph)?)
             } else {
                 None
             };
@@ -1003,12 +1000,21 @@ impl InsertTextCommand {
                     .then(|| ctx.document.runs_without_text_before_caret(rendered_end))
                     .filter(|_| passed == 0 && !self.text.is_empty())
                     .unwrap_or(0);
-                let zero_width = ctx.document.begin_run_edit(start.paragraph);
+                let zero_width = if in_place.is_some() {
+                    // Outside a note its runs are the ones read above.
+                    ctx.document.close_note_edit();
+                    zero_width.clone()
+                } else {
+                    ctx.document.begin_run_edit(start.paragraph)
+                };
                 let equations_are_objects = ctx.document.equations_are_objects(start.paragraph).0;
-                let previous_runs = ctx
-                    .document
-                    .runs_for_undo(start.paragraph)
-                    .ok_or(CommandError::ParagraphUnavailable)?;
+                // Only the undo without `in_place` reads them.
+                let previous_runs = if in_place.is_some() {
+                    Vec::new()
+                } else {
+                    (ctx.document.runs_for_undo(start.paragraph))
+                        .ok_or(CommandError::ParagraphUnavailable)?
+                };
                 let paragraph = ctx
                     .document
                     .paragraph_mut(start.paragraph)
@@ -2785,6 +2791,43 @@ mod tests {
                 );
                 assert_eq!(doc.revision_id_counter(), revision_id, "case {case}");
             }
+        }
+    }
+
+    /// Typing keeps only the run it changes of a paragraph of plain text, and
+    /// undo still puts back what the model does not hold: here the revision
+    /// ids, a run property the editor does not know and the paragraph's own.
+    #[test]
+    fn undoing_typed_text_saves_the_paragraph_as_it_was() {
+        let data = build_docx_with_body(
+            "<w:p w:rsidR=\"00A1\"><w:pPr><w:jc w:val=\"center\"/><w:rPr><w:b/></w:rPr></w:pPr><w:r w:rsidRPr=\"00B2\"><w:rPr><w:color w:val=\"112233\"/><w:fitText w:val=\"900\"/></w:rPr><w:t>one two</w:t></w:r></w:p>",
+        );
+        let mut doc = executor::block_on(WordDocument::load(&data, &Options::default()))
+            .expect("load document");
+        let original_model = format!("{:?}", doc.document);
+        let original = exported_document_xml(&mut doc);
+        let mut executor = CommandExecutor::new();
+        for (offset, typed) in [(3, "!"), (4, "?"), (0, "あ")] {
+            let range = SelectionRange::collapsed(TextPosition::new(0, offset));
+            let mut selection = Some(range);
+            executor
+                .execute(
+                    Box::new(InsertTextCommand::new(range, typed.to_string(), None)),
+                    &mut CommandContext::new(&mut doc, &mut selection),
+                )
+                .expect("type");
+        }
+        let typed = exported_document_xml(&mut doc);
+        assert_eq!(typed, original.replace("one two", "あone!? two"));
+        for round in 0..2 {
+            let mut selection = None;
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            while executor.undo(&mut ctx).expect("undo") {}
+            assert_eq!(exported_document_xml(&mut doc), original, "round {round}");
+            assert_eq!(format!("{:?}", doc.document), original_model);
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            while executor.redo(&mut ctx).expect("redo") {}
+            assert_eq!(exported_document_xml(&mut doc), typed, "round {round}");
         }
     }
 

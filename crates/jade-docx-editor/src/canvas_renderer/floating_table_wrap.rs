@@ -148,6 +148,35 @@ pub(super) fn first_word_between_float_edges(
     style: &ParagraphStyle,
     full_width: f64,
 ) -> Option<usize> {
+    // After indenting, a single gap can be too narrow even for the
+    // first grapheme. There is no second line to identify the split in
+    // a one-character paragraph. Reuse the same geometric clearance.
+    if style.word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        && style
+            .east_asian_rules
+            .compatibility_mode
+            .is_some_and(|mode| mode >= 15)
+        && !style.line_shares_float_band(1)
+    {
+        if let (Some(segment), Some(first)) = (
+            style.float_line_segments.first(),
+            lines.first().and_then(|line| line.clusters.first()),
+        ) {
+            let available = segment.width - style.line_indent(0);
+            if segment.windows_square_drawing
+                && segment.width < full_width
+                && !first.is_whitespace
+                && matches!(
+                    first.kind,
+                    jade_docx_layout::line_wrap::InlineClusterKind::Grapheme
+                )
+                && (first.width * 15.0).round() > (available * 15.0).round()
+                && first.width <= full_width - style.line_indent(0)
+            {
+                return Some(0);
+            }
+        }
+    }
     lines.windows(2).enumerate().find_map(|(index, pair)| {
         (style.line_base_width(full_width, index) + f64::EPSILON < full_width
             && pair[0].splits_latin_word_before(text, &pair[1]))

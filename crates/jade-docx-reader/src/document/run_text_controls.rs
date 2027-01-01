@@ -1,4 +1,4 @@
-use super::Run;
+use super::{Paragraph, PositionalTab, Run};
 use crate::docx_xml::XmlNodeId;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -32,7 +32,8 @@ pub struct RunTextControls {
     /// run. A paragraph break at this offset keeps that drawing with the text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trailing_floating_drawing: bool,
-    /// Authored `w:sym` glyphs, ordered by their byte offsets.
+    /// Characters whose element says more than the character, ordered by their
+    /// byte offsets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<RunSymbol>,
     /// Source branch for a fragment that no longer owns the original run ID.
@@ -42,18 +43,49 @@ pub struct RunTextControls {
     /// ([`crate::parser::DocumentParser::marking_field_results`]), for layout.
     #[serde(skip)]
     pub in_field_result: bool,
+    /// Source UTF-16 positions occupied by a Windows header/footer
+    /// page field, including its delimiters and stored result. This is
+    /// only used while computing initial print boundaries.
+    #[serde(skip)]
+    pub print_counter_units: u32,
+    /// Simple and complex fields occupy the same text positions, but
+    /// the simple wrapper has separate character formatting records.
+    #[serde(skip)]
+    pub print_counter_simple: bool,
+    /// The source runs surrounding a Windows header/footer counter are
+    /// retained in the paragraph even when its visible result is refreshed.
+    /// A zero distance denotes an instruction without a separate run.
+    #[serde(skip)]
+    pub print_counter_instruction_back: u16,
+    #[serde(skip)]
+    pub print_counter_plain_result: bool,
+    #[serde(skip)]
+    pub print_counter_has_end: bool,
     /// The insertion or formatting session changed since the preceding
     /// text run. Word restarts its PDF text positioning at this boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starts_print_record: bool,
 }
 
-/// A glyph whose Word symbol font and code are part of the source markup.
+/// A character whose element says more than the character: a glyph's font and
+/// code (`w:sym`), what a position tab aligns to (`w:ptab`), the side a break
+/// clears (`w:br` with `w:clear`). It is written back with its attributes
+/// wherever an edit puts the character.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSymbol {
     pub offset: usize,
     pub character: char,
     pub attributes: Vec<(String, String)>,
+}
+
+impl RunSymbol {
+    pub fn element_name(&self) -> &'static str {
+        match self.character {
+            '\t' => "w:ptab",
+            '\n' => "w:br",
+            _ => "w:sym",
+        }
+    }
 }
 
 /// Which piece of a split run takes a drawing sitting right at the split.
@@ -102,6 +134,7 @@ impl RunTextControls {
             && self.symbols.is_empty()
             && self.source_alternate.is_none()
             && !self.in_field_result
+            && self.print_counter_units == 0
             && !self.starts_print_record
     }
 
@@ -114,6 +147,38 @@ impl RunTextControls {
                 ..self.clone()
             }
             .is_empty()
+    }
+}
+
+impl Paragraph {
+    /// Numbers the position tabs for the layout again: an edit that puts a tab
+    /// before them, or splits the paragraph, moves them.
+    pub fn renumber_positional_tabs(&mut self) {
+        let has_tabs = (self.properties.as_ref())
+            .is_some_and(|properties| properties.positional_tabs.is_some());
+        if !has_tabs && self.runs.iter().all(|run| run.symbols().is_empty()) {
+            return;
+        }
+        let mut before = 0;
+        let mut tabs = Vec::new();
+        for run in &self.runs {
+            for (offset, _) in run.text.match_indices('\t') {
+                let symbol = run.symbols().iter().find(|symbol| symbol.offset == offset);
+                if let Some(symbol) = symbol.filter(|symbol| symbol.character == '\t') {
+                    let attributes = symbol.attributes.iter();
+                    tabs.push(PositionalTab::from_attributes(
+                        before,
+                        attributes.map(|(name, value)| (name.as_str(), value.as_str())),
+                    ));
+                }
+                before += 1;
+            }
+        }
+        if has_tabs || !tabs.is_empty() {
+            self.properties
+                .get_or_insert_with(Default::default)
+                .positional_tabs = (!tabs.is_empty()).then_some(tabs);
+        }
     }
 }
 
@@ -181,6 +246,27 @@ impl Run {
                 attributes,
             });
         self.text.push(character);
+    }
+
+    /// Gives the plain `character` at `offset` the element with `attributes`.
+    pub fn tell_symbol(
+        &mut self,
+        character: char,
+        offset: usize,
+        attributes: Vec<(String, String)>,
+    ) {
+        let controls = self.text_controls.get_or_insert_with(Default::default);
+        let at = controls
+            .symbols
+            .partition_point(|symbol| symbol.offset < offset);
+        controls.symbols.insert(
+            at,
+            RunSymbol {
+                offset,
+                character,
+                attributes,
+            },
+        );
     }
 
     pub fn symbols(&self) -> &[RunSymbol] {
@@ -448,6 +534,11 @@ impl Run {
                 symbols,
                 source_alternate: controls.source_alternate,
                 in_field_result: controls.in_field_result,
+                print_counter_units: 0,
+                print_counter_simple: false,
+                print_counter_instruction_back: 0,
+                print_counter_plain_result: false,
+                print_counter_has_end: false,
                 starts_print_record: controls.starts_print_record,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
@@ -559,6 +650,26 @@ impl Run {
                     .collect(),
                 source_alternate: controls.source_alternate,
                 in_field_result: controls.in_field_result,
+                print_counter_units: if range.start == 0 && range.end == self.text.len() {
+                    controls.print_counter_units
+                } else {
+                    0
+                },
+                print_counter_simple: controls.print_counter_simple
+                    && range.start == 0
+                    && range.end == self.text.len(),
+                print_counter_instruction_back: if range.start == 0 && range.end == self.text.len()
+                {
+                    controls.print_counter_instruction_back
+                } else {
+                    0
+                },
+                print_counter_plain_result: controls.print_counter_plain_result
+                    && range.start == 0
+                    && range.end == self.text.len(),
+                print_counter_has_end: controls.print_counter_has_end
+                    && range.start == 0
+                    && range.end == self.text.len(),
                 starts_print_record: controls.starts_print_record
                     && range.start == 0
                     && !range.is_empty(),

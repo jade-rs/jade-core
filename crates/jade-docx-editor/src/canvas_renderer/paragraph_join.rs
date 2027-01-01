@@ -1615,6 +1615,48 @@ mod tests {
         assert!((lines[1].0 - lines[0].0 - step).abs() <= 1, "{mac:?}");
     }
 
+    #[test]
+    fn repeated_list_labels_keep_the_space_suffix_on_wrapped_lines_before_a_deleted_tail() {
+        use jade_docx_layout::line_metrics::WordLayoutPlatform;
+        with_platform(WordLayoutPlatform::Windows, || {
+            let numbering=NumberingPart::from_xml(
+                r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+                        <w:start w:val="1"/><w:numFmt w:val="decimalFullWidth"/>
+                        <w:suff w:val="space"/><w:lvlText w:val="第%1項"/>
+                        <w:pPr><w:ind w:left="1440" w:hanging="1440"/></w:pPr>
+                    </w:lvl></w:abstractNum>
+                    <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+                </w:numbering>"#,
+            ).expect("numbering");
+            let list = r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>"#;
+            let doc = load(&format!(
+                r#"<w:p><w:pPr>{list}<w:rPr><w:del w:id="1" w:author="A"/></w:rPr></w:pPr>
+                  <w:r><w:t>{}</w:t></w:r></w:p>
+                  <w:p><w:pPr>{list}</w:pPr><w:del w:id="2" w:author="A">
+                  <w:r><w:delText>海</w:delText></w:r></w:del></w:p>"#,
+                "森と光".repeat(72),
+            ));
+            let mut renderer = recording_renderer();
+            renderer
+                .render_with_numbering(
+                    doc.document.as_ref().unwrap(),
+                    &options(false),
+                    Some(&numbering),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("joined list");
+            let paragraphs = renderer.selection.paragraphs();
+            let lines = &paragraphs[0].lines;
+            assert!(lines.len() >= 3);
+            assert!(lines
+                .iter()
+                .all(|line| (line.start_x - lines[0].start_x).abs() < 0.01));
+        });
+    }
+
     /// Word 16.0.19127.20936 for Windows shows the number of the last
     /// paragraph a hidden mark joins and counts every numbered one: the
     /// first of three list items joined to the second is numbered 2 and the

@@ -2000,6 +2000,10 @@ pub struct WordDocument {
     left_out: LeftOutOfLayout,
     /// The selection the running command formats, in document offsets.
     formatted_range: Option<SelectionRange>,
+    /// The story caret whose waiting empty run holds all the formatting of the
+    /// text typed there. Files have such runs too, which say nothing.
+    #[serde(skip)]
+    hf_caret_format: Option<(String, TextPosition)>,
     #[serde(skip)]
     revision_session: Option<RevisionSession>,
     /// The pictures, shapes and text boxes a tracked deletion being recorded
@@ -3177,15 +3181,15 @@ struct MixedRunDrawing {
     unmodeled_vml: bool,
 }
 
-/// See [`WordDocument::background_header_stories`].
-// Read by the renderer, which the document core does not have.
+/// Additional stories Word lays out at the top of a page.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct BackgroundHeaderStories {
-    /// Follows the header the page has.
-    pub(crate) after_header: Rc<Body>,
-    /// Stands for the header of a page that has none.
-    pub(crate) without_header: Rc<Body>,
+pub(crate) enum ImplicitHeaderStories {
+    Windows(Rc<Body>),
+    MacBackground {
+        after_header: Rc<Body>,
+        without_header: Rc<Body>,
+    },
 }
 
 /// `a == b`, eight bytes at a time on wasm. The `memcmp` a slice comparison
@@ -3241,11 +3245,26 @@ impl WordDocument {
         }
     }
 
-    /// The empty paragraphs Word for Mac lays out in the header for a page
-    /// background, or `None` for a document without one.
-    pub(crate) fn background_header_stories(&self) -> Option<BackgroundHeaderStories> {
-        self.document.as_ref()?.background_color.as_ref()?;
+    pub(crate) fn implicit_header_stories(&self) -> Option<ImplicitHeaderStories> {
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
         let styles = self.styles_part.as_ref();
+        let windows = word_layout_platform() == WordLayoutPlatform::Windows;
+        if windows {
+            // A nonzero character indent on Normal reserves an empty header
+            // line even without a header part. A twip indent alone does not.
+            let s = styles?;
+            let indent = s
+                .get_style(s.default_paragraph_style_id()?)?
+                .paragraph_properties
+                .as_ref()?
+                .indent
+                .as_ref()?;
+            if !indent.has_character_indent() {
+                return None;
+            }
+        } else {
+            self.document.as_ref()?.background_color.as_ref()?;
+        }
         let story = |style_ids: &[Option<&str>]| {
             let mut elements = style_ids
                 .iter()
@@ -3267,8 +3286,11 @@ impl WordDocument {
             }
             Rc::new(Body { elements })
         };
+        if windows {
+            return Some(ImplicitHeaderStories::Windows(story(&[None])));
+        }
         let header = styles.and_then(|styles| styles.resolve_paragraph_style_id("header"));
-        Some(BackgroundHeaderStories {
+        Some(ImplicitHeaderStories::MacBackground {
             after_header: story(&[None]),
             without_header: story(&[header, None]),
         })
@@ -3683,6 +3705,7 @@ impl WordDocument {
             formatted_range: None,
             open_note: None,
             note_history: None,
+            hf_caret_format: None,
             revision_session: None,
             objects_in_tracked_deletion: HashMap::new(),
             fields_in_tracked_deletion: HashMap::new(),
@@ -3842,74 +3865,6 @@ impl WordDocument {
             let header_even_ref = wide(HeaderFooterRole::Header, HeaderFooterVariant::Even);
             let footer_even_ref = wide(HeaderFooterRole::Footer, HeaderFooterVariant::Even);
             let doc_title_page = default_section.map(|s| s.title_page).unwrap_or(false);
-
-            let load_header_lines =
-                |document: &mut WordDocument,
-                 rel_id: Option<String>,
-                 document_variables: &HashMap<String, String>,
-                 theme: Option<&ThemePart>|
-                 -> Result<Option<Vec<HeaderLine>>, Box<dyn std::error::Error>> {
-                    let Some(rel_id) = rel_id else {
-                        return Ok(None);
-                    };
-                    let Some(rel) = doc_part.relationships.iter().find(|r| r.id == rel_id) else {
-                        return Ok(None);
-                    };
-                    let target_path = Self::resolve_target_path(&doc_part.path, &rel.target);
-                    document.load_part(&target_path)?;
-                    let Some(part) = document.parts.get(&target_path).cloned() else {
-                        return Ok(None);
-                    };
-                    let mut parsed = parser.parse_document_xml(&part.content)?;
-                    if let Some(package) = document.package.as_ref() {
-                        Self::resolve_images(&mut parsed, &part, package);
-                        Self::resolve_charts(&mut parsed, &part, package);
-                        Self::resolve_diagrams(&mut parsed, &part, package);
-                    }
-                    Self::resolve_hyperlinks(&mut parsed, &part);
-                    if let Some(styles_part) = document.styles_part.as_ref() {
-                        // Header/footer parts share the main document's style
-                        // definitions. Materialize run defaults before the
-                        // second field pass so language-dependent formats use
-                        // the same effective w:lang as body fields.
-                        Self::apply_style_paragraph_defaults_to_document(
-                            &mut parsed,
-                            styles_part,
-                            reading_settings
-                                .compat
-                                .setting_on("overrideTableStyleFontSizeAndJustification"),
-                        );
-                        Self::apply_table_style_cell_margins_to_document(&mut parsed, styles_part);
-                        Self::apply_table_styles_to_document(&mut parsed, styles_part);
-                        Self::apply_style_numbering_to_document(&mut parsed, styles_part);
-                        Self::apply_run_font_defaults_to_document(&mut parsed, styles_part);
-                    }
-                    if let Some(theme) = theme {
-                        Self::apply_theme_to_document(
-                            &mut parsed,
-                            theme,
-                            &reading_settings.color_scheme_mapping,
-                        );
-                    }
-                    // Bookmark names are shared across Word stories. Seed the
-                    // header/footer resolver from the main document so REF and
-                    // comparison fields do not depend on stale cached results.
-                    parsed.resolve_structural_fields_with_bookmarks_from(&parsed_doc);
-                    Self::resolve_package_value_fields(
-                        &mut parsed,
-                        &document_properties,
-                        document_variables,
-                        package_size_bytes,
-                    );
-                    let lines = parsed
-                        .body
-                        .as_ref()
-                        .map(|body| Self::extract_text_lines_from_body(body, true));
-                    if let Some(part) = document.parts.get_mut(&target_path) {
-                        part.parsed_document = Some(Rc::new(parsed));
-                    }
-                    Ok(lines)
-                };
 
             document.title_page = doc_title_page;
 
@@ -4084,70 +4039,158 @@ impl WordDocument {
             // fields must be flattened only after that part has loaded. Using
             // the same resolver for every story prevents stale cached field
             // results from leaking through outside the main body.
-            let header_lines = load_header_lines(
-                &mut document,
+            let wide_references = [
                 header_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let footer_lines = load_header_lines(
-                &mut document,
                 footer_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let header_lines_first = load_header_lines(
-                &mut document,
                 header_first_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let footer_lines_first = load_header_lines(
-                &mut document,
                 footer_first_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let header_lines_even = load_header_lines(
-                &mut document,
                 header_even_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let footer_lines_even = load_header_lines(
-                &mut document,
                 footer_even_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            // Sections other than the default one may reference their own
-            // header/footer parts; parse them now so per-section stories
-            // (and Word's link-to-previous inheritance) resolve on the first
-            // render instead of on a later edit.
-            let section_references: Vec<String> = parsed_doc
+            ];
+            let mut section_references = parsed_doc
                 .sections
                 .iter()
                 .filter_map(|section| section.properties.as_ref())
                 .flat_map(|props| {
                     [
-                        props.header_reference.clone(),
-                        props.footer_reference.clone(),
-                        props.header_reference_first.clone(),
-                        props.footer_reference_first.clone(),
-                        props.header_reference_even.clone(),
-                        props.footer_reference_even.clone(),
+                        props.header_reference.as_deref(),
+                        props.footer_reference.as_deref(),
+                        props.header_reference_first.as_deref(),
+                        props.footer_reference_first.as_deref(),
+                        props.header_reference_even.as_deref(),
+                        props.footer_reference_even.as_deref(),
                     ]
                 })
                 .flatten()
-                .collect();
-            for reference in section_references {
-                load_header_lines(
-                    &mut document,
-                    Some(reference),
-                    &doc_settings.document_variables,
-                    theme_part.as_ref(),
-                )?;
+                .peekable();
+            let has_section_stories =
+                parsed_doc.sections.len() > 1 && section_references.peek().is_some();
+            let story_path = |id: &str| {
+                let rel = doc_part.relationships.iter().find(|r| r.id == id)?;
+                Some(Self::resolve_target_path(&doc_part.path, &rel.target))
+            };
+            // One part can be the document-wide fallback and also appear
+            // in several sections. Parse its source once, before applying
+            // style defaults, just as we do for the main story.
+            let mut loaded_stories = Vec::new();
+            for target_path in wide_references
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .chain(section_references)
+                .filter_map(story_path)
+            {
+                if document
+                    .parts
+                    .get(&target_path)
+                    .is_some_and(|p| p.parsed_document.is_some())
+                {
+                    continue;
+                }
+                document.load_part(&target_path)?;
+                let Some(part) = document.parts.get_mut(&target_path) else {
+                    continue;
+                };
+                let mut parsed = parser.parse_document_xml(&part.content)?;
+                if let Some(package) = document.package.as_ref() {
+                    Self::resolve_images(&mut parsed, part, package);
+                    Self::resolve_charts(&mut parsed, part, package);
+                    Self::resolve_diagrams(&mut parsed, part, package);
+                }
+                Self::resolve_hyperlinks(&mut parsed, part);
+                part.parsed_document = Some(Rc::new(parsed));
+                loaded_stories.push(target_path);
             }
+
+            if let (Some(web_settings), Some(body)) = (
+                document.loaded_related_part(RelationshipTypes::WebSettings),
+                parsed_doc.body.as_mut(),
+            ) {
+                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
+                if !margins.is_empty() {
+                    Self::apply_web_div_margins(&mut body.elements, &margins);
+                }
+            }
+
+            // Windows allocates the header stories while reading the source.
+            // Capture only the sparse boundaries. The cascade below fills in
+            // missing properties, so it cannot tell us what occupied the pages.
+            let print_pieces = if windows_first_paint
+                && (doc_settings.has_header_shape_defaults || has_section_stories)
+            {
+                crate::PrintPieces::with_stories(
+                    &parsed_doc,
+                    document.styles_part.as_ref(),
+                    document.numbering_part.as_ref(),
+                    doc_settings.has_header_shape_defaults,
+                    |id| {
+                        let path = story_path(id)?;
+                        document
+                            .parts
+                            .get(&path)?
+                            .parsed_document
+                            .as_ref()?
+                            .body
+                            .as_ref()
+                    },
+                )
+            } else {
+                None
+            };
+
+            for path in loaded_stories {
+                let Some(story) = document
+                    .parts
+                    .get_mut(&path)
+                    .and_then(|part| part.parsed_document.as_mut())
+                else {
+                    continue;
+                };
+                let parsed = Rc::make_mut(story);
+                if let Some(styles_part) = document.styles_part.as_ref() {
+                    // Header/footer parts share the main document's style
+                    // definitions. Materialize run defaults before the
+                    // second field pass so language-dependent formats use
+                    // the same effective w:lang as body fields.
+                    Self::apply_style_paragraph_defaults_to_document(
+                        parsed,
+                        styles_part,
+                        reading_settings
+                            .compat
+                            .setting_on("overrideTableStyleFontSizeAndJustification"),
+                    );
+                    Self::apply_table_style_cell_margins_to_document(parsed, styles_part);
+                    Self::apply_table_styles_to_document(parsed, styles_part);
+                    Self::apply_style_numbering_to_document(parsed, styles_part);
+                    Self::apply_run_font_defaults_to_document(parsed, styles_part);
+                }
+                if let Some(theme) = theme_part.as_ref() {
+                    Self::apply_theme_to_document(
+                        parsed,
+                        theme,
+                        &reading_settings.color_scheme_mapping,
+                    );
+                }
+                // Bookmark names are shared across Word stories. Seed the
+                // header/footer resolver from the main document so REF and
+                // comparison fields do not depend on stale cached results.
+                parsed.resolve_structural_fields_with_bookmarks_from(&parsed_doc);
+                Self::resolve_package_value_fields(
+                    parsed,
+                    &document_properties,
+                    &doc_settings.document_variables,
+                    package_size_bytes,
+                );
+            }
+            let [header_lines, footer_lines, header_lines_first, footer_lines_first, header_lines_even, footer_lines_even] =
+                wide_references.map(|reference| {
+                    let path = story_path(reference.as_deref()?)?;
+                    let story = document.parts.get(&path)?.parsed_document.as_ref()?;
+                    Some(Self::extract_text_lines_from_body(
+                        story.body.as_ref()?,
+                        true,
+                    ))
+                });
 
             // The package retains every source story for export; the renderer
             // loads only special notes selected by the document settings.
@@ -4177,24 +4220,6 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
-            if let (Some(web_settings), Some(body)) = (
-                document.loaded_related_part(RelationshipTypes::WebSettings),
-                parsed_doc.body.as_mut(),
-            ) {
-                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
-                if !margins.is_empty() {
-                    Self::apply_web_div_margins(&mut body.elements, &margins);
-                }
-            }
-
-            // Windows allocates the header stories while reading the source.
-            // Capture only the sparse boundaries. The cascade below fills in
-            // missing properties, so it cannot tell us what occupied the pages.
-            let print_pieces = if windows_first_paint && doc_settings.has_header_shape_defaults {
-                crate::PrintPieces::with_header_stories(&parsed_doc, document.styles_part.as_ref())
-            } else {
-                None
-            };
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
             // be read with, which it is saved as once edited.
@@ -5453,11 +5478,7 @@ impl WordDocument {
                     // A table without `w:tblStyle` (or with an unknown one)
                     // takes the package's default table style, exactly as
                     // Word applies "Normal Table" and its cell margins.
-                    table.resolved_style = table
-                        .style_name
-                        .as_deref()
-                        .and_then(|style_id| styles.resolve_table_style(style_id))
-                        .or_else(|| styles.default_table_style());
+                    table.resolved_style = styles.table_style_in_use(table.style_name.as_deref());
                     for row in &mut table.rows {
                         for cell in &mut row.cells {
                             Self::apply_table_styles_to_elements(&mut cell.blocks, styles);
@@ -5508,16 +5529,9 @@ impl WordDocument {
                     );
                 }
                 BodyElement::Table(table) => {
-                    table.resolved_style = table
-                        .style_name
-                        .as_deref()
-                        .and_then(|id| styles.resolve_table_style(id))
-                        .or_else(|| styles.default_table_style());
-                    let table_style = table
-                        .style_name
-                        .as_deref()
-                        .and_then(|style_id| styles.resolve_table_style_id(style_id))
-                        .or_else(|| styles.default_table_style_id())
+                    table.resolved_style = styles.table_style_in_use(table.style_name.as_deref());
+                    let table_style = styles
+                        .table_style_id_in_use(table.style_name.as_deref())
                         .and_then(|style_id| styles.resolve_table_paragraph_properties(style_id));
                     for row in 0..table.rows.len() {
                         for cell in 0..table.rows[row].cells.len() {
@@ -5547,11 +5561,8 @@ impl WordDocument {
         table: &Table,
         styles: &StylesPart,
     ) -> Option<ParagraphProperties> {
-        table
-            .style_name
-            .as_deref()
-            .and_then(|style_id| styles.resolve_table_style_id(style_id))
-            .or_else(|| styles.default_table_style_id())
+        styles
+            .table_style_id_in_use(table.style_name.as_deref())
             .and_then(|style_id| styles.resolve_table_paragraph_properties(style_id))
     }
 
@@ -5687,9 +5698,7 @@ impl WordDocument {
                 // left and first-line indent on both platforms. The paragraph's
                 // own indent and any style tab stops still apply.
                 style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
-            } else if jade_docx_reader::word_platform::word_layout_platform()
-                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
-            {
+            } else if style_props.indent.is_some() {
                 if let Some(numbering) = numbering {
                     keeps_style_indent =
                         numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
@@ -5926,18 +5935,22 @@ impl WordDocument {
     /// paragraph that had none is drawn in the renderer's fallback font until
     /// the document has been through a file.
     pub fn apply_run_font_defaults_at(&mut self, paragraph_index: usize) {
-        // Taken rather than cloned: this runs on every keystroke, and the
-        // styles part is the document's whole style table. Reaching the
-        // paragraph touches only the document and the paragraph surfaces.
-        let Some(styles) = self.styles_part.take() else {
+        if self.styles_part.is_none() {
+            return;
+        }
+        // Taken out of the document, as the styles part is read from it. This
+        // runs on every keystroke, and the styles part is large even to move.
+        let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
             return;
         };
-        let fonts_changed = self
-            .paragraph_mut(paragraph_index)
-            .is_some_and(|paragraph| {
-                Self::apply_run_font_defaults_to_paragraph(paragraph, &styles)
-            });
-        self.styles_part = Some(styles);
+        let style = (paragraph.properties.as_ref()).and_then(|properties| properties.style.clone());
+        let mut runs = std::mem::take(&mut paragraph.runs);
+        let fonts_changed = self.styles_part.as_ref().is_some_and(|styles| {
+            Self::apply_run_font_defaults_to_runs(&mut runs, style.as_deref(), styles)
+        });
+        if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
+            paragraph.runs = runs;
+        }
         // The defaults name theme fonts (`w:eastAsiaTheme` and the like),
         // which loading resolves to the theme's faces next. Left unresolved,
         // text typed into an empty paragraph draws in a fallback face. This
@@ -5977,11 +5990,16 @@ impl WordDocument {
         paragraph: &mut Paragraph,
         styles: &StylesPart,
     ) -> bool {
-        let paragraph_style_id = paragraph
-            .properties
-            .as_ref()
-            .and_then(|props| props.style.as_deref())
-            .or_else(|| styles.default_paragraph_style_id());
+        let style = (paragraph.properties.as_ref()).and_then(|props| props.style.as_deref());
+        Self::apply_run_font_defaults_to_runs(&mut paragraph.runs, style, styles)
+    }
+
+    fn apply_run_font_defaults_to_runs(
+        runs: &mut [Run],
+        paragraph_style: Option<&str>,
+        styles: &StylesPart,
+    ) -> bool {
+        let paragraph_style_id = paragraph_style.or_else(|| styles.default_paragraph_style_id());
         let style_run_props =
             paragraph_style_id.and_then(|style_id| styles.resolve_run_properties(style_id));
         let doc_default_run_props = styles.doc_default_run_properties();
@@ -6002,7 +6020,7 @@ impl WordDocument {
             Self::has_font_fallback_props(&fallback_props).then_some(&fallback_props);
 
         let mut fonts_changed = false;
-        for run in &mut paragraph.runs {
+        for run in runs {
             run.visit_box_blocks_mut(&mut |blocks| {
                 fonts_changed |= Self::apply_run_font_defaults_to_elements(blocks, styles);
             });
@@ -6412,9 +6430,9 @@ impl WordDocument {
         }
     }
 
-    /// Under a list level without a `w:ind` Word for Mac 16.118 keeps the
-    /// style's left and first-line indent. A direct `w:leftChars="0"` only takes the character
-    /// indent away, not the one in twips.
+    /// A list level without an indent leaves the style's left and first-line
+    /// indents in place. A direct `w:leftChars="0"` clears the character
+    /// indent while retaining the fallback value in twips.
     fn inherit_style_indent_under_numbering(
         paragraph: &mut Paragraph,
         style_props: &ParagraphProperties,
@@ -6829,6 +6847,7 @@ impl WordDocument {
                     continue;
                 };
                 if text_box.blocks.is_empty() && !text_box.shape.is_line() {
+                    text_box.editing_placeholder = true;
                     text_box.blocks.push(BodyElement::from_paragraph(Paragraph {
                         runs: Vec::new(),
                         properties: None,
@@ -6875,6 +6894,7 @@ impl WordDocument {
             formatted_range: None,
             open_note: None,
             note_history: None,
+            hf_caret_format: None,
             revision_session: None,
             objects_in_tracked_deletion: HashMap::new(),
             fields_in_tracked_deletion: HashMap::new(),
@@ -8514,8 +8534,17 @@ impl WordDocument {
                         attributes: Vec::new(),
                         children: Vec::new(),
                     };
-                    row_element.children.insert(0, XmlNode::Element(tr_pr));
-                    0
+                    let position = row_element
+                        .children
+                        .iter()
+                        .position(|node| {
+                            matches!(node, XmlNode::Element(element) if element.name == "w:tblPrEx")
+                        })
+                        .map_or(0, |index| index + 1);
+                    row_element
+                        .children
+                        .insert(position, XmlNode::Element(tr_pr));
+                    position
                 }
             };
             let tr_pr_element = match row_element.children.get_mut(tr_pr_idx) {
@@ -8695,10 +8724,10 @@ impl WordDocument {
     pub(crate) fn can_restore_body_paragraph_in_place(
         &self,
         index: usize,
-        previous: &Paragraph,
+        previous: &[Run],
     ) -> bool {
-        let has_no_hosted_surfaces = |paragraph: &Paragraph| {
-            paragraph.runs.iter().all(|run| {
+        let has_no_hosted_surfaces = |runs: &[Run]| {
+            runs.iter().all(|run| {
                 run.text_box.is_none()
                     && run.footnote_reference_ids.is_empty()
                     && run.endnote_reference_ids.is_empty()
@@ -8712,7 +8741,7 @@ impl WordDocument {
             .as_ref()
             .is_some_and(|document| document.bookmarks.is_empty())
             && has_no_hosted_surfaces(previous)
-            && self.paragraph(index).is_some_and(has_no_hosted_surfaces)
+            && (self.paragraph(index)).is_some_and(|it| has_no_hosted_surfaces(&it.runs))
     }
 
     /// Restores the two saved model paragraphs of a final-body join. The
@@ -8726,8 +8755,8 @@ impl WordDocument {
     ) -> bool {
         if self.paragraph_surfaces.len() != index + 1
             || self.body_surface_indices.last() != Some(&index)
-            || !self.can_restore_body_paragraph_in_place(index, first)
-            || !self.can_restore_body_paragraph_in_place(index, last)
+            || !self.can_restore_body_paragraph_in_place(index, &first.runs)
+            || !self.can_restore_body_paragraph_in_place(index, &last.runs)
             || [first, last].iter().any(|paragraph| {
                 paragraph
                     .properties
@@ -26013,6 +26042,7 @@ impl WordDocument {
         xml.rebuild_index_for_subtree(id);
         self.upsert_xml_part_content(&path, xml.to_string().map_err(|error| error.to_string())?);
         self.refresh_header_footer_lines_for(role, variant, &path)?;
+        self.hf_caret_format = Some((path, TextPosition::new(paragraph, offset)));
         Ok(true)
     }
 
@@ -27795,9 +27825,6 @@ impl WordDocument {
         format: &HfRunFormat,
         layout_id: i64,
     ) -> Result<(), String> {
-        if let Some(patch) = &format.patch {
-            return self.patch_hf_run_properties(xml_doc, paragraph_id, run_id, patch, layout_id);
-        }
         if format.clear_visual {
             let run = xml_doc
                 .element_mut(run_id)
@@ -27808,6 +27835,11 @@ impl WordDocument {
             }) {
                 crate::commands::clear_formatting::clear_visual_formatting_xml(properties);
             }
+        }
+        if let Some(patch) = &format.patch {
+            return self.patch_hf_run_properties(xml_doc, paragraph_id, run_id, patch, layout_id);
+        }
+        if format.clear_visual {
             return Ok(());
         }
         let properties = RunProperties {
@@ -29994,8 +30026,42 @@ impl WordDocument {
             ),
             None => self.remove_table_property_element(table_id, "w:tblStyle"),
         }?;
+        self.refresh_table_cell_margins(table_order_index);
         self.refresh_table_paragraph_properties(table_order_index);
         Ok(())
+    }
+
+    /// Resolves a table's cell margins again after its style changed, as
+    /// loading does: the style's, under those the table has itself.
+    fn refresh_table_cell_margins(&mut self, table_order_index: usize) {
+        let Some(table) = self.table_by_order(table_order_index) else {
+            return;
+        };
+        let Some(element) = self
+            .raw_document
+            .as_ref()
+            .zip(table.node_id)
+            .and_then(|(raw, id)| raw.element(id))
+        else {
+            return;
+        };
+        let direct = Self::table_child_element(element, "w:tblPr")
+            .and_then(|properties| Self::table_child_element(&properties, "w:tblCellMar"))
+            .and_then(|margins| DocumentParser::cell_margins_of_element(&margins));
+        let inherited = table.style_name.as_deref().and_then(|style_id| {
+            self.styles_part
+                .as_ref()?
+                .resolve_table_cell_margins(style_id)
+        });
+        let margins = match (inherited, direct) {
+            (Some(inherited), Some(direct)) => {
+                Some(Self::merge_effective_table_cell_margins(inherited, direct))
+            }
+            (inherited, direct) => inherited.or(direct),
+        };
+        if let Some(table) = self.table_mut_by_order(table_order_index) {
+            table.cell_margins = margins;
+        }
     }
 
     /// Updates the table-style conditional regions while preserving all
@@ -30114,6 +30180,7 @@ impl WordDocument {
             (table.node_id, cells)
         };
         self.remove_table_property_element(table_id, "w:tblStyle")?;
+        self.refresh_table_cell_margins(table_order_index);
 
         let cell_borders = TableBorderSpec {
             top: Some(border.clone()),
@@ -31124,8 +31191,18 @@ impl WordDocument {
         }) {
             return Ok(existing);
         }
+        // A row's exceptions to the table's properties come before its own.
+        let position = raw.element(parent_id).map_or(0, |parent| {
+            parent
+                .children
+                .iter()
+                .position(
+                    |node| matches!(node, XmlNode::Element(element) if element.name == "w:tblPrEx"),
+                )
+                .map_or(0, |index| index + 1)
+        });
         let properties = raw.create_element(name, Vec::new(), Vec::new());
-        raw.insert_node(parent_id, 0, XmlNode::Element(properties))
+        raw.insert_node(parent_id, position, XmlNode::Element(properties))
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("failed to create {name}"))
     }
@@ -33352,16 +33429,20 @@ impl WordDocument {
                 .copied()
                 .ok_or_else(|| "table xml path is empty".to_string())?;
 
-            let removed = raw
-                .remove_node(&table_path)
-                .map_err(|err| err.to_string())?;
             let Some(table) = self.table_mut_by_order(table_order_index) else {
-                raw.insert_node_preserving_ids(parent_id, insert_index, removed)
-                    .map_err(|err| err.to_string())?;
                 return Err(format!("table {table_order_index} was not found"));
             };
             Self::settle_rewritten_cell_widths(table, &mut preserved_rows);
+            // The old table is still in the tree here: a copied field takes
+            // its code from the one it was copied from.
             let mut table_element = Self::create_table_element(&mut raw, table);
+            let removed = match raw.remove_node(&table_path) {
+                Ok(removed) => removed,
+                Err(err) => {
+                    table.node_id = Some(table_node_id);
+                    return Err(err.to_string());
+                }
+            };
             table_element.attributes = old_table_element.attributes.clone();
             Self::restore_table_row_and_cell_xml(&mut table_element, &preserved_rows);
             if let Some(old_tbl_pr) = old_tbl_pr {
@@ -47445,6 +47526,13 @@ impl WordDocument {
             &settings.color_scheme_mapping,
         );
         let parsed = match self.styles_part.as_mut() {
+            // The default table style a load took from the effects part stays.
+            Some(styles)
+                if jade_docx_reader::word_platform::word_layout_platform()
+                    == jade_docx_reader::word_platform::WordLayoutPlatform::Windows =>
+            {
+                styles.parse_with_windows_table_fallback(serialized).is_ok()
+            }
             Some(styles) => styles.parse(serialized).is_ok(),
             None => match StylesPart::from_xml(serialized) {
                 Ok(styles) => {
@@ -47545,11 +47633,8 @@ impl WordDocument {
         let styles = self.styles_part.as_ref()?;
         let (table, row, cell) =
             self.innermost_table(self.paragraph_surfaces.get(paragraph_index)?)?;
-        let properties = table
-            .style_name
-            .as_deref()
-            .and_then(|style_id| styles.resolve_table_style_id(style_id))
-            .or_else(|| styles.default_table_style_id())
+        let properties = styles
+            .table_style_id_in_use(table.style_name.as_deref())
             .and_then(|style_id| styles.resolve_table_paragraph_properties(style_id));
         Self::table_cell_paragraph_properties(table, row, cell, properties)
     }
@@ -47735,6 +47820,7 @@ impl WordDocument {
     ) {
         if let Some(paragraph) = self.paragraph_mut(paragraph_index) {
             crate::commands::text_edit::normalize_ruby_bases(&mut paragraph.runs);
+            paragraph.renumber_positional_tabs();
         }
         self.sync_paragraph_xml(paragraph_index, drawings, note);
         // After the XML sync: it prunes emptied runs, which moves run indices
@@ -47915,6 +48001,18 @@ impl WordDocument {
                     let Some(paragraph_id) = paragraph.node_id else {
                         return;
                     };
+                    if paragraph.comment_ranges.is_empty()
+                        && Self::sync_lone_plain_run(
+                            doc,
+                            paragraph_id,
+                            &mut paragraph.runs,
+                            drawings,
+                        )
+                    {
+                        self.mark_custom_note_references(edited_paragraph_id);
+                        Self::clear_nearest_sdt_placeholder_state(doc, paragraph_id);
+                        return;
+                    }
                     let open_at_start =
                         Self::fields_open_for_pieces(doc, paragraph_id, &paragraph.runs);
                     let Some(paragraph_element) = doc.element_mut(paragraph_id) else {
@@ -48422,6 +48520,10 @@ impl WordDocument {
         let mut page_break_templates = Vec::new();
         let mut tab_templates = Vec::new();
         let mut logical_offset = 0usize;
+        // The model says which of its tabs and breaks say more than that
+        // (`Run::symbols`). Only a field result beside the text takes them
+        // from the source.
+        let is_beside_text = run.text.is_empty() && !run.saved_result().is_empty();
         // What became of each drawing child, in order, to place it where the
         // model has it among the edited text (`Run::object_offsets`).
         let mut drawing_slots = Vec::new();
@@ -48494,7 +48596,13 @@ impl WordDocument {
                             // Preserve `w:clear` and any extension attributes on
                             // Word's original text-wrapping break. Newly inserted
                             // newlines still use the canonical generated element.
-                            break_templates.push(BreakTemplate::SoftBreak(Some(element)));
+                            let clears = element
+                                .attributes
+                                .iter()
+                                .any(|attribute| attribute.name == "w:clear");
+                            if is_beside_text || !clears {
+                                break_templates.push(BreakTemplate::SoftBreak(Some(element)));
+                            }
                             logical_offset += 1;
                         }
                         Some(_) => {
@@ -48524,7 +48632,9 @@ impl WordDocument {
                     // tab character. Keep its alignment/leader attributes as the
                     // template for that character instead of preserving it as a
                     // zero-width unknown node (which would also emit `w:tab`).
-                    tab_templates.push(TabTemplate::Positional(element));
+                    if is_beside_text {
+                        tab_templates.push(TabTemplate::Positional(element));
+                    }
                     logical_offset += 1;
                 }
                 XmlNode::Element(element)
@@ -48538,7 +48648,6 @@ impl WordDocument {
                     let consumed_text = Self::symbol_char_from_element(&element);
                     // Editable symbols travel with the model text. A field
                     // result kept beside the text still uses its XML template.
-                    let is_beside_text = run.text.is_empty() && !run.saved_result().is_empty();
                     if consumed_text.is_none() || is_beside_text {
                         preserved_inline_children.push(PreservedRunChild {
                             offset: logical_offset,
@@ -51872,7 +51981,7 @@ impl WordDocument {
                     })
                     .collect();
                 nodes.push(XmlNode::Element(doc.create_element(
-                    "w:sym",
+                    symbol.element_name(),
                     attributes,
                     Vec::new(),
                 )));
@@ -52298,15 +52407,15 @@ impl WordDocument {
             // XML marker only as a preservation-bridge child while hiding the
             // parser's page-break control from user-editable text. Edit/export
             // round trips still preserve the marker at its logical offset.
-            let mut remaining = marker_count;
-            run.text.retain(|ch| {
-                if remaining > 0 && ch == PAGE_BREAK_CHAR {
-                    remaining -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            // It is no edit: what was worked out for a field's result stays.
+            let field = run.field.take();
+            for _ in 0..marker_count {
+                let Some(at) = run.text.find(PAGE_BREAK_CHAR) else {
+                    break;
+                };
+                run.replace_text_range(at..at + PAGE_BREAK_CHAR.len_utf8(), "");
+            }
+            run.field = field;
         }
     }
 
@@ -52667,6 +52776,85 @@ impl WordDocument {
         children
     }
 
+    /// The element of `run`, plain text and the only run of a paragraph with
+    /// nothing beside it but its properties.
+    fn lone_plain_run<'a>(children: &'a [XmlNode], run: &Run) -> Option<&'a XmlElement> {
+        if run.text.is_empty()
+            || run.revision.is_some()
+            || run.field.is_some()
+            || run.hyperlink.is_some()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+        {
+            return None;
+        }
+        let element = match children {
+            [XmlNode::Element(element)] => element,
+            [XmlNode::Element(properties), XmlNode::Element(element)]
+                if properties.name == "w:pPr" && !Self::element_contains_any_run(properties) =>
+            {
+                element
+            }
+            _ => return None,
+        };
+        (element.name == "w:r" && run.node_id == Some(element.id) && !is_ruby_run(element))
+            .then_some(element)
+    }
+
+    /// The element of a [`Self::lone_plain_run`] with the text and the
+    /// formatting its run has now.
+    fn update_lone_run(
+        doc: &mut DocxXmlDocument,
+        element: XmlElement,
+        run: &mut Run,
+        drawings: DrawingsToUpdate,
+    ) -> XmlElement {
+        let (element, text_id) =
+            Self::update_run_element(doc, element, run, drawings.preserve(0), false)
+                .expect("a run with nonempty text has serialized content");
+        run.node_id = Some(element.id);
+        run.text_node_id = text_id;
+        run.revision_node_id = None;
+        element
+    }
+
+    /// Writes a [`Self::lone_plain_run`] into its own element, so that an undo
+    /// keeps a copy of that and not of the whole paragraph. `false`, with
+    /// nothing written, for any other paragraph.
+    fn sync_lone_plain_run(
+        doc: &mut DocxXmlDocument,
+        paragraph_id: XmlNodeId,
+        runs: &mut [Run],
+        drawings: DrawingsToUpdate,
+    ) -> bool {
+        let [run] = runs else {
+            return false;
+        };
+        let Some(id) = (doc.element(paragraph_id))
+            .and_then(|paragraph| Self::lone_plain_run(&paragraph.children, run))
+            .map(|element| element.id)
+        else {
+            return false;
+        };
+        let Some(element) = doc.element_mut(id) else {
+            return false;
+        };
+        let emptied = XmlElement {
+            id,
+            name: element.name.clone(),
+            attributes: Vec::new(),
+            children: Vec::new(),
+        };
+        let element = std::mem::replace(element, emptied);
+        let element = Self::update_lone_run(doc, element, run, drawings);
+        if let Some(target) = doc.element_mut(id) {
+            *target = element;
+        }
+        doc.rebuild_index_for_subtree(id);
+        true
+    }
+
     fn rebuild_paragraph_children(
         doc: &mut DocxXmlDocument,
         mut old_children: Vec<XmlNode>,
@@ -52675,41 +52863,13 @@ impl WordDocument {
         open_at_start: &[String],
     ) -> Vec<XmlNode> {
         if let [run] = &mut *runs {
-            if !run.text.is_empty()
-                && run.revision.is_none()
-                && run.field.is_none()
-                && run.hyperlink.is_none()
-                && run.image.is_none()
-                && run.text_box.is_none()
-                && run.math.is_none()
-            {
-                let source = match old_children.as_slice() {
-                    [XmlNode::Element(element)] => Some(element),
-                    [XmlNode::Element(properties), XmlNode::Element(element)]
-                        if properties.name == "w:pPr"
-                            && !Self::element_contains_any_run(properties) =>
-                    {
-                        Some(element)
-                    }
-                    _ => None,
+            if Self::lone_plain_run(&old_children, run).is_some() {
+                let Some(XmlNode::Element(element)) = old_children.pop() else {
+                    unreachable!("matched source run");
                 };
-                if source.is_some_and(|element| {
-                    element.name == "w:r"
-                        && run.node_id == Some(element.id)
-                        && !is_ruby_run(element)
-                }) {
-                    let Some(XmlNode::Element(element)) = old_children.pop() else {
-                        unreachable!("matched source run");
-                    };
-                    let (element, text_id) =
-                        Self::update_run_element(doc, element, run, drawings.preserve(0), false)
-                            .expect("a run with nonempty text has serialized content");
-                    run.node_id = Some(element.id);
-                    run.text_node_id = text_id;
-                    run.revision_node_id = None;
-                    old_children.push(XmlNode::Element(element));
-                    return old_children;
-                }
+                let element = Self::update_lone_run(doc, element, run, drawings);
+                old_children.push(XmlNode::Element(element));
+                return old_children;
             }
         }
 
@@ -52888,7 +53048,6 @@ impl WordDocument {
         // in characters. Unbound plain runs that fit in it are pieces of
         // that run cut by an edit (formatting part of it), not new text.
         let mut piece_budget = 0usize;
-        let mut split_controls = None;
         let mut run_index = 0usize;
         while run_index < runs.len() {
             let is_piece = piece_budget > 0
@@ -53849,7 +54008,7 @@ impl WordDocument {
 
             // Ordinary bound runs need no source-text traversal. A budget is
             // only consumed by an immediately following unbound plain run.
-            let mut existing_run_element = match tokens.front() {
+            let existing_run_element = match tokens.front() {
                 Some(ChildToken::RunElement(element))
                     if runs[run_index].node_id == Some(element.id) =>
                 {
@@ -53860,25 +54019,6 @@ impl WordDocument {
                 }
                 _ => None,
             };
-            // Undoing a split gives the whole text back to the first piece:
-            // the others' elements go, and with them what their tabs and
-            // breaks say. Their content moves over first.
-            if let Some(element) = existing_run_element.as_mut() {
-                while let Some(ChildToken::RunElement(next)) = tokens.front() {
-                    if runs[run_index + 1..]
-                        .iter()
-                        .any(|run| run.node_id == Some(next.id))
-                        || !SplitRunControls::continues(element, next, &runs[run_index].text)
-                    {
-                        break;
-                    }
-                    if let Some(ChildToken::RunElement(next)) = tokens.pop_front() {
-                        element.children.extend(next.children.into_iter().filter(
-                            |child| !matches!(child, XmlNode::Element(child) if child.name == "w:rPr"),
-                        ));
-                    }
-                }
-            }
             let run = &mut runs[run_index];
 
             let in_instruction = in_field_instruction(run);
@@ -53891,26 +54031,19 @@ impl WordDocument {
             };
             let preserve_drawings = drawings.preserve(run_index);
             let refresh_stacking = !preserve_drawings || existing_run_element.is_none();
-            let unbound = existing_run_element.is_none();
-            if let Some(element) = existing_run_element.as_ref() {
-                split_controls = SplitRunControls::after(element, &run.text);
-            }
             let element_result = existing_run_element
                 .and_then(|element| {
                     Self::update_run_element(doc, element, run, preserve_drawings, in_instruction)
                 })
                 .or_else(|| Self::create_paragraph_run_element(doc, run, preserve_empty_text));
 
-            let Some((mut run_element, text_id)) = element_result else {
+            let Some((run_element, text_id)) = element_result else {
                 run.node_id = None;
                 run.text_node_id = None;
                 run.revision_node_id = None;
                 run_index += 1;
                 continue;
             };
-            if let Some(controls) = split_controls.as_mut().filter(|_| unbound) {
-                controls.give(doc, &mut run_element, &run.text);
-            }
 
             run.node_id = Some(run_element.id);
             run.text_node_id = text_id;
@@ -54160,6 +54293,11 @@ impl WordDocument {
                 symbols,
                 source_alternate: None,
                 in_field_result: false,
+                print_counter_units: 0,
+                print_counter_simple: false,
+                print_counter_instruction_back: 0,
+                print_counter_plain_result: false,
+                print_counter_has_end: false,
                 starts_print_record: false,
             })
         });
@@ -54488,12 +54626,124 @@ impl WordDocument {
         doc.create_element_preserving_child_ids("w:hyperlink", attributes, children)
     }
 
+    /// The code `field` was read from, while its source is still in `doc` and
+    /// says the same: a copy of the field keeps every switch of it.
+    fn source_field_instruction(doc: &DocxXmlDocument, field: &RunField) -> Option<String> {
+        let id = field.source_field_id?;
+        let element = doc.element(id)?;
+        let instruction = if element.name == "w:fldSimple" {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == "w:instr")?
+                .value
+                .clone()
+        } else {
+            let (parent, position) = doc.parent_with_child_position(id)?;
+            let mut events = Vec::new();
+            Self::collect_field_events(parent.children.get(position..)?, &mut events);
+            let mut depth = 0usize;
+            let mut code = String::new();
+            for (_, event) in events {
+                match event {
+                    FieldEvent::Begin => depth += 1,
+                    // A field inside the code cannot be written as text.
+                    _ if depth != 1 => return None,
+                    FieldEvent::Code(text) => code.push_str(&text),
+                    FieldEvent::Separate | FieldEvent::End => break,
+                }
+            }
+            code
+        };
+        let kind = match &field.kind {
+            RunFieldKind::Locked { kind } => kind.as_ref(),
+            kind => kind,
+        };
+        (DocumentParser::parse_field_instruction(&instruction).as_ref() == Some(kind))
+            .then_some(instruction)
+    }
+
+    /// Whether `text` is all that the field `field` was read from shows.
+    fn is_whole_source_result(doc: &DocxXmlDocument, field: &RunField, text: &str) -> bool {
+        /// Adds the text at depth `inside` of the nodes to `shown`, up to the
+        /// end of the field they start with. Whether that end was found.
+        fn read(
+            nodes: &[XmlNode],
+            depth: &mut usize,
+            inside: &mut bool,
+            shown: &mut String,
+        ) -> bool {
+            for node in nodes {
+                let XmlNode::Element(element) = node else {
+                    continue;
+                };
+                match element.name.as_str() {
+                    "w:fldChar" => {
+                        let kind = (element.attributes.iter())
+                            .find(|attribute| attribute.name == "w:fldCharType");
+                        match kind.map(|kind| kind.value.as_str()) {
+                            Some("begin") => *depth += 1,
+                            Some("separate") if *depth == 1 => *inside = true,
+                            Some("end") if *depth <= 1 => return true,
+                            Some("end") => *depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    "w:t" if *inside => {
+                        for text in &element.children {
+                            if let XmlNode::Text(text) | XmlNode::CData(text) = text {
+                                shown.push_str(text);
+                            }
+                        }
+                    }
+                    _ => {
+                        if read(&element.children, depth, inside, shown) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        let Some(id) = field.source_field_id else {
+            return false;
+        };
+        let mut shown = String::new();
+        if let Some(simple) = doc.element(id).filter(|field| field.name == "w:fldSimple") {
+            read(&simple.children, &mut 1, &mut true, &mut shown);
+        } else if let Some((parent, position)) = doc.parent_with_child_position(id) {
+            let nodes = parent.children.get(position..).unwrap_or_default();
+            read(nodes, &mut 0, &mut false, &mut shown);
+        }
+        shown == text
+    }
+
     fn create_authored_field_element(
         doc: &mut DocxXmlDocument,
         run: &Run,
     ) -> Option<(XmlElement, XmlNodeId, Option<XmlNodeId>)> {
         let field = run.field.as_ref()?;
-        let instruction = match field.kind.base_kind() {
+        let source = (!matches!(field.kind.base_kind(), RunFieldKind::Hyperlink { .. }))
+            .then(|| Self::source_field_instruction(doc, field))
+            .flatten();
+        let formatted = match &field.kind {
+            RunFieldKind::Locked { kind } => kind.as_ref(),
+            kind => kind,
+        };
+        let instruction = match formatted {
+            // With the whole saved result, the run is the field and not a
+            // piece of one.
+            _ if source.is_some()
+                && (run.text.is_empty() || Self::is_whole_source_result(doc, field, &run.text)) =>
+            {
+                source.unwrap_or_default()
+            }
+            RunFieldKind::Formatted { instruction, .. } => format!(" {} ", instruction.trim()),
+            RunFieldKind::Ref { .. } | RunFieldKind::PageRef { .. } | RunFieldKind::Seq { .. }
+                if source.is_some() =>
+            {
+                source.unwrap_or_default()
+            }
             RunFieldKind::PageNumber => " PAGE ".to_string(),
             RunFieldKind::NumPages => " NUMPAGES ".to_string(),
             RunFieldKind::Date { format: None } => " DATE ".to_string(),
@@ -56368,148 +56618,6 @@ struct SplitInfo {
 enum BreakTemplate {
     SoftBreak(Option<XmlElement>),
     CarriageReturn,
-}
-
-/// The tabs and breaks of a source run past the piece of it that kept its
-/// element, when an edit split the run in two (a note reference put inside it,
-/// a format given to part of it). The model holds a tab or a newline for
-/// them; a position tab's alignment and leader, or the side a break clears,
-/// is only in the source element, and the pieces are written from the model.
-struct SplitRunControls {
-    /// The source text not written yet.
-    rest: String,
-    /// The offset in `rest` of each tab and break, and its element.
-    controls: Vec<(usize, XmlElement)>,
-}
-
-impl SplitRunControls {
-    /// What `kept`, the text the source run `element` now has, leaves out.
-    /// `None` when `kept` is not the start of the run's text, or there is
-    /// nothing a tab or a newline does not say.
-    fn after(element: &XmlElement, kept: &str) -> Option<Self> {
-        if !Self::any_says_more(element) {
-            return None;
-        }
-        let (text, controls) = Self::read(element)?;
-        let rest = text.strip_prefix(kept).filter(|rest| !rest.is_empty())?;
-        let controls: Vec<_> = controls
-            .into_iter()
-            .filter_map(|(offset, index)| {
-                let offset = offset.checked_sub(kept.len())?;
-                match &element.children[index] {
-                    XmlNode::Element(child) => Some((offset, child.clone())),
-                    _ => None,
-                }
-            })
-            .collect();
-        controls
-            .iter()
-            .any(|(_, control)| Self::says_more(control))
-            .then(|| Self {
-                rest: rest.to_string(),
-                controls,
-            })
-    }
-
-    fn says_more(child: &XmlElement) -> bool {
-        match child.name.as_str() {
-            "w:ptab" => true,
-            "w:br" => child
-                .attributes
-                .iter()
-                .any(|attribute| attribute.name == "w:clear"),
-            _ => false,
-        }
-    }
-
-    fn any_says_more(element: &XmlElement) -> bool {
-        element
-            .children
-            .iter()
-            .any(|child| matches!(child, XmlNode::Element(child) if Self::says_more(child)))
-    }
-
-    /// Whether `text`, which has a tab or a break, starts with the text of
-    /// `element` and then of `next`.
-    fn continues(element: &XmlElement, next: &XmlElement, text: &str) -> bool {
-        text.contains(['\t', '\n'])
-            && Self::read(next).is_some_and(|(next_text, _)| {
-                !next_text.is_empty()
-                    && Self::read(element).is_some_and(|(own, _)| {
-                        text.strip_prefix(own.as_str())
-                            .is_some_and(|rest| rest.starts_with(next_text.as_str()))
-                    })
-            })
-    }
-
-    /// A run's text, and the offset and child index of each tab and break.
-    /// `None` with a child whose text is not known here.
-    fn read(element: &XmlElement) -> Option<(String, Vec<(usize, usize)>)> {
-        let mut text = String::new();
-        let mut controls = Vec::new();
-        for (index, child) in element.children.iter().enumerate() {
-            let XmlNode::Element(child) = child else {
-                continue;
-            };
-            match child.name.as_str() {
-                "w:rPr" => {}
-                "w:t" | "w:delText" => {
-                    for node in &child.children {
-                        if let XmlNode::Text(value) | XmlNode::CData(value) = node {
-                            text.push_str(value);
-                        }
-                    }
-                }
-                "w:tab" | "w:ptab" => {
-                    controls.push((text.len(), index));
-                    text.push('\t');
-                }
-                "w:br" | "w:cr" => {
-                    controls.push((text.len(), index));
-                    let kind = child
-                        .attributes
-                        .iter()
-                        .find(|attribute| attribute.name == "w:type");
-                    text.push(match kind.map(|kind| kind.value.as_str()) {
-                        Some("page") => PAGE_BREAK_CHAR,
-                        Some("column") => crate::document::COLUMN_BREAK_CHAR,
-                        _ => '\n',
-                    });
-                }
-                "w:softHyphen" => text.push('\u{00AD}'),
-                "w:noBreakHyphen" => text.push('\u{2011}'),
-                _ => return None,
-            }
-        }
-        Some((text, controls))
-    }
-
-    /// Gives `element`, just written for the next piece of the source text,
-    /// the source's tabs and breaks. A run put between the pieces is not one.
-    fn give(&mut self, doc: &mut DocxXmlDocument, element: &mut XmlElement, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let Some(rest) = self.rest.strip_prefix(text) else {
-            return;
-        };
-        let Some((written, places)) = Self::read(element).filter(|(written, _)| written == text)
-        else {
-            return;
-        };
-        for (offset, index) in places {
-            if let Some((_, control)) = self.controls.iter().find(|(at, _)| *at == offset) {
-                element.children[index] =
-                    XmlNode::Element(WordDocument::clone_element_fresh(doc, control));
-            }
-        }
-        self.rest = rest.to_string();
-        self.controls.retain_mut(|(offset, _)| {
-            let left = offset.checked_sub(written.len());
-            *offset = left.unwrap_or(0);
-            left.is_some()
-        });
-    }
 }
 
 #[derive(Clone)]
@@ -76564,6 +76672,74 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_style_replaces_inherited_indent_unless_the_level_omits_it() {
+        let mut styles = crate::styles::StylesPart::from_xml(
+            r#"
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="paragraph" w:styleId="Base"><w:pPr>
+                <w:ind w:left="840" w:leftChars="400" w:right="120"/>
+              </w:pPr></w:style>
+              <w:style w:type="paragraph" w:styleId="Item"><w:basedOn w:val="Base"/>
+                <w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr>
+              </w:style>
+            </w:styles>"#,
+        )
+        .unwrap();
+        let num = super::NumberingPart::from_xml(
+            r#"
+            <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">
+                <w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+                <w:pPr><w:ind w:left="420" w:hanging="210"/></w:pPr>
+              </w:lvl></w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+              <w:num w:numId="2"><w:abstractNumId w:val="0"/>
+                <w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0">
+                  <w:numFmt w:val="decimal"/><w:lvlText w:val="Part %1"/>
+                </w:lvl></w:lvlOverride>
+              </w:num>
+            </w:numbering>"#,
+        )
+        .unwrap();
+        styles.merge_numbering_from_part(&num);
+        let indent = |props: &str| {
+            let mut document = DocumentParser::new()
+                .parse_document_xml(&format!(
+                    r#"
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:pPr>{props}</w:pPr><w:r><w:t>Text</w:t></w:r></w:p></w:body>
+                </w:document>"#
+                ))
+                .unwrap();
+            WordDocument::apply_style_paragraph_defaults_to_document(&mut document, &styles, false);
+            let indent = document.body.as_ref().unwrap().elements[0]
+                .as_paragraph()
+                .unwrap()
+                .properties
+                .as_ref()
+                .unwrap()
+                .indent
+                .as_ref()
+                .unwrap();
+            (indent.left, indent.left_chars, indent.right)
+        };
+        assert_eq!(
+            indent(r#"<w:pStyle w:val="Item"/>"#),
+            (None, None, Some(6.0))
+        );
+        assert_eq!(
+            indent(r#"<w:pStyle w:val="Item"/><w:ind w:left="660"/>"#),
+            (Some(33.0), None, Some(6.0))
+        );
+        assert_eq!(
+            indent(
+                r#"<w:pStyle w:val="Base"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr><w:ind w:leftChars="0"/>"#
+            ),
+            (Some(42.0), Some(0), Some(6.0))
+        );
+    }
+
+    #[test]
     fn apply_style_numbering_propagates_style_auto_space_settings() {
         let document_xml = r#"
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -80856,7 +81032,7 @@ mod tests {
 
         let paragraph = word_doc.paragraph_mut(0).expect("paragraph");
         assert_eq!(paragraph.runs[0].text, "Left\tRight");
-        paragraph.runs[0].text = "Start\tRight".to_string();
+        paragraph.runs[0].replace_text_range(0.."Left".len(), "Start");
         word_doc.sync_paragraph_text(0);
 
         let raw = word_doc

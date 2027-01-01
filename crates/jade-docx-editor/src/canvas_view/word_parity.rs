@@ -9,6 +9,7 @@
 //! edit is one undo step and repaints like the rest of the ribbon.
 
 use super::*;
+use crate::commands::text_edit::merge_run_properties;
 use jade_docx_headless_api::{
     HeadlessHyphenationPatch, HeadlessJapaneseTypography, HeadlessParagraphBorderBox,
     HeadlessParagraphShading, HeadlessParagraphTypography, HeadlessRuby, HeadlessRunFormat,
@@ -526,6 +527,52 @@ impl OffscreenDocumentView {
         )
     }
 
+    /// Sets the formatting of the text typed next at the caret, which changes
+    /// nothing in the document until then: `scale` in percent (`w:w`, 1 to
+    /// 600), and with `clearDirect` none of the direct formatting beside the
+    /// caret, only what the paragraph's style gives. It lasts until the caret
+    /// moves, like the ribbon's formatting at a caret, which may add to it.
+    #[wasm_bindgen(js_name = setTypingFormat)]
+    pub fn set_typing_format(&self, format: JsValue) -> Result<JsValue, JsValue> {
+        let TypingFormatJs {
+            scale,
+            clear_direct,
+        } = from_js_strict(format, "typing format")?;
+        if scale.is_some_and(|scale| !(1.0..=600.0).contains(&scale)) {
+            return Err(JsValue::from_str("the scale must be from 1 to 600"));
+        }
+        if self.state.borrow().preview_mode || (scale.is_none() && !clear_direct) {
+            return Ok(JsValue::NULL);
+        }
+        if !self.body_commands_allowed() {
+            let selects = {
+                let state = self.state.borrow();
+                let anchor = state.hf_selection_anchor;
+                anchor.is_some() && anchor != state.hf_edit_cursor
+            };
+            if selects {
+                return Err(JsValue::from_str("a typing format needs a caret"));
+            }
+            return self.apply_hf_run_format(HfRunFormat {
+                patch: scale.map(|scale| HeadlessRunFormat {
+                    scale: Some(scale),
+                    ..Default::default()
+                }),
+                clear_visual: clear_direct,
+                ..Default::default()
+            });
+        }
+        let caret = Some(self.current_selection())
+            .filter(SelectionRange::is_collapsed)
+            .ok_or_else(|| JsValue::from_str("a typing format needs a caret"))?;
+        self.arm_typing_format(caret, |pending| {
+            if clear_direct {
+                pending.clear_direct();
+            }
+            pending.scale = scale.or(pending.scale);
+        })
+    }
+
     /// Common effective formatting over the active story's selection. Mixed
     /// fields are unset; a caret keeps the surrounding run's effective state.
     #[wasm_bindgen(js_name = runFormatAtSelection)]
@@ -582,8 +629,23 @@ impl OffscreenDocumentView {
                     ))
                     .format,
                 )
+            } else if let Some(pending) =
+                self.pending_format(&state, &SelectionRange::collapsed(start))
+            {
+                let paragraph = document.paragraph(start.paragraph);
+                let beside =
+                    paragraph.and_then(|paragraph| formatting_at_caret(paragraph, start.offset));
+                let mut direct = pending.inherited(beside).unwrap_or_default();
+                if let Some(format) = pending.as_run_properties() {
+                    merge_run_properties(&mut direct, &format);
+                }
+                let style = paragraph
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.style.as_deref());
+                to_js(&document.resolved_run_format(style, Some(&direct)))
             } else {
-                to_js(&document.run_format_at(start.paragraph, start.offset))
+                // Like the ribbon, the character before the caret.
+                to_js(&document.run_format_at(start.paragraph, start.offset.saturating_sub(1)))
             }
         })
     }

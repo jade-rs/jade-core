@@ -677,9 +677,14 @@ impl WordDocument {
         let Some(xml) = self.raw_document.as_ref() else {
             return false;
         };
+        // Formatting holds none, and is most of a paragraph of plain text.
         fn holds(element: &XmlElement) -> bool {
             element.children.iter().any(|node| match node {
-                XmlNode::Element(child) => child.name == "w:sdt" || holds(child),
+                XmlNode::Element(child) => match child.name.as_str() {
+                    "w:sdt" => true,
+                    "w:pPr" | "w:rPr" | "w:t" => false,
+                    _ => holds(child),
+                },
                 _ => false,
             })
         }

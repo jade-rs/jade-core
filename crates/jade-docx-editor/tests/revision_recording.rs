@@ -40,6 +40,53 @@ fn recorded(document: &WordDocument) -> Vec<String> {
         .collect()
 }
 
+/// Formatting set at the caret reaches the typed text as commands after the
+/// insertion, which already says all of it is new.
+#[test]
+fn formatting_text_that_is_an_insertion_records_no_change() {
+    let mut session = open();
+    record(&mut session.document, Some("A"));
+    let range =
+        json!({ "start_paragraph": 0, "start_offset": 2, "end_paragraph": 0, "end_offset": 5 });
+    let over = |command: Value| {
+        let mut command = command;
+        let fields = command.as_object_mut().unwrap();
+        fields.extend(range.as_object().unwrap().clone());
+        command
+    };
+    let edits = [
+        json!({ "type": "insert_text", "paragraph": 0, "offset": 2, "text": "new" }),
+        over(json!({ "type": "apply_bold", "enabled": true })),
+        over(json!({ "type": "clear_formatting" })),
+        over(json!({ "type": "set_run_format", "format": { "scale": 50.0 } })),
+    ];
+    let [typed, formats @ ..] = edits;
+    session.executor.begin_group();
+    run(&mut session.document, &mut session.executor, typed);
+    session.executor.formatting_new_text(|executor| {
+        for format in formats {
+            run(&mut session.document, executor, format);
+        }
+    });
+    session.executor.end_group();
+    let typed = session.xml();
+    assert!(typed.contains("<w:ins "), "{typed}");
+    assert!(
+        typed.contains(r#"<w:rPr><w:w w:val="50"/></w:rPr><w:t>new</w:t>"#),
+        "{typed}"
+    );
+    assert!(!typed.contains("w:rPrChange"), "{typed}");
+    session.undo();
+    session.redo();
+    assert_eq!(session.xml(), typed);
+
+    // The text that was there has a change to record.
+    let edit = json!({ "type": "apply_bold", "enabled": true,
+        "start_paragraph": 1, "start_offset": 0, "end_paragraph": 1, "end_offset": 5 });
+    run(&mut session.document, &mut session.executor, edit);
+    assert_eq!(session.xml().matches("<w:rPrChange ").count(), 1);
+}
+
 #[test]
 fn undo_and_redo_leave_the_recording_switch_alone() {
     let edits = [

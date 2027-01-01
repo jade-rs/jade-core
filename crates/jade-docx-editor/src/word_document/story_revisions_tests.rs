@@ -302,6 +302,70 @@ fn typing_takes_the_formatting_picked_at_the_caret() {
     assert!(inserted.contains("<w:b/>"), "{xml}");
 }
 
+/// The run properties of the run with `text`.
+fn run_properties_of<'a>(xml: &'a str, text: &str) -> &'a str {
+    let end = xml.find(&format!(">{text}</w:t>")).expect(xml);
+    let start = xml[..end].rfind("<w:r>").unwrap();
+    &xml[start..end]
+}
+
+#[test]
+fn typing_takes_no_direct_format_when_the_caret_says_so() {
+    let bold =
+        r#"<w:p><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>Header</w:t></w:r></w:p>"#;
+    for (scale, offset) in [(None, 6), (Some(50.0), 6), (Some(50.0), 3), (None, 0)] {
+        let mut document = document_with_header(bold);
+        let format = HfRunFormat {
+            clear_visual: true,
+            patch: scale.map(|scale| jade_docx_headless_api::HeadlessRunFormat {
+                scale: Some(scale),
+                ..Default::default()
+            }),
+            ..HfRunFormat::default()
+        };
+        document
+            .apply_hf_caret_run_format(HEADER, DEFAULT, 0, offset, &format)
+            .unwrap();
+        let caret = at(0, offset);
+        edit(&mut document, caret, caret, StoryTextEdit::Replace("new"));
+        let xml = header_xml(&mut document);
+        let typed = run_properties_of(&xml, "new");
+        assert!(!typed.contains("<w:b"), "{xml}");
+        assert!(!typed.contains("w:color"), "{xml}");
+        assert_eq!(
+            typed.contains(r#"<w:w w:val="50"/>"#),
+            scale.is_some(),
+            "{xml}"
+        );
+        // What is typed on goes on like it.
+        let caret = at(0, offset + 3);
+        edit(&mut document, caret, caret, StoryTextEdit::Replace("er"));
+        let xml = header_xml(&mut document);
+        let typed = run_properties_of(&xml, "er");
+        assert!(!typed.contains("<w:b"), "{xml}");
+        assert_eq!(
+            typed.contains(r#"<w:w w:val="50"/>"#),
+            scale.is_some(),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_run_of_the_file_does_not_take_the_format_off_what_is_typed() {
+    let mut document = document_with_header(
+        "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Header</w:t></w:r><w:r><w:rPr></w:rPr></w:r></w:p>",
+    );
+    edit(
+        &mut document,
+        at(0, 6),
+        at(0, 6),
+        StoryTextEdit::Replace("x"),
+    );
+    let xml = header_xml(&mut document);
+    assert!(run_properties_of(&xml, "x").contains("<w:b/>"), "{xml}");
+}
+
 #[test]
 fn without_recording_typing_beside_a_change_leaves_the_change() {
     let mut document = document_with_header(

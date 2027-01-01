@@ -226,6 +226,7 @@ impl OffscreenDocumentView {
             HeadlessApplyOverrides {
                 dirty_from: Some(paragraph),
                 dirty_to: None,
+                formats_new_text: false,
                 selection_after: Some(Box::new(move |document| {
                     let end = document.rendered_paragraph_len(paragraph);
                     Some(SelectionRange::collapsed(TextPosition::new(

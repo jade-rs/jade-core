@@ -109,9 +109,12 @@ pub mod word_document;
 pub(crate) struct PrintPieces;
 
 impl PrintPieces {
-    pub(crate) fn with_header_stories(
+    pub(crate) fn with_stories<'a>(
         _document: &document::Document,
         _styles: Option<&styles::StylesPart>,
+        _numbering: Option<&numbering::NumberingPart>,
+        _header: bool,
+        _lookup: impl Fn(&str) -> Option<&'a document::Body>,
     ) -> Option<Self> {
         None
     }

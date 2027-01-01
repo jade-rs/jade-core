@@ -260,7 +260,9 @@ pub fn normalize(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
 }
 
 fn normalize_mixed(xml: &str) -> quick_xml::Result<Cow<'_, str>> {
-    if !xml.contains("w:fldChar") && !may_have_mixed_objects(xml.as_bytes()) {
+    if memmem::find(xml.as_bytes(), b"w:fldChar").is_none()
+        && !may_have_mixed_objects(xml.as_bytes())
+    {
         return Ok(Cow::Borrowed(xml));
     }
     let mut reader = Reader::from_str(xml);

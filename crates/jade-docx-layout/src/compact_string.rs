@@ -28,7 +28,14 @@ impl CompactString {
     pub fn new(s: &str) -> Self {
         if s.len() <= Self::INLINE_CAP {
             let mut buf = [0u8; 16];
-            buf[..s.len()].copy_from_slice(s.as_bytes());
+            // Nearly every cluster is an ASCII or a Japanese character, and
+            // wrapping makes two of these for each: written out, neither
+            // calls `memcpy`.
+            match *s.as_bytes() {
+                [a] => buf[0] = a,
+                [a, b, c] => [buf[0], buf[1], buf[2]] = [a, b, c],
+                ref bytes => buf[..bytes.len()].copy_from_slice(bytes),
+            }
             CompactString::Inline {
                 buf,
                 len: s.len() as u8,
@@ -120,5 +127,19 @@ impl<'de> serde::Deserialize<'de> for CompactString {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         Ok(CompactString::from(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompactString;
+
+    #[test]
+    fn a_string_of_any_length_reads_back() {
+        let long = "aあ\u{1F63A}é".repeat(4);
+        let ends = (0..=long.len()).filter(|end| long.is_char_boundary(*end));
+        for text in ends.map(|end| &long[..end]) {
+            assert_eq!(CompactString::new(text).as_str(), text);
+        }
     }
 }

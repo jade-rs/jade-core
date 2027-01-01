@@ -223,10 +223,10 @@ where
             .append_paragraph_text_and_lines_with_y_offset(
                 paragraph_index,
                 &far.text,
+                &far.hidden,
                 &far.lines,
                 0.0,
             );
-        self.selection.set_hidden_text(paragraph_index, &far.hidden);
         if !far.lines.is_empty() {
             self.note_mid_page_section_line(self.active_section_index);
         }

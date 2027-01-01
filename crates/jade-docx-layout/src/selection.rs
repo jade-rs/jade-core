@@ -2062,10 +2062,13 @@ impl SelectionManager {
         }
     }
 
+    /// Registers a laid-out paragraph again, its lines moved down by `offset`.
+    /// `hidden` is what [`Self::set_hidden_text`] takes.
     pub fn append_paragraph_text_and_lines_with_y_offset(
         &mut self,
         index: usize,
         text: &str,
+        hidden: &[HiddenText],
         lines: &[LineLayout],
         offset: f64,
     ) {
@@ -2074,6 +2077,10 @@ impl SelectionManager {
         }
 
         let paragraph = self.ensure_paragraph_internal(index);
+        if !(hidden.is_empty() && paragraph.hidden.is_empty()) {
+            paragraph.hidden.clear();
+            paragraph.hidden.extend_from_slice(hidden);
+        }
         if !text.is_empty() {
             paragraph.text.push_str(text);
         }
@@ -6528,6 +6535,7 @@ mod tests {
         manager.append_paragraph_text_and_lines_with_y_offset(
             0,
             "Hello",
+            &[],
             &[make_line("Hello", 8.0, 0.0, 0.0)],
             0.0,
         );
@@ -8024,7 +8032,7 @@ mod tests {
         for _ in 0..ITERS {
             let mut manager = SelectionManager::new();
             manager.begin_render();
-            manager.append_paragraph_text_and_lines_with_y_offset(0, text, &lines, 12.0);
+            manager.append_paragraph_text_and_lines_with_y_offset(0, text, &[], &lines, 12.0);
             black_box(manager);
         }
         let current_elapsed = current_start.elapsed();

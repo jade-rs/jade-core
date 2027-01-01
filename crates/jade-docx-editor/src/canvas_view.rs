@@ -25,6 +25,7 @@ use crate::commands::apply_underline::ApplyUnderlineCommand;
 use crate::commands::bookmark::{
     CreateBookmarkCommand, DeleteBookmarkCommand, InsertCrossReferenceCommand,
 };
+use crate::commands::clear_formatting::clear_visual_formatting;
 use crate::commands::cut_field::is_at_field_edge;
 use crate::commands::delete_object::DeleteObjectCommand;
 use crate::commands::delete_text::DeleteDirection;
@@ -92,8 +93,9 @@ use jade_docx_headless_api::{
     HeadlessCustomNumberingLevel, HeadlessDeleteDirection, HeadlessDocumentTheme,
     HeadlessDropCapKind, HeadlessEditRequest, HeadlessEquationPlacement, HeadlessFieldKind,
     HeadlessMultilevelListPreset, HeadlessRevisionSnapshot, HeadlessRevisionTarget,
-    HeadlessSectionBreakType, HeadlessTableCellDeleteDirection, HeadlessTableCellInsertDirection,
-    HeadlessTableCellSelection, HeadlessTableFitMode, HeadlessTableTextWrapping,
+    HeadlessRunFormat, HeadlessSectionBreakType, HeadlessTableCellDeleteDirection,
+    HeadlessTableCellInsertDirection, HeadlessTableCellSelection, HeadlessTableFitMode,
+    HeadlessTableTextWrapping,
 };
 use jade_docx_layout::layout_cache::{DirtyRect, SelectionRect};
 use jade_docx_layout::selection::{CaretMovement, LayoutOffset, SelectionRange, TextPosition};
@@ -1201,10 +1203,49 @@ struct InlineFormattingState {
     font_family: Option<String>,
     color: Option<String>,
     highlight: Option<String>,
-    /// Caret position the pending formatting was armed at. Word discards
-    /// pending formatting as soon as the caret moves, so consumers only honor
-    /// this state while the collapsed caret still sits exactly here.
-    armed_at: Option<TextPosition>,
+    /// 倍率 in percent (`w:w`).
+    scale: Option<f32>,
+    /// The text takes no direct formatting from what is beside it: its
+    /// paragraph's style, and the fields above.
+    clears_direct: bool,
+    armed_at: Option<ArmedCaret>,
+}
+
+/// The caret pending formatting was armed at. Word discards the formatting as
+/// soon as the caret moves, also when it comes back, so consumers only honor
+/// it while the selection is still the same one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArmedCaret {
+    position: TextPosition,
+    /// [`CanvasRenderer::selection_moves`] then.
+    selection_move: u64,
+}
+
+/// The direct formatting the caret at `offset` stands in: Word's is that of
+/// the character BEFORE it. At a run boundary the preceding run governs what a
+/// toggle sees, or turning a flag off at the end of a styled run could never
+/// settle.
+fn formatting_at_caret(
+    paragraph: &crate::document::Paragraph,
+    offset: usize,
+) -> Option<&RunProperties> {
+    let mut run_start = 0usize;
+    for run in &paragraph.runs {
+        let run_end = run_start + run.text.len();
+        if offset <= run_end {
+            return run.properties.as_ref();
+        }
+        run_start = run_end;
+    }
+    None
+}
+
+/// What `setTypingFormat` takes.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TypingFormatJs {
+    scale: Option<f32>,
+    clear_direct: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1275,6 +1316,11 @@ impl InlineFormattingState {
             has_value = true;
         }
 
+        if let Some(value) = self.scale {
+            props.text_scale = Some(value);
+            has_value = true;
+        }
+
         if has_value {
             Some(props)
         } else {
@@ -1282,29 +1328,181 @@ impl InlineFormattingState {
         }
     }
 
-    /// Pending formatting is only live while the collapsed caret still sits at
-    /// the position it was armed at; any caret move discards it, like Word.
-    fn is_armed_for(&self, selection: &SelectionRange) -> bool {
-        selection.is_collapsed() && self.armed_at == Some(selection.focus)
+    /// Keeps what `update` sets for the text typed at `caret`.
+    fn arm(&mut self, caret: ArmedCaret, update: impl FnOnce(&mut Self)) {
+        if self.armed_at != Some(caret) {
+            self.clear();
+        }
+        update(self);
+        self.armed_at = Some(caret);
     }
 
-    fn pending_run_properties_for(&self, selection: &SelectionRange) -> Option<RunProperties> {
-        if !self.is_armed_for(selection) {
-            return None;
-        }
-        self.as_run_properties()
+    /// Pending formatting is only live while the collapsed caret still sits
+    /// where it was armed; any caret move discards it, like Word.
+    fn is_armed_for(&self, selection: &SelectionRange, selection_move: u64) -> bool {
+        selection.is_collapsed()
+            && self.armed_at
+                == Some(ArmedCaret {
+                    position: selection.focus,
+                    selection_move,
+                })
+    }
+
+    fn pending_for(&self, selection: &SelectionRange, selection_move: u64) -> Option<&Self> {
+        (self.is_armed_for(selection, selection_move)
+            && (self.clears_direct || self.as_run_properties().is_some()))
+        .then_some(self)
     }
 
     /// Consumes the pending formatting for a text insertion at `selection`.
-    /// The caret advances past the inserted text, so the armed position can
-    /// never match again; disarming keeps a later caret return from reviving
-    /// stale state.
-    fn take_pending_for(&mut self, selection: &SelectionRange) -> Option<RunProperties> {
-        let props = self.pending_run_properties_for(selection);
-        if props.is_some() {
+    fn take_pending_for(
+        &mut self,
+        selection: &SelectionRange,
+        selection_move: u64,
+    ) -> Option<Self> {
+        let pending = self.pending_for(selection, selection_move).cloned();
+        if pending.is_some() {
             self.armed_at = None;
         }
-        props
+        pending
+    }
+
+    /// The formatting beside the caret, as text typed there takes it before
+    /// the fields of [`Self::as_run_properties`].
+    fn inherited(&self, beside: Option<&RunProperties>) -> Option<RunProperties> {
+        let mut properties = beside.cloned()?;
+        if self.clears_direct {
+            clear_visual_formatting(&mut properties);
+        }
+        Some(properties)
+    }
+
+    /// Gives the text just typed from `start` to `end` this formatting. It
+    /// carries explicit OFF states too (Word: toggle bold off at the end of
+    /// bold text, then type — the new text must NOT inherit bold from the run
+    /// it splits), so every `Some(..)` maps to a command, not just the
+    /// enabling ones.
+    fn commands(&self, start: TextPosition, end: TextPosition) -> Vec<HeadlessCommand> {
+        let (start_paragraph, start_offset) = (start.paragraph, start.offset);
+        let (end_paragraph, end_offset) = (end.paragraph, end.offset);
+        let mut commands = Vec::new();
+        if self.clears_direct {
+            commands.push(HeadlessCommand::ClearFormatting {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+            });
+        }
+        if let Some(enabled) = self.bold {
+            commands.push(HeadlessCommand::ApplyBold {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                enabled,
+            });
+        }
+        if let Some(enabled) = self.italic {
+            commands.push(HeadlessCommand::ApplyItalic {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                enabled,
+            });
+        }
+        if let Some(enabled) = self.underline {
+            commands.push(HeadlessCommand::ApplyUnderline {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                kind: enabled.then(|| self.underline_kind.clone()).flatten(),
+                enabled,
+            });
+        }
+        if self.strike.is_some() || self.double_strike.is_some() {
+            commands.push(HeadlessCommand::ApplyStrike {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                double: self.double_strike == Some(true),
+                enabled: self.strike == Some(true) || self.double_strike == Some(true),
+            });
+        }
+        if let Some(baseline) = self.baseline.as_deref() {
+            // The explicit off state (`"baseline"`) clears whichever vertical
+            // alignment the split run would hand down.
+            if baseline != "subscript" {
+                commands.push(HeadlessCommand::ApplySuperscript {
+                    start_paragraph,
+                    start_offset,
+                    end_paragraph,
+                    end_offset,
+                    enabled: baseline == "superscript",
+                });
+            }
+            if baseline != "superscript" {
+                commands.push(HeadlessCommand::ApplySubscript {
+                    start_paragraph,
+                    start_offset,
+                    end_paragraph,
+                    end_offset,
+                    enabled: baseline == "subscript",
+                });
+            }
+        }
+        if let Some(font_size) = self.font_size {
+            commands.push(HeadlessCommand::SetFontSize {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                font_size,
+            });
+        }
+        if let Some(font_family) = self.font_family.clone() {
+            commands.push(HeadlessCommand::SetFontFamily {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                font_family,
+            });
+        }
+        if let Some(color) = self.color.clone() {
+            commands.push(HeadlessCommand::SetFontColor {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                color,
+            });
+        }
+        if let Some(color) = self.highlight.clone() {
+            commands.push(HeadlessCommand::SetHighlightColor {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                color,
+            });
+        }
+        if self.scale.is_some() {
+            commands.push(HeadlessCommand::SetRunFormat {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                format: Box::new(HeadlessRunFormat {
+                    scale: self.scale,
+                    ..Default::default()
+                }),
+            });
+        }
+        commands
     }
 
     fn set_color(&mut self, value: String) {
@@ -1365,18 +1563,16 @@ impl InlineFormattingState {
     }
 
     fn clear(&mut self) {
-        self.bold = None;
-        self.italic = None;
-        self.underline = None;
-        self.underline_kind = None;
-        self.strike = None;
-        self.double_strike = None;
-        self.baseline = None;
-        self.font_size = None;
-        self.font_family = None;
-        self.color = None;
-        self.highlight = None;
-        self.armed_at = None;
+        *self = Self::default();
+    }
+
+    /// 書式のクリア at the caret.
+    fn clear_direct(&mut self) {
+        *self = Self {
+            clears_direct: true,
+            armed_at: self.armed_at,
+            ..Self::default()
+        };
     }
 }
 
@@ -2173,6 +2369,27 @@ impl OffscreenDocumentView {
     /// typed text left it.
     fn stay_in_result(&self) {
         self.state.borrow_mut().typed_at_selection_move = self.renderer.borrow().selection_moves();
+    }
+
+    /// The formatting armed at the caret, if `selection` is still that caret.
+    fn pending_format<'a>(
+        &self,
+        state: &'a CanvasDocumentState,
+        selection: &SelectionRange,
+    ) -> Option<&'a InlineFormattingState> {
+        let selection_move = self.renderer.borrow().selection_moves();
+        state
+            .inline_formatting
+            .pending_for(selection, selection_move)
+    }
+
+    /// The formatting armed at the caret, for the text that goes in there.
+    fn take_pending_format(&self, selection: &SelectionRange) -> Option<InlineFormattingState> {
+        let selection_move = self.renderer.borrow().selection_moves();
+        self.state
+            .borrow_mut()
+            .inline_formatting
+            .take_pending_for(selection, selection_move)
     }
 
     fn clear_composition_preview(&self) -> Result<Option<SelectionRange>, JsValue> {
@@ -9099,12 +9316,7 @@ impl OffscreenDocumentView {
             renderer.cached_paragraph_height(edited_paragraph_index)
         };
 
-        let inline_properties = {
-            let mut state_ref = self.state.borrow_mut();
-            state_ref
-                .inline_formatting
-                .take_pending_for(&selection_before)
-        };
+        let pending_format = self.take_pending_format(&selection_before);
         let (mut selection_start, selection_end) = selection_before.normalized();
         let list_start = list_start.filter(|_| {
             selection_start == selection_end
@@ -9144,7 +9356,7 @@ impl OffscreenDocumentView {
         // after the new text (Word), or the next command and keystroke would
         // act on — and replace — what was just typed.
         let caret_after_formatted_insert =
-            (inline_properties.is_some() && !text.is_empty()).then(|| {
+            (pending_format.is_some() && !text.is_empty()).then(|| {
                 SelectionRange::collapsed(TextPosition::new(
                     replacement_start.paragraph,
                     replacement_start.offset.saturating_add(text.len()),
@@ -9166,114 +9378,13 @@ impl OffscreenDocumentView {
                 level: 0,
             });
         }
-        if !text.is_empty() {
-            let insert_end = replacement_start.offset.saturating_add(text.len());
-            if let Some(props) = inline_properties.as_ref() {
-                // Pending formatting carries explicit OFF states too (Word:
-                // toggle bold off at the end of bold text, then type — the
-                // new text must NOT inherit bold from the run it splits), so
-                // every Some(..) maps to a command, not just the enabling
-                // ones.
-                if let Some(enabled) = props.bold {
-                    commands.push(HeadlessCommand::ApplyBold {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        enabled,
-                    });
-                }
-                if let Some(enabled) = props.italic {
-                    commands.push(HeadlessCommand::ApplyItalic {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        enabled,
-                    });
-                }
-                if let Some(enabled) = props.underline {
-                    commands.push(HeadlessCommand::ApplyUnderline {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        kind: enabled
-                            .then(|| props.underline_kind.as_deref().map(str::to_owned))
-                            .flatten(),
-                        enabled,
-                    });
-                }
-                if props.strike.is_some() || props.double_strike.is_some() {
-                    let enabled = props.strike == Some(true) || props.double_strike == Some(true);
-                    commands.push(HeadlessCommand::ApplyStrike {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        double: props.double_strike == Some(true),
-                        enabled,
-                    });
-                }
-                match props.baseline.as_deref() {
-                    Some("superscript") => {
-                        commands.push(HeadlessCommand::ApplySuperscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: true,
-                        });
-                    }
-                    Some("subscript") => {
-                        commands.push(HeadlessCommand::ApplySubscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: true,
-                        });
-                    }
-                    // The explicit off state (`"baseline"`): clear whichever
-                    // vertical alignment the split run would hand down.
-                    Some(_) => {
-                        commands.push(HeadlessCommand::ApplySuperscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: false,
-                        });
-                        commands.push(HeadlessCommand::ApplySubscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: false,
-                        });
-                    }
-                    None => {}
-                }
-                if let Some(font_size) = props.font_size {
-                    commands.push(HeadlessCommand::SetFontSize {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        font_size,
-                    });
-                }
-                if let Some(font_family) = props.font_family.as_deref().map(str::to_string) {
-                    commands.push(HeadlessCommand::SetFontFamily {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        font_family,
-                    });
-                }
-            }
-        }
+        let format = pending_format.filter(|_| !text.is_empty()).map(|format| {
+            let end = replacement_start.offset.saturating_add(text.len());
+            format.commands(
+                replacement_start,
+                TextPosition::new(replacement_start.paragraph, end),
+            )
+        });
 
         // Only ordinary insertion can carry absence facts across this edit.
         // Formatting/autoformat batches, replacements and structural edits keep
@@ -9281,6 +9392,7 @@ impl OffscreenDocumentView {
         let text_edit_cache = (!editing_text_box
             && selection_before.is_collapsed()
             && commands.len() == 1
+            && format.is_none()
             && !text.contains(['\r', '\n']))
         .then(|| {
             let state = self.state.borrow();
@@ -9310,29 +9422,41 @@ impl OffscreenDocumentView {
                 // Reuse the same executor to keep undo/redo history coherent in the interactive UI.
                 // Typing with formatting set at the caret, or that starts a
                 // list, is one step however many commands it takes.
-                let is_grouped = commands.len() > 1;
+                let is_grouped = commands.len() > 1 || format.is_some();
                 let request = HeadlessEditRequest { commands };
                 let mut command_executor = std::mem::take(&mut state.command_executor);
                 if is_grouped {
                     command_executor.begin_group();
                 }
-                let apply_result = if let [replacement @ HeadlessCommand::ReplaceRange { .. }] =
-                    request.commands.as_slice()
-                {
-                    apply_headless_text_replacement(
-                        &mut word_doc,
-                        &mut command_executor,
-                        state.selection,
-                        replacement,
-                    )
-                } else {
-                    apply_headless_commands_with_executor_to_document(
-                        &mut word_doc,
-                        &mut command_executor,
-                        state.selection,
-                        &request,
-                    )
-                };
+                let mut apply_result =
+                    if let [replacement @ HeadlessCommand::ReplaceRange { .. }] =
+                        request.commands.as_slice()
+                    {
+                        apply_headless_text_replacement(
+                            &mut word_doc,
+                            &mut command_executor,
+                            state.selection,
+                            replacement,
+                        )
+                    } else {
+                        apply_headless_commands_with_executor_to_document(
+                            &mut word_doc,
+                            &mut command_executor,
+                            state.selection,
+                            &request,
+                        )
+                    };
+                if let (Ok(selection), Some(commands)) = (&apply_result, format) {
+                    let (selection, request) = (*selection, HeadlessEditRequest { commands });
+                    apply_result = command_executor.formatting_new_text(|executor| {
+                        apply_headless_commands_with_executor_to_document(
+                            &mut word_doc,
+                            executor,
+                            selection,
+                            &request,
+                        )
+                    });
+                }
                 if is_grouped {
                     if apply_result.is_ok() {
                         command_executor.end_group();
@@ -9738,6 +9862,7 @@ impl OffscreenDocumentView {
         };
         let _document_cache =
             (had_preview || !text.is_empty()).then(|| self.drop_renderer_document_cache());
+        let armed;
         let (
             options,
             numbering_part,
@@ -9753,7 +9878,8 @@ impl OffscreenDocumentView {
                 Self::clear_composition_preview_in_state(&mut state)?.unwrap_or(fallback_selection);
             let dirty_from = base_selection.normalized().0.paragraph;
             let edited_paragraph_index = base_selection.focus.paragraph;
-            let inline_properties = state.inline_formatting.take_pending_for(&base_selection);
+            let pending = (self.pending_format(&state, &base_selection)).cloned();
+            armed = pending.is_some().then_some(base_selection.focus);
             let word_doc = state
                 .word_doc
                 .as_ref()
@@ -9783,10 +9909,22 @@ impl OffscreenDocumentView {
                 let mut applied_commands: Vec<Box<dyn Command>> = Vec::new();
                 let revision_session = word_doc.revision_session().cloned();
                 word_doc.set_revision_session(None);
+                let inline_properties = pending
+                    .as_ref()
+                    .and_then(InlineFormattingState::as_run_properties);
+                let cleared = (pending.as_ref().filter(|pending| pending.clears_direct))
+                    .zip(word_doc.paragraph(base_selection.focus.paragraph))
+                    .map(|(pending, paragraph)| {
+                        let at = word_doc.rendered_to_model_text_position(base_selection.focus);
+                        pending.inherited(formatting_at_caret(paragraph, at.offset))
+                    });
                 let apply_result = (|| -> Result<Option<SelectionRange>, JsValue> {
-                    let insert_command =
+                    let mut insert_command =
                         InsertTextCommand::new(base_selection, text.clone(), inline_properties)
                             .replacing(replaced);
+                    if let Some(format) = cleared {
+                        insert_command = insert_command.formatted_as(format);
+                    }
                     let mut insert_command: Box<dyn Command> = Box::new(insert_command);
                     {
                         let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
@@ -10060,6 +10198,14 @@ impl OffscreenDocumentView {
                 }
             }
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
+        }
+        if let Some(position) = armed {
+            // The caret after the preview is still the one the formatting was
+            // armed at, for the next preview and the text typed in the end.
+            self.state.borrow_mut().inline_formatting.armed_at = Some(ArmedCaret {
+                position,
+                selection_move: self.renderer.borrow().selection_moves(),
+            });
         }
         Reflect::set(
             &result,
@@ -11025,6 +11171,54 @@ impl OffscreenDocumentView {
         Ok(result.into())
     }
 
+    /// Keeps formatting for the text typed next at the caret `selection`.
+    fn arm_typing_format(
+        &self,
+        selection: SelectionRange,
+        update: impl FnOnce(&mut InlineFormattingState),
+    ) -> Result<JsValue, JsValue> {
+        {
+            let mut state_mut = self.state.borrow_mut();
+            let caret = ArmedCaret {
+                position: selection.focus,
+                selection_move: self.renderer.borrow().selection_moves(),
+            };
+            state_mut.inline_formatting.arm(caret, update);
+            // What is typed with it is a step of its own.
+            state_mut.command_executor.end_typing();
+            state_mut.selection = Some(selection);
+        }
+
+        let caret_metrics = self.renderer.borrow().caret_metrics();
+        let result = Object::new();
+        if let Some(metrics) = caret_metrics {
+            let caret_value = to_value(&metrics).map_err(|e| JsValue::from_str(&format!("{e}")))?;
+            Reflect::set(&result, &JsValue::from_str("caret"), &caret_value)?;
+        }
+        Self::write_history_flags(&result, self.history_flags())?;
+        self.write_object_selection(&result)?;
+        Ok(result.into())
+    }
+
+    /// Gives the text just put in from `start` to `end` the formatting that
+    /// was armed at its caret, in the history group the caller holds open.
+    fn format_inserted_text(
+        &self,
+        format: &InlineFormattingState,
+        start: TextPosition,
+        end: TextPosition,
+    ) -> Result<JsValue, JsValue> {
+        self.apply_paragraph_style_headless_many_with(
+            |_, _| format.commands(start, end),
+            HeadlessApplyOverrides {
+                dirty_from: Some(start.paragraph),
+                dirty_to: None,
+                selection_after: Some(Box::new(move |_| Some(SelectionRange::collapsed(end)))),
+                formats_new_text: true,
+            },
+        )
+    }
+
     fn apply_inline_style_headless<F, G>(
         &self,
         update_inline: F,
@@ -11076,27 +11270,7 @@ impl OffscreenDocumentView {
             .max(selection_before.focus.paragraph);
 
         if selection_before.is_collapsed() {
-            {
-                let mut state_mut = self.state.borrow_mut();
-                update_inline(&mut state_mut.inline_formatting);
-                // Arm the pending formatting at this caret; it dies as soon as
-                // the caret moves, matching Word.
-                state_mut.inline_formatting.armed_at = Some(selection_before.focus);
-                // What is typed with it is a step of its own.
-                state_mut.command_executor.end_typing();
-                state_mut.selection = Some(selection_before);
-            }
-
-            let caret_metrics = self.renderer.borrow().caret_metrics();
-            let result = Object::new();
-            if let Some(metrics) = caret_metrics {
-                let caret_value =
-                    to_value(&metrics).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-                Reflect::set(&result, &JsValue::from_str("caret"), &caret_value)?;
-            }
-            Self::write_history_flags(&result, self.history_flags())?;
-            self.write_object_selection(&result)?;
-            return Ok(result.into());
+            return self.arm_typing_format(selection_before, update_inline);
         }
 
         // Run formatting touches only the text of the selected paragraphs.
@@ -11551,6 +11725,8 @@ struct HeadlessApplyOverrides {
     /// The selection after the command, from the edited document. `None`
     /// from the closure keeps the executor's selection.
     selection_after: Option<SelectionAfterEdit>,
+    /// See [`CommandExecutor::formatting_new_text`].
+    formats_new_text: bool,
 }
 
 /// A comment surfaced to the IDE comments panel via
@@ -14035,10 +14211,9 @@ impl OffscreenDocumentView {
         let Some(word_doc) = state.word_doc.as_ref() else {
             return DEFAULT_FONT_SIZE_PT;
         };
-        if state.inline_formatting.is_armed_for(&selection) {
-            if let Some(size) = state.inline_formatting.font_size {
-                return size;
-            }
+        let pending = self.pending_format(&state, &selection);
+        if let Some(size) = pending.and_then(|pending| pending.font_size) {
+            return size;
         }
         let position = if selection.is_collapsed() {
             selection.focus
@@ -14048,22 +14223,9 @@ impl OffscreenDocumentView {
         let Some(paragraph) = word_doc.paragraph(position.paragraph) else {
             return DEFAULT_FONT_SIZE_PT;
         };
-        let mut run_start = 0usize;
-        let mut direct: Option<&RunProperties> = None;
-        for run in &paragraph.runs {
-            let run_end = run_start + run.text.len();
-            if position.offset < run_end || (position.offset == run_end && run_end == run_start) {
-                direct = run.properties.as_ref();
-                break;
-            }
-            if position.offset == run_end {
-                // Word's caret formatting follows the character before the
-                // caret, so a boundary reports the preceding run's size.
-                direct = run.properties.as_ref();
-                break;
-            }
-            run_start = run_end;
-        }
+        let direct = formatting_at_caret(paragraph, position.offset);
+        let inherited = pending.map(|pending| pending.inherited(direct));
+        let direct = inherited.as_ref().map_or(direct, Option::as_ref);
         let para_style_id = paragraph
             .properties
             .as_ref()
@@ -14101,7 +14263,7 @@ impl OffscreenDocumentView {
 
     #[wasm_bindgen]
     pub fn clear_formatting(&self) -> Result<JsValue, JsValue> {
-        self.apply_inline_style_headless(InlineFormattingState::clear, |range| {
+        self.apply_inline_style_headless(InlineFormattingState::clear_direct, |range| {
             HeadlessCommand::ClearFormatting {
                 start_paragraph: range.anchor.paragraph,
                 start_offset: range.anchor.offset,
@@ -14492,12 +14654,20 @@ impl OffscreenDocumentView {
                 // One ribbon click, one undo step — even when the selected cell
                 // range turned it into several commands.
                 command_executor.begin_group();
-                let apply_result = apply_headless_commands_with_executor_to_document(
-                    &mut word_doc,
-                    &mut command_executor,
-                    state.selection,
-                    &request,
-                );
+                let selection = state.selection;
+                let mut apply = |executor: &mut CommandExecutor| {
+                    apply_headless_commands_with_executor_to_document(
+                        &mut word_doc,
+                        executor,
+                        selection,
+                        &request,
+                    )
+                };
+                let apply_result = if overrides.formats_new_text {
+                    command_executor.formatting_new_text(apply)
+                } else {
+                    apply(&mut command_executor)
+                };
                 match apply_result {
                     Ok(selection_after) => {
                         command_executor.end_group();
@@ -17558,9 +17728,15 @@ impl OffscreenDocumentView {
             .is_some_and(|document| text_in_result(document, selection).is_some());
         let result = (|| {
             if selection.is_collapsed() {
-                return self.apply_paragraph_style_headless_many(|_, _| {
+                let format = self.take_pending_format(&selection);
+                let pasted = self.apply_paragraph_style_headless_many(|_, _| {
                     plain_text_paste_commands(selection.focus, &text)
-                });
+                })?;
+                let end = (self.state.borrow().selection).map(|range| range.focus);
+                return match format.zip(end) {
+                    Some((format, end)) => self.format_inserted_text(&format, selection.focus, end),
+                    None => Ok(pasted),
+                };
             }
             // At the edge of a field, or in its result, the first line replaces
             // the selection as typing does, on its side of the field. Text that
@@ -17916,34 +18092,17 @@ impl OffscreenDocumentView {
             let Some(paragraph) = word_doc.paragraph(position.paragraph) else {
                 return Ok(false);
             };
-            let mut run_start = 0usize;
-            let mut direct: Option<&RunProperties> = None;
-            for run in &paragraph.runs {
-                let run_end = run_start + run.text.len();
-                if position.offset < run_end || (position.offset == run_end && run_end == run_start)
-                {
-                    direct = run.properties.as_ref();
-                    break;
-                }
-                if position.offset == run_end {
-                    // Word's caret formatting is the character BEFORE the
-                    // caret: at a run boundary the preceding run governs what
-                    // a toggle sees, or turning a flag off at the end of a
-                    // styled run could never settle.
-                    direct = run.properties.as_ref();
-                    break;
-                }
-                run_start = run_end;
-            }
+            let direct = formatting_at_caret(paragraph, position.offset);
             let para_style_id = paragraph
                 .properties
                 .as_ref()
                 .and_then(|props| props.style.as_deref());
+            let pending = self.pending_format(&state, &selection);
+            let inherited = pending.map(|pending| pending.inherited(direct));
+            let direct = inherited.as_ref().map_or(direct, Option::as_ref);
             let mut effective = cascade(para_style_id, direct).unwrap_or_default();
-            if state.inline_formatting.is_armed_for(&selection) {
-                if let Some(pending) = state.inline_formatting.as_run_properties() {
-                    merge_run_properties_override(&mut effective, &pending);
-                }
+            if let Some(pending) = pending.and_then(InlineFormattingState::as_run_properties) {
+                merge_run_properties_override(&mut effective, &pending);
             }
             return Ok(run_has_inline_flag(&effective, kind));
         }
@@ -21536,7 +21695,12 @@ impl OffscreenDocumentView {
                 break;
             }
             if position.offset == run_end {
+                // The caret is formatted like the character before it, a
+                // selection like its own first one.
                 target_props = run.properties.as_ref();
+                if selection.is_collapsed() && !is_note_mark(run) {
+                    break;
+                }
             }
             run_start = run_end;
         }
@@ -21545,6 +21709,12 @@ impl OffscreenDocumentView {
             .properties
             .as_ref()
             .and_then(|p| p.style.as_deref());
+
+        // Pending inline formatting counts only while the caret still sits
+        // where it was armed.
+        let pending = self.pending_format(&state, &selection);
+        let inherited = pending.map(|pending| pending.inherited(target_props));
+        let target_props = inherited.as_ref().map_or(target_props, Option::as_ref);
 
         // Use the renderer's cascade so style toggles and direct overrides
         // report the same formatting in the ribbon as on the canvas.
@@ -21555,10 +21725,8 @@ impl OffscreenDocumentView {
             .or_else(|| target_props.cloned())
             .unwrap_or_default();
 
-        // Layer 4: pending inline formatting — only while the caret still
-        // sits where the pending formatting was armed.
-        if state.inline_formatting.is_armed_for(&selection) {
-            let inline = &state.inline_formatting;
+        // Layer 4: pending inline formatting.
+        if let Some(inline) = pending {
             let overrides = RunProperties {
                 bold: inline.bold,
                 italic: inline.italic,
@@ -21569,6 +21737,7 @@ impl OffscreenDocumentView {
                 font_family: inline.font_family.as_deref().map(Rc::from),
                 color: inline.color.as_deref().map(Rc::from),
                 highlight: inline.highlight.as_deref().map(Rc::from),
+                text_scale: inline.scale,
                 ..RunProperties::default()
             };
             merge_run_properties_override(&mut effective_run, &overrides);
@@ -22917,6 +23086,7 @@ impl OffscreenDocumentView {
                     HeadlessApplyOverrides {
                         dirty_from: first_paragraph,
                         dirty_to: None,
+                        formats_new_text: false,
                         selection_after: Some(Box::new(move |doc: &WordDocument| {
                             let start = rendered_position_within(doc, rebased_start);
                             let end = rendered_position_within(doc, rebased_end);
@@ -23545,6 +23715,7 @@ impl OffscreenDocumentView {
                 dirty_from: Some(target),
                 dirty_to: Some(target),
                 selection_after: Some(Box::new(move |_| selection)),
+                ..Default::default()
             },
         )
     }
@@ -25517,9 +25688,12 @@ mod tests {
 
     #[test]
     fn pending_inline_formatting_dies_when_the_caret_moves() {
+        let caret = |move_count| super::ArmedCaret {
+            position: TextPosition::new(1, 4),
+            selection_move: move_count,
+        };
         let mut state = InlineFormattingState::default();
-        state.set_bold(true);
-        state.armed_at = Some(TextPosition::new(1, 4));
+        state.arm(caret(7), |state| state.set_bold(true));
 
         let armed = SelectionRange::collapsed(TextPosition::new(1, 4));
         let moved = SelectionRange::collapsed(TextPosition::new(2, 0));
@@ -25527,24 +25701,76 @@ mod tests {
 
         assert_eq!(
             state
-                .pending_run_properties_for(&armed)
+                .pending_for(&armed, 7)
+                .and_then(InlineFormattingState::as_run_properties)
                 .and_then(|props| props.bold),
             Some(true),
             "pending bold applies while the caret has not moved"
         );
         assert!(
-            state.pending_run_properties_for(&moved).is_none(),
+            state.pending_for(&moved, 7).is_none(),
             "a caret move discards pending formatting, like Word"
         );
         assert!(
-            state.pending_run_properties_for(&ranged).is_none(),
+            state.pending_for(&ranged, 7).is_none(),
             "a range selection never consumes pending caret formatting"
         );
+        assert!(
+            state.pending_for(&armed, 9).is_none(),
+            "nor does it come back with the caret"
+        );
+
+        // What is armed next starts from nothing, unless at the same caret.
+        let mut next = state.clone();
+        next.arm(caret(9), |state| state.scale = Some(50.0));
+        assert_eq!((next.bold, next.scale), (None, Some(50.0)));
+        next.arm(caret(9), |state| state.set_italic(true));
+        assert_eq!((next.italic, next.scale), (Some(true), Some(50.0)));
 
         // Consumption disarms so a later return to the same position cannot
         // revive stale formatting.
-        assert!(state.take_pending_for(&armed).is_some());
-        assert!(state.pending_run_properties_for(&armed).is_none());
+        assert!(state.take_pending_for(&armed, 7).is_some());
+        assert!(state.pending_for(&armed, 7).is_none());
+    }
+
+    #[test]
+    fn typed_text_takes_all_the_pending_formatting() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/hello.docx");
+        let mut document = futures::executor::block_on(super::WordDocument::load(
+            &std::fs::read(path).unwrap(),
+            &Options::default(),
+        ))
+        .unwrap();
+        let mut beside = InlineFormattingState::default();
+        beside.set_bold(true);
+        beside.color = Some("FF0000".into());
+        beside.scale = Some(150.0);
+        let pending = InlineFormattingState {
+            clears_direct: true,
+            highlight: Some("yellow".into()),
+            scale: Some(50.0),
+            ..Default::default()
+        };
+        // "Hello", typed among formatted text: 1..3 is what was typed.
+        let mut apply = |format: &InlineFormattingState, start, end| {
+            let request = super::HeadlessEditRequest {
+                commands: format.commands(TextPosition::new(0, start), TextPosition::new(0, end)),
+            };
+            crate::headless_api::apply_headless_commands_to_document(&mut document, &request)
+                .unwrap();
+        };
+        apply(&beside, 0, 5);
+        apply(&pending, 1, 3);
+
+        let paragraph = document.paragraph(0).unwrap();
+        let typed = super::formatting_at_caret(paragraph, 3).unwrap();
+        assert_eq!((typed.bold, typed.color.as_deref()), (None, None));
+        assert_eq!(typed.text_scale, Some(50.0));
+        assert_eq!(typed.highlight.as_deref(), Some("yellow"));
+        let beside = super::formatting_at_caret(paragraph, 5).unwrap();
+        assert_eq!(beside.bold, Some(true));
+        assert_eq!((beside.text_scale, &beside.highlight), (Some(150.0), &None));
     }
 
     #[test]
