@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use anyhow::{anyhow, Result};
 
-use crate::markup::{tags, TagKind};
+use crate::markup::{element_end, is_spare_copy, tags, TagKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockId {
@@ -42,8 +42,16 @@ impl<'a> Body<'a> {
         let mut body_end: Option<usize> = None;
         let mut section: Option<Range<usize>> = None;
 
+        let mut skipped_to = 0usize;
+
         for tag in tags(xml) {
+            if tag.start < skipped_to {
+                continue;
+            }
             match (tag.name, tag.kind) {
+                ("mc:Fallback", TagKind::Open) if is_spare_copy(xml, &tag) => {
+                    skipped_to = element_end(xml, &tag)
+                }
                 ("w:body", TagKind::Open) => body_start = Some(tag.end),
                 ("w:body", TagKind::Close) => body_end = Some(tag.start),
                 ("w:p", TagKind::Open) => open_paragraphs.push(tag.start),
@@ -176,5 +184,18 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(ids, [BlockId::Paragraph(2), BlockId::Paragraph(3)]);
+    }
+
+    #[test]
+    fn 互換用の写しの段落は数えない() {
+        let xml = concat!(
+            "<w:body><w:p><mc:AlternateContent>",
+            "<mc:Choice><w:txbxContent><w:p>中</w:p></w:txbxContent></mc:Choice>",
+            "<mc:Fallback><w:txbxContent><w:p>写し</w:p></w:txbxContent></mc:Fallback>",
+            "</mc:AlternateContent></w:p><w:p>後</w:p></w:body>",
+        );
+        let body = Body::parse(xml).unwrap();
+        let after = body.range(BlockId::Paragraph(3)).unwrap();
+        assert_eq!(&xml[after], "<w:p>後</w:p>");
     }
 }

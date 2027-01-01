@@ -29,13 +29,14 @@ fn marks_textbox_and_shape_paragraphs() {
         jade_docx_extract::extract_from_path(fixture("textbox.docx")).expect("extract");
 
     let textbox_count = paragraphs.iter().filter(|p| p.in_textbox).count();
-    assert!(textbox_count >= 2);
+    // Its `mc:Fallback` copy is not a second text box.
+    assert_eq!(textbox_count, 1);
 
     assert!(
         paragraphs
             .iter()
-            .any(|p| p.in_textbox && p.in_shape && p.text.contains("Hello")),
-        "expected a shape-backed textbox paragraph"
+            .any(|p| p.in_textbox && p.text.contains("Hello")),
+        "expected the text box's paragraph"
     );
 }
 

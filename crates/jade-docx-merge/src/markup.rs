@@ -114,6 +114,19 @@ pub fn element_end(xml: &str, tag: &Tag<'_>) -> usize {
     xml.len()
 }
 
+/// `mc:Choice` と同じ中身を、それを読めないアプリのために書き直したものか。
+/// `jade-docx-extract` はこれを読まない。
+pub fn is_spare_copy(xml: &str, tag: &Tag<'_>) -> bool {
+    tag.name == "mc:Fallback" && tag.kind == TagKind::Open && {
+        let before = xml[..tag.start].trim_end();
+        before.ends_with("</mc:Choice>")
+            || before.ends_with("/>")
+                && before
+                    .rfind('<')
+                    .is_some_and(|at| before[at..].starts_with("<mc:Choice"))
+    }
+}
+
 /// 要素 1 つぶんの XML から、直下の要素を順に返す。
 pub fn children(xml: &str) -> impl Iterator<Item = (Tag<'_>, &str)> {
     let mut at = tags(xml)

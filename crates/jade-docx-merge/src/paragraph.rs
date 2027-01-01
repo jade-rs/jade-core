@@ -10,8 +10,8 @@
 use docx_diff::{Segment, SegmentKind};
 
 use crate::markup::{
-    attribute, children, element_end, escape, open_and_close, tags, tags_from, text_of, Tag,
-    TagKind,
+    attribute, children, element_end, escape, is_spare_copy, open_and_close, tags, tags_from,
+    text_of, Tag, TagKind,
 };
 use crate::revision::{Mode, RevisionIds};
 
@@ -59,6 +59,10 @@ pub fn rebuild_changed(
         out.push_str(&new_xml[at..tag.start]);
         at = tag.end;
         match (tag.name, tag.kind) {
+            ("mc:Fallback", TagKind::Open) if is_spare_copy(new_xml, &tag) => {
+                at = element_end(new_xml, &tag);
+                out.push_str(&new_xml[tag.start..at]);
+            }
             ("w:r", TagKind::Open) => {
                 at = element_end(new_xml, &tag);
                 rebuild_run(
@@ -272,6 +276,7 @@ fn child_text(xml: &str) -> String {
         match tag.name {
             // テキストボックスの中は別の段落。
             "w:txbxContent" | "w:tabs" | "w:del" | "w:moveFrom" => at = element_end(xml, &tag),
+            "mc:Fallback" if is_spare_copy(xml, &tag) => at = element_end(xml, &tag),
             _ => push_tag_text(xml, &tag, &mut out),
         }
     }
@@ -280,9 +285,10 @@ fn child_text(xml: &str) -> String {
 
 fn push_tag_text(xml: &str, tag: &Tag<'_>, out: &mut String) {
     match tag.name {
-        "w:t" | "w:delText" | "w:instrText" => out.push_str(&text_of(xml, tag)),
-        "w:tab" => out.push('\t'),
-        "w:br" => out.push('\n'),
+        "w:t" | "w:delText" => out.push_str(&text_of(xml, tag)),
+        "w:tab" | "w:ptab" => out.push('\t'),
+        "w:br" | "w:cr" => out.push('\n'),
+        "w:noBreakHyphen" => out.push('\u{2011}'),
         "w:sym" => out.push_str(attribute(xml, tag, "w:char").unwrap_or_default()),
         _ => {}
     }
@@ -309,8 +315,6 @@ struct OldPiece {
     props: String,
     /// 文字ではなく要素として書くもの (タブ、改行、記号)。
     element: Option<String>,
-    /// フィールドの命令。見える文字ではないので、消えたと見せない。
-    instruction: bool,
 }
 
 fn old_pieces(paragraph: &str) -> Vec<OldPiece> {
@@ -330,19 +334,19 @@ fn old_pieces(paragraph: &str) -> Vec<OldPiece> {
                 at = end;
             }
             "w:pPr" | "w:txbxContent" | "w:del" | "w:moveFrom" => at = end,
+            "mc:Fallback" if is_spare_copy(paragraph, &tag) => at = end,
             _ => {
                 let mut text = String::new();
                 push_tag_text(paragraph, &tag, &mut text);
                 if text.is_empty() {
                     continue;
                 }
-                let element = matches!(tag.name, "w:tab" | "w:br" | "w:sym")
-                    .then(|| paragraph[tag.start..end].to_string());
+                let element = !matches!(tag.name, "w:t" | "w:delText");
+                let element = element.then(|| paragraph[tag.start..end].to_string());
                 pieces.push(OldPiece {
                     text,
                     props: props.to_string(),
                     element,
-                    instruction: tag.name == "w:instrText",
                 });
             }
         }
@@ -360,7 +364,7 @@ fn deleted_runs(old: &[OldPiece], old_at: usize, text: &str, props: &str) -> Str
     for piece in old {
         let len = piece.text.chars().count();
         let (start, stop) = (from.max(old_at), (from + len).min(end));
-        if start < stop && !piece.instruction {
+        if start < stop {
             let content = match &piece.element {
                 // 途中から消えた記号は 1 つの記号のまま消す。
                 Some(element) => element.clone(),
@@ -541,6 +545,25 @@ mod tests {
         );
         // 命令の違いは見える文字ではない。
         assert!(!out.contains("REF a"), "{out}");
+    }
+
+    #[test]
+    fn 要素で書かれた文字と互換用の写し() {
+        let paragraph = |hyphen: &str, text: &str| {
+            format!(
+                "<w:p><w:r><w:t>a</w:t>{hyphen}</w:r><mc:AlternateContent><mc:Choice><w:r><w:t>{text}</w:t></w:r>\
+                 </mc:Choice><mc:Fallback><w:r><w:t>写し</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"
+            )
+        };
+        let out = rebuild(&paragraph("<w:noBreakHyphen/>", "旧"), &paragraph("", "新"));
+        assert!(out.contains("<w:noBreakHyphen/></w:r>"), "{out}");
+        assert!(
+            out.contains("<mc:Fallback><w:r><w:t>写し</w:t></w:r></mc:Fallback>"),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<w:t xml:space="preserve">新</w:t>"#) || out.contains("<w:t>新</w:t>")
+        );
     }
 
     #[test]

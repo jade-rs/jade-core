@@ -39,6 +39,8 @@ impl TableFrame {
 pub struct ParagraphData {
     pub segments: Vec<TextSegment>,
     pub numbering: Option<ParagraphNumbering>,
+    /// The numbering before the last formatting change, until the paragraph ends.
+    previous_numbering: Option<ParagraphNumbering>,
     pub numbering_text: String,
     pub accepted_numbering_text: String,
     pub in_table: bool,
@@ -60,6 +62,7 @@ impl ParagraphData {
         Self {
             segments: Vec::new(),
             numbering: None,
+            previous_numbering: None,
             numbering_text: String::new(),
             accepted_numbering_text: String::new(),
             in_table,
@@ -162,7 +165,6 @@ pub enum TextSegmentKind {
 enum TextElement {
     Text,
     DelText,
-    InstrText,
 }
 
 #[derive(Clone, Copy)]
@@ -207,12 +209,32 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
 
     let mut current_text_element: Option<TextElement> = None;
     let mut preserve_space = false;
+    // The style and numbering read so far, while `w:pPrChange` is giving those
+    // the paragraph had before its formatting changed.
+    let mut current_format = None;
+    // The tag before this one ended an `mc:Choice`.
+    let mut after_choice = false;
 
     loop {
-        match reader
+        let event = reader
             .read_event_into(&mut buf)
-            .map_err(|e| format!("document.xml の解析に失敗しました: {e}"))?
-        {
+            .map_err(|e| format!("document.xml の解析に失敗しました: {e}"))?;
+        let follows_choice = after_choice;
+        match &event {
+            Event::Start(_) => after_choice = false,
+            Event::End(e) => after_choice = e.name().as_ref() == b"mc:Choice",
+            Event::Empty(e) => after_choice = e.name().as_ref() == b"mc:Choice",
+            _ => {}
+        }
+        match event {
+            // The same content again, for applications that cannot read the
+            // `mc:Choice`.
+            Event::Start(ref e) if follows_choice && e.name().as_ref() == b"mc:Fallback" => {
+                let end = e.to_end().into_owned();
+                reader
+                    .read_to_end_into(end.name(), &mut Vec::new())
+                    .map_err(|e| format!("document.xml の解析に失敗しました: {e}"))?;
+            }
             Event::Start(ref e) => match e.name().as_ref() {
                 b"w:tbl" => {
                     let index = match table_stack.last_mut() {
@@ -253,6 +275,11 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     host_paragraphs.push(current_paragraph.take());
                 }
                 b"w:tabs" => in_tab_stops = true,
+                b"w:pPrChange" => {
+                    if let Some(para) = current_paragraph.as_mut() {
+                        current_format = Some((para.style_id.take(), para.numbering.take()));
+                    }
+                }
                 b"v:textbox" => textbox_stack.push(TextBoxContext::VmlTextBox),
                 b"w:shape" => shape_stack.push(ShapeContext::WordShape),
                 b"v:shape" => shape_stack.push(ShapeContext::VShape),
@@ -310,20 +337,12 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     current_text_element = Some(TextElement::DelText);
                     preserve_space = has_space_preserve(e);
                 }
-                b"w:instrText" => {
-                    current_text_element = Some(TextElement::InstrText);
-                    preserve_space = has_space_preserve(e);
-                }
-                b"w:tab" if !in_tab_stops => {
+                name @ (b"w:tab" | b"w:ptab" | b"w:br" | b"w:cr" | b"w:noBreakHyphen")
+                    if !in_tab_stops =>
+                {
                     if let Some(para) = current_paragraph.as_mut() {
                         let kind = current_change(&change_stack);
-                        para.add_text("\t", kind);
-                    }
-                }
-                b"w:br" => {
-                    if let Some(para) = current_paragraph.as_mut() {
-                        let kind = current_change(&change_stack);
-                        para.add_text("\n", kind);
+                        para.add_text(character_of(name), kind);
                     }
                 }
                 b"w:sym" => {
@@ -361,16 +380,12 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     // the row was inserted or deleted. It encloses no text, so it
                     // must not end the change around it.
                     b"w:ins" | b"w:del" | b"w:moveFrom" => continue,
-                    b"w:tab" if !in_tab_stops => {
+                    name @ (b"w:tab" | b"w:ptab" | b"w:br" | b"w:cr" | b"w:noBreakHyphen")
+                        if !in_tab_stops =>
+                    {
                         if let Some(para) = current_paragraph.as_mut() {
                             let kind = current_change(&change_stack);
-                            para.add_text("\t", kind);
-                        }
-                    }
-                    b"w:br" => {
-                        if let Some(para) = current_paragraph.as_mut() {
-                            let kind = current_change(&change_stack);
-                            para.add_text("\n", kind);
+                            para.add_text(character_of(name), kind);
                         }
                     }
                     b"w:pStyle" => {
@@ -420,6 +435,15 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
             Event::End(ref e) => {
                 match e.name().as_ref() {
                     b"w:tabs" => in_tab_stops = false,
+                    b"w:pPrChange" => {
+                        if let Some(para) = current_paragraph.as_mut()
+                            && let Some((style_id, numbering)) = current_format.take()
+                        {
+                            para.style_id = style_id;
+                            para.previous_numbering =
+                                std::mem::replace(&mut para.numbering, numbering);
+                        }
+                    }
                     b"w:trPr" => in_row_properties = false,
                     b"w:txbxContent" => {
                         current_paragraph = host_paragraphs.pop().flatten();
@@ -499,6 +523,12 @@ fn handle_end_event(
     match name {
         b"w:p" => {
             if let Some(mut para) = current_paragraph.take() {
+                // Deleting a list paragraph can take its numbering first. It is
+                // shown with the number it had.
+                let previous = para.previous_numbering.take();
+                if para.numbering.is_none() && para.is_removed_after_accept() {
+                    para.numbering = previous;
+                }
                 if let Some(numbering) = para.numbering.as_ref()
                     && numbering.num_id.is_empty()
                 {
@@ -530,7 +560,7 @@ fn handle_end_event(
         b"w:ins" | b"w:del" | b"w:moveFrom" => {
             change_stack.pop();
         }
-        b"w:t" | b"w:delText" | b"w:instrText" => {
+        b"w:t" | b"w:delText" => {
             *current_text_element = None;
         }
         _ => {}
@@ -600,6 +630,15 @@ fn current_change(stack: &[ChangeContext]) -> TextSegmentKind {
     match stack.last() {
         Some(ChangeContext::Inserted) => TextSegmentKind::Inserted,
         _ => TextSegmentKind::Normal,
+    }
+}
+
+/// The character an element without text stands for.
+fn character_of(name: &[u8]) -> &'static str {
+    match name {
+        b"w:tab" | b"w:ptab" => "\t",
+        b"w:noBreakHyphen" => "\u{2011}",
+        _ => "\n",
     }
 }
 
@@ -680,6 +719,53 @@ mod tests {
                 .collect();
             assert_eq!(removed, [true, false, false], "{mark}");
         }
+    }
+
+    #[test]
+    fn a_text_box_is_read_once() {
+        let content = |text: &str| {
+            format!("<w:txbxContent><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:txbxContent>")
+        };
+        let (choice, fallback) = (content("box"), content("copy"));
+        assert_eq!(
+            texts(&format!(
+                "<w:p><w:r><mc:AlternateContent><mc:Choice>{choice}</mc:Choice>\
+                 <mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent></w:r></w:p>"
+            )),
+            ["box", ""]
+        );
+        assert_eq!(
+            texts(&format!(
+                "<w:p><w:r><mc:AlternateContent><mc:Fallback>{fallback}</mc:Fallback>\
+                 </mc:AlternateContent></w:r></w:p>"
+            )),
+            ["copy", ""]
+        );
+    }
+
+    #[test]
+    fn the_formatting_before_a_change_is_not_the_current_one() {
+        let paragraphs = parse_document(concat!(
+            r#"<w:document><w:p><w:pPr><w:pStyle w:val="New"/><w:pPrChange><w:pPr>"#,
+            r#"<w:pStyle w:val="Old"/><w:numPr><w:numId w:val="1"/></w:numPr>"#,
+            "</w:pPr></w:pPrChange></w:pPr></w:p></w:document>",
+        ))
+        .unwrap();
+        assert_eq!(paragraphs[0].style_id.as_deref(), Some("New"));
+        assert_eq!(paragraphs[0].numbering, None);
+    }
+
+    #[test]
+    fn characters_written_as_elements_are_text() {
+        let body =
+            "<w:p><w:r><w:t>a</w:t><w:noBreakHyphen/><w:t>b</w:t><w:cr/><w:ptab/></w:r></w:p>";
+        assert_eq!(texts(body), ["a\u{2011}b\n\t"]);
+    }
+
+    #[test]
+    fn a_field_instruction_is_not_text() {
+        let body = "<w:p><w:r><w:instrText> PAGEREF _Toc1 </w:instrText></w:r><w:r><w:t>3</w:t></w:r></w:p>";
+        assert_eq!(texts(body), ["3"]);
     }
 
     #[test]
