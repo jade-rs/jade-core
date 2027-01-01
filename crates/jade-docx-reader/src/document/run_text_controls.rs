@@ -42,6 +42,24 @@ pub struct RunTextControls {
     /// ([`crate::parser::DocumentParser::marking_field_results`]), for layout.
     #[serde(skip)]
     pub in_field_result: bool,
+    /// Source UTF-16 positions occupied by a Windows header/footer
+    /// page field, including its delimiters and stored result. This is
+    /// only used while computing initial print boundaries.
+    #[serde(skip)]
+    pub print_counter_units: u32,
+    /// Simple and complex fields occupy the same text positions, but
+    /// the simple wrapper has separate character formatting records.
+    #[serde(skip)]
+    pub print_counter_simple: bool,
+    /// The source runs surrounding a Windows header/footer counter are
+    /// retained in the paragraph even when its visible result is refreshed.
+    /// A zero distance denotes an instruction without a separate run.
+    #[serde(skip)]
+    pub print_counter_instruction_back: u16,
+    #[serde(skip)]
+    pub print_counter_plain_result: bool,
+    #[serde(skip)]
+    pub print_counter_has_end: bool,
     /// The insertion or formatting session changed since the preceding
     /// text run. Word restarts its PDF text positioning at this boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -102,6 +120,7 @@ impl RunTextControls {
             && self.symbols.is_empty()
             && self.source_alternate.is_none()
             && !self.in_field_result
+            && self.print_counter_units == 0
             && !self.starts_print_record
     }
 
@@ -448,6 +467,11 @@ impl Run {
                 symbols,
                 source_alternate: controls.source_alternate,
                 in_field_result: controls.in_field_result,
+                print_counter_units: 0,
+                print_counter_simple: false,
+                print_counter_instruction_back: 0,
+                print_counter_plain_result: false,
+                print_counter_has_end: false,
                 starts_print_record: controls.starts_print_record,
             };
             self.text_controls = (!controls.is_empty()).then(|| Box::new(controls));
@@ -556,6 +580,26 @@ impl Run {
                     .collect(),
                 source_alternate: controls.source_alternate,
                 in_field_result: controls.in_field_result,
+                print_counter_units: if range.start == 0 && range.end == self.text.len() {
+                    controls.print_counter_units
+                } else {
+                    0
+                },
+                print_counter_simple: controls.print_counter_simple
+                    && range.start == 0
+                    && range.end == self.text.len(),
+                print_counter_instruction_back: if range.start == 0 && range.end == self.text.len()
+                {
+                    controls.print_counter_instruction_back
+                } else {
+                    0
+                },
+                print_counter_plain_result: controls.print_counter_plain_result
+                    && range.start == 0
+                    && range.end == self.text.len(),
+                print_counter_has_end: controls.print_counter_has_end
+                    && range.start == 0
+                    && range.end == self.text.len(),
                 starts_print_record: controls.starts_print_record
                     && range.start == 0
                     && !range.is_empty(),

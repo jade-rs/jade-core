@@ -1516,39 +1516,42 @@ impl StylesPart {
                 }
             }
             b"w:pBdr" => {
-                // Paragraph borders carried by a style (ECMA-376 §17.3.1.24).
-                // The edge children (`w:top`/`w:bottom`/...) arrive as separate
-                // events, so flag that we are inside a `w:pBdr` and ensure the
-                // borders container exists.
-                if state.in_paragraph_properties {
-                    state.in_paragraph_border = true;
-                    if let Some(style) = current_style.as_mut() {
-                        let props = style
-                            .paragraph_properties
-                            .get_or_insert_with(ParagraphProperties::default);
-                        props.borders.get_or_insert_with(ParagraphBorders::default);
-                    }
+                // A default edge participates in inheritance, including "nil":
+                // Windows Word still uses it to limit hanging punctuation.
+                let props = if state.in_doc_default_paragraph_properties {
+                    self.doc_default_paragraph_properties.as_mut()
+                } else if state.in_paragraph_properties {
+                    current_style
+                        .as_mut()
+                        .map(|style| style.paragraph_properties.get_or_insert_default())
+                } else {
+                    None
+                };
+                state.in_paragraph_border = props.is_some();
+                if let Some(props) = props {
+                    props.borders.get_or_insert_with(ParagraphBorders::default);
                 }
             }
             b"w:top" | b"w:bottom" | b"w:left" | b"w:right" | b"w:between" | b"w:bar"
                 if state.in_paragraph_border =>
             {
-                if let Some(style) = current_style.as_mut() {
-                    if let Some(borders) = style
-                        .paragraph_properties
+                let props = if state.in_doc_default_paragraph_properties {
+                    self.doc_default_paragraph_properties.as_mut()
+                } else {
+                    current_style
                         .as_mut()
-                        .and_then(|props| props.borders.as_mut())
-                    {
-                        let edge = DocumentParser::build_border_edge(element.attributes());
-                        match element.name().as_ref() {
-                            b"w:top" => borders.top = Some(edge),
-                            b"w:bottom" => borders.bottom = Some(edge),
-                            b"w:left" => borders.left = Some(edge),
-                            b"w:right" => borders.right = Some(edge),
-                            b"w:between" => borders.between = Some(edge),
-                            b"w:bar" => borders.bar = Some(edge),
-                            _ => {}
-                        }
+                        .and_then(|style| style.paragraph_properties.as_mut())
+                };
+                if let Some(borders) = props.and_then(|p| p.borders.as_mut()) {
+                    let edge = DocumentParser::build_border_edge(element.attributes());
+                    match element.name().as_ref() {
+                        b"w:top" => borders.top = Some(edge),
+                        b"w:bottom" => borders.bottom = Some(edge),
+                        b"w:left" => borders.left = Some(edge),
+                        b"w:right" => borders.right = Some(edge),
+                        b"w:between" => borders.between = Some(edge),
+                        b"w:bar" => borders.bar = Some(edge),
+                        _ => {}
                     }
                 }
             }
@@ -4830,6 +4833,40 @@ mod tests {
         assert_eq!(settings.word_wrap, Some(false));
         assert_eq!(settings.overflow_punctuation, Some(true));
         assert_eq!(settings.top_line_punctuation, Some(true));
+    }
+
+    #[test]
+    fn windows_default_paragraph_borders_keep_nil_and_do_not_leak_into_styles() {
+        let styles = StylesPart::from_xml(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:docDefaults><w:pPrDefault><w:pPr><w:pBdr>
+              <w:top w:val="single" w:sz="8"/><w:right w:val="nil"/>
+            </w:pBdr></w:pPr></w:pPrDefault></w:docDefaults>
+            <w:style w:type="paragraph" w:styleId="WithLeft"><w:pPr>
+              <w:pBdr><w:left w:val="double"/></w:pBdr>
+            </w:pPr></w:style></w:styles>"#,
+        )
+        .unwrap();
+        let borders = styles
+            .doc_default_paragraph_properties()
+            .unwrap()
+            .borders
+            .as_ref()
+            .unwrap();
+        assert_eq!(borders.top.as_ref().unwrap().size_eighths, Some(8));
+        assert_eq!(borders.right.as_ref().unwrap().val.as_deref(), Some("nil"));
+        assert!(borders.left.is_none());
+        let own = styles
+            .get_style("WithLeft")
+            .unwrap()
+            .paragraph_properties
+            .as_ref()
+            .unwrap()
+            .borders
+            .as_ref()
+            .unwrap();
+        assert_eq!(own.left.as_ref().unwrap().val.as_deref(), Some("double"));
+        assert!(own.right.is_none());
     }
 
     #[test]

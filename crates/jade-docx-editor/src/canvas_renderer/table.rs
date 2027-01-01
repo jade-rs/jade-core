@@ -694,6 +694,7 @@ fn cell_anchor_line_index(lines: &[LineLayout], offset: usize) -> Option<usize> 
 struct CellPrintPositions {
     grid_px: f64,
     decimal_stop: Option<f64>,
+    piece_starts: Option<Vec<usize>>,
 }
 
 /// Paragraph representation within a table cell along with its line layouts.
@@ -2927,6 +2928,7 @@ struct TableLineWrapContext<'a, P: Painter> {
     wrap_cache: Option<Rc<RefCell<ParagraphWrapCache>>>,
     math: Option<TableMathContext>,
     legacy_inline_grid: Option<(&'a Table, InlinePrintGrid)>,
+    print_pieces: Option<Rc<super::print_pieces::CellPieces>>,
     floating_cell_text_frame: Option<(&'a Table, f64)>,
     /// The paragraph at character position zero keeps its line box in Word.
     first_document_cell: Option<&'a TableCell>,
@@ -2962,6 +2964,7 @@ impl<'a, P: Painter> TableLineWrapContext<'a, P> {
             wrap_cache: None,
             math: None,
             legacy_inline_grid: None,
+            print_pieces: None,
             floating_cell_text_frame: None,
             first_document_cell: None,
         };
@@ -4734,6 +4737,14 @@ where
             edges_with_jc(renderer, alignment_width, opening_page, None)
         };
         let (mut table_x, _, _) = table_segment_edges(self, None, true);
+        if !self.print_pieces.tables.is_empty()
+            && visual_table.is_none()
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+        {
+            table_wrap_context.print_pieces =
+                self.print_pieces.tables.get(&body_element_index).cloned();
+        }
         if !mac
             && compatibility_mode.is_some_and(|mode| mode < 15)
             && !table.bidi_visual
@@ -6511,22 +6522,23 @@ where
             }
         }
         let table_end_y = self.current_y;
+        // Exact row height excludes the bottom rule. It still occupies
+        // space when the next paragraph clears a floating table.
+        let hanging_rule = if last_row_bottom_border > 0.0
+            && word_exact_row_hangs_bottom_border(compatibility_mode)
+            && last_visible_row_index
+                .and_then(|index| table.rows.get(index))
+                .is_some_and(|row| !row_grows_for_borders(row))
+        {
+            last_row_bottom_border
+        } else {
+            0.0
+        };
         match margin_bottom {
             Some(mb) => {
                 self.current_y += mb;
             }
-            // Word hangs the bottom border below an exact last row: Mac's
-            // table-diagonal-borders and Windows' mode-12/14/15 border sweeps.
-            None if last_row_bottom_border > 0.0 => {
-                if word_exact_row_hangs_bottom_border(
-                    self.document_east_asian_rules.compatibility_mode,
-                ) && last_visible_row_index
-                    .and_then(|index| table.rows.get(index))
-                    .is_some_and(|row| !row_grows_for_borders(row))
-                {
-                    self.current_y += last_row_bottom_border;
-                }
-            }
+            None if last_row_bottom_border > 0.0 => self.current_y += hanging_rule,
             // An authored grid does not invent an editing gap beneath an
             // omitted bottom edge. Following text starts at the actual end.
             None if last_visible_row_index
@@ -6538,17 +6550,22 @@ where
         }
 
         if let Some((frame, logical_floor, displaced_by_overlap)) = floating_table_frame {
+            let wrap_bounds = |mut part: FloatingTableFrame, displaced, final_fragment: bool| {
+                if !mac && final_fragment {
+                    part.bottom += hanging_rule;
+                }
+                windows_floating_table_text_exclusion(table, part, compatibility_mode, displaced)
+            };
             if wrap_before_table && frame.top + ROW_SPLIT_EPSILON < logical_floor {
                 if let Some(wrap) = self.floating_table_wrap.as_mut() {
                     let measured = FloatingTableFrame {
                         bottom: first_floating_fragment_bottom.unwrap_or(frame.bottom),
                         ..frame
                     };
-                    let bounds = windows_floating_table_text_exclusion(
-                        table,
+                    let bounds = wrap_bounds(
                         measured,
-                        compatibility_mode,
                         displaced_by_overlap,
+                        first_floating_fragment_bottom.is_none(),
                     );
                     wrap.record(body_element_index, measured, displaced_by_overlap, bounds);
                 }
@@ -6588,12 +6605,7 @@ where
                 self.active_float_exclusions.push(PageFloatExclusion {
                     is_table: true,
                     page_number: final_frame.page_number,
-                    bounds: windows_floating_table_text_exclusion(
-                        table,
-                        final_frame,
-                        compatibility_mode,
-                        false,
-                    ),
+                    bounds: wrap_bounds(final_frame, false, true),
                 });
             } else if self.current_page_number == frame.page_number {
                 // A floating table paints at its absolute frame but does not
@@ -6614,12 +6626,7 @@ where
                     is_table: true,
                     page_number: frame.page_number,
                     bounds: if floating_breaks {
-                        windows_floating_table_text_exclusion(
-                            table,
-                            frame,
-                            compatibility_mode,
-                            displaced_by_overlap,
-                        )
+                        wrap_bounds(frame, displaced_by_overlap, true)
                     } else {
                         mac_floating_table_text_exclusion(table, frame, compatibility_mode)
                     },
@@ -6646,12 +6653,7 @@ where
                     self.active_float_exclusions.push(PageFloatExclusion {
                         is_table: true,
                         page_number: final_frame.page_number,
-                        bounds: windows_floating_table_text_exclusion(
-                            table,
-                            final_frame,
-                            compatibility_mode,
-                            false,
-                        ),
+                        bounds: wrap_bounds(final_frame, false, true),
                     });
                 }
             }
@@ -10390,7 +10392,16 @@ where
                 print_origin.offset_units,
             );
         let ascent = line.word_baseline_offset?;
-        let spans = line.styled_spans(&paragraph.styled_runs);
+        let mut spans = line.styled_spans(&paragraph.styled_runs);
+        if line.tabs.is_none() && spans.len() > 1 {
+            if let Some(starts) = paragraph
+                .print_positions
+                .as_ref()
+                .and_then(|p| p.piece_starts.as_deref())
+            {
+                merge_cell_print_spans(&mut spans, &paragraph.styled_runs, starts);
+            }
+        }
         let mut styles = Vec::with_capacity(spans.len());
         for span in &spans {
             let range = span.run_index.and_then(|i| paragraph.styled_runs.get(i));
@@ -10404,6 +10415,13 @@ where
             if style.text_scale_x != 1.0
                 || props.is_some_and(|p| {
                     p.fit_text.is_some()
+                        && p.fit_guide.is_none()
+                        && !paragraph
+                            .text
+                            .get(span.start..span.end)
+                            .is_some_and(|text| {
+                                can_print_tracked_cells(text, p, &style.font_descriptor_east_asia)
+                            })
                         || p.east_asian_layout
                             .as_ref()
                             .is_some_and(|layout| layout.combine)
@@ -10419,6 +10437,7 @@ where
             .spacing(positions.map_or(0.0, |p| p.grid_px));
         let mut glyphs = Vec::with_capacity(line.glyphs.len());
         let mut previous = None;
+        let mut previous_end = line.start;
         for glyph in &line.glyphs {
             let text = paragraph.text.get(glyph.start..glyph.end)?;
             let i = spans.partition_point(|span| span.end <= glyph.start);
@@ -10429,7 +10448,12 @@ where
                 text,
                 offset_px: glyph.x,
                 descriptor,
-                starts_run: previous != Some((i, descriptor)),
+                // An inline page or column break takes no space in a cell,
+                // but Word starts a new print record after it, even inside
+                // one run. The skipped control is a gap in the byte ranges.
+                starts_run: previous != Some((i, descriptor))
+                    || (previous_end < glyph.start
+                        && is_page_or_column_break(&paragraph.text[previous_end..glyph.start])),
                 spacing: spacing
                     .for_run(
                         style.letter_spacing_px,
@@ -10442,6 +10466,7 @@ where
                     .with_east_asian_hint(style.font_hint == Some(FontHint::EastAsia)),
             });
             previous = Some((i, descriptor));
+            previous_end = glyph.end;
         }
         let left = cell_start + line.left_inset;
         let available =
@@ -10456,7 +10481,12 @@ where
             // The full logical width can also include trailing spaces,
             // which the printer leaves outside the right-aligned text.
             TextAlign::Right if line.glyphs.first()?.width > available => PrintAlignment::Start,
-            TextAlign::Left if paragraph.justify && line.break_kind == LineBreakKind::Soft => {
+            TextAlign::Left
+                if paragraph.justify
+                    && line
+                        .break_kind
+                        .allows_justification(self.document_expands_shift_return) =>
+            {
                 PrintAlignment::Justified {
                     right: left + available,
                     fill_cell: true,
@@ -14040,7 +14070,7 @@ fn compute_floating_body_table_x(
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     if let Some(inside) = floating_table_facing_alignment(table).filter(|_| {
         windows
-            && matches!(compatibility_mode, Some(12 | 14..))
+            && matches!(compatibility_mode, Some(11..=12 | 14..))
             && !table.bidi_visual
             && !table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
             && table
@@ -14066,14 +14096,16 @@ fn compute_floating_body_table_x(
                 }
             }
         } else if leading {
-            // Legacy Word places the near cell's text margin on the facing edge.
-            x - floating_table_leading_padding(table)
+            // Word aligns the cell's text edge to the facing margin. When
+            // the outer rule is wider than the padding its inner edge wins.
+            x - floating_table_leading_padding(table).max(leading_cell_border_half_px(table, false))
         } else {
             x + pre_2013_table_trailing_text_inset_px(table)
+                .max(trailing_cell_border_half_px(table))
         });
     }
     if compatibility_mode.is_none_or(|mode| mode >= 15)
-        || (windows && !matches!(compatibility_mode, Some(12 | 14)))
+        || (windows && !matches!(compatibility_mode, Some(11..=12 | 14)))
         || table.bidi_visual
         || table.cell_spacing.is_some_and(|spacing| spacing != 0.0)
         || (!windows
@@ -14186,7 +14218,7 @@ fn windows_floating_cell_text_alignment(
 ) -> Option<FloatingCellTextAlignment> {
     use jade_docx_layout::line_metrics::{word_layout_platform, WordLayoutPlatform};
     let modes = match word_layout_platform() {
-        WordLayoutPlatform::Windows => matches!(mode, Some(12 | 14..)),
+        WordLayoutPlatform::Windows => matches!(mode, Some(11..=12 | 14..)),
         WordLayoutPlatform::Mac => mode.is_some_and(|mode| mode >= 15),
     };
     if !modes
@@ -14266,7 +14298,7 @@ fn windows_floating_cell_text_offset(
     alignment: FloatingCellTextAlignment,
 ) -> f64 {
     let leading = leading_cell_border_half_px(table, false);
-    let legacy = matches!(mode, Some(12 | 14));
+    let legacy = matches!(mode, Some(11..=12 | 14));
     if alignment == FloatingCellTextAlignment::Leading {
         if legacy {
             let margin = floating_table_leading_padding(table);
@@ -14304,24 +14336,33 @@ fn windows_floating_cell_text_offset(
 }
 
 fn floating_trailing_rule_is_hidden(table: &Table) -> bool {
+    floating_rule_is_hidden(table, false)
+}
+
+fn floating_rule_is_hidden(table: &Table, left: bool) -> bool {
     let Some(row) = table.rows.iter().find(|row| !table_row_is_hidden(row)) else {
         return false;
     };
-    let Some(cell) = row.cells.last() else {
+    let (cell, name, side) = if left {
+        (row.cells.first(), "left", TableBorderSide::Left)
+    } else {
+        (row.cells.last(), "right", TableBorderSide::Right)
+    };
+    let Some(cell) = cell else {
         return false;
     };
-    if let Some(style) = cell_border_property(cell, table, "right", "style") {
+    if let Some(style) = cell_border_property(cell, table, name, "style") {
         return matches!(parse_border_kind(Some(style)), BorderKind::None);
     }
     let spans = cell.span.unwrap_or(1) as usize >= compute_column_count(table);
     effective_table_border_edge_for_side(
         row,
         table,
-        TableBorderSide::Right,
+        side,
         true,
         table.rows.len() == 1,
-        spans,
-        true,
+        left || spans,
+        !left || spans,
     )
     .is_some_and(|edge| !edge.is_visible())
 }
@@ -14586,12 +14627,58 @@ fn windows_floating_table_text_exclusion(
     // wrapped drawing, and keeps its words whole there.
     bounds.square_drawing = jade_docx_layout::line_metrics::word_layout_platform()
         == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
+    // The legacy zero-offset paragraph anchor clears at the bottom
+    // rule. Moving the table away from that anchor activates bottomFromText.
+    if bounds.bottom != frame.bottom
+        && bounds.square_drawing
+        && matches!(compatibility_mode, Some(11..=12 | 14))
+        && windows_floating_y_twips(table) == 0
+        && table
+            .style
+            .get("table-position-vertical-anchor")
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("text"))
+    {
+        bounds.bottom = frame.bottom;
+    }
     let alignment = (!displaced_by_overlap)
         .then(|| windows_floating_cell_text_alignment(table, compatibility_mode))
         .flatten();
     if let Some(alignment) = alignment {
         let leading = leading_cell_border_half_px(table, false);
         let mut trailing = trailing_cell_border_half_px(table);
+        let absolute = floating_horizontal_alignment(table).is_none()
+            && table
+                .style
+                .get("table-position-x")
+                .and_then(|x| parse_length_to_px(x))
+                .is_some_and(|x| x != 0.0);
+        if bounds.square_drawing
+            && alignment == FloatingCellTextAlignment::Leading
+            && (table.style.contains_key("table-position-x")
+                || table.style.contains_key("table-position-x-align"))
+            && leading == 0.0
+            && trailing == 0.0
+        {
+            // With an explicit offset (even zero) or left alignment, Word
+            // measures from the outside of the default rule. Since 2013 the
+            // leading origin already includes that rule. An explicit nil
+            // border suppresses the corresponding setback on either side.
+            let legacy = matches!(compatibility_mode, Some(11..=12 | 14));
+            let gap = |distance: f64, rule: bool| {
+                distance.max(points_to_px(0.5)) + if rule { points_to_px(0.75) } else { 0.0 }
+            };
+            bounds.left = frame.left
+                - gap(
+                    frame.left - bounds.left,
+                    legacy && !floating_rule_is_hidden(table, true),
+                );
+            bounds.right = frame.right
+                + gap(
+                    bounds.right - frame.right,
+                    !floating_trailing_rule_is_hidden(table),
+                );
+            return bounds;
+        }
         let centered_default_rule = leading == 0.0
             && trailing == 0.0
             && alignment == FloatingCellTextAlignment::Center
@@ -14616,12 +14703,6 @@ fn windows_floating_table_text_exclusion(
             bounds.left = frame.left + offset - gap(frame.left - bounds.left, leading);
             // The leading rule costs one twip at an aligned stop. A
             // nonzero absolute tblpX already paid it in the position.
-            let absolute = floating_horizontal_alignment(table).is_none()
-                && table
-                    .style
-                    .get("table-position-x")
-                    .and_then(|x| parse_length_to_px(x))
-                    .is_some_and(|x| x != 0.0);
             if leading > 0.0 && !absolute {
                 bounds.left -= points_to_px(0.05);
             }
@@ -14637,7 +14718,7 @@ fn windows_floating_table_text_exclusion(
         // In mode 15 a collision shifts the table down and leaves more room
         // on each side of the wrap frame.
         ((1.2, 1.75), (1.35, 1.875))
-    } else if matches!(compatibility_mode, Some(12 | 14))
+    } else if matches!(compatibility_mode, Some(11..=12 | 14))
         && matches!(
             alignment,
             Some(FloatingCellTextAlignment::Leading | FloatingCellTextAlignment::Trailing)
@@ -14653,23 +14734,20 @@ fn windows_floating_table_text_exclusion(
     bounds.left = frame.left - clearance(frame.left - bounds.left, left.0, left.1);
     let distance = bounds.right - frame.right;
     let facing_rules = !displaced_by_overlap
-        && matches!(compatibility_mode, Some(12 | 14..))
+        && matches!(compatibility_mode, Some(11..=12 | 14..))
         && floating_table_facing_alignment(table).is_some()
         && jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
-    let trailing_rule = if facing_rules {
-        trailing_cell_border_half_px(table)
-    } else {
-        0.0
-    };
-    let measures_from_rule = trailing_rule > 0.0
-        || (facing_rules
-            && compatibility_mode.is_some_and(|mode| mode >= 15)
-            && floating_trailing_rule_is_hidden(table));
     bounds.right = frame.right
-        + if measures_from_rule {
-            // Facing placement measures the gap from the table's painted rule.
-            distance.max(points_to_px(0.5)) + trailing_rule
+        + if facing_rules {
+            // The facing frame already accounts for the offset from the
+            // margin. Use the same outer rule as for a left-aligned table.
+            let rule = match trailing_cell_border_half_px(table) {
+                half if half > 0.0 => half,
+                _ if floating_trailing_rule_is_hidden(table) => 0.0,
+                _ => points_to_px(0.75),
+            };
+            distance.max(points_to_px(0.5)) + rule
         } else {
             clearance(distance, right.0, right.1)
         };
@@ -15806,6 +15884,8 @@ fn constrained_fixed_grid<'a>(
     budget: f64,
 ) -> Option<Vec<f64>> {
     let mut widths = vec![0.0_f64; column_count];
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     let mut oversized_row = false;
     let mut conflicting_rows = false;
     for (row_index, row) in rows.enumerate() {
@@ -15817,6 +15897,13 @@ fn constrained_fixed_grid<'a>(
         }
         let mut row_width = 0.0;
         for (cell, column_width) in row.cells.iter().zip(&mut widths) {
+            if windows
+                && cell.span.unwrap_or(1) == 1
+                && cell.vertical_merge.as_deref() == Some("continue")
+            {
+                row_width += *column_width;
+                continue;
+            }
             if cell.span.unwrap_or(1) != 1 || !cell_has_absolute_preferred_width(cell) {
                 return None;
             }
@@ -16283,6 +16370,7 @@ fn windows_nested_absolute_widths(table: &Table, floors: &[f64], width: f64) -> 
         }
     }
     let frame = windows_autofit::TableFrame {
+        nested: true,
         width: Some(width),
         room: width,
     };
@@ -16422,6 +16510,8 @@ fn word_stale_grid_cell_widths(table: &Table, column_count: usize) -> Option<Vec
         return None;
     }
     let mut cell_widths: Vec<Option<f64>> = vec![None; column_count];
+    let windows = jade_docx_layout::line_metrics::word_layout_platform()
+        == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows;
     for row in &table.rows {
         if row.grid_before.unwrap_or(0) > 0 || row.grid_after.unwrap_or(0) > 0 {
             return None;
@@ -16430,6 +16520,12 @@ fn word_stale_grid_cell_widths(table: &Table, column_count: usize) -> Option<Vec
             return None;
         }
         for (column, cell) in row.cells.iter().enumerate() {
+            if windows
+                && cell.span.unwrap_or(1) == 1
+                && cell.vertical_merge.as_deref() == Some("continue")
+            {
+                continue;
+            }
             if cell.span.unwrap_or(1) != 1 || !cell_has_absolute_preferred_width(cell) {
                 return None;
             }
@@ -16521,6 +16617,7 @@ fn windows_autofit_frame(
         table_leading_indent(table).0.unwrap_or(leading)
     };
     windows_autofit::TableFrame {
+        nested: false,
         width: table
             .style
             .get("width")
@@ -17268,7 +17365,12 @@ fn autofit_content_widths<C: TableAutofitContext>(
                 default_padding_x,
                 0.0,
             );
-            if demand_config.is_some() && !table_row_is_hidden(row) {
+            // A vertical merge is sized by its owner. Continuation rows
+            // can still carry an obsolete tcW from before the merge.
+            if demand_config.is_some()
+                && !table_row_is_hidden(row)
+                && cell.vertical_merge.as_deref() != Some("continue")
+            {
                 let chrome = windows_autofit_cell_chrome(
                     cell,
                     row,
@@ -18813,13 +18915,28 @@ fn horizontal_border_extent(
     fallback: &CellBorderSpec,
     segments: &[HorizontalBorderSegment],
 ) -> f64 {
+    // A single rule has a width in eighths of a point. Word on Windows
+    // reserves only whole twips in each row, leaving the stroke untouched.
+    // A half twip left in the row height accumulates across the table.
+    fn row_width(border: &CellBorderSpec) -> f64 {
+        let width = visible_border_width(border);
+        if border.kind == BorderKind::Single
+            && width > 0.0
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+        {
+            (width * 15.0 + 1e-6).floor() / 15.0
+        } else {
+            width
+        }
+    }
     if segments.is_empty() {
-        return visible_border_width(fallback);
+        return row_width(fallback);
     }
     segments
         .iter()
         .filter(|segment| horizontal_segment_has_extent(segment))
-        .map(|segment| visible_border_width(&segment.border))
+        .map(|segment| row_width(&segment.border))
         .fold(0.0_f64, f64::max)
 }
 
@@ -23578,11 +23695,22 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             cell_paragraph.print_grid_rules = rules;
                             // A lone decimal stop can place lines even without a tab.
                             let decimal_stop = paragraph_style.cell_decimal_stop_px();
-                            if grid_px != 0.0 || decimal_stop.is_some() {
+                            let piece_starts = wrap_context
+                                .print_pieces
+                                .as_ref()
+                                .and_then(|pieces| {
+                                    pieces.get(&(
+                                        std::ptr::from_ref(table),
+                                        [row_index, cell_index, block_index],
+                                    ))
+                                })
+                                .cloned();
+                            if grid_px != 0.0 || decimal_stop.is_some() || piece_starts.is_some() {
                                 cell_paragraph.print_positions =
                                     Some(Rc::new(CellPrintPositions {
                                         grid_px,
                                         decimal_stop,
+                                        piece_starts,
                                     }));
                             }
                         }
@@ -25060,20 +25188,12 @@ fn collect_paragraph_text_and_floats(
             if let Some(kind @ crate::document::RunFieldKind::EqEnclosed { .. }) =
                 run.field.as_ref().map(|field| field.kind.base_kind())
             {
-                if jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                {
-                    kind.set_mac_enclosure(properties.get_or_insert_with(Default::default));
-                }
+                kind.set_eq_enclosure(properties.get_or_insert_with(Default::default));
             }
             if let Some(kind @ crate::document::RunFieldKind::EqDistributed { .. }) =
                 run.field.as_ref().map(|field| &field.kind)
             {
-                if jade_docx_layout::line_metrics::word_layout_platform()
-                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                {
-                    kind.fit_mac_eq_distributed(properties.get_or_insert_with(Default::default));
-                }
+                kind.fit_eq_distributed(properties.get_or_insert_with(Default::default));
             }
             styled_runs.push(StyledRunRange {
                 inline_object: None,
@@ -25509,6 +25629,45 @@ struct LineStyleSpan {
     start: usize,
     end: usize,
     run_index: Option<usize>,
+}
+
+// When a fixed-width fitText group stores the gaps as w:spacing, the
+// printer needs the same device tracking and baseline as the other spans.
+// A scaled or proportional group still needs its layout positions.
+fn can_print_tracked_cells(text: &str, props: &RunProperties, descriptor: &str) -> bool {
+    use jade_docx_layout::line_metrics::{uses_windows_fixed_cell_scale, word_monospace_cell_em};
+    props.char_spacing.is_some()
+        && uses_windows_fixed_cell_scale(descriptor)
+        && !text.is_empty()
+        && text
+            .graphemes(true)
+            .all(|g| word_monospace_cell_em(g) == Some(1.0))
+}
+
+// Word continues a table cell's PDF text matrix across plain runs
+// with the same formatting. Preserve the source runs for editing.
+fn merge_cell_print_spans(
+    spans: &mut Vec<LineStyleSpan>,
+    runs: &[StyledRunRange],
+    starts: &[usize],
+) {
+    spans.dedup_by(|later, earlier| {
+        let (Some(a), Some(b)) = (earlier.run_index, later.run_index) else {
+            return false;
+        };
+        let (a, b) = (&runs[a], &runs[b]);
+        if earlier.end != later.start
+            || starts.binary_search(&later.start).is_ok()
+            || a.inline_object.is_some()
+            || b.inline_object.is_some()
+            || a.revision != b.revision
+            || a.properties != b.properties
+        {
+            return false;
+        }
+        earlier.end = later.end;
+        true
+    });
 }
 
 fn line_style_spans(
@@ -30391,6 +30550,69 @@ mod tests {
     }
 
     #[test]
+    fn windows_layout_keeps_the_owner_width_across_vertical_merge_continuations() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let widths = |fixed: bool, merged: bool, width: &str| {
+            let column = |w| TableColumn { width: Some(w) };
+            let cell = |text: &str, width: &str, merge: &str| {
+                let mut cell = text_cell(text);
+                cell.style.insert("width".into(), width.into());
+                cell.vertical_merge = (merged && !merge.is_empty()).then(|| merge.to_owned());
+                cell
+            };
+            let row = |left| TableRow {
+                cells: vec![left, cell("B", "110pt", "")],
+                ..Default::default()
+            };
+            let mut table = Table {
+                columns: vec![column(40.), column(110.)],
+                rows: vec![
+                    row(cell("A", "40pt", "restart")),
+                    row(cell("", width, "continue")),
+                ],
+                ..Default::default()
+            };
+            if fixed {
+                table.table_layout = Some(TableLayoutMode::Fixed);
+                table.style.insert("width".into(), "150pt".into());
+            }
+            let document = Document {
+                body: Some(crate::document::Body {
+                    elements: vec![BodyElement::from_table(table)],
+                }),
+                ..Default::default()
+            };
+            let painter = RecordingPainter::with_width_per_char(7.);
+            let mut renderer = CanvasRenderer::with_host(
+                Box::new(super::super::recording_host::RecordingHost { painter }),
+                false,
+            )
+            .unwrap();
+            renderer
+                .render(&document, &crate::Options::default())
+                .unwrap();
+            renderer.table_layouts[0].column_widths.clone()
+        };
+        let check = [false, true].map(|fixed| {
+            [
+                widths(fixed, true, "40pt"),
+                widths(fixed, true, "152pt"),
+                widths(fixed, false, "152pt"),
+            ]
+        });
+        set_word_layout_platform(previous);
+        for [merged, stale, separate] in check {
+            assert_eq!(merged, stale);
+            assert_eq!(merged.len(), 2);
+            assert!(separate[0] > stale[0]);
+        }
+    }
+
+    #[test]
     fn autofit_lays_out_a_stale_grid_from_its_cell_widths() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
@@ -31960,6 +32182,22 @@ mod tests {
     }
 
     #[test]
+    fn print_cell_tracking_needs_explicit_gaps_and_ordinary_full_width_cells() {
+        let mut props = RunProperties::default();
+        let face = "10.5pt 'ＭＳ 明朝'";
+        assert!(!can_print_tracked_cells("休日", &props, face));
+        props.char_spacing = Some(2.6);
+        assert!(can_print_tracked_cells("休日", &props, face));
+        assert!(!can_print_tracked_cells(
+            "休日",
+            &props,
+            "10.5pt 'ＭＳ Ｐ明朝'"
+        ));
+        assert!(!can_print_tracked_cells("休A", &props, face));
+        assert!(!can_print_tracked_cells("", &props, face));
+    }
+
+    #[test]
     fn mac_cell_fit_text_groups_runs_and_condenses_by_whole_percent() {
         let styled_runs = vec![
             StyledRunRange {
@@ -32221,6 +32459,46 @@ mod tests {
         assert_eq!(column_ranges[0], 0..4);
         assert!(fitted_advance <= 20.0);
         assert!(fitted_advance > 19.0);
+    }
+
+    #[test]
+    fn cell_print_spans_continue_through_equal_run_properties_only() {
+        let range = |start, end, size| StyledRunRange {
+            start,
+            end,
+            properties: Some(RunProperties {
+                font_size: Some(size),
+                ..Default::default()
+            }),
+            revision: None,
+            inline_object: None,
+        };
+        let runs = [
+            range(0, 3, 10.5),
+            range(3, 6, 10.5),
+            range(6, 9, 10.5),
+            range(9, 12, 12.0),
+            range(15, 18, 12.0),
+        ];
+        let mut spans = line_style_spans(3, 18, &runs);
+        merge_cell_print_spans(&mut spans, &runs, &[6]);
+        assert_eq!(
+            spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(),
+            [(3, 6), (6, 9), (9, 12), (12, 15), (15, 18)]
+        );
+        merge_cell_print_spans(&mut spans, &runs, &[]);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| (s.start, s.end, s.run_index))
+                .collect::<Vec<_>>(),
+            [
+                (3, 9, Some(1)),
+                (9, 12, Some(3)),
+                (12, 15, None),
+                (15, 18, Some(4))
+            ]
+        );
     }
 
     #[test]
@@ -33599,6 +33877,37 @@ mod tests {
         add_border_extents(&table, &mut rows, &[false, false], &mut heights, true);
         assert_eq!(heights, [24.0, 20.0]);
         assert_eq!(rows[1][0].page_top_inset, 0.0);
+    }
+
+    #[test]
+    fn windows_print_single_rules_contribute_whole_twips_to_row_heights() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        let widths = |size: f64| {
+            let line = CellBorderSpec {
+                width_px: size / 6.0,
+                ..CellBorderSpec::single_default()
+            };
+            let segments = [HorizontalBorderSegment {
+                start_px: 0.0,
+                end_px: 90.0,
+                border: line.clone(),
+            }];
+            [
+                horizontal_border_extent(&line, &[]) * 15.0,
+                horizontal_border_extent(&CellBorderSpec::hidden(), &segments) * 15.0,
+                visible_border_width(&line) * 15.0,
+            ]
+        };
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let actual = [3.0, 4.0, 11.0].map(widths);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let mac = widths(3.0);
+        set_word_layout_platform(previous);
+        assert_eq!(actual, [[7.0, 7.0, 7.5], [10.0; 3], [27.0, 27.0, 27.5]]);
+        assert_eq!(mac, [7.5; 3]);
     }
 
     #[test]
@@ -38433,6 +38742,117 @@ mod tests {
     }
 
     #[test]
+    fn windows_absolute_table_wrap_uses_the_outer_edge_of_the_default_rule() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut table = Table::default();
+        for (name, value) in [
+            ("table-position", "floating"),
+            ("table-position-horizontal-anchor", "page"),
+            ("table-position-x", "140pt"),
+            ("table-distance-left", "7pt"),
+            ("table-distance-right", "7pt"),
+        ] {
+            table.style.insert(name.into(), value.into());
+        }
+        let frame = floating_frame(
+            1,
+            points_to_px(140.0),
+            points_to_px(90.0),
+            100.0,
+            80.0,
+            false,
+        );
+        let edges = |mode| {
+            let e = windows_floating_table_text_exclusion(&table, frame, Some(mode), false);
+            (e.left * 0.75, e.right * 0.75)
+        };
+        let modern = edges(15);
+        let legacy = edges(14);
+        let earliest = edges(11);
+        table.style.insert("table-position-x".into(), "0pt".into());
+        let at_origin = windows_floating_table_text_exclusion(&table, frame, Some(15), false);
+        set_word_layout_platform(previous);
+        assert_eq!(earliest, legacy);
+        assert_eq!(at_origin.right * 0.75, modern.1);
+        assert!((modern.0 - 133.0).abs() < 1e-6);
+        assert!((legacy.0 - 132.25).abs() < 1e-6);
+        for right in [modern.1, legacy.1] {
+            assert!((right - 237.75).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn windows_facing_table_aligns_the_near_text_edge_and_wraps_at_the_far_rule() {
+        use crate::document::{BorderEdge, TableBorders};
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut table = Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell::default()],
+                ..Default::default()
+            }],
+            cell_margins: Some(TableCellMargins {
+                left: Some(0.5),
+                right: Some(0.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (k, v) in [
+            ("table-position", "floating"),
+            ("table-position-horizontal-anchor", "margin"),
+            ("table-position-x-align", "inside"),
+            ("table-distance-right", "7pt"),
+        ] {
+            table.style.insert(k.into(), v.into());
+        }
+        let edge = |s: &str| BorderEdge {
+            val: Some(s.into()),
+            size_eighths: Some(12),
+            ..Default::default()
+        };
+        let frame = floating_frame(1, 100., 120., 240., 80., false);
+        let gap = |table: &Table, mode| {
+            windows_floating_table_text_exclusion(table, frame, Some(mode), false).right
+                - frame.right
+        };
+        // Without an OOXML border source the editor paints its own
+        // single-pixel rule. Importing a table leaves this edge unspecified.
+        let editor_default = gap(&table, 15);
+        table.style.insert("ooxml-table".into(), "true".into());
+        let default = gap(&table, 15);
+        table.borders = Some(TableBorders {
+            right: Some(edge("nil")),
+            ..Default::default()
+        });
+        let hidden = gap(&table, 14);
+        table.borders = Some(TableBorders {
+            left: Some(edge("single")),
+            right: Some(edge("single")),
+            ..Default::default()
+        });
+        let [odd, even] = [1, 2].map(|page| {
+            compute_floating_body_table_x(100., 400., 600., 240., &table, page, Some(14)).unwrap()
+        });
+        set_word_layout_platform(previous);
+        assert!(
+            (editor_default - (points_to_px(7.0) + 0.5)).abs() < 1e-6,
+            "{editor_default}"
+        );
+        assert!((default - points_to_px(7.75)).abs() < 1e-6, "{default}");
+        assert!((hidden - points_to_px(7.0)).abs() < 1e-6);
+        assert!((odd - 99.).abs() < 1e-6);
+        assert!((even - 261.).abs() < 1e-6);
+    }
+
+    #[test]
     fn windows_legacy_side_aligned_table_wraps_from_the_default_rule() {
         use jade_docx_layout::line_metrics::{
             set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
@@ -38474,6 +38894,31 @@ mod tests {
         assert!((old - 448.05).abs() < 1e-4);
         assert!((legacy - 448.05).abs() < 1e-4);
         assert!((modern - 447.95).abs() < 1e-4);
+    }
+
+    #[test]
+    fn windows_table_bottom_clearance_depends_on_compatibility_mode() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let mut table = Table::default();
+        table
+            .style
+            .insert("table-position-vertical-anchor".into(), "text".into());
+        table
+            .style
+            .insert("table-distance-bottom".into(), "6pt".into());
+        let frame = floating_frame(1, 100., 200., 120., 80., false);
+        let edges = [12, 14, 15].map(|mode| {
+            windows_floating_table_text_exclusion(&table, frame, Some(mode), false).bottom
+        });
+        table.style.insert("table-position-y".into(), "4pt".into());
+        let shifted = windows_floating_table_text_exclusion(&table, frame, Some(14), false);
+        set_word_layout_platform(previous);
+        assert_eq!(shifted.bottom, 208.);
+        assert_eq!(edges, [200., 200., 208.]);
     }
 
     #[test]
@@ -40778,6 +41223,45 @@ mod tests {
             (draws[0].y - (last.top + 5.0)).abs() < 0.01,
             "{draws:?} {last:?}"
         );
+    }
+
+    #[test]
+    fn windows_cell_text_starts_in_the_open_lane_beside_a_square_anchor() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        struct Restore(WordLayoutPlatform);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_word_layout_platform(self.0);
+            }
+        }
+        let _restore = Restore(word_layout_platform());
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let origin = |square: bool| {
+            let anchor = if square {
+                CELL_ANCHOR_TEXT_BOX
+                    .replace("<wp:wrapNone/>", r#"<wp:wrapSquare wrapText="largest"/>"#)
+            } else {
+                CELL_ANCHOR_TEXT_BOX.to_owned()
+            };
+            let mut doc = cell_anchor_document(
+                &format!("<w:p>{anchor}<w:r><w:t>Hello</w:t></w:r></w:p>"),
+                4000,
+            );
+            doc.east_asian_line_breaking.compatibility_mode = Some(15);
+            let (_, ops) = render_cell_anchor_document(&doc);
+            ops.iter()
+                .find_map(|op| match op {
+                    Op::FillText(t, x, _) if t.starts_with('H') => Some(*x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // The box begins 5 pixels into the text area and is 60 pixels wide.
+        let x = origin(false);
+        let wrapped = origin(true);
+        assert!((wrapped - x - 65.0).abs() < 0.01, "{x} {wrapped}");
     }
 
     #[test]

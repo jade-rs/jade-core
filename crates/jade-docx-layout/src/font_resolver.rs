@@ -1781,13 +1781,11 @@ pub enum LatinEastAsiaFace {
 impl ResolvedRunStyle {
     /// Retain script-slot provenance independently of the fallback paint face.
     pub fn with_requested_font_slots(mut self, properties: Option<&RunProperties>) -> Self {
-        if self.enable_pair_kerning {
-            // Word uses w:lang/@w:eastAsia, independent of the Latin language.
-            self.punctuation_language = properties
-                .and_then(|props| props.east_asia_language.as_deref())
-                .map(crate::line_wrap::PunctuationLanguage::for_tag)
-                .unwrap_or_default();
-        }
+        // Both printer justification and kerning use the East Asian tag.
+        self.punctuation_language = properties
+            .and_then(|props| props.east_asia_language.as_deref())
+            .map(crate::line_wrap::PunctuationLanguage::for_tag)
+            .unwrap_or_default();
         self.fits_text_width = properties.is_some_and(|props| {
             props.fit_text.is_some()
                 || props
@@ -2405,11 +2403,14 @@ fn non_ascii_latin_script(hint: Option<&FontHint>, grapheme: &str) -> ScriptCate
     match hint {
         Some(FontHint::EastAsia) => ScriptCategory::EastAsia,
         Some(FontHint::Complex) => ScriptCategory::Complex,
-        // U+3200..=U+33FF starts with E3 88..8F in UTF-8. A variation
-        // selector following the symbol does not change its font slot.
-        None if matches!(grapheme.as_bytes(), [0xe3, 0x88..=0x8f, ..])
-            && crate::line_metrics::word_layout_platform()
-                == crate::line_metrics::WordLayoutPlatform::Windows =>
+        // Windows uses the East Asian slot for parenthesized and full-stop
+        // numbers (U+2474..=U+249B) and CJK symbols (U+3200..=U+33FF).
+        // A variation selector after the symbol does not change the slot.
+        None if matches!(
+            grapheme.as_bytes(),
+            [0xe2, 0x91, 0xb4..=0xbf, ..] | [0xe2, 0x92, 0x80..=0x9b, ..] | [0xe3, 0x88..=0x8f, ..]
+        ) && crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Windows =>
         {
             ScriptCategory::EastAsia
         }
@@ -2439,6 +2440,10 @@ mod tests {
         let slot = |s: &str| apply_hint_to_script(ScriptCategory::Latin, None, s);
         set_word_layout_platform(WordLayoutPlatform::Windows);
         for symbol in [
+            "⑴",
+            "⒇",
+            "⒈",
+            "⒛",
             "㈱",
             "㈲",
             "㈪",
@@ -2451,11 +2456,13 @@ mod tests {
         ] {
             assert_eq!(slot(symbol), ScriptCategory::EastAsia);
         }
-        for latin in ["A", "9", "①", "→", "\u{31ff}", "\u{3400}"] {
+        for latin in ["A", "9", "①", "⑳", "⒜", "→", "\u{31ff}", "\u{3400}"] {
             assert_eq!(slot(latin), ScriptCategory::Latin);
         }
         set_word_layout_platform(WordLayoutPlatform::Mac);
         assert_eq!(slot("㈱"), ScriptCategory::Latin);
+        assert_eq!(slot("⑴"), ScriptCategory::Latin);
+        assert_eq!(slot("⒈"), ScriptCategory::Latin);
         set_word_layout_platform(previous);
     }
 
