@@ -28,6 +28,8 @@ enum DeleteTableBackup {
         body_index: usize,
         element: BodyElement,
         raw: Option<RawTableBackup>,
+        /// Markers written outside the table for ranges that reached in.
+        kept_markers: Vec<XmlNodeId>,
     },
     Nested(Box<WordDocumentSnapshot>),
 }
@@ -52,6 +54,7 @@ impl DeleteTableCommand {
     /// Physical removal used after a revision decision as well as untracked edits.
     pub(crate) fn apply_untracked(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
+        let ranges = ctx.document.table_ranges(self.table_order_index);
         let Some(body_index) = ctx
             .document
             .body_index_of_table_order(self.table_order_index)
@@ -66,6 +69,9 @@ impl DeleteTableCommand {
             {
                 ctx.document.restore_snapshot(snapshot);
                 return Err(CommandError::Custom(error));
+            }
+            if let Some(ranges) = ranges {
+                ctx.document.keep_ranges_out_of_deleted_cells(ranges);
             }
             self.backup = Some(DeleteTableBackup::Nested(Box::new(snapshot)));
             self.previous_selection = previous_selection;
@@ -130,6 +136,9 @@ impl DeleteTableCommand {
             body_index,
             element,
             raw,
+            kept_markers: ranges.map_or_else(Vec::new, |ranges| {
+                ctx.document.keep_ranges_out_of_deleted_cells(ranges)
+            }),
         });
         self.previous_selection = previous_selection;
         Ok(())
@@ -192,7 +201,7 @@ impl Command for DeleteTableCommand {
             .backup
             .take()
             .ok_or_else(|| CommandError::Custom("delete_table backup is missing".into()))?;
-        let (body_index, element, raw) = match backup {
+        let (body_index, element, raw, kept_markers) = match backup {
             DeleteTableBackup::Nested(snapshot) => {
                 ctx.document.restore_snapshot(*snapshot);
                 *ctx.selection = self.previous_selection;
@@ -202,8 +211,12 @@ impl Command for DeleteTableCommand {
                 body_index,
                 element,
                 raw,
-            } => (body_index, element, raw),
+                kept_markers,
+            } => (body_index, element, raw, kept_markers),
         };
+        ctx.document
+            .remove_kept_range_markers(kept_markers)
+            .map_err(CommandError::Custom)?;
 
         {
             let document = ctx
