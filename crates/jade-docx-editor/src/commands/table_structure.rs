@@ -1,6 +1,6 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::Table;
-use crate::docx_xml::XmlElement;
+use crate::docx_xml::{XmlElement, XmlNodeId};
 use crate::word_document::WordDocument;
 use jade_docx_layout::selection::SelectionRange;
 
@@ -55,6 +55,8 @@ pub struct TableStructureCommand {
     table_order_index: usize,
     op: TableStructureOp,
     backup: Option<TableStructureBackup>,
+    /// Markers written outside the deleted cells for ranges that reached in.
+    kept_markers: Vec<XmlNodeId>,
     whole_table_backup: Option<crate::word_document::WordDocumentSnapshot>,
     previous_selection: Option<SelectionRange>,
 }
@@ -115,6 +117,7 @@ impl TableStructureCommand {
             table_order_index,
             op,
             backup: None,
+            kept_markers: Vec::new(),
             whole_table_backup: None,
             previous_selection: None,
         }
@@ -154,6 +157,12 @@ impl Command for TableStructureCommand {
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
         let snapshot = TableStructureBackup::capture(ctx.document, self.table_order_index)?;
+        let ranges = matches!(
+            self.op,
+            TableStructureOp::DeleteRow { .. } | TableStructureOp::DeleteColumn { .. }
+        )
+        .then(|| ctx.document.table_ranges(self.table_order_index))
+        .flatten();
 
         let applied = match self.op {
             TableStructureOp::InsertRow {
@@ -242,6 +251,9 @@ impl Command for TableStructureCommand {
             return Err(CommandError::Custom(error));
         }
 
+        self.kept_markers = ranges.map_or_else(Vec::new, |ranges| {
+            ctx.document.keep_ranges_out_of_deleted_cells(ranges)
+        });
         self.backup = Some(snapshot);
         self.previous_selection = previous_selection;
         Ok(())
@@ -258,6 +270,9 @@ impl Command for TableStructureCommand {
             .take()
             .ok_or_else(|| CommandError::Custom("table structure backup is missing".into()))?;
 
+        ctx.document
+            .remove_kept_range_markers(std::mem::take(&mut self.kept_markers))
+            .map_err(CommandError::Custom)?;
         snapshot.restore(ctx.document, self.table_order_index)?;
         *ctx.selection = self.previous_selection;
         Ok(())

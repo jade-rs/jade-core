@@ -5966,6 +5966,12 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
     }
 }
 
+/// Whether `run` prints characters that size its line: its own text, or a page
+/// counter's digits, which its text holds only once the field has been updated.
+fn run_sizes_line(run: &Run) -> bool {
+    !run.text.is_empty() || jade_docx_layout::line_metrics::page_counter(run)
+}
+
 /// Whether nothing gives `paragraph` a height: its lines have none
 /// ([`jade_docx_layout::line_metrics::word_lines_have_no_height`]) and it keeps
 /// no space before or after, no border and no object. Windows and Mac Word
@@ -17782,6 +17788,8 @@ where
         let mut cache = self.paragraph_render_cache.borrow_mut();
         cache.insert_gap(edited_index.saturating_add(1), 1);
         cache.invalidate_at(edited_index);
+        drop(cache);
+        self.shift_bookmarks_after(edited_index, 1);
     }
 
     /// Batch variant of paragraph-break render cache shifting.
@@ -17810,6 +17818,18 @@ where
         cache.insert_gap(first_edited_index.saturating_add(1), break_count);
         for offset in 0..break_count {
             cache.invalidate_at(first_edited_index.saturating_add(offset));
+        }
+        drop(cache);
+        self.shift_bookmarks_after(first_edited_index, break_count);
+    }
+
+    /// The bookmarks after `index` move down with their paragraphs, so a
+    /// `PAGEREF` keeps naming the page its target is on.
+    fn shift_bookmarks_after(&mut self, index: usize, count: usize) {
+        for paragraph in self.bookmark_paragraphs.values_mut() {
+            if *paragraph > index {
+                *paragraph += count;
+            }
         }
     }
 
@@ -26289,6 +26309,15 @@ where
         }
     }
 
+    /// Whether a page or column break the document has here leaves the text
+    /// where it is: the footnotes at the bottom of a page stay on it. A break
+    /// followed there would start a page that draws the same notes again.
+    fn ignores_authored_breaks(&self) -> bool {
+        self.measuring_notes
+            || (self.rendering_note_story
+                && (self.note_area_bottom.is_some() || self.vertical_footnote_extent.is_some()))
+    }
+
     fn force_page_break(&mut self) -> Result<(), JsValue> {
         self.force_page_break_with_valign_end(None, false)
     }
@@ -26532,7 +26561,7 @@ where
             && self
                 .page_drawing_wrap
                 .leaves_page(body_element_index, self.current_page_number);
-        if (page_break_before || leaves_page)
+        if ((page_break_before && !self.ignores_authored_breaks()) || leaves_page)
             && page_break_before_requires_advance(true, self.current_y, self.effective_body_top())
         {
             let preceding_after = self
@@ -34362,9 +34391,7 @@ where
         let mut first_blank_run = None;
         let mut has_object = false;
         for run in &paragraph.runs {
-            if run.note_separator.is_some()
-                || jade_docx_layout::line_metrics::windows_page_counter(run)
-            {
+            if run.note_separator.is_some() || jade_docx_layout::line_metrics::page_counter(run) {
                 return None;
             }
             has_object |= run.image.is_some() || run.text_box.is_some() || run.math.is_some();
@@ -34470,7 +34497,7 @@ where
         for run in &paragraph.runs {
             if (run.text.is_empty()
                 && run.note_separator.is_none()
-                && !jade_docx_layout::line_metrics::windows_page_counter(run))
+                && !jade_docx_layout::line_metrics::page_counter(run))
                 || run.suppresses_line_height_contribution()
             {
                 continue;
@@ -34889,7 +34916,7 @@ where
                     .and_then(|props| props.font_size),
             )
             .reduce(f32::max);
-        let has_visible_run = paragraph.runs.iter().any(|run| !run.text.is_empty());
+        let has_visible_run = paragraph.runs.iter().any(run_sizes_line);
         let mark_run_properties = paragraph
             .properties
             .as_ref()
@@ -34910,7 +34937,7 @@ where
                 .runs
                 .iter()
                 .rev()
-                .find(|run| !run.text.is_empty() && !run.suppresses_line_height_contribution())
+                .find(|run| run_sizes_line(run) && !run.suppresses_line_height_contribution())
             {
                 self.apply_run_style(run.properties.as_ref())?;
             }
@@ -34925,7 +34952,7 @@ where
         let mut seen_count: usize = 0;
 
         for run in &paragraph.runs {
-            if run.text.is_empty() || run.suppresses_line_height_contribution() {
+            if !run_sizes_line(run) || run.suppresses_line_height_contribution() {
                 continue;
             }
 
@@ -42326,6 +42353,7 @@ where
     /// or the next column (the next page after the last column).
     fn advance_after_break(&mut self, break_kind: LineBreakKind) -> Result<(), JsValue> {
         match break_kind {
+            _ if self.ignores_authored_breaks() => Ok(()),
             LineBreakKind::Page => self.force_page_break(),
             LineBreakKind::Column => self.force_column_break(),
             _ => Ok(()),
@@ -49491,6 +49519,7 @@ where
                     )?;
                 }
                 match marker.chars().next() {
+                    _ if self.ignores_authored_breaks() => {}
                     Some(PAGE_BREAK_CHAR) => self.force_page_break()?,
                     Some(jade_docx_reader::COLUMN_BREAK_CHAR) => self.force_column_break()?,
                     _ => {}
@@ -60172,6 +60201,12 @@ where
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
         {
+            return None;
+        }
+        // A field put in with its result (a date, a citation) holds it as the
+        // run's text, which typing and deleting inside it change; the result
+        // it was given stays behind. One read from a file has no text here.
+        if matches!(field.kind, RunFieldKind::Unsupported { .. }) && !run.text.is_empty() {
             return None;
         }
         self.resolve_run_field(field)
@@ -81651,6 +81686,27 @@ mod tests {
     }
 
     #[test]
+    fn text_typed_in_an_inserted_fields_result_shows() {
+        let (renderer, _) = recording_renderer();
+        let mut run = build_run(None);
+        run.field = Some(RunField {
+            word_mac_body_result: None,
+            kind: RunFieldKind::Unsupported {
+                instruction: "CITATION Abe".into(),
+            },
+            cached_text: Some("(Abe)".into()),
+            source_field_id: None,
+            resolved_value: Some("(Abe)".into()),
+        });
+        // Read from a file: the result is in the field only.
+        run.text.clear();
+        assert_eq!(renderer.resolve_run(&run).as_deref(), Some("(Abe)"));
+        // Put in here and typed into: the run's own text shows.
+        run.text = "(Abe, 12)".into();
+        assert_eq!(renderer.resolve_run(&run), None);
+    }
+
+    #[test]
     fn adjacent_fields_without_source_ids_remain_distinct() {
         let field = r#"<w:fldSimple w:instr=" DATE \@ &quot;yyyy/MM/dd&quot; "><w:r><w:t>saved</w:t></w:r></w:fldSimple>"#;
         let bytes = docx_with_document_xml(&format!(
@@ -92584,6 +92640,81 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_only_a_page_number_is_as_tall_as_a_text_line() {
+        let next_line_y = |content: &str| {
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                        <w:body>
+                            <w:p>{content}</w:p>
+                            <w:p><w:r><w:t>次</w:t></w:r></w:p>
+                            <w:sectPr/>
+                        </w:body>
+                    </w:document>"#
+                ))
+                .unwrap();
+            let (mut renderer, painter) = recording_renderer();
+            renderer.pageless_mode = false;
+            renderer
+                .render(&document, &options_for_seek_tests())
+                .unwrap();
+            painted_at(&painter.ops(), &["次"])[0].2
+        };
+        for format in ["", r#"<w:rPr><w:sz w:val="48"/></w:rPr>"#] {
+            let text = next_line_y(&format!("<w:r>{format}<w:t>1</w:t></w:r>"));
+            let field = next_line_y(&format!(
+                r#"<w:fldSimple w:instr=" PAGE "><w:r>{format}</w:r></w:fldSimple>"#
+            ));
+            assert!((text - field).abs() < 0.01, "{format}: {text} {field}");
+        }
+    }
+
+    #[test]
+    fn breaks_in_a_footnote_leave_it_on_its_page() {
+        let notes = |second: &str| {
+            format!(
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>脚</w:t></w:r></w:p>{second}</w:footnote>
+                </w:footnotes>"#
+            )
+        };
+        for direction in ["", r#"<w:textDirection w:val="tbRl"/>"#] {
+            for second in [
+                "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>注</w:t></w:r></w:p>",
+                r#"<w:p><w:r><w:br w:type="page"/><w:t>注</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:br w:type="column"/><w:t>注</w:t></w:r></w:p>"#,
+            ] {
+                let parser = jade_docx_reader::DocumentParser::new();
+                let mut document = parser
+                    .parse_document_xml(&format!(
+                        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                            <w:body>
+                                <w:p><w:r><w:t>本</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+                                <w:sectPr>{direction}</w:sectPr>
+                            </w:body>
+                        </w:document>"#
+                    ))
+                    .unwrap();
+                document.footnotes = parser
+                    .parse_notes_xml(&notes(second), b"w:footnote")
+                    .unwrap()
+                    .into_iter()
+                    .map(|note| (note.id.clone(), note))
+                    .collect();
+                let (mut renderer, painter) = recording_renderer();
+                renderer.pageless_mode = false;
+                let mut options = options_for_seek_tests();
+                options.render_footnotes = true;
+                renderer.render(&document, &options).unwrap();
+
+                let painted = painted_at(&painter.ops(), &["本", "脚", "注"]);
+                assert_eq!(renderer.current_page_number, 1, "{direction} {second}");
+                assert_eq!(painted.len(), 3, "{direction} {second}: {painted:?}");
+            }
+        }
+    }
+
+    #[test]
     fn vertical_section_balances_footnotes_between_bands() {
         let parser = jade_docx_reader::DocumentParser::new();
         let mut document = parser
@@ -101341,7 +101472,11 @@ mod tests {
         let first_break_index: usize = 0;
 
         renderer.set_incremental_dirty_from(first_break_index);
+        renderer.bookmark_paragraphs =
+            HashMap::from([("before".to_string(), 0), ("after".to_string(), 1)]);
         renderer.apply_paragraph_break_cache_shift_batch(first_break_index, break_count);
+        assert_eq!(renderer.bookmark_paragraphs["before"], 0);
+        assert_eq!(renderer.bookmark_paragraphs["after"], 4);
         renderer.invalidate_layout_from_keep_render_cache(first_break_index);
         // The first downstream cache entry that survives the shift lives at
         // `first + break_count + 1` (one slot per new empty paragraph PLUS one

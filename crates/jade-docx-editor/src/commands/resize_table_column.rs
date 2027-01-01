@@ -165,13 +165,11 @@ pub struct ResizeTableColumnCommand {
     new_right_width: Option<f32>,
     replacement_widths: Option<Vec<f32>>,
     preserve_rendered_widths: bool,
-    previous_columns: Option<Vec<TableColumn>>,
-    previous_layout: Option<Option<TableLayoutMode>>,
-    /// The table's `w:tblW`, when the resize replaced it.
-    previous_table_width: Option<String>,
     previous_rendered_width: Option<f32>,
     nested_geometry: Option<Rc<NestedColumnResizeGeometry>>,
-    nested_backup: Option<TableStructureBackup>,
+    /// The table before the resize. Every cell's width is written, also where
+    /// the file had none, so the columns alone cannot give it back.
+    backup: Option<TableStructureBackup>,
 }
 
 impl ResizeTableColumnCommand {
@@ -189,12 +187,9 @@ impl ResizeTableColumnCommand {
             new_right_width: Some(new_right_width),
             replacement_widths: None,
             preserve_rendered_widths: false,
-            previous_columns: None,
-            previous_layout: None,
-            previous_table_width: None,
             previous_rendered_width: None,
             nested_geometry: None,
-            nested_backup: None,
+            backup: None,
         }
     }
 
@@ -207,12 +202,9 @@ impl ResizeTableColumnCommand {
             new_right_width: None,
             replacement_widths: None,
             preserve_rendered_widths: false,
-            previous_columns: None,
-            previous_layout: None,
-            previous_table_width: None,
             previous_rendered_width: None,
             nested_geometry: None,
-            nested_backup: None,
+            backup: None,
         }
     }
 
@@ -226,12 +218,9 @@ impl ResizeTableColumnCommand {
             new_right_width: None,
             replacement_widths: Some(widths),
             preserve_rendered_widths: false,
-            previous_columns: None,
-            previous_layout: None,
-            previous_table_width: None,
             previous_rendered_width: None,
             nested_geometry: None,
-            nested_backup: None,
+            backup: None,
         }
     }
 
@@ -264,14 +253,14 @@ impl ResizeTableColumnCommand {
     }
 }
 
-/// The `w:tblW` a table needs after its grid changed, with the one it has.
+/// The `w:tblW` a table needs after its grid changed.
 /// Word fits the grid of a fixed table to that width, so the old value would
 /// undo the resize, or stretch a table that AutoFit had shrunk to the page.
 fn resized_table_width(
     document: &WordDocument,
     order: usize,
     previous_rendered_width: Option<f32>,
-) -> Option<(String, String)> {
+) -> Option<String> {
     let table = document.table_by_order(order)?;
     let current = table.style.get("width")?;
     let total: f32 = table.columns.iter().filter_map(|column| column.width).sum();
@@ -290,7 +279,7 @@ fn resized_table_width(
         }
         format!("{total:.2}pt")
     };
-    Some((current.clone(), resized))
+    Some(resized)
 }
 
 /// Whole-twip columns of a kept total can miss it by a fraction of a point.
@@ -349,10 +338,10 @@ impl Command for ResizeTableColumnCommand {
         let sizing = geometry
             .map(|geometry| (geometry.displayed_widths.clone(), geometry.frame_width))
             .or_else(|| ctx.document.nested_resize_column_grid(order));
-        let backup = sizing
-            .as_ref()
-            .map(|_| TableStructureBackup::capture(ctx.document, order))
-            .transpose()?;
+        if ctx.document.table_by_order(order).is_none() {
+            return Err(CommandError::Custom("target table not found".into()));
+        }
+        let backup = TableStructureBackup::capture(ctx.document, order)?;
 
         let (table_id, columns_snapshot) = {
             let table = ctx
@@ -383,11 +372,6 @@ impl Command for ResizeTableColumnCommand {
                         )));
                     }
                 }
-            }
-
-            if backup.is_none() {
-                self.previous_columns = Some(table.columns.clone());
-                self.previous_layout = Some(table.table_layout);
             }
 
             if let Some(widths) = normalized_replacement {
@@ -490,75 +474,33 @@ impl Command for ResizeTableColumnCommand {
                     // a command of its own.
                     let by_value =
                         self.replacement_widths.is_some() && !self.preserve_rendered_widths;
-                    self.previous_table_width = (!by_value)
+                    let width = (!by_value)
                         .then(|| {
                             resized_table_width(ctx.document, order, self.previous_rendered_width)
                         })
-                        .flatten()
-                        .map(|(previous, width)| {
-                            ctx.document
-                                .set_table_width(order, &width)
-                                .map(|()| previous)
-                        })
-                        .transpose()
-                        .map_err(CommandError::Custom)?;
+                        .flatten();
+                    if let Some(width) = width {
+                        ctx.document
+                            .set_table_width(order, &width)
+                            .map_err(CommandError::Custom)?;
+                    }
                 }
             }
             Ok(())
         })();
         if result.is_ok() {
-            self.nested_backup = backup;
-        } else if let Some(backup) = backup {
+            self.backup = Some(backup);
+        } else {
             backup.restore(ctx.document, order)?;
         }
         result
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if let Some(backup) = self.nested_backup.take() {
-            return backup.restore(ctx.document, self.table_order_index);
-        }
-        let (table_id, restored_columns, restored_layout) = {
-            let table = ctx
-                .document
-                .table_mut_by_order(self.table_order_index)
-                .ok_or_else(|| CommandError::Custom("target table not found".into()))?;
-
-            let previous = self
-                .previous_columns
-                .take()
-                .ok_or_else(|| CommandError::Custom("missing previous table state".into()))?;
-
-            table.columns = previous.clone();
-            let previous_layout = self
-                .previous_layout
-                .take()
-                .ok_or_else(|| CommandError::Custom("missing previous table layout".into()))?;
-            table.table_layout = previous_layout;
-
-            (table.node_id, previous, previous_layout)
-        };
-
-        ctx.document
-            .sync_table_grid(table_id, &restored_columns)
-            .map_err(|err| CommandError::Custom(err.to_string()))?;
-        ctx.document
-            .sync_table_cell_widths(self.table_order_index)
-            .map_err(CommandError::Custom)?;
-        ctx.document
-            .sync_table_layout(table_id, restored_layout)
-            .map_err(|err| CommandError::Custom(err.to_string()))?;
-
-        if let Some(width) = self.previous_table_width.take() {
-            ctx.document
-                .set_table_width(self.table_order_index, &width)
-                .map_err(CommandError::Custom)?;
-        }
-
-        self.previous_columns = Some(restored_columns);
-        self.previous_layout = Some(restored_layout);
-
-        Ok(())
+        self.backup
+            .take()
+            .ok_or_else(|| CommandError::Custom("missing previous table state".into()))?
+            .restore(ctx.document, self.table_order_index)
     }
 }
 
