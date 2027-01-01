@@ -30576,7 +30576,6 @@ mod tests {
             let document = Document {
                 body: Some(crate::document::Body {
                     elements: vec![BodyElement::from_table(table)],
-                    ..Default::default()
                 }),
                 ..Default::default()
             };

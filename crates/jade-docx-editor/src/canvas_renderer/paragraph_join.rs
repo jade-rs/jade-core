@@ -1308,7 +1308,6 @@ mod tests {
                     None,
                     None,
                     None,
-                    None,
                 )
                 .expect("joined list");
             let paragraphs = renderer.selection.paragraphs();
