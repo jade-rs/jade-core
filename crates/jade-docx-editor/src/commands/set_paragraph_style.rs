@@ -166,6 +166,17 @@ impl Command for SetParagraphStyleCommand {
             }
         };
 
+        // A colour for a line the style does not draw styles nothing of the
+        // run's own: merged over a link's underline, it turned it black.
+        let style_run_props = style_run_props.map(|mut props| {
+            if props.underline.is_none() {
+                props.underline_kind = None;
+                props.underline_color = None;
+                props.underline_theme_color = None;
+            }
+            props
+        });
+
         for paragraph_index in start..=end {
             // A block equation in the range has no paragraph to format; it
             // is skipped, as `ParagraphRangeUndo::begin` skips it.

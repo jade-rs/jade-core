@@ -704,6 +704,10 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
+        // Word draws the converted table with a grid, as 挿入 ▸ 表 does.
+        if self.has_styles_part() {
+            self.apply_table_named_style(table_order, Some("Table Grid"))?;
+        }
         Ok(table_order)
     }
 

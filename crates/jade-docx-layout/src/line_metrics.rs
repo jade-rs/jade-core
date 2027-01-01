@@ -5949,14 +5949,14 @@ pub(crate) fn blank_line_text(text: &str) -> bool {
     })
 }
 
-/// Windows lays out live page counters with the face of the displayed
-/// digits. Their value is only available at pagination time, so such runs
-/// can still have an empty text buffer when computing line heights.
+/// A live page counter is laid out with the face of the displayed digits. Its
+/// value is only available at pagination time, so such a run can still have an
+/// empty text buffer when computing line heights.
 #[inline]
-pub fn windows_page_counter(run: &Run) -> bool {
-    run.field.as_ref().is_some_and(|field| {
-        field.kind.is_page_counter() && word_layout_platform() == WordLayoutPlatform::Windows
-    })
+pub fn page_counter(run: &Run) -> bool {
+    run.field
+        .as_ref()
+        .is_some_and(|field| field.kind.is_page_counter())
 }
 
 /// Font slots used by a run, including neutral inline note rules. In East
@@ -5964,7 +5964,7 @@ pub fn windows_page_counter(run: &Run) -> bool {
 /// though they have no text glyphs; ordinary empty runs remain empty.
 #[inline]
 pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
-    if run.text.is_empty() && windows_page_counter(run) {
+    if run.text.is_empty() && page_counter(run) {
         return (true, false);
     }
     let slots = cached_font_slots(&run.text);

@@ -382,14 +382,7 @@ impl WordDocument {
     ) -> Result<(), String> {
         let name = name.trim();
         Self::validate_authored_bookmark_name(name)?;
-        if self.document.as_ref().is_some_and(|document| {
-            document
-                .bookmarks
-                .iter()
-                .any(|bookmark| bookmark.name == name)
-        }) {
-            return Err("a bookmark with this name already exists".to_string());
-        }
+        self.take_bookmark_name(name)?;
         let (start, end) = range.normalized();
         for paragraph in [start.paragraph, end.paragraph] {
             if !self.is_top_level_body_paragraph_surface(paragraph) {

@@ -200,6 +200,115 @@ fn a_bookmark_goes_around_the_selected_text() {
     assert_eq!(document.bookmark_position("Point"), None);
 }
 
+/// A bookmark whose paragraph was deleted is gone: a link does not go to what
+/// took its place, and its name can be used again. Undo brings it back.
+#[test]
+fn a_bookmark_goes_with_its_deleted_text() {
+    use jade_docx_editor::commands::bookmark::CreateBookmarkCommand;
+    use jade_docx_editor::commands::CommandContext;
+    let mut document = load_bytes(&common::package(
+        "<w:p><w:r><w:t>one</w:t></w:r></w:p>\
+         <w:p><w:bookmarkStart w:id=\"1\" w:name=\"Clause\"/><w:r><w:t>two</w:t></w:r><w:bookmarkEnd w:id=\"1\"/></w:p>\
+         <w:p><w:r><w:t>three</w:t></w:r></w:p>",
+        &[],
+    ));
+    let at = |document: &WordDocument| document.bookmark_position("Clause").map(|at| at.paragraph);
+    assert_eq!(at(&document), Some(1));
+    let mut selection = None;
+    let mut executor = CommandExecutor::new();
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "replace_range", "start_paragraph": 0, "start_offset": 1, "end_paragraph": 2, "end_offset": 1, "text": "" }]),
+    );
+    let xml = part(&document, "word/document.xml");
+    assert!(!xml.contains("Clause"), "{xml}");
+    assert_eq!(at(&document), None);
+    assert_eq!(document.bookmark_end_position("Clause"), None);
+    assert!(document
+        .cross_reference_targets()
+        .iter()
+        .all(|target| target.label != "Clause"));
+
+    executor
+        .execute(
+            Box::new(CreateBookmarkCommand::new(0, "Clause".into())),
+            &mut CommandContext::new(&mut document, &mut selection),
+        )
+        .unwrap();
+    assert_eq!(at(&document), Some(0));
+    for expected in [None, Some(1)] {
+        executor
+            .undo(&mut CommandContext::new(&mut document, &mut selection))
+            .unwrap();
+        assert_eq!(at(&document), expected);
+    }
+}
+
+/// Deleting the row, column or table a bookmark ends in or starts in keeps the
+/// bookmark over the text that is left, as Word does.
+#[test]
+fn a_bookmark_reaching_into_a_deleted_row_keeps_both_ends() {
+    let cell = |content: &str| {
+        format!("<w:tc><w:tcPr><w:tcW w:w=\"2000\" w:type=\"dxa\"/></w:tcPr><w:p>{content}</w:p></w:tc>")
+    };
+    let text = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+    let bytes = common::package(
+        &format!(
+            "<w:p><w:bookmarkStart w:id=\"1\" w:name=\"Before\"/>{}</w:p>\
+             <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid>\
+             <w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>\
+             <w:p>{}<w:bookmarkEnd w:id=\"2\"/></w:p>",
+            text("top"),
+            cell(&format!("<w:bookmarkEnd w:id=\"1\"/><w:bookmarkStart w:id=\"2\" w:name=\"After\"/>{}", text("a"))),
+            cell(&text("b")),
+            cell(&text("c")),
+            cell(&text("d")),
+            text("end"),
+        ),
+        &[],
+    );
+    for command in [
+        json!({ "type": "delete_table_row", "table_order_index": 0, "row_index": 0 }),
+        json!({ "type": "delete_table_column", "table_order_index": 0, "column_index": 0 }),
+        json!({ "type": "delete_table", "table_order_index": 0 }),
+    ] {
+        let mut document = load_bytes(&bytes);
+        let original = part(&document, "word/document.xml");
+        let mut executor = CommandExecutor::new();
+        apply(&mut document, &mut executor, json!([command]));
+        let edited = part(&document, "word/document.xml");
+        for document in [&document, &reload(&document)] {
+            assert_eq!(
+                document.bookmark_position("Before"),
+                Some(TextPosition::new(0, 0)),
+                "{edited}"
+            );
+            assert_eq!(
+                document.bookmark_end_position("Before"),
+                Some(TextPosition::new(0, 3)),
+                "{edited}"
+            );
+            assert_eq!(
+                document.bookmark_position("After"),
+                Some(TextPosition::new(1, 0)),
+                "{edited}"
+            );
+        }
+        let mut selection = None;
+        for _ in 0..2 {
+            let mut context =
+                jade_docx_editor::commands::CommandContext::new(&mut document, &mut selection);
+            executor.undo(&mut context).unwrap();
+            assert_eq!(part(&document, "word/document.xml"), original, "{command}");
+            let mut context =
+                jade_docx_editor::commands::CommandContext::new(&mut document, &mut selection);
+            executor.redo(&mut context).unwrap();
+            assert_eq!(part(&document, "word/document.xml"), edited, "{command}");
+        }
+    }
+}
+
 /// `createBookmarkAt` runs this command for a paragraph the caret is not
 /// in. The command has to leave the selection alone, or text typed after a
 /// LAWGUE save lands in another article (jlsi/jade#781).

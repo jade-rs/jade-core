@@ -791,6 +791,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn package_edits_undo_and_redo_without_keeping_the_document_again() {
+        let mut doc = load("contract.docx");
+        let replacement = load("header-footer-sections.docx");
+        let (before, after) = (state(&doc), state(&replacement));
+        assert_ne!(before.0, after.0);
+        let mut history = CommandExecutor::new();
+        let mut selection = Some(SelectionRange::collapsed(TextPosition::new(1, 0)));
+        let command = package_edit_command(
+            before.0.clone(),
+            Vec::new(),
+            replacement.snapshot_to_replace(&doc).unwrap(),
+            Some(PackageEditCaret::Offset(TextPosition::new(2, 0))),
+        );
+        history
+            .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
+            .unwrap();
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            kept.push(doc.kept_bytes());
+            assert_eq!(state(&doc), after);
+            assert_eq!(selection.unwrap().focus, TextPosition::new(2, 0));
+            assert!(history
+                .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+            assert_eq!(state(&doc), before);
+            assert_eq!(selection.unwrap().focus, TextPosition::new(1, 0));
+            assert!(history
+                .redo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+        }
+        assert_eq!(kept[1], kept[2], "a later undo and redo keep nothing new");
+        // Undo past an edit of the replacement still puts the document back,
+        // and redo both.
+        let texts = |doc: &WordDocument| -> Vec<String> {
+            (0..doc.paragraph_count())
+                .map(|index| text(doc, index))
+                .collect()
+        };
+        let typed = text_paragraphs(&doc);
+        run(
+            &mut doc,
+            &mut history,
+            HeadlessCommand::InsertText {
+                paragraph: typed,
+                offset: 0,
+                text: "typed".into(),
+            },
+        );
+        let edited = texts(&doc);
+        for _ in 0..2 {
+            assert!(history
+                .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+        }
+        assert_eq!(state(&doc), before);
+        for _ in 0..2 {
+            assert!(history
+                .redo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+        }
+        assert_eq!(texts(&doc), edited);
+    }
+
+    #[test]
+    fn a_package_edit_of_a_changed_document_is_refused() {
+        let mut doc = load("contract.docx");
+        let before = state(&doc);
+        let replacement = load("header-footer-sections.docx");
+        let mut history = CommandExecutor::new();
+        let mut selection = None;
+        let command = package_edit_command(
+            b"another document".to_vec(),
+            Vec::new(),
+            replacement.snapshot_to_replace(&doc).unwrap(),
+            None,
+        );
+        assert!(history
+            .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
+            .is_err());
+        assert_eq!(state(&doc), before);
+        assert_eq!(history.undo_depth(), 0);
+    }
+
     fn session() -> Option<RevisionSession> {
         Some(RevisionSession {
             author: Some("reviewer".into()),

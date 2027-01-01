@@ -309,6 +309,7 @@ impl WordDocument {
 
     /// Puts back what [`Self::package_state`] kept.
     pub(crate) fn restore_package_state(&mut self, state: PackageStateSnapshot) {
+        self.last_kept.borrow_mut().package = Some(state.clone());
         self.package = state.source_package;
         self.source_archive = state.source_archive;
         put_value_back(&mut self.comments, state.comments);
