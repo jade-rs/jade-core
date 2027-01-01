@@ -19095,7 +19095,7 @@ impl OffscreenDocumentView {
                 let end = word_doc.bookmark_end(bookmark, live.as_ref());
                 let preview = start
                     .map(|position| position.paragraph)
-                    .or_else(|| word_doc.bookmark_surface_index(bookmark.start_paragraph))
+                    .or_else(|| word_doc.bookmark_start_surface(bookmark))
                     .and_then(|index| word_doc.paragraph(index))
                     .map(|paragraph| {
                         paragraph
@@ -19113,7 +19113,7 @@ impl OffscreenDocumentView {
                     start_paragraph: start.map_or_else(
                         || {
                             word_doc
-                                .bookmark_surface_index(bookmark.start_paragraph)
+                                .bookmark_start_surface(bookmark)
                                 .unwrap_or(bookmark.start_paragraph)
                         },
                         |position| position.paragraph,
@@ -19122,7 +19122,7 @@ impl OffscreenDocumentView {
                     end_paragraph: end.map_or_else(
                         || {
                             word_doc
-                                .bookmark_surface_index(bookmark.end_paragraph)
+                                .bookmark_end_surface(bookmark)
                                 .unwrap_or(bookmark.end_paragraph)
                         },
                         |position| position.paragraph,

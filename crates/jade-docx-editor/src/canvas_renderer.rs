@@ -55922,7 +55922,7 @@ where
             .bookmarks
             .iter()
             .filter_map(|bookmark| {
-                let paragraph = document.bookmark_surface_index(bookmark.start_paragraph)?;
+                let paragraph = document.bookmark_start_surface(bookmark)?;
                 let caret = self.selection.caret_metrics_at_position(TextPosition {
                     paragraph,
                     offset: bookmark.start_offset,

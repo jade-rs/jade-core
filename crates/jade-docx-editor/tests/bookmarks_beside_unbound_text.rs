@@ -93,3 +93,33 @@ fn a_note_in_a_ruby_leaves_the_ruby_over_all_of_its_text() {
     assert_eq!(live, [Some(false), Some(true), Some(true)]);
     assert_eq!(live, base(&session.reopened()));
 }
+
+#[test]
+fn a_bookmark_in_a_table_is_in_its_cell_before_the_first_edit() {
+    let cell = |content: &str| {
+        format!(r#"<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{content}</w:tc>"#)
+    };
+    let body = format!(
+        r#"<w:p><w:r><w:t>before</w:t></w:r></w:p><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>{}"#,
+        cell("<w:p/><w:p><w:r><w:t>a</w:t></w:r></w:p>"),
+        cell(
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="one"/><w:r><w:t>b</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#
+        ),
+        cell(
+            r#"<w:p><w:r><w:t>c</w:t></w:r><w:bookmarkStart w:id="2" w:name="empty"/><w:bookmarkEnd w:id="2"/></w:p>"#
+        ),
+        cell("<w:p/>"),
+        r#"<w:p><w:bookmarkStart w:id="3" w:name="three"/><w:r><w:t>after</w:t></w:r><w:bookmarkEnd w:id="3"/></w:p>"#,
+    );
+    let bytes = common::package(&body, &[]);
+    let opened = futures::executor::block_on(WordDocument::load_for_initial_render(
+        &bytes,
+        &Default::default(),
+    ))
+    .unwrap();
+    let expected = [(3, 0), (4, 1), (6, 0)]
+        .map(|(paragraph, offset)| Some(TextPosition::new(paragraph, offset)))
+        .to_vec();
+    assert_eq!(bookmarks(&common::load(&bytes)), expected);
+    assert_eq!(bookmarks(&opened), expected);
+}

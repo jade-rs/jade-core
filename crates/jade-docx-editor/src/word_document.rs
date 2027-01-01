@@ -20043,6 +20043,8 @@ impl WordDocument {
                 end_paragraph: bookmark_paragraph,
                 end_offset,
                 end_run,
+                start_nested: 0,
+                end_nested: 0,
             });
         Ok(())
     }
@@ -20152,7 +20154,7 @@ impl WordDocument {
         if live.is_some_and(|live| !live.holds(bookmark)) {
             return None;
         }
-        let paragraph = self.bookmark_surface_index(bookmark.start_paragraph)?;
+        let paragraph = self.bookmark_start_surface(bookmark)?;
         let offset = if marker_between_paragraphs(bookmark.start_run, bookmark.start_offset) {
             0
         } else {
@@ -20184,7 +20186,7 @@ impl WordDocument {
                 self.paragraph_text_len_at(paragraph).unwrap_or(0),
             )
         } else {
-            let paragraph = self.bookmark_surface_index(bookmark.end_paragraph)?;
+            let paragraph = self.bookmark_end_surface(bookmark)?;
             let length = self.paragraph_text_len_at(paragraph).unwrap_or(0);
             TextPosition::new(paragraph, bookmark.end_offset.min(length))
         };
@@ -20197,6 +20199,34 @@ impl WordDocument {
         self.paragraph_surfaces.iter().position(|surface| matches!(surface,
             ParagraphSurface::Body { path } if path.first() == Some(&PathEntry::Element(body_element))
         ))
+    }
+
+    /// [`Self::bookmark_surface_index`] of a bookmark's start, in the cell
+    /// that has it when the body element is a table.
+    pub(crate) fn bookmark_start_surface(&self, bookmark: &Bookmark) -> Option<usize> {
+        self.nested_surface_index(bookmark.start_paragraph, bookmark.start_nested)
+    }
+
+    /// [`Self::bookmark_start_surface`] of its end.
+    pub(crate) fn bookmark_end_surface(&self, bookmark: &Bookmark) -> Option<usize> {
+        self.nested_surface_index(bookmark.end_paragraph, bookmark.end_nested)
+    }
+
+    fn nested_surface_index(&self, body_element: usize, nested: usize) -> Option<usize> {
+        let first = self.bookmark_surface_index(body_element)?;
+        let inside = |surface: &ParagraphSurface| {
+            matches!(surface, ParagraphSurface::Body { path }
+                if path.first() == Some(&PathEntry::Element(body_element)))
+        };
+        // A note's own paragraphs come between those of the table.
+        self.paragraph_surfaces
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(_, surface)| inside(surface))
+            .nth(nested)
+            .map(|(index, _)| index)
+            .or(Some(first))
     }
 
     /// The last paragraph surface of a top-level body element (the last cell
@@ -20305,12 +20335,12 @@ impl WordDocument {
         let stored = |id: &str, start: bool, surface: usize| -> Option<usize> {
             let bookmarks = &self.document.as_ref()?.bookmarks;
             let bookmark = bookmarks.iter().find(|bookmark| bookmark.id == id)?;
-            let (element, offset) = if start {
-                (bookmark.start_paragraph, bookmark.start_offset)
+            let (at, offset) = if start {
+                (self.bookmark_start_surface(bookmark), bookmark.start_offset)
             } else {
-                (bookmark.end_paragraph, bookmark.end_offset)
+                (self.bookmark_end_surface(bookmark), bookmark.end_offset)
             };
-            (self.bookmark_surface_index(element) == Some(surface)).then_some(offset)
+            (at == Some(surface)).then_some(offset)
         };
         let mut live = LiveBookmarkMarkers::default();
         live.written
@@ -20455,7 +20485,7 @@ impl WordDocument {
                     .bookmarks
                     .iter()
                     .filter_map(|bookmark| {
-                        self.bookmark_surface_index(bookmark.start_paragraph)
+                        self.bookmark_start_surface(bookmark)
                             .map(|index| (bookmark.name.clone(), index))
                     })
                     .collect()
@@ -20561,7 +20591,7 @@ impl WordDocument {
                     .as_ref()
                     .and_then(|live| live.starts.get(&bookmark.id).copied())
                     .or_else(|| {
-                        let index = self.bookmark_surface_index(bookmark.start_paragraph)?;
+                        let index = self.bookmark_start_surface(bookmark)?;
                         Some(TextPosition::new(index, bookmark.start_offset))
                     })?;
                 let mut left = start.offset;
@@ -28886,6 +28916,8 @@ impl WordDocument {
                 end_paragraph: paragraph,
                 end_offset: text_len,
                 end_run: run_len,
+                start_nested: 0,
+                end_nested: 0,
             });
         }
 

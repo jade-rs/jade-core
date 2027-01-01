@@ -361,6 +361,18 @@ pub struct Bookmark {
     /// Run boundary at which the bookmark ends; see [`Bookmark::start_run`].
     #[serde(default)]
     pub end_run: usize,
+    /// Which paragraph of the body element `start_paragraph` it starts in,
+    /// in document order: a table has one for each paragraph in its cells.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start_nested: usize,
+    /// Which paragraph of `end_paragraph` it ends in; see
+    /// [`Bookmark::start_nested`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub end_nested: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Document {
