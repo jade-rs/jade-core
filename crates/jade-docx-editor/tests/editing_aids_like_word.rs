@@ -520,3 +520,70 @@ fn a_whole_word_begins_in_the_paragraph_before_a_hidden_mark() {
     let starts: Vec<_> = hits.iter().map(|hit| hit.start).collect();
     assert_eq!(starts, [(2, 0)]);
 }
+
+/// What the search reads as one character (a note mark, a picture) is not text: what replaces a match around it leaves it in place.
+#[test]
+fn a_replacement_leaves_the_notes_and_objects_of_the_match() {
+    let picture = r#"<w:r><w:drawing><wp:inline><wp:extent cx="190500" cy="95250"/><wp:docPr id="7" name="Picture 7"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="7" name="Picture 7"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId10"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="190500" cy="95250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+    let body = format!(
+        "<w:p><w:r><w:t>第1条の規定</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>甲</w:t></w:r>{picture}<w:r><w:t>乙丙</w:t></w:r></w:p><w:sectPr/>"
+    );
+    let bytes = common::package(&body, &[("image1.png", common::png())]);
+    for (query, template, shown, kept) in [
+        ("条*の", "【^&】", "第1【条*の】規定/甲#乙丙", true),
+        ("(条)(*)の", "\\2\\1", "第1*条規定/甲#乙丙", true),
+        ("(条*)(の)", "\\2\\1\\1", "第1の条*条規定/甲#乙丙", true),
+        ("条*の", "^5X^2", "第1X規定/甲#乙丙", false),
+        ("甲?", "^&！", "第1条*の規定/甲#！乙丙", true),
+        ("?乙", "（^&^p", "第1条*の規定/甲（#乙/丙", true),
+    ] {
+        let mut session = Session::with(&[]);
+        session.document = common::load(&bytes);
+        session
+            .apply_command(
+                HeadlessCommand::InsertFootnote {
+                    paragraph: 0,
+                    offset: "第1条".len(),
+                    text: "注記".to_string(),
+                },
+                false,
+            )
+            .unwrap();
+        let notes = session.shown_text(0).as_str().matches('\u{2}').count();
+        assert_eq!(notes, 1);
+        assert_eq!(
+            session
+                .replace_every(query, template, &wildcards())
+                .unwrap(),
+            1
+        );
+        let saved = common::load(&session.document.export_docx().expect("saves"));
+        for document in [&session.document, &saved] {
+            let text: Vec<String> = (0..document.paragraph_count())
+                .filter_map(|index| document.paragraph(index))
+                .map(|paragraph| {
+                    (paragraph.runs.iter())
+                        .map(|run| {
+                            if !run.footnote_reference_ids.is_empty() {
+                                "*"
+                            } else if run.image.is_some() {
+                                "#"
+                            } else {
+                                run.text.as_str()
+                            }
+                        })
+                        .collect()
+                })
+                .filter(|text: &String| !text.contains("注記"))
+                .collect();
+            assert_eq!(text.join("/"), shown, "{query} -> {template}");
+        }
+        let xml = common::part(
+            &session.document.export_docx().unwrap(),
+            "word/document.xml",
+        );
+        assert_eq!(xml.contains("<w:footnoteReference "), kept, "{query}");
+        assert_eq!(xml.matches("<w:drawing>").count(), 1, "{query}");
+    }
+}

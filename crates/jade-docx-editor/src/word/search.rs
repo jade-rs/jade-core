@@ -17,11 +17,13 @@
 //! view shows: a match runs across a deletion the view hides, and none is in
 //! one.
 
+use std::ops::Range;
+
 use crate::document::RunProperties;
 use crate::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessCommand;
 
-use super::{Position, ShownText, WordSession};
+use super::{Position, ShownText, WordSession, NOTE_MARK, OBJECT};
 
 /// Which way 次を検索 goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -958,6 +960,14 @@ impl FlatText {
             None => self.places[0],
         }
     }
+
+    /// Where the note marks and objects among the characters `range` are.
+    fn objects(&self, range: Range<usize>) -> Vec<(Position, Position)> {
+        range
+            .filter(|&at| [NOTE_MARK, OBJECT].contains(&self.chars[at]))
+            .map(|at| (self.places[at], self.ends[at]))
+            .collect()
+    }
 }
 
 /// A match in the document.
@@ -965,9 +975,13 @@ impl FlatText {
 pub struct SearchHit {
     pub start: Position,
     pub end: Position,
-    /// What was found and the groups' text, for the replacement.
+    /// What was found, for the replacement.
     pub found: String,
-    pub groups: Vec<Option<String>>,
+    /// The characters of `found` each group matched.
+    pub groups: Vec<Option<(usize, usize)>>,
+    /// Where the note marks and objects `found` has stand-ins for are, in
+    /// order. No text holds them: a replacement leaves them in place.
+    pub objects: Vec<(Position, Position)>,
 }
 
 /// The paragraphs of a document a scope searches.
@@ -1067,8 +1081,9 @@ pub trait WordSearch: WordSession {
                 groups: found
                     .groups
                     .iter()
-                    .map(|group| group.map(|(start, end)| flat.chars[start..end].iter().collect()))
+                    .map(|group| group.map(|(from, to)| (from - found.start, to - found.start)))
                     .collect(),
+                objects: flat.objects(found.start..found.end),
             })
             // The document's last paragraph mark cannot go: a match that
             // takes it stops before it.
@@ -1201,16 +1216,24 @@ fn format_runs<S: WordSession + ?Sized>(
         };
         let style = paragraph_style(document, index);
         let hidden = session.hidden_text(index);
-        let mut open: Option<(usize, String)> = None;
+        let mut open: Option<usize> = None;
         let mut open_end = 0;
-        let close = |open: &mut Option<(usize, String)>, end: usize, hits: &mut Vec<SearchHit>| {
-            if let Some((start, text)) = open.take() {
-                if !text.is_empty() {
+        let close = |open: &mut Option<usize>, end: usize, hits: &mut Vec<SearchHit>| {
+            if let Some(start) = open.take() {
+                let (start, end) = ((index, start), (index, end));
+                let flat = FlatText::build(
+                    &[index],
+                    |index| session.shown_text(index),
+                    &SearchOptions::default(),
+                    Some((start, end)),
+                );
+                if !flat.chars.is_empty() {
                     hits.push(SearchHit {
-                        start: (index, start),
-                        end: (index, end),
-                        found: text,
+                        start,
+                        end,
+                        found: flat.chars.iter().collect(),
                         groups: Vec::new(),
+                        objects: flat.objects(0..flat.chars.len()),
                     });
                 }
             }
@@ -1233,10 +1256,7 @@ fn format_runs<S: WordSession + ?Sized>(
                 && !run.text.is_empty()
                 && format.matches(run.properties.as_ref(), style.as_deref())
             {
-                match open.as_mut() {
-                    Some((_, text)) => text.push_str(&run.text),
-                    None => open = Some((at, run.text.clone())),
-                }
+                open.get_or_insert(at);
                 open_end = end;
             } else {
                 close(&mut open, open_end, &mut hits);
@@ -1247,57 +1267,115 @@ fn format_runs<S: WordSession + ?Sized>(
     hits
 }
 
+/// Stands for the `n`th object of a match while its replacement is filled in.
+fn object_char(n: usize) -> char {
+    u32::try_from(n)
+        .ok()
+        .and_then(|n| char::from_u32(0x10_0000 + n))
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
 /// The commands that replace `hit`, and where the replacement ends.
 fn replace_commands(
     hit: &SearchHit,
     template: &str,
     options: &SearchOptions,
 ) -> (Vec<HeadlessCommand>, Position) {
-    let found: Vec<char> = hit.found.chars().collect();
-    // The groups as their own text, to be filled in.
-    let mut joined: Vec<char> = Vec::new();
-    let mut groups = vec![None];
-    for group in hit.groups.iter().skip(1) {
-        groups.push(group.as_ref().map(|text| {
-            let start = joined.len();
-            joined.extend(text.chars());
-            (start, joined.len())
-        }));
+    // 書式 alone: the text stays as it is.
+    if template.is_empty() && !options.replace_format.is_empty() {
+        let commands =
+            (options.replace_format).commands(hit.start, hit.end, hit.found.contains('\r'));
+        return (commands, hit.end);
     }
-    let replacement = if template.is_empty() && !options.replace_format.is_empty() {
-        // 書式 alone: the text stays as it is.
-        hit.found.clone()
-    } else {
-        expand_replacement(template, &found, &groups, &joined, options.wildcards)
-    };
+    let mut objects = 0;
+    let found: Vec<char> = hit
+        .found
+        .chars()
+        .map(|ch| {
+            if [NOTE_MARK, OBJECT].contains(&ch) {
+                objects += 1;
+                object_char(objects - 1)
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let replacement = expand_replacement(template, &found, &hit.groups, &found, options.wildcards);
+    // The text between the objects that stay. Each stays once and in its
+    // place; one the replacement leaves out goes with the text around it.
+    let mut pieces = vec![(hit.start, hit.end, String::new())];
+    let mut next = 0;
+    for ch in replacement.chars() {
+        match (0..hit.objects.len()).find(|&n| ch == object_char(n)) {
+            Some(n) if n >= next => {
+                let (start, end) = hit.objects[n];
+                if let Some(before) = pieces.last_mut() {
+                    before.1 = start;
+                }
+                pieces.push((end, hit.end, String::new()));
+                next = n + 1;
+            }
+            Some(_) => {}
+            // What XML cannot hold would make the document impossible to save.
+            None if ch < ' ' && !['\t', '\n', '\r', '\u{c}', '\u{e}'].contains(&ch) => {}
+            None => {
+                if let Some((_, _, text)) = pieces.last_mut() {
+                    text.push(ch);
+                }
+            }
+        }
+    }
     let mut commands = Vec::new();
-    let pieces: Vec<&str> = replacement.split('\r').collect();
-    commands.push(HeadlessCommand::ReplaceRange {
-        start_paragraph: hit.start.0,
-        start_offset: hit.start.1,
-        end_paragraph: hit.end.0,
-        end_offset: hit.end.1,
-        text: pieces[0].to_string(),
-    });
-    let mut at = (hit.start.0, hit.start.1 + pieces[0].len());
-    for piece in &pieces[1..] {
-        commands.push(HeadlessCommand::InsertParagraphBreak {
-            paragraph: at.0,
-            offset: at.1,
-            count: 1,
-        });
-        at = (at.0 + 1, 0);
-        if !piece.is_empty() {
-            commands.push(HeadlessCommand::InsertText {
-                paragraph: at.0,
-                offset: 0,
-                text: piece.to_string(),
+    for (start, end, text) in pieces.iter().rev() {
+        let mut lines = text.split('\r');
+        let first = lines.next().unwrap_or_default();
+        if start < end {
+            commands.push(HeadlessCommand::ReplaceRange {
+                start_paragraph: start.0,
+                start_offset: start.1,
+                end_paragraph: end.0,
+                end_offset: end.1,
+                text: first.to_string(),
             });
-            at.1 = piece.len();
+        } else if !first.is_empty() {
+            commands.push(HeadlessCommand::InsertText {
+                paragraph: start.0,
+                offset: start.1,
+                text: first.to_string(),
+            });
+        }
+        let mut at = (start.0, start.1 + first.len());
+        for line in lines {
+            commands.push(HeadlessCommand::InsertParagraphBreak {
+                paragraph: at.0,
+                offset: at.1,
+                count: 1,
+            });
+            at = (at.0 + 1, 0);
+            if !line.is_empty() {
+                commands.push(HeadlessCommand::InsertText {
+                    paragraph: at.0,
+                    offset: 0,
+                    text: line.to_string(),
+                });
+                at.1 = line.len();
+            }
+        }
+    }
+    // Where the last piece ends once the ones before it are replaced.
+    let mut at = hit.start;
+    for (n, (_, end, text)) in pieces.iter().enumerate() {
+        at = match text.rsplit_once('\r') {
+            Some((_, last)) => (at.0 + text.matches('\r').count(), last.len()),
+            None => (at.0, at.1 + text.len()),
+        };
+        if let Some((next, _, _)) = pieces.get(n + 1) {
+            at.1 += next.1 - end.1;
         }
     }
     if !options.replace_format.is_empty() {
-        let paragraph_style = pieces.len() > 1 || (hit.start.1 == 0 && hit.found.ends_with('\r'));
+        let split = pieces.iter().any(|(_, _, text)| text.contains('\r'));
+        let paragraph_style = split || (hit.start.1 == 0 && hit.found.ends_with('\r'));
         commands.extend(
             options
                 .replace_format
@@ -1462,6 +1540,7 @@ mod tests {
             end: (2, 5),
             found: "xy".to_string(),
             groups: vec![None],
+            objects: Vec::new(),
         };
         let (commands, end) = replace_commands(&hit, "1^p2", &SearchOptions::default());
         assert_eq!(end, (3, 1));

@@ -4166,7 +4166,13 @@ impl<'a> Inline<'a> {
                 let node = match (merged, deleted) {
                     (Some(merged), _) => merged,
                     (None, true) => recorder.deleted_child(node),
-                    (None, false) => node.clone(),
+                    // A ruby can hold a change that somebody else recorded.
+                    (None, false) => match node {
+                        XmlNode::Element(element) if change.is_some() => {
+                            XmlNode::Element(accepted(element))
+                        }
+                        node => node.clone(),
+                    },
                 };
                 if let Some(run) = self.run.as_mut() {
                     run.children.push(node);
