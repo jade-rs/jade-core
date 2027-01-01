@@ -26781,8 +26781,18 @@ where
         let vector_pattern = |kind| {
             kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
         };
+        // A box nobody sees has nothing to join, and its paragraphs stay in
+        // the render cache.
+        let box_is_seen = paragraph_box_borders
+            .is_some_and(|borders| borders.shapes_the_paragraph())
+            || paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.shading.as_ref())
+                .is_some_and(|shading| !shading.is_blank());
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && windows_word
+            && box_is_seen
             && paragraph_box_borders.is_some_and(|borders| {
                 [
                     (&borders.top, false),
@@ -70542,6 +70552,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             origins,
         );
+    }
+
+    #[test]
+    fn paragraphs_whose_borders_are_all_nil_stay_in_the_paint_cache() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let nil = || {
+            Some(jade_docx_reader::document::BorderEdge {
+                val: Some("nil".into()),
+                ..Default::default()
+            })
+        };
+        let mut document = doc_with_paragraph_texts(&["Hello", "World"]);
+        for element in &mut document.body.as_mut().unwrap().elements {
+            let BodyElement::Paragraph(paragraph) = element else {
+                panic!("expected a paragraph");
+            };
+            paragraph
+                .properties
+                .get_or_insert_with(Default::default)
+                .borders = Some(jade_docx_reader::document::ParagraphBorders {
+                top: nil(),
+                bottom: nil(),
+                left: nil(),
+                right: nil(),
+                between: nil(),
+                bar: nil(),
+            });
+        }
+        let before = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let cached = renderer.paragraph_render_cache_stats().cached_entries;
+        set_word_layout_platform(before);
+        assert_eq!(cached, 2);
     }
 
     #[test]

@@ -2611,9 +2611,11 @@ impl DocumentParser {
                                 .as_ref()
                                 .map(|body| body.elements.len())
                                 .unwrap_or(0);
-                            let begun = (nested_paragraphs.0 == paragraph_index)
-                                .then_some(nested_paragraphs.1)
-                                .unwrap_or(0);
+                            let begun = if nested_paragraphs.0 == paragraph_index {
+                                nested_paragraphs.1
+                            } else {
+                                0
+                            };
                             // Between paragraphs it starts the next one.
                             let nested =
                                 begun.saturating_sub(usize::from(current_paragraph.is_some()));

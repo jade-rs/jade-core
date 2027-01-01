@@ -5857,6 +5857,22 @@ pub struct ParagraphBorders {
 }
 
 impl ParagraphBorders {
+    /// Whether any edge draws a line or keeps a distance. Styles often set
+    /// every edge to `nil`, which is no border at all.
+    pub fn shapes_the_paragraph(&self) -> bool {
+        [
+            &self.top,
+            &self.bottom,
+            &self.left,
+            &self.right,
+            &self.between,
+            &self.bar,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|edge| edge.is_visible() || edge.space.is_some_and(|space| space > 0))
+    }
+
     /// Each omitted paragraph border inherits independently. An explicit `nil`
     /// or `none` edge is present and therefore blocks inheritance.
     pub fn inherit_missing_from(&mut self, fallback: &Self) {
@@ -6084,6 +6100,13 @@ pub struct Shading {
 }
 
 impl Shading {
+    /// Whether it says to paint nothing: no pattern over an automatic fill.
+    pub fn is_blank(&self) -> bool {
+        matches!(self.val.as_deref(), None | Some("clear" | "nil"))
+            && matches!(self.fill.as_deref(), None | Some("auto"))
+            && self.theme_fill.is_none()
+    }
+
     /// Theme attributes to retain when serializing this shading back to OOXML.
     pub fn theme_attributes(&self) -> impl Iterator<Item = (&'static str, &str)> {
         let foreground = self.theme_color.as_ref();
