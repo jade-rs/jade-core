@@ -6853,11 +6853,14 @@ def print_tab_successor_cases():
 
 
 def print_page_field_spaces_cases():
-    """Compare the same page fields and literal digits in the three document stories."""
-    face = ('<w:rFonts w:ascii="ＭＳ Ｐゴシック" w:hAnsi="ＭＳ Ｐゴシック" w:eastAsia="ＭＳ Ｐゴシック"/>'
-            '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    """Hold the visible digits fixed while varying their source, story and font."""
+    def settings(mode, balanced):
+        flag = '<w:balanceSingleByteDoubleByteWidth/>' if balanced else ''
+        return (f'<w:compat>{flag}<w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
 
-    def digit(code):
+    def digit(code, face):
         if not code:
             return run('1', face)
         return ('<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
@@ -6865,23 +6868,82 @@ def print_page_field_spaces_cases():
                 '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
                 + run('1', face) + '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
 
+    def cases(label, options, font, stories, hint=False):
+        attr = ' w:hint="eastAsia"' if hint else ''
+        face = (f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}"{attr}/>'
+                '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        for kind, first, second in [('literal', '', ''), ('page', 'PAGE', ''),
+                                    ('total', '', 'NUMPAGES'), ('both', 'PAGE', 'NUMPAGES')]:
+            content = para(digit(first, face) + run(' / ', face) + digit(second, face))
+            for story in stories:
+                name = f'{story}-{label}-{kind}'
+                if story == 'body':
+                    yield name, package(content, settings=options)
+                else:
+                    key = story + '1'
+                    page = section(references=reference(story, key))
+                    yield name, package('<w:p/>', page, settings=options, stories={key: (story, content)})
+
     for mode in (14, 15):
         for spacing in ('regular', 'balanced'):
-            flag = '<w:balanceSingleByteDoubleByteWidth/>' if spacing == 'balanced' else ''
-            settings = (f'<w:compat>{flag}<w:useFELayout/>'
-                        '<w:compatSetting w:name="compatibilityMode" '
-                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
-            for kind, first, second in [('literal', '', ''), ('page', 'PAGE', ''),
-                                        ('total', '', 'NUMPAGES'), ('both', 'PAGE', 'NUMPAGES')]:
-                content = para(digit(first) + run(' / ', face) + digit(second))
-                for story in ('body', 'header', 'footer'):
-                    name = f'{story}-{mode}-{spacing}-{kind}'
-                    if story == 'body':
-                        yield name, package(content, settings=settings)
-                    else:
-                        key = story + '1'
-                        page = section(references=reference(story, key))
-                        yield name, package('<w:p/>', page, settings=settings, stories={key: (story, content)})
+            yield from cases(f'{mode}-{spacing}', settings(mode, spacing == 'balanced'),
+                             'ＭＳ Ｐゴシック', ('body', 'header', 'footer'))
+
+    # Keep both hint settings as controls for the same Latin and East Asian font.
+    # Measure these in a fresh session to avoid fallback from earlier documents.
+    for name, font in [('arial', 'Arial'), ('century', 'Century'),
+                       ('times', 'Times New Roman'), ('courier', 'Courier New')]:
+        for hint in (False, True):
+            label = name + ('-hint' if hint else '-plain')
+            yield from cases(label, settings(15, True), font, ('footer',), hint)
+
+    # The field delimiters and the result have the same face in these tests.
+    def counter(kind, style):
+        return (f'<w:r><w:rPr>{style}</w:rPr><w:fldChar w:fldCharType="begin"/></w:r>'
+                f'<w:r><w:rPr>{style}</w:rPr><w:instrText>{kind}</w:instrText></w:r>'
+                f'<w:r><w:rPr>{style}</w:rPr><w:fldChar w:fldCharType="separate"/></w:r>'
+                + run('1', style) + f'<w:r><w:rPr>{style}</w:rPr><w:fldChar w:fldCharType="end"/></w:r>')
+
+    page = section('<w:docGrid w:type="lines" w:linePitch="360"/>',
+                   '<w:pgSz w:w="11906" w:h="16838"/>',
+                   '<w:pgMar w:top="1701" w:right="1701" w:bottom="1701" w:left="1701" '
+                   'w:header="851" w:footer="992" w:gutter="0"/>', reference('footer', 'footer1'))
+
+    def footer(text, props, options):
+        return package('<w:p/>', page, settings=options, stories={'footer1': ('footer', para(text, props))})
+
+    # Vary the widths on either side of the live digits. The leading
+    # blank also changes how Word rounds a centered line.
+    for family, latin, east in [('yu', '游明朝', '游明朝'), ('udp', 'BIZ UDPゴシック', 'BIZ UDPゴシック'),
+                                ('pg', 'ＭＳ Ｐゴシック', 'ＭＳ Ｐゴシック'), ('times', 'Times New Roman', 'ＭＳ 明朝'),
+                                ('arial', 'Arial', 'ＭＳ 明朝'), ('meiryo', 'メイリオ', 'メイリオ')]:
+        style = (f'<w:rFonts w:ascii="{latin}" w:hAnsi="{latin}" w:eastAsia="{east}"/>'
+                 '<w:kern w:val="2"/><w:sz w:val="21"/><w:lang w:val="ja-JP" w:eastAsia="ja-JP"/>')
+        for bold in (False, True):
+            digits = ('<w:b/>' if bold else '') + style
+            for align in ('left', 'center', 'right'):
+                props = f'<w:snapToGrid w:val="0"/><w:jc w:val="{align}"/>'
+                for lead in (0, 1):
+                    key = f'counter-{family}-{int(bold)}-{align}-{lead}'
+                    content = ((run(' ', style) if lead else '') + counter('PAGE', digits)
+                               + run(' / ', style) + counter('NUMPAGES', digits))
+                    yield key, footer(content, props, settings(14, True))
+
+    # In an auto-width frame the natural width must include the same
+    # spaces as the final line or the closing dash moves down a line.
+    for family, latin in [('times', 'Times New Roman'), ('calibri', 'Calibri'),
+                          ('yu', '游明朝'), ('arial', 'Arial')]:
+        style = (f'<w:rFonts w:ascii="{latin}" w:hAnsi="{latin}" w:eastAsia="ＭＳ 明朝"/>'
+                 '<w:kern w:val="0"/><w:sz w:val="24"/>')
+        for width, twips in [('none', 0), ('auto', 0), ('fixed', 1200), ('tight', 656)]:
+            size = f' w:w="{twips}"' if twips else ''
+            frame = '' if width == 'none' else (f'<w:framePr{size} w:wrap="auto" w:vAnchor="text" '
+                                                'w:hAnchor="margin" w:xAlign="center" w:y="1"/>')
+            props = frame + '<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/><w:jc w:val="center"/>'
+            for balance in (False, True):
+                name = f'box-{family}-{width}-{int(balance)}'
+                content = run('- ', style) + counter('PAGE', style) + run(' -', style)
+                yield name, footer(content, props, settings(15, balance))
 
 
 def line_spacing_cases():

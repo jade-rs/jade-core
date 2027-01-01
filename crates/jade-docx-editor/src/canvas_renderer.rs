@@ -1111,16 +1111,21 @@ const REVISION_INSERTED_COLOR: &str = "#1b5e20";
 const REVISION_DELETED_COLOR: &str = "#b71c1c";
 
 /// In a Windows header or footer, a space next to a live PAGE or NUMPAGES
-/// result takes a half cell even between Latin characters. The same fields
+/// result takes a balanced cell even between Latin characters. The same fields
 /// in the body and stored results such as SECTION keep the normal space.
 fn record_windows_counter_spaces(
     text: &str,
     runs: &[Run],
     starts: &[usize],
     offsets: &mut Vec<usize>,
-) {
+) -> bool {
+    let previous = offsets.len();
     let mut mark = |at: usize| {
-        if text.as_bytes().get(at) == Some(&b' ') {
+        // A sequence of blanks already uses the face's balanced advance.
+        if text.as_bytes().get(at) == Some(&b' ')
+            && (at == 0 || text.as_bytes()[at - 1] != b' ')
+            && text.as_bytes().get(at + 1) != Some(&b' ')
+        {
             // Two counters can share one space. Keep the offsets ordered
             // with any note separators already recorded while building text.
             if let Err(index) = offsets.binary_search(&at) {
@@ -1142,6 +1147,7 @@ fn record_windows_counter_spaces(
             mark(end);
         }
     }
+    offsets.len() != previous
 }
 
 /// Whether Word for Mac sets the spaces that open a paragraph, follow a tab or
@@ -6109,7 +6115,7 @@ type InlineMaths = HashMap<usize, (usize, Rc<math::OwnedMathPlan>)>;
 
 /// A text box paragraph's inline equations and in-line pictures, by their
 /// offset in its layout text, with their run, and the offsets of the spaces
-/// [`record_balanced_field_spaces`] finds in it.
+/// beside fields that need a balanced advance when measuring a frame.
 #[derive(Default)]
 struct TextBoxInlines<'p> {
     maths: InlineMaths,
@@ -15407,6 +15413,9 @@ where
 
         if !paragraph_style.inline_note_separator_offsets.is_empty() {
             2_u8.hash(&mut hasher);
+            paragraph_style
+                .windows_page_counter_spaces
+                .hash(&mut hasher);
             paragraph_style
                 .inline_note_separator_offsets
                 .hash(&mut hasher);
@@ -30178,7 +30187,7 @@ where
                 .east_asian_rules
                 .balance_single_byte_double_byte_width
         {
-            record_windows_counter_spaces(
+            paragraph_style.windows_page_counter_spaces = record_windows_counter_spaces(
                 &layout_text,
                 &paragraph.runs,
                 &run_layout_starts,
@@ -34078,12 +34087,23 @@ where
                 &mut NumberingCounter::new(),
             )?;
             format.style.unspaced_field_results = inlines.field_results;
-            if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            {
+            // An auto-width frame must include the spaces on either side of
+            // the displayed counter or the closing text wraps while painting.
+            let platform = jade_docx_layout::line_metrics::word_layout_platform();
+            let counters = self.rendering_header_footer_story
+                && platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !inlines.field_space_offsets.is_empty();
+            if platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac || counters {
                 format.style.east_asian_rules =
                     self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
-                if balances_field_spaces(&format.style) {
+                if balances_field_spaces(&format.style)
+                    || counters
+                        && format
+                            .style
+                            .east_asian_rules
+                            .balance_single_byte_double_byte_width
+                {
+                    format.style.windows_page_counter_spaces = counters;
                     format.style.inline_note_separator_offsets = inlines.field_space_offsets;
                 }
             }
@@ -46671,6 +46691,10 @@ where
         let mut pictures = HashMap::new();
         let mut field_space_offsets = Vec::new();
         let mut field_results = Vec::new();
+        let mut counter_starts = (self.rendering_header_footer_story
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+            .then(|| Vec::with_capacity(paragraph.runs.len()));
         let mut follows_field = false;
         let alone = paragraph
             .runs
@@ -46686,6 +46710,9 @@ where
             == 1;
         for (run_index, run) in paragraph.runs.iter().enumerate() {
             let start = text.len();
+            if let Some(starts) = &mut counter_starts {
+                starts.push(start);
+            }
             let properties = self
                 .effective_run_properties(paragraph, run.properties.as_ref())
                 .map(Rc::new);
@@ -46755,15 +46782,17 @@ where
             }
             ParagraphStyle::record_field_result(&mut field_results, run, start..text.len());
             if text.len() > start {
-                let is_field = run.field.is_some();
-                record_balanced_field_spaces(
-                    &text[..start],
-                    &text[start..],
-                    follows_field,
-                    is_field,
-                    &mut field_space_offsets,
-                );
-                follows_field = is_field;
+                if counter_starts.is_none() {
+                    let is_field = run.field.is_some();
+                    record_balanced_field_spaces(
+                        &text[..start],
+                        &text[start..],
+                        follows_field,
+                        is_field,
+                        &mut field_space_offsets,
+                    );
+                    follows_field = is_field;
+                }
                 let first_style = run_styles.len();
                 run_styles.push(RunStyle {
                     start,
@@ -46782,6 +46811,14 @@ where
                     jade_docx_layout::line_metrics::word_layout_platform(),
                 );
             }
+        }
+        if let Some(starts) = counter_starts {
+            record_windows_counter_spaces(
+                &text,
+                &paragraph.runs,
+                &starts,
+                &mut field_space_offsets,
+            );
         }
         Ok((
             text,
@@ -62712,14 +62749,27 @@ fn windows_print_glyphs<'a>(
         .with_run_punctuation(&style.resolved)
         .with_east_asian_hint(style.resolved.font_hint == Some(FontHint::EastAsia));
     let fields = layout_start.filter(|_| !paragraph.unspaced_field_results.is_empty());
+    let counters = layout_start.filter(|_| paragraph.windows_page_counter_spaces);
     steps.iter().enumerate().map(move |(i, s)| {
         let descriptor = style.resolved.descriptor_for_slot(s.font_slot);
         let starts_run = i == 0
             || layout_start
                 .is_some_and(|start| paragraph.starts_print_record(start + s.text_start as usize))
             || !same_print_face(style, steps[i - 1].font_slot, s.font_slot);
+        let text = s.text(text);
+        let spacing = if counters.is_some_and(|start| {
+            text == " "
+                && paragraph
+                    .inline_note_separator_offsets
+                    .binary_search(&(start + s.text_start as usize))
+                    .is_ok()
+        }) {
+            spacing.with_page_counter_space()
+        } else {
+            spacing
+        };
         PrintGlyph {
-            text: s.text(text),
+            text,
             offset_px: origin + s.x_offset,
             descriptor,
             starts_run,
@@ -89838,13 +89888,29 @@ mod tests {
         // The final field has no displayed result. The two visible counters
         // share a single space and follow a three-byte character.
         let mut offsets = vec![11];
-        record_windows_counter_spaces(
+        assert!(record_windows_counter_spaces(
             "表 1 2 / 3 a ",
             &runs,
             &[0, 4, 5, 6, 7, 10, 11, 14],
             &mut offsets,
-        );
+        ));
         assert_eq!(offsets, [3, 5, 7, 11]);
+
+        // A sequence spanning two runs already has a balanced advance.
+        let blanks = [
+            counter(RunFieldKind::PageNumber),
+            note_test_run(" ", None),
+            note_test_run(" ", None),
+            counter(RunFieldKind::NumPages),
+        ];
+        let mut offsets = Vec::new();
+        assert!(!record_windows_counter_spaces(
+            "1  2",
+            &blanks,
+            &[0, 1, 2, 3],
+            &mut offsets,
+        ));
+        assert!(offsets.is_empty());
     }
 
     /// Word for Mac 16.118: a balanced space that opens a paragraph or stands
