@@ -41797,6 +41797,98 @@ where
                         Some(print_steps)
                     });
                 let glyph_steps = print_steps.as_deref().unwrap_or(&prepared.glyph_steps);
+                // Word draws the two EQ arguments in instruction order. Ruby
+                // guides still follow the complete base, including continuations.
+                let draw_guide = |renderer: &mut Self,
+                                  mut ruby: ResolvedRuby,
+                                  commands: Option<&mut Vec<DrawCommand>>|
+                 -> Result<(), JsValue> {
+                    let base_color = text_style.fill_color.clone();
+                    let base_end = prepared_segments[segment_index + 1..]
+                        .iter()
+                        .zip(&positions[segment_index + 1..])
+                        .take_while(|(next, _)| {
+                            next.segment
+                                .properties
+                                .as_ref()
+                                .and_then(|properties| properties.ruby.as_ref())
+                                .is_some_and(|next_ruby| next_ruby.continuation)
+                        })
+                        .last()
+                        .map_or(*start_x + width, |(next, next_x)| *next_x + next.width);
+                    let guide_top_offset = if ruby.raise_pt.is_none() {
+                        let mut base_top = text_y
+                            + renderer.ruby_base_top_offset(
+                                prepared.segment,
+                                style,
+                                &prepared.glyph_steps,
+                                paragraph_style.word_east_asian_font_line_box,
+                            )?;
+                        for next in
+                            prepared_segments[segment_index + 1..]
+                                .iter()
+                                .take_while(|next| {
+                                    next.segment
+                                        .properties
+                                        .as_ref()
+                                        .and_then(|p| p.ruby.as_ref())
+                                        .is_some_and(|ruby| ruby.continuation)
+                                })
+                        {
+                            base_top = base_top.min(
+                                line_layout.baseline
+                                    + next.text_alignment_shift
+                                    + next.style.baseline_shift_px
+                                    + renderer.ruby_base_top_offset(
+                                        next.segment,
+                                        &next.style,
+                                        &next.glyph_steps,
+                                        paragraph_style.word_east_asian_font_line_box,
+                                    )?,
+                            );
+                        }
+                        base_top - text_y
+                    } else {
+                        prepared.top_offset
+                    };
+                    let mut guide_origin = text_y;
+                    if let (Some(_), Some((page, line)), Some(raise)) =
+                        (ruby.print_x, printed_line, ruby.raise_pt)
+                    {
+                        let offset = style.baseline_shift_px - points_to_px(raise);
+                        guide_origin += page.shifted_baseline(line, offset)
+                            - page.baseline(line)
+                            - style.baseline_shift_px;
+                        ruby.raise_pt = Some(0.);
+                    }
+                    let (guide_baseline, guide_glyphs) = renderer.draw_ruby_text(
+                        &ruby,
+                        *start_x,
+                        base_end - *start_x,
+                        guide_origin,
+                        guide_top_offset,
+                        &base_color,
+                        commands,
+                        Some(paragraph_style),
+                    )?;
+                    renderer.capture_ruby_guide(
+                        guide_baseline,
+                        &guide_glyphs,
+                        paragraph_index,
+                        line_index,
+                        &line_layout,
+                    );
+                    Ok(())
+                };
+                let mut guide = style.ruby.as_deref();
+                if let Some(first) =
+                    guide.take_if(|r| r.print_x.is_some() && r.enclosure_text_first == Some(false))
+                {
+                    draw_guide(self, first.clone(), commands_out.as_deref_mut())?;
+                    if self.should_draw_current_page_for_render() {
+                        self.set_fill_style_if_changed(&text_style.fill_color);
+                    }
+                }
                 if let Some(buf) = commands_out.as_deref_mut() {
                     self.push_text_commands_for_plan(
                         buf,
@@ -41948,85 +42040,8 @@ where
                     )
                     .map_err(PainterError::into_js_value)?;
                 }
-                // Ruby guide (`w:ruby`, §17.3.3.25): drawn over the whole base,
-                // including the runs that continue it, after the glyphs so it
-                // overlays cleanly.
-                if let Some(mut ruby) = style.ruby.as_deref().cloned() {
-                    let base_color = text_style.fill_color.clone();
-                    let base_end = prepared_segments[segment_index + 1..]
-                        .iter()
-                        .zip(&positions[segment_index + 1..])
-                        .take_while(|(next, _)| {
-                            next.segment
-                                .properties
-                                .as_ref()
-                                .and_then(|properties| properties.ruby.as_ref())
-                                .is_some_and(|next_ruby| next_ruby.continuation)
-                        })
-                        .last()
-                        .map_or(*start_x + width, |(next, next_x)| *next_x + next.width);
-                    let guide_top_offset = if ruby.raise_pt.is_none() {
-                        let mut base_top = text_y
-                            + self.ruby_base_top_offset(
-                                prepared.segment,
-                                style,
-                                &prepared.glyph_steps,
-                                paragraph_style.word_east_asian_font_line_box,
-                            )?;
-                        for next in
-                            prepared_segments[segment_index + 1..]
-                                .iter()
-                                .take_while(|next| {
-                                    next.segment
-                                        .properties
-                                        .as_ref()
-                                        .and_then(|p| p.ruby.as_ref())
-                                        .is_some_and(|ruby| ruby.continuation)
-                                })
-                        {
-                            base_top = base_top.min(
-                                line_layout.baseline
-                                    + next.text_alignment_shift
-                                    + next.style.baseline_shift_px
-                                    + self.ruby_base_top_offset(
-                                        next.segment,
-                                        &next.style,
-                                        &next.glyph_steps,
-                                        paragraph_style.word_east_asian_font_line_box,
-                                    )?,
-                            );
-                        }
-                        base_top - text_y
-                    } else {
-                        prepared.top_offset
-                    };
-                    let mut guide_origin = text_y;
-                    if let (Some(_), Some((page, line)), Some(raise)) =
-                        (ruby.print_x, printed_line, ruby.raise_pt)
-                    {
-                        let offset = style.baseline_shift_px - points_to_px(raise);
-                        guide_origin += page.shifted_baseline(line, offset)
-                            - page.baseline(line)
-                            - style.baseline_shift_px;
-                        ruby.raise_pt = Some(0.);
-                    }
-                    let (guide_baseline, guide_glyphs) = self.draw_ruby_text(
-                        &ruby,
-                        *start_x,
-                        base_end - *start_x,
-                        guide_origin,
-                        guide_top_offset,
-                        &base_color,
-                        commands_out.as_deref_mut(),
-                        Some(paragraph_style),
-                    )?;
-                    self.capture_ruby_guide(
-                        guide_baseline,
-                        &guide_glyphs,
-                        paragraph_index,
-                        line_index,
-                        &line_layout,
-                    );
+                if let Some(ruby) = guide {
+                    draw_guide(self, ruby.clone(), commands_out.as_deref_mut())?;
                 }
                 // Plugin-driven decoration pass (SlateJS-style overlays).
                 //
@@ -62557,7 +62572,20 @@ fn position_windows_text(
             _ => None,
         });
     let mut earlier = None;
-    let mut has_enclosure = false;
+    // Resolve EQ origins before touching any glyph offsets. Feeding a
+    // printed offset back into field_origins would round the first advance
+    // after an enclosure twice.
+    let mut after_enclosure = if segments.iter().any(|part| {
+        part.style
+            .ruby
+            .as_ref()
+            .is_some_and(|r| r.enclosure_text_first.is_some())
+    }) {
+        position_windows_enclosures(page, segments)
+    } else {
+        Vec::new()
+    };
+    let mut group_index = whole;
     for group in segments
         .chunk_by_mut(|a, b| {
             a.supports_print_positions()
@@ -62568,14 +62596,13 @@ fn position_windows_text(
     {
         let hyphen_width = automatic_hyphen.filter(|_| last_group);
         last_group = false;
+        group_index -= group.len();
         if !group[0].supports_print_positions() {
-            has_enclosure |= group[0]
-                .style
-                .ruby
-                .as_ref()
-                .is_some_and(|r| r.enclosure_text_first.is_some());
             continue;
         }
+        let page = after_enclosure
+            .pop_if(|(index, _)| *index == group_index)
+            .map_or(page, |(_, origin)| origin);
         let start = group[0].fragment.x;
         let last = &group[group.len() - 1].fragment;
         let width = last.x - start + last.width;
@@ -62732,9 +62759,6 @@ fn position_windows_text(
             i += part.glyph_steps.len();
         }
     }
-    if has_enclosure {
-        position_windows_enclosures(page, paragraph, segments);
-    }
     printed_hyphen
 }
 
@@ -62743,10 +62767,10 @@ fn position_windows_text(
 // argument's advance is a whole number of dots.
 fn position_windows_enclosures(
     mut page: jade_docx_layout::windows_print::PrintPage,
-    paragraph: &ParagraphStyle,
     segments: &mut [PreparedSegment<'_, '_>],
-) {
-    use jade_docx_layout::{line_metrics::word_monospace_cell_em, windows_print::PrintAlignment};
+) -> Vec<(usize, jade_docx_layout::windows_print::PrintPage)> {
+    use jade_docx_layout::line_metrics::word_monospace_cell_em;
+    let mut origins = Vec::new();
     let mut start = segments[0].fragment.x;
     let mut cursor = start;
     let mut prefix = 0.0;
@@ -62800,30 +62824,13 @@ fn position_windows_enclosures(
         prefix = 0.;
         start = cursor;
         page = following;
-        let remaining = &mut segments[i + 1..];
-        let mut end = cursor;
-        let count = remaining
-            .iter()
-            .take_while(|s| {
-                if !s.supports_print_positions() || (s.fragment.x - end).abs() >= 1e-5 {
-                    return false;
-                }
-                end += s.width;
-                true
-            })
-            .count();
-        if count != 0 {
-            let _ = position_windows_text(
-                page,
-                paragraph,
-                PrintAlignment::Start,
-                None,
-                &[],
-                &mut remaining[..count],
-                None,
-            );
+        if segments.get(i + 1).is_some_and(|next| {
+            next.supports_print_positions() && (next.fragment.x - cursor).abs() < 1e-5
+        }) {
+            origins.push((i + 1, page));
         }
     }
+    origins
 }
 
 impl AppliedRunStyle {
