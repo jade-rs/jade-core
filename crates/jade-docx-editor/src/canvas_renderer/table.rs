@@ -10437,6 +10437,7 @@ where
             .spacing(positions.map_or(0.0, |p| p.grid_px));
         let mut glyphs = Vec::with_capacity(line.glyphs.len());
         let mut previous = None;
+        let mut previous_end = line.start;
         for glyph in &line.glyphs {
             let text = paragraph.text.get(glyph.start..glyph.end)?;
             let i = spans.partition_point(|span| span.end <= glyph.start);
@@ -10447,7 +10448,12 @@ where
                 text,
                 offset_px: glyph.x,
                 descriptor,
-                starts_run: previous != Some((i, descriptor)),
+                // An inline page or column break takes no space in a cell,
+                // but Word starts a new print record after it, even inside
+                // one run. The skipped control is a gap in the byte ranges.
+                starts_run: previous != Some((i, descriptor))
+                    || (previous_end < glyph.start
+                        && is_page_or_column_break(&paragraph.text[previous_end..glyph.start])),
                 spacing: spacing
                     .for_run(
                         style.letter_spacing_px,
@@ -10460,6 +10466,7 @@ where
                     .with_east_asian_hint(style.font_hint == Some(FontHint::EastAsia)),
             });
             previous = Some((i, descriptor));
+            previous_end = glyph.end;
         }
         let left = cell_start + line.left_inset;
         let available =
