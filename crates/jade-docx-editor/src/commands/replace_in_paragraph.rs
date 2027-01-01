@@ -28,6 +28,7 @@ pub(crate) struct ReplaceInParagraphCommand {
     first_range: SelectionRange,
     caret: usize,
     undo: Option<ParagraphRangeUndo>,
+    keeps_undo: bool,
 }
 
 impl ReplaceInParagraphCommand {
@@ -107,6 +108,7 @@ impl ReplaceInParagraphCommand {
                 first_range: first_range?,
                 caret,
                 undo: None,
+                keeps_undo: true,
             },
             count,
         ))
@@ -159,6 +161,14 @@ pub(crate) fn common_ends(selected: &str, replacement: &str) -> (usize, usize) {
     (prefix, suffix)
 }
 
+impl ReplaceInParagraphCommand {
+    /// The command without a backup of its paragraph: it cannot be undone.
+    pub(crate) fn without_undo(mut self) -> Self {
+        self.keeps_undo = false;
+        self
+    }
+}
+
 impl Command for ReplaceInParagraphCommand {
     fn name(&self) -> &'static str {
         "insert_text"
@@ -167,9 +177,14 @@ impl Command for ReplaceInParagraphCommand {
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         if !self.replacements.is_empty() {
             let range = Some((self.paragraph, self.paragraph));
-            let mut undo = ParagraphRangeUndo::begin(ctx, range)?;
+            let mut undo = self
+                .keeps_undo
+                .then(|| ParagraphRangeUndo::begin(ctx, range))
+                .transpose()?;
             let Some(paragraph) = ctx.document.paragraph_mut(self.paragraph) else {
-                undo.abort(ctx);
+                if let Some(undo) = undo {
+                    undo.abort(ctx);
+                }
                 return Err(CommandError::ParagraphUnavailable);
             };
             let zero_width = ZeroWidthRuns::default();
@@ -186,8 +201,10 @@ impl Command for ReplaceInParagraphCommand {
             ctx.document
                 .sync_paragraph_text_preserving_drawings(self.paragraph);
             ctx.document.apply_run_font_defaults_at(self.paragraph);
-            undo.finish(ctx);
-            self.undo = Some(undo);
+            if let Some(undo) = undo.as_mut() {
+                undo.finish(ctx);
+            }
+            self.undo = undo;
         }
         *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
             self.paragraph,
