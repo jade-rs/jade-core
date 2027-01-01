@@ -504,3 +504,80 @@ fn a_cleared_copy_of_a_row_has_no_field_result_left() {
         copy.runs
     );
 }
+
+#[test]
+fn a_copy_of_a_row_keeps_the_code_of_its_fields() {
+    let complex = |code: &str| {
+        format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{code}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        )
+    };
+    let codes = [
+        " DOCVARIABLE Channel ",
+        r" PAGE \* ROMAN ",
+        r" REF mark \r \h ",
+        " NUMWORDS ",
+    ];
+    let paragraphs: String = codes.iter().map(|code| complex(code)).collect();
+    let body = format!(
+        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:fldSimple w:instr=" DOCVARIABLE Simple "><w:r><w:t>saved</w:t></w:r></w:fldSimple></w:p>{paragraphs}</w:tc></w:tr></w:tbl><w:p/>"#
+    );
+    let mut session = Session::open(&body, &[]);
+    apply(
+        &mut session,
+        json!({"type": "clone_table_row", "table_order_index": 0, "source_row": 0, "target_row": 1, "clear_text": false}),
+    );
+    let xml = session.xml();
+    for code in codes.iter().chain([&" DOCVARIABLE Simple "]) {
+        assert_eq!(xml.matches(code.trim()).count(), 2, "{code}: {xml}");
+    }
+}
+
+#[test]
+fn undoing_a_row_height_leaves_the_row_as_it_was() {
+    let body = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tblPrEx><w:jc w:val="left"/></w:tblPrEx><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+    let mut session = Session::open(body, &[]);
+    let opened = session.xml();
+    apply(
+        &mut session,
+        json!({"type": "set_table_row_properties", "table_order_index": 0, "row": 0, "repeat_header": false, "cant_split": false}),
+    );
+    let before = session.xml();
+    apply(
+        &mut session,
+        json!({"type": "resize_table_row_bottom_edge", "table_order_index": 0, "row_index": 0, "new_height": 67.0}),
+    );
+    let resized = session.xml();
+    assert!(
+        resized.contains("</w:tblPrEx><w:trPr><w:trHeight"),
+        "{resized}"
+    );
+    session.undo();
+    assert_eq!(session.xml(), before);
+    session.undo();
+    assert_eq!(session.xml(), opened);
+}
+
+#[test]
+fn a_changed_table_style_brings_its_cell_margins() {
+    let style = |id: &str, left: u32| {
+        format!(
+            r#"<w:style w:type="table" w:styleId="{id}"><w:name w:val="{id}"/><w:tblPr><w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="{left}" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>"#
+        )
+    };
+    let styles = style("Narrow", 20) + &style("Wide", 400);
+    let body = r#"<w:tbl><w:tblPr><w:tblStyle w:val="Narrow"/><w:tblCellMar><w:top w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+    let mut session = Session::new(common::load(&common::styled_package(body, &styles)));
+    let margins =
+        |document: &WordDocument| document.table_by_order(0).unwrap().cell_margins.clone();
+    for (style, left) in [(json!("Wide"), Some(20.0)), (json!(null), None)] {
+        apply(
+            &mut session,
+            json!({"type": "apply_table_named_style", "table_order_index": 0, "style_id": style}),
+        );
+        let live = margins(&session.document);
+        assert_eq!(live, margins(&session.reopened()));
+        let live = live.expect("the table's own margin stays");
+        assert_eq!((live.top, live.left), (Some(5.0), left));
+    }
+}

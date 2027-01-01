@@ -3837,6 +3837,16 @@ where
         result
     }
 
+    /// Tables do not carry [`Options`] to the functions that paint them, so
+    /// what those need is kept here. A render takes it before its first table,
+    /// which may be one in a text box that no options reach.
+    pub(super) fn take_table_view_options(&self, options: &Options) {
+        self.table_render_changes.set(options.render_changes);
+        ROW_REVISION_VIEW.with(|view| view.set((options.render_changes, options.render_original)));
+        self.table_show_formatting_marks
+            .set(options.shown_formatting_marks().paragraph_marks);
+    }
+
     fn render_table_with_numbering_untagged(
         &mut self,
         table: &Table,
@@ -3846,12 +3856,7 @@ where
         body_element_index: usize,
     ) -> Result<(), JsValue> {
         let measure_keep_next_prefix = std::mem::take(&mut self.keep_next_table_prefix);
-        // 表の描画は本文と経路が分かれていて Options を持ち回っていない。
-        // 描く関数から見えるように、ここで置いておく。
-        self.table_render_changes.set(options.render_changes);
-        ROW_REVISION_VIEW.with(|view| view.set((options.render_changes, options.render_original)));
-        self.table_show_formatting_marks
-            .set(options.shown_formatting_marks().paragraph_marks);
+        self.take_table_view_options(options);
         if table.rows.is_empty() {
             return Ok(());
         }

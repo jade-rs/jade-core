@@ -14809,7 +14809,7 @@ where
             return Ok(sample);
         }
 
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         let metrics = self.host.measure_text_metrics(VERTICAL_METRICS_SAMPLE)?;
         let ascent = metrics.font_bounding_box_ascent;
         let descent = metrics.font_bounding_box_descent;
@@ -14880,16 +14880,17 @@ where
         changed
     }
 
-    /// [`Self::set_font_if_changed`] against the host rather than a painter.
+    /// Applies the font a measurement needs to the host.
     ///
     /// Measurement runs before anything is painted and must work on a host
     /// with no canvas, so it cannot go through [`CanvasRenderHost::painter`].
-    fn set_host_font_if_changed(&self, font_descriptor: &str) -> bool {
-        let changed = self.record_font_if_changed(font_descriptor);
-        if changed {
-            self.host.set_font(font_descriptor);
-        }
-        changed
+    /// It sets the font even when the record says it is active already: a font
+    /// set between a painter's `save` and `restore` is recorded but gone, and a
+    /// width taken in the font left behind would stay in the measure cache.
+    /// Only a text missing from that cache gets here.
+    fn set_host_font(&self, font_descriptor: &str) {
+        self.record_font_if_changed(font_descriptor);
+        self.host.set_font(font_descriptor);
     }
 
     #[inline]
@@ -16479,6 +16480,9 @@ where
             || self.rendering_header_footer_story
             || self.rendering_note_story
             || self.rendering_page_footnotes
+            // A page walked only for its layout keeps the pixels it has:
+            // another rule would go over the objects in front of the text.
+            || !(self.current_page_cleared_whole || self.band_redraw_clip_active)
         {
             return;
         }
@@ -22332,6 +22336,7 @@ where
         }
         self.document_east_asian_rules = new_east_asian_rules;
         self.record_page_section(self.current_page_number);
+        self.take_table_view_options(options);
         // Reset the margin line-number run at the start of each full render pass.
         self.line_number_counter = 0;
         self.line_number_page = 0;
@@ -61725,7 +61730,7 @@ where
                 return Ok(width);
             }
         }
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         self.host.measure_text_width(text)
     }
 }
@@ -61837,7 +61842,7 @@ where
             return Ok(overhang);
         }
 
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         let metrics = self.host.measure_text_metrics(text)?;
         let advance = self.measure_text_cached(text, font_descriptor)?;
         let overhang = metrics.actual_bounding_box_right - advance;
@@ -61853,7 +61858,7 @@ where
     }
 
     fn measure_line_box_height(&self, font_descriptor: &str) -> Result<Option<f64>, Self::Error> {
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         self.font_line_box_height_cached(font_descriptor)
     }
 
@@ -61861,7 +61866,7 @@ where
         &self,
         font_descriptor: &str,
     ) -> Result<Option<(f64, f64)>, Self::Error> {
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         self.font_vertical_metrics_cached(font_descriptor, 0.0, 0.0)
             .map(Some)
     }
@@ -67213,6 +67218,23 @@ mod tests {
         );
         assert!(after.hits > before.hits);
         assert_eq!(layout_extent(&renderer), lines);
+    }
+
+    #[test]
+    fn a_measurement_sets_its_font_again_after_a_painter_restore() {
+        use jade_docx_layout::layout_cache::TextMeasurer;
+        let (renderer, painter) = recording_renderer();
+        TextMeasurer::measure_text(&renderer, "a", "bold 10pt serif").unwrap();
+        renderer.host.painter().save();
+        TextMeasurer::measure_text(&renderer, "a", "10pt serif").unwrap();
+        // The painter is back in the bold font, whatever was recorded.
+        renderer.host.painter().restore();
+        let before = painter.ops().len();
+        TextMeasurer::measure_text(&renderer, "b", "10pt serif").unwrap();
+        assert!(painter.ops()[before..].iter().any(|op| matches!(
+            op,
+            jade_painter::recording::Op::SetFont(font) if font == "10pt serif"
+        )));
     }
 
     #[test]
@@ -75601,6 +75623,45 @@ mod tests {
         assert!(first.top < second.top, "{lines:?}");
         assert!(other_cell.start_x > first.start_x, "{lines:?}");
         assert_eq!(renderer.table_layouts.len(), 1);
+    }
+
+    #[test]
+    fn a_text_box_table_shows_its_marks_from_the_first_render() {
+        use jade_docx_reader::document::{TableCell, TableRow};
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![BodyElement::Table(Box::new(Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![BodyElement::from_paragraph(band_test_paragraph(vec![
+                        text_box_run("甲", None),
+                    ]))],
+                    ..Default::default()
+                }],
+                ..TableRow::default()
+            }],
+            ..Table::default()
+        }))];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(band_test_paragraph(vec![host]))],
+            }),
+            ..Document::default()
+        };
+        let marks = |show| {
+            let (mut renderer, painter) = recording_renderer();
+            let options = Options {
+                show_formatting_marks: show,
+                ..Options::default()
+            };
+            renderer.render(&document, &options).unwrap();
+            painted_at(&painter.ops(), &["\u{21b5}", "\u{21b2}", "\u{00b6}"]).len()
+        };
+        assert_eq!(marks(false), 0);
+        // The cell's mark and the paragraph's that holds the box.
+        assert_eq!(marks(true), 2);
     }
 
     #[test]

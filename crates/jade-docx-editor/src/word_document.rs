@@ -7909,8 +7909,17 @@ impl WordDocument {
                         attributes: Vec::new(),
                         children: Vec::new(),
                     };
-                    row_element.children.insert(0, XmlNode::Element(tr_pr));
-                    0
+                    let position = row_element
+                        .children
+                        .iter()
+                        .position(|node| {
+                            matches!(node, XmlNode::Element(element) if element.name == "w:tblPrEx")
+                        })
+                        .map_or(0, |index| index + 1);
+                    row_element
+                        .children
+                        .insert(position, XmlNode::Element(tr_pr));
+                    position
                 }
             };
             let tr_pr_element = match row_element.children.get_mut(tr_pr_idx) {
@@ -29254,8 +29263,42 @@ impl WordDocument {
             ),
             None => self.remove_table_property_element(table_id, "w:tblStyle"),
         }?;
+        self.refresh_table_cell_margins(table_order_index);
         self.refresh_table_paragraph_properties(table_order_index);
         Ok(())
+    }
+
+    /// Resolves a table's cell margins again after its style changed, as
+    /// loading does: the style's, under those the table has itself.
+    fn refresh_table_cell_margins(&mut self, table_order_index: usize) {
+        let Some(table) = self.table_by_order(table_order_index) else {
+            return;
+        };
+        let Some(element) = self
+            .raw_document
+            .as_ref()
+            .zip(table.node_id)
+            .and_then(|(raw, id)| raw.element(id))
+        else {
+            return;
+        };
+        let direct = Self::table_child_element(element, "w:tblPr")
+            .and_then(|properties| Self::table_child_element(&properties, "w:tblCellMar"))
+            .and_then(|margins| DocumentParser::cell_margins_of_element(&margins));
+        let inherited = table.style_name.as_deref().and_then(|style_id| {
+            self.styles_part
+                .as_ref()?
+                .resolve_table_cell_margins(style_id)
+        });
+        let margins = match (inherited, direct) {
+            (Some(inherited), Some(direct)) => {
+                Some(Self::merge_effective_table_cell_margins(inherited, direct))
+            }
+            (inherited, direct) => inherited.or(direct),
+        };
+        if let Some(table) = self.table_mut_by_order(table_order_index) {
+            table.cell_margins = margins;
+        }
     }
 
     /// Updates the table-style conditional regions while preserving all
@@ -29374,6 +29417,7 @@ impl WordDocument {
             (table.node_id, cells)
         };
         self.remove_table_property_element(table_id, "w:tblStyle")?;
+        self.refresh_table_cell_margins(table_order_index);
 
         let cell_borders = TableBorderSpec {
             top: Some(border.clone()),
@@ -30384,8 +30428,18 @@ impl WordDocument {
         }) {
             return Ok(existing);
         }
+        // A row's exceptions to the table's properties come before its own.
+        let position = raw.element(parent_id).map_or(0, |parent| {
+            parent
+                .children
+                .iter()
+                .position(
+                    |node| matches!(node, XmlNode::Element(element) if element.name == "w:tblPrEx"),
+                )
+                .map_or(0, |index| index + 1)
+        });
         let properties = raw.create_element(name, Vec::new(), Vec::new());
-        raw.insert_node(parent_id, 0, XmlNode::Element(properties))
+        raw.insert_node(parent_id, position, XmlNode::Element(properties))
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("failed to create {name}"))
     }
@@ -32547,16 +32601,20 @@ impl WordDocument {
                 .copied()
                 .ok_or_else(|| "table xml path is empty".to_string())?;
 
-            let removed = raw
-                .remove_node(&table_path)
-                .map_err(|err| err.to_string())?;
             let Some(table) = self.table_mut_by_order(table_order_index) else {
-                raw.insert_node_preserving_ids(parent_id, insert_index, removed)
-                    .map_err(|err| err.to_string())?;
                 return Err(format!("table {table_order_index} was not found"));
             };
             Self::settle_rewritten_cell_widths(table, &mut preserved_rows);
+            // The old table is still in the tree here: a copied field takes
+            // its code from the one it was copied from.
             let mut table_element = Self::create_table_element(&mut raw, table);
+            let removed = match raw.remove_node(&table_path) {
+                Ok(removed) => removed,
+                Err(err) => {
+                    table.node_id = Some(table_node_id);
+                    return Err(err.to_string());
+                }
+            };
             table_element.attributes = old_table_element.attributes.clone();
             Self::restore_table_row_and_cell_xml(&mut table_element, &preserved_rows);
             if let Some(old_tbl_pr) = old_tbl_pr {
@@ -51859,12 +51917,65 @@ impl WordDocument {
         doc.create_element_preserving_child_ids("w:hyperlink", attributes, children)
     }
 
+    /// The code `field` was read from, while its source is still in `doc` and
+    /// says the same: a copy of the field keeps every switch of it.
+    fn source_field_instruction(doc: &DocxXmlDocument, field: &RunField) -> Option<String> {
+        let id = field.source_field_id?;
+        let element = doc.element(id)?;
+        let instruction = if element.name == "w:fldSimple" {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == "w:instr")?
+                .value
+                .clone()
+        } else {
+            let (parent, position) = doc.parent_with_child_position(id)?;
+            let mut events = Vec::new();
+            Self::collect_field_events(parent.children.get(position..)?, &mut events);
+            let mut depth = 0usize;
+            let mut code = String::new();
+            for (_, event) in events {
+                match event {
+                    FieldEvent::Begin => depth += 1,
+                    // A field inside the code cannot be written as text.
+                    _ if depth != 1 => return None,
+                    FieldEvent::Code(text) => code.push_str(&text),
+                    FieldEvent::Separate | FieldEvent::End => break,
+                }
+            }
+            code
+        };
+        let kind = match &field.kind {
+            RunFieldKind::Locked { kind } => kind.as_ref(),
+            kind => kind,
+        };
+        (DocumentParser::parse_field_instruction(&instruction).as_ref() == Some(kind))
+            .then_some(instruction)
+    }
+
     fn create_authored_field_element(
         doc: &mut DocxXmlDocument,
         run: &Run,
     ) -> Option<(XmlElement, XmlNodeId, Option<XmlNodeId>)> {
         let field = run.field.as_ref()?;
-        let instruction = match field.kind.base_kind() {
+        let source = (!matches!(field.kind.base_kind(), RunFieldKind::Hyperlink { .. }))
+            .then(|| Self::source_field_instruction(doc, field))
+            .flatten();
+        let formatted = match &field.kind {
+            RunFieldKind::Locked { kind } => kind.as_ref(),
+            kind => kind,
+        };
+        let instruction = match formatted {
+            // The saved result is the whole text of these, so the run is the
+            // field and not a piece of one.
+            _ if run.text.is_empty() && source.is_some() => source.unwrap_or_default(),
+            RunFieldKind::Formatted { instruction, .. } => format!(" {} ", instruction.trim()),
+            RunFieldKind::Ref { .. } | RunFieldKind::PageRef { .. } | RunFieldKind::Seq { .. }
+                if source.is_some() =>
+            {
+                source.unwrap_or_default()
+            }
             RunFieldKind::PageNumber => " PAGE ".to_string(),
             RunFieldKind::NumPages => " NUMPAGES ".to_string(),
             RunFieldKind::Date { format: None } => " DATE ".to_string(),
