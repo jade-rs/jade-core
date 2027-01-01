@@ -417,6 +417,29 @@ impl WordDocument {
         &self,
         command: &jade_docx_headless_api::HeadlessCommand,
     ) -> Option<&'static str> {
+        self.headless_edits_refusal(std::slice::from_ref(command))
+            .map(|(_, reason)| reason)
+    }
+
+    /// The first of `commands` that [`Self::headless_edit_refusal`] refuses
+    /// in the document as it is, with the reason.
+    pub(crate) fn headless_edits_refusal(
+        &self,
+        commands: &[jade_docx_headless_api::HeadlessCommand],
+    ) -> Option<(usize, &'static str)> {
+        let forms = std::cell::OnceCell::new();
+        let forms = || *forms.get_or_init(|| self.settings_mention_forms_protection());
+        commands
+            .iter()
+            .enumerate()
+            .find_map(|(index, command)| Some((index, self.edit_refusal_of(command, &forms)?)))
+    }
+
+    fn edit_refusal_of(
+        &self,
+        command: &jade_docx_headless_api::HeadlessCommand,
+        forms: &dyn Fn() -> bool,
+    ) -> Option<&'static str> {
         use jade_docx_headless_api::{HeadlessCommand, HeadlessDeleteDirection};
         let (start, end, breaks) = match command {
             HeadlessCommand::InsertText {
@@ -439,7 +462,7 @@ impl WordDocument {
                     TextPosition::new(*end_paragraph, *end_offset),
                 );
                 if let Some(rectangle) = self.table_cell_rectangle(selection) {
-                    let forms = self.settings_mention_forms_protection();
+                    let forms = forms();
                     return (0..rectangle.len()).find_map(|cell| {
                         let range = rectangle.cell_range(self, cell)?;
                         let (start, end) = range.normalized();
@@ -478,7 +501,7 @@ impl WordDocument {
             }
             _ => return None,
         };
-        let forms = self.settings_mention_forms_protection();
+        let forms = forms();
         if !forms && !self.paragraphs_hold_controls(start.paragraph, end.paragraph) {
             return None;
         }

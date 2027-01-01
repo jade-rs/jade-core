@@ -1098,7 +1098,7 @@ pub trait WordSearch: WordSession {
         for hit in hits.iter().rev() {
             commands.extend(replace_commands(hit, template, options).0);
         }
-        self.apply_commands(commands, false)?;
+        self.apply_final_commands(commands)?;
         Ok(hits.len())
     }
 }
