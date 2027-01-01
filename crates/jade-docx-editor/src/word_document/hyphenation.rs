@@ -93,7 +93,7 @@ impl WordDocument {
             DocumentPart {
                 path: SETTINGS_PATH.to_string(),
                 relationships: Vec::new(),
-                content,
+                content: content.into(),
                 parsed_document: None,
             },
         );

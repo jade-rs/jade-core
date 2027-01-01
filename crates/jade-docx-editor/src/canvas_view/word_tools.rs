@@ -8,6 +8,7 @@
 
 use super::word_models::{from_js, to_js};
 use super::*;
+use crate::commands::replace_in_paragraph::replaced_paragraphs;
 use crate::word::accessibility::{IssueKind, Severity, WordAccessibility};
 use crate::word::design::{
     style_sets, WordDesign, COLOR_SCHEMES, EFFECT_SCHEMES, FONT_SCHEMES, PARAGRAPH_SPACINGS, THEMES,
@@ -208,8 +209,19 @@ impl OffscreenDocumentView {
         options: JsValue,
     ) -> Result<JsValue, JsValue> {
         let options = search_options(options)?;
-        self.run_word_session("word_replace_all", move |session| {
-            session.replace_every(&query, &replacement, &options)
+        let (count, commands, changes) = self
+            .read_word_session_knowing(Default::default(), |session| {
+                let (count, commands) =
+                    session.replace_every_commands(&query, &replacement, &options)?;
+                let changes = replaced_paragraphs(session.word_document(), &commands);
+                Ok((count, commands, changes))
+            })?
+            .map_err(|error: String| JsValue::from_str(&error))?;
+        self.run_word_session_with("word_replace_all", None, changes, move |session| {
+            if count > 0 {
+                session.apply_final_commands(commands)?;
+            }
+            Ok(count)
         })
     }
 

@@ -12,7 +12,10 @@ use jade_docx_editor::word::autocorrect::{
 use jade_docx_editor::word::clipboard::WordClipboard;
 use jade_docx_editor::word::new::{blank_document, Blank};
 use jade_docx_editor::word::references::navigation::WordNavigation;
-use jade_docx_editor::word::search::{Direction, FormatFilter, Scope, SearchOptions, WordSearch};
+use jade_docx_editor::word::search::{
+    find_in, scope_paragraphs, Direction, FlatText, FormatFilter, Pattern, Scope, SearchOptions,
+    WordSearch,
+};
 use jade_docx_editor::word::{CellLayout, WordSession};
 use jade_docx_editor::word_document::WordDocument;
 use jade_docx_editor::Options;
@@ -410,4 +413,55 @@ fn a_language_is_set_and_detected() {
         )
         .unwrap();
     assert_eq!(session.language_at((0, 12)).as_deref(), Some("en-GB"));
+}
+
+/// The search leaves out the paragraphs that cannot hold a match; it finds
+/// what a search of the whole text does.
+#[test]
+fn a_search_finds_what_is_in_the_whole_text() {
+    let bytes = include_bytes!("../../../public/fixtures/yokohama.docx");
+    let session = Session {
+        document: block_on(WordDocument::load(bytes, &Options::default())).expect("load"),
+        selection: None,
+        executor: CommandExecutor::new(),
+    };
+    let document = &session.document;
+    let exact = SearchOptions {
+        match_case: true,
+        match_width: true,
+        match_kana: true,
+        ..SearchOptions::default()
+    };
+    let whole = SearchOptions {
+        whole_word: true,
+        ignore_whitespace: true,
+        ..SearchOptions::default()
+    };
+    for (query, options) in [
+        ("横浜", SearchOptions::default()),
+        ("（１", SearchOptions::default()),
+        ("ヨリ", SearchOptions::default()),
+        ("より", exact),
+        ("1", whole),
+        ("。^p", SearchOptions::default()),
+        ("^p第", SearchOptions::default()),
+        ("存在しない語", SearchOptions::default()),
+    ] {
+        let paragraphs = scope_paragraphs(document, options.scope);
+        let text_of = |index| {
+            let runs = &document.paragraph(index).map(|paragraph| &paragraph.runs);
+            let runs = runs.iter().flat_map(|runs| runs.iter());
+            runs.map(|run| run.text.as_str()).collect()
+        };
+        let flat = FlatText::build(&paragraphs, text_of, &options, None);
+        let pattern = Pattern::compile(query, &options).expect("a query");
+        let expected: Vec<_> = find_in(&flat.chars, &pattern, &options)
+            .iter()
+            .map(|found| (flat.places[found.start], flat.end_place(found.end)))
+            .collect();
+        let hits = session.search(query, &options).expect("a query");
+        let found: Vec<_> = hits.iter().map(|hit| (hit.start, hit.end)).collect();
+        assert_eq!(found, expected, "{query}");
+        assert_eq!(found.is_empty(), query == "存在しない語", "{query}");
+    }
 }

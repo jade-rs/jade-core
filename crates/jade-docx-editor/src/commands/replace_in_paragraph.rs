@@ -12,6 +12,7 @@ use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderF
 use crate::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessCommand;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
+use std::collections::BTreeSet;
 
 struct Replacement {
     start: usize,
@@ -33,26 +34,26 @@ pub(crate) struct ReplaceInParagraphCommand {
 
 impl ReplaceInParagraphCommand {
     /// The edit the leading commands of `commands` make together, and how many
-    /// they are. `None` when fewer than two can be joined: the caller then
-    /// applies the first one by itself, which also reports what is wrong with
-    /// it.
+    /// they are. `None` when fewer than `at_least` can be joined: the caller
+    /// then applies the first one by itself, which also reports what is wrong
+    /// with it.
     pub(crate) fn from_leading(
         document: &WordDocument,
         commands: &[HeadlessCommand],
+        at_least: usize,
     ) -> Option<(Self, usize)> {
-        let paragraph = match commands {
-            [HeadlessCommand::ReplaceRange {
+        let replaces = |command: &HeadlessCommand| match command {
+            HeadlessCommand::ReplaceRange {
                 start_paragraph, ..
-            }, HeadlessCommand::ReplaceRange {
-                start_paragraph: next,
-                ..
-            }, ..]
-                if start_paragraph == next =>
-            {
-                *start_paragraph
-            }
-            _ => return None,
+            } => Some(*start_paragraph),
+            _ => None,
         };
+        let paragraph = replaces(commands.first()?)?;
+        commands
+            .get(..at_least)?
+            .iter()
+            .all(|command| replaces(command) == Some(paragraph))
+            .then_some(())?;
         let text = plain_text(document, paragraph)?;
 
         let mut replacements = Vec::new();
@@ -100,7 +101,7 @@ impl ReplaceInParagraphCommand {
             before = *start;
             count += 1;
         }
-        (count > 1).then_some(())?;
+        (count >= at_least).then_some(())?;
         Some((
             Self {
                 paragraph,
@@ -140,6 +141,47 @@ fn plain_text(document: &WordDocument, index: usize) -> Option<String> {
             .editing_restriction()
             .is_none_or(|restriction| !restriction.enforced);
     plain.then(|| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
+}
+
+/// The body paragraphs `commands` change, when they are replacements that each
+/// stay in a paragraph of text and change nothing but it: no note, object,
+/// comment or recorded change goes with the text, and no paragraph is split or
+/// joined. Ascending, each once.
+// The headless core compiles this module without the browser view that asks.
+#[allow(dead_code)]
+pub(crate) fn replaced_paragraphs(
+    document: &WordDocument,
+    commands: &[HeadlessCommand],
+) -> Option<Vec<usize>> {
+    if document.revision_session().is_some() {
+        return None;
+    }
+    let mut paragraphs = BTreeSet::new();
+    for command in commands {
+        let HeadlessCommand::ReplaceRange {
+            start_paragraph,
+            end_paragraph,
+            text,
+            ..
+        } = command
+        else {
+            return None;
+        };
+        if start_paragraph != end_paragraph || text.contains(char::is_control) {
+            return None;
+        }
+        if !paragraphs.insert(*start_paragraph) {
+            continue;
+        }
+        plain_body_text_len(document, *start_paragraph)?;
+        let paragraph = document.paragraph(*start_paragraph)?;
+        let only_text = paragraph.comment_ranges.is_empty()
+            && paragraph.comment_markers.is_empty()
+            && paragraph.runs.iter().all(|run| run.revision.is_none())
+            && document.zero_width_runs(*start_paragraph).is_empty();
+        only_text.then_some(())?;
+    }
+    Some(paragraphs.into_iter().collect())
 }
 
 /// How many bytes `selected` and `replacement` share at their start, and at
@@ -228,6 +270,61 @@ impl Command for ReplaceInParagraphCommand {
     fn history_render_footprint(&self) -> HistoryRenderFootprint {
         HistoryRenderFootprint::SingleParagraph {
             index: self.paragraph,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::word_document::WordDocument;
+    use futures::executor::block_on;
+
+    #[test]
+    fn only_replacements_that_stay_in_plain_paragraphs_list_them() {
+        let bytes = include_bytes!("../../../../public/fixtures/footnote-long-continuation.docx");
+        let document = block_on(WordDocument::load(bytes, &Default::default())).expect("load");
+        let replace = |start: usize, end: usize, text: &str| HeadlessCommand::ReplaceRange {
+            start_paragraph: start,
+            start_offset: 0,
+            end_paragraph: end,
+            end_offset: 1,
+            text: text.into(),
+        };
+        let is_plain = |&index: &usize| {
+            replaced_paragraphs(&document, &[replace(index, index, "x")]).is_some()
+        };
+        let plain = (0..document.paragraph_count())
+            .find(is_plain)
+            .expect("a paragraph of text");
+        let noted = (0..document.paragraph_count())
+            .find(|&index| {
+                document.paragraph(index).is_some_and(|paragraph| {
+                    let mut runs = paragraph.runs.iter();
+                    runs.any(|run| !run.footnote_reference_ids.is_empty())
+                })
+            })
+            .expect("a paragraph with a note");
+        let note = (0..document.paragraph_count())
+            .find(|&index| document.is_note_paragraph_surface(index))
+            .expect("a note's paragraph");
+
+        let twice = [replace(plain, plain, "x"), replace(plain, plain, "")];
+        assert_eq!(replaced_paragraphs(&document, &twice), Some(vec![plain]));
+        assert_eq!(replaced_paragraphs(&document, &[]), Some(vec![]));
+        for refused in [
+            replace(noted, noted, "x"),
+            replace(note, note, "x"),
+            replace(plain, plain + 1, "x"),
+            replace(plain, plain, "x\ny"),
+            HeadlessCommand::InsertParagraphBreak {
+                paragraph: plain,
+                offset: 0,
+                count: 1,
+            },
+        ] {
+            let commands = [replace(plain, plain, "x"), refused];
+            assert_eq!(replaced_paragraphs(&document, &commands), None);
         }
     }
 }

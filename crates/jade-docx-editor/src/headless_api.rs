@@ -2505,10 +2505,14 @@ fn apply_headless_commands(
         }
         // Outside a group each replacement is an undo step of its own.
         if !protected && command_executor.is_grouping() {
+            // Without a history to keep, one replacement takes this way too.
+            let discards_history = command_executor.discards_history();
+            let at_least = if discards_history { 1 } else { 2 };
+            let commands = &request.commands[index..];
             if let Some((command, count)) =
-                ReplaceInParagraphCommand::from_leading(word_doc, &request.commands[index..])
+                ReplaceInParagraphCommand::from_leading(word_doc, commands, at_least)
             {
-                let command = if command_executor.discards_history() {
+                let command = if discards_history {
                     command.without_undo()
                 } else {
                     command
@@ -11172,7 +11176,8 @@ mod tests {
     <b:URL>https://example.test/citation</b:URL>
   </b:Source>
 </b:Sources>"#
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 parsed_document: None,
             },
         );
@@ -12034,7 +12039,7 @@ mod tests {
             DocumentPart {
                 path: "word/settings.xml".to_string(),
                 relationships: Vec::new(),
-                content: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#.to_string(),
+                content: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#.to_string().into(),
                 parsed_document: None,
             },
         );
