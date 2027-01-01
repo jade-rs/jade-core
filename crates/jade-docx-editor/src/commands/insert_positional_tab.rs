@@ -6,7 +6,8 @@
 use super::insert_text::InsertTextCommand;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{ParagraphProperties, PositionalTab};
-use crate::docx_xml::{XmlAttribute, XmlElement, XmlNode};
+use crate::docx_xml::XmlNodeId;
+use crate::word_document::position_tabs::write_position_tabs;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Inserts one positional tab.
@@ -29,36 +30,29 @@ impl InsertPositionalTabCommand {
     }
 }
 
-/// Turns the paragraph's `ordinal`-th run tab (`w:tab` or `w:ptab` inside a
-/// `w:r`, not a `w:tabs` stop) into `replacement`. Whether one was found.
-fn replace_run_tab(
-    element: &mut XmlElement,
-    ordinal: usize,
-    seen: &mut usize,
-    replacement: &dyn Fn(&XmlElement) -> XmlElement,
-) -> bool {
-    let in_run = element.name == "w:r";
-    for child in &mut element.children {
-        let XmlNode::Element(child) = child else {
-            continue;
-        };
-        if in_run && (child.name == "w:tab" || child.name == "w:ptab") {
-            if *seen == ordinal {
-                *child = replacement(child);
-                return true;
-            }
-            *seen += 1;
-            continue;
-        }
-        // Paragraph properties hold tab stops, not tab characters.
-        if child.name == "w:pPr" || child.name == "w:rPr" {
-            continue;
-        }
-        if replace_run_tab(child, ordinal, seen, replacement) {
-            return true;
+/// Makes `tabs` the position tabs of paragraph `index`, in the model and in
+/// its XML.
+fn set_position_tabs(
+    ctx: &mut CommandContext<'_>,
+    index: usize,
+    node_id: XmlNodeId,
+    tabs: &[PositionalTab],
+) -> CommandResult<()> {
+    if let Some(raw) = ctx.document.raw_document.as_mut() {
+        if !raw
+            .element_mut(node_id)
+            .is_some_and(|element| write_position_tabs(element, tabs))
+        {
+            return Err(CommandError::Custom("the new tab was not written".into()));
         }
     }
-    false
+    ctx.document
+        .paragraph_mut(index)
+        .ok_or(CommandError::ParagraphUnavailable)?
+        .properties
+        .get_or_insert_with(Default::default)
+        .positional_tabs = Some(tabs.to_vec());
+    Ok(())
 }
 
 impl Command for InsertPositionalTabCommand {
@@ -94,50 +88,25 @@ impl Command for InsertPositionalTabCommand {
         insert.apply(ctx)?;
         self.insert = Some(insert);
 
-        let tab = PositionalTab {
-            ordinal,
-            ..self.tab.clone()
-        };
-        if let Some(raw) = ctx.document.raw_document.as_mut() {
-            let attributes: Vec<XmlAttribute> = tab
-                .attributes()
-                .into_iter()
-                .map(|(name, value)| XmlAttribute {
-                    name: name.to_string(),
-                    value,
-                })
-                .collect();
-            let replacement = |old: &XmlElement| XmlElement {
-                id: old.id,
-                name: "w:ptab".to_string(),
-                attributes: attributes.clone(),
-                children: Vec::new(),
-            };
-            let found = raw
-                .element_mut(node_id)
-                .is_some_and(|element| replace_run_tab(element, ordinal, &mut 0, &replacement));
-            raw.rebuild_index_for_subtree(node_id);
-            if !found {
-                return Err(CommandError::Custom("the new tab was not written".into()));
-            }
-        }
-        let props = ctx
-            .document
-            .paragraph_mut(index)
-            .ok_or(CommandError::ParagraphUnavailable)?
-            .properties
-            .get_or_insert_with(Default::default);
-        let tabs = props.positional_tabs.get_or_insert_with(Vec::new);
-        for existing in tabs.iter_mut() {
+        let mut tabs: Vec<PositionalTab> = self
+            .previous_properties
+            .as_ref()
+            .and_then(|properties| properties.as_ref()?.positional_tabs.clone())
+            .unwrap_or_default();
+        for existing in &mut tabs {
             if existing.ordinal >= ordinal {
                 existing.ordinal += 1;
             }
         }
-        let at = tabs
-            .iter()
-            .position(|existing| existing.ordinal > ordinal)
-            .unwrap_or(tabs.len());
-        tabs.insert(at, tab);
+        let at = tabs.partition_point(|existing| existing.ordinal < ordinal);
+        tabs.insert(
+            at,
+            PositionalTab {
+                ordinal,
+                ..self.tab.clone()
+            },
+        );
+        set_position_tabs(ctx, index, node_id, &tabs)?;
         *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
             index,
             self.position.offset + 1,
@@ -146,13 +115,26 @@ impl Command for InsertPositionalTabCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if let Some(previous) = self.previous_properties.take() {
-            if let Some(paragraph) = ctx.document.paragraph_mut(self.position.paragraph) {
-                paragraph.properties = previous;
-            }
-        }
         if let Some(mut insert) = self.insert.take() {
             insert.undo(ctx)?;
+        }
+        let Some(previous) = self.previous_properties.take() else {
+            return Ok(());
+        };
+        let index = self.position.paragraph;
+        // Of two tabs side by side, the undo cannot tell which one left.
+        let tabs = previous
+            .as_ref()
+            .and_then(|properties| properties.positional_tabs.clone());
+        let node_id = ctx
+            .document
+            .paragraph(index)
+            .and_then(|paragraph| paragraph.node_id);
+        if let (Some(tabs), Some(node_id)) = (tabs, node_id) {
+            set_position_tabs(ctx, index, node_id, &tabs)?;
+        }
+        if let Some(paragraph) = ctx.document.paragraph_mut(index) {
+            paragraph.properties = previous;
         }
         Ok(())
     }

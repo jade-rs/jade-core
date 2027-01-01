@@ -1,4 +1,5 @@
-use super::paragraph_property_sync::sync_paragraph_style_xml;
+use super::paragraph_property_sync::{snapshot_paragraph_properties_xml, sync_paragraph_style_xml};
+use super::set_numbering::numbering_under_style;
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Numbering, ParagraphProperties, RunProperties};
 use crate::styles::{merge_paragraph_properties_override, merge_run_properties_override};
@@ -236,6 +237,12 @@ impl Command for SetParagraphStyleCommand {
                     style_numbering(style_id.as_deref()),
                 )
             });
+            let direct_numbering = numbering_change.is_none().then(|| {
+                (
+                    snapshot_paragraph_properties_xml(ctx.document, paragraph_index),
+                    style_numbering(style_id.as_deref()),
+                )
+            });
             let run_count = previous_run_props.len();
             // Each run's character style, which outranks the paragraph style
             // for what both define.
@@ -281,6 +288,13 @@ impl Command for SetParagraphStyleCommand {
                     if key(props.numbering.as_ref()) == key(old.as_ref()) {
                         props.numbering = new;
                     }
+                }
+                if let Some((properties, style)) = direct_numbering {
+                    props.numbering = numbering_under_style(
+                        properties.as_ref(),
+                        props.numbering.take(),
+                        style.as_ref(),
+                    );
                 }
                 let before = props.clone();
                 if let Some(style_props) = style_paragraph_props.as_ref() {

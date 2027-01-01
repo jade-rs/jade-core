@@ -397,7 +397,9 @@ where
             && !self.measuring_keep_next
             // A band redraw repaints one paragraph inside a clip and keeps the
             // rest of the page, so there is no page to put back together.
-            && self.band_redraw_plan.is_none()
+            && self
+                .band_redraw_plan
+                .is_none_or(|plan| plan.page != self.current_page_number)
             && self.host.supports_deferred_painting()
     }
 
@@ -755,6 +757,34 @@ mod tests {
         renderer.render(document, &Options::default()).unwrap();
         let painter = renderer.host.painter();
         painter.inner().ops()
+    }
+
+    #[test]
+    fn a_band_on_another_page_leaves_this_pages_layers() {
+        let mut renderer = recording_renderer();
+        renderer
+            .render(&document(vec![paragraph("text")]), &Options::default())
+            .unwrap();
+        assert!(renderer.page_layers_supported());
+        for (page, held) in [(1, false), (2, true)] {
+            renderer.band_redraw_plan = Some(BandRedrawPlan {
+                page,
+                pending_table: None,
+                retains_edited_line: false,
+                retain_chrome: false,
+                chrome_retained: false,
+                local_top: 0.0,
+                local_bottom: 10.0,
+                paint_bottom: 10.0,
+                first_repainted_paragraph: 0,
+                last_repainted_paragraph: 0,
+            });
+            assert_eq!(
+                renderer.page_layers_supported(),
+                held,
+                "band on page {page}"
+            );
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::table_structure::TableStructureBackup;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{
     resolve_cell_margin_edge_points, Table, TableRowHeightRule, DEFAULT_VERTICAL_CELL_MARGIN_PT,
@@ -57,10 +58,7 @@ pub struct ResizeTableRowCommand {
     kind: ResizeTableRowKind,
     new_top_height: f32,
     new_bottom_height: Option<f32>,
-    previous_top_height: Option<f32>,
-    previous_top_rule: Option<TableRowHeightRule>,
-    previous_bottom_height: Option<f32>,
-    previous_bottom_rule: Option<TableRowHeightRule>,
+    backup: Option<TableStructureBackup>,
 }
 
 impl ResizeTableRowCommand {
@@ -76,10 +74,7 @@ impl ResizeTableRowCommand {
             kind: ResizeTableRowKind::BetweenRows,
             new_top_height,
             new_bottom_height: Some(new_bottom_height),
-            previous_top_height: None,
-            previous_top_rule: None,
-            previous_bottom_height: None,
-            previous_bottom_rule: None,
+            backup: None,
         }
     }
 
@@ -90,10 +85,7 @@ impl ResizeTableRowCommand {
             kind: ResizeTableRowKind::TableBottomEdge,
             new_top_height: new_height,
             new_bottom_height: None,
-            previous_top_height: None,
-            previous_top_rule: None,
-            previous_bottom_height: None,
-            previous_bottom_rule: None,
+            backup: None,
         }
     }
 
@@ -119,6 +111,11 @@ impl Command for ResizeTableRowCommand {
             None => None,
         };
 
+        let order = self.table_order_index;
+        if ctx.document.table_by_order(order).is_none() {
+            return Err(CommandError::Custom("target table not found".into()));
+        }
+        let backup = TableStructureBackup::capture(ctx.document, order)?;
         let (table_node_id, snapshot) = {
             let table = ctx
                 .document
@@ -142,13 +139,9 @@ impl Command for ResizeTableRowCommand {
                 .rows
                 .get_mut(self.row_index)
                 .ok_or_else(|| CommandError::Custom("target row not found".into()))?;
-            self.previous_top_height = top_row.height;
-            self.previous_top_rule = top_row.height_rule;
             top_row.height = Some(new_top_height);
             top_row.height_rule = Some(TableRowHeightRule::Exact);
 
-            self.previous_bottom_height = None;
-            self.previous_bottom_rule = None;
             if let (ResizeTableRowKind::BetweenRows, Some(new_bottom)) =
                 (&self.kind, new_bottom_height)
             {
@@ -156,8 +149,6 @@ impl Command for ResizeTableRowCommand {
                     .rows
                     .get_mut(self.row_index + 1)
                     .ok_or_else(|| CommandError::Custom("adjacent row missing".into()))?;
-                self.previous_bottom_height = next_row.height;
-                self.previous_bottom_rule = next_row.height_rule;
                 next_row.height = Some(new_bottom);
                 next_row.height_rule = Some(TableRowHeightRule::Exact);
             }
@@ -168,36 +159,15 @@ impl Command for ResizeTableRowCommand {
         ctx.document
             .sync_table_row_heights(table_node_id, &snapshot)
             .map_err(|err| CommandError::Custom(err.to_string()))?;
+        self.backup = Some(backup);
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let (table_node_id, snapshot) = {
-            let table = ctx
-                .document
-                .table_mut_by_order(self.table_order_index)
-                .ok_or_else(|| CommandError::Custom("target table not found".into()))?;
-            let node_id = table.node_id;
-
-            if let Some(row) = table.rows.get_mut(self.row_index) {
-                row.height = self.previous_top_height;
-                row.height_rule = self.previous_top_rule;
-            }
-
-            if let ResizeTableRowKind::BetweenRows = self.kind {
-                if let Some(row) = table.rows.get_mut(self.row_index + 1) {
-                    row.height = self.previous_bottom_height;
-                    row.height_rule = self.previous_bottom_rule;
-                }
-            }
-
-            (node_id, table.rows.clone())
-        };
-
-        ctx.document
-            .sync_table_row_heights(table_node_id, &snapshot)
-            .map_err(|err| CommandError::Custom(err.to_string()))?;
-        Ok(())
+        self.backup
+            .take()
+            .ok_or_else(|| CommandError::Custom("missing previous table state".into()))?
+            .restore(ctx.document, self.table_order_index)
     }
 }
 
