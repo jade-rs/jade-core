@@ -5017,6 +5017,12 @@ pub fn word_vertical_glyph_metrics_px(font_descriptor: &str) -> Option<(f64, f64
     word_font_vertical_metrics_px(font_descriptor)
 }
 
+/// The Windows Word vertical track has extra leading compared with its
+/// horizontal single-spaced line, across the measured Arial sizes.
+pub fn windows_turned_cell_pitch(line_height: f64) -> f64 {
+    line_height * 1.0275
+}
+
 /// Windows Word's turned table columns include leading across the vertical
 /// writing axis. These face-specific em ratios are stable across point sizes.
 pub(crate) fn windows_word_turned_cell_pitch_px(font_descriptor: &str) -> Option<f64> {
