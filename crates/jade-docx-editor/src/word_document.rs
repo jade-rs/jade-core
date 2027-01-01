@@ -25206,6 +25206,17 @@ impl WordDocument {
 
     /// The paragraph that deleting the mark of paragraph `index` joins to it.
     pub(crate) fn joined_paragraph(&self, index: usize) -> Option<usize> {
+        // The paragraphs of a note are in a row, and a document can have many
+        // notes behind one another.
+        let (this, next) = (
+            self.paragraph_surfaces.get(index),
+            self.paragraph_surfaces.get(index + 1),
+        );
+        if let (Some(ParagraphSurface::Note { .. }), Some(ParagraphSurface::Note { .. })) =
+            (this, next)
+        {
+            return Some(index + 1).filter(|&next| self.paragraphs_share_a_container(index, next));
+        }
         self.story_neighbor(index, true)
             .filter(|&next| self.paragraphs_share_a_container(index, next))
     }
@@ -25257,7 +25268,7 @@ impl WordDocument {
                 neighbor.checked_sub(1)?
             };
             let surface = self.paragraph_surfaces.get(neighbor)?;
-            if !hosted(surface) || self.paragraphs_share_a_container(index, neighbor) {
+            if !hosted(surface) || self.paragraphs_share_a_story(index, neighbor) {
                 return Some(neighbor);
             }
         }

@@ -947,3 +947,70 @@ fn the_caret_stays_in_front_of_a_mark_that_a_replacement_keeps() {
         all_text(&session.document)
     );
 }
+
+/// A text box with a paragraph, a table and a paragraph, as the run of a body
+/// paragraph.
+fn box_with_a_table() -> String {
+    let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let cell = |text: &str| {
+        format!(
+            r#"<w:tc><w:tcPr><w:tcW w:w="900" w:type="dxa"/></w:tcPr>{}</w:tc>"#,
+            paragraph(text)
+        )
+    };
+    format!(
+        r#"<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:90pt;height:60pt"><v:textbox><w:txbxContent>{}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="900"/><w:gridCol w:w="900"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/></w:txbxContent></v:textbox></v:shape></w:pict></w:r>"#,
+        paragraph("箱"),
+        cell("い"),
+        cell("う")
+    )
+}
+
+/// Removing blank lines leaves a text box with a table as it is: no match goes
+/// over the table, and a deletion behind the box does not reach into it.
+#[test]
+fn a_table_in_a_text_box_stays_when_blank_lines_go() {
+    let hosted = |text: &str| {
+        format!(
+            "<w:p>{}<w:r><w:t>{text}</w:t></w:r></w:p>",
+            box_with_a_table()
+        )
+    };
+    let body = format!(
+        "{}<w:p/><w:p><w:r><w:t>次</w:t></w:r></w:p><w:sectPr/>",
+        hosted("案内")
+    );
+    let options = SearchOptions::default();
+    for (recorded, bold) in [
+        (false, None),
+        (true, None),
+        (false, Some(true)),
+        (true, Some(true)),
+    ] {
+        let options = SearchOptions {
+            replace_format: FormatFilter {
+                bold,
+                ..Default::default()
+            },
+            ..options.clone()
+        };
+        let mut session = Session::with(&[]);
+        session.document = common::load(&common::package(&body, &[]));
+        if recorded {
+            let author = jade_docx_editor::word_document::RevisionSession {
+                author: Some("M".into()),
+                ..Default::default()
+            };
+            session.document.set_revision_session(Some(author));
+        }
+        assert_eq!(session.replace_every("^p^p", "^p", &options), Ok(1));
+        if recorded {
+            (session.document.accept_revisions(None, None, None, None)).unwrap();
+        }
+        assert_eq!(
+            all_text(&session.document),
+            "案内/B:箱/B:い/B:う/B:/次",
+            "recorded: {recorded}, bold: {bold:?}"
+        );
+    }
+}

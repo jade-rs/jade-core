@@ -255,6 +255,12 @@ pub(super) fn delete_range_with_tables(
     {
         return Ok(None);
     }
+    // A text box or note listed between the ends, after the paragraph that
+    // holds it, is not in the range: it goes or stays with its run.
+    let in_range = |document: &WordDocument, index: usize| {
+        document.paragraphs_share_a_story(index, start.paragraph)
+            || document.paragraphs_share_a_story(index, end.paragraph)
+    };
     let raw = ctx.document.raw_document.as_ref();
     let cell_path = match scope {
         TableDeletion::Range => None,
@@ -272,6 +278,9 @@ pub(super) fn delete_range_with_tables(
     let mut end_table_last = None;
     ctx.document.visit_table_paragraphs(|id, paragraphs| {
         if paragraphs.is_empty() || paragraphs.iter().any(|p| covered.contains(p)) {
+            return;
+        }
+        if matches!(scope, TableDeletion::Range) && !in_range(ctx.document, paragraphs[0]) {
             return;
         }
         // A table nested in a crossed table, in a cell or a text box, sits in
@@ -359,6 +368,7 @@ pub(super) fn delete_range_with_tables(
     // Stable raw IDs survive removal of preceding tables and paragraphs.
     let outside: Vec<_> = (start.paragraph..=end.paragraph)
         .filter(|p| !covered.contains(p) && !row_tables.contains(p))
+        .filter(|p| !matches!(scope, TableDeletion::Range) || in_range(ctx.document, *p))
         .filter_map(|p| {
             Some((
                 ctx.document.paragraph(p)?.node_id?,
@@ -444,7 +454,9 @@ pub(super) fn delete_range_with_tables(
                 .and_then(|group| group.last())
                 .and_then(|last| index_of(ctx.document, last.0))
                 .is_some_and(|last| {
-                    (last + 1..=index).all(|p| ctx.document.paragraphs_share_a_container(last, p))
+                    (last + 1..=index)
+                        .filter(|p| *p == index || ctx.document.paragraphs_share_a_story(last, *p))
+                        .all(|p| ctx.document.paragraphs_share_a_container(last, p))
                 });
             if joins {
                 groups.last_mut().unwrap().push(item);
@@ -492,7 +504,7 @@ pub(super) fn delete_range_with_tables(
                         .get(&last.0)
                         .and_then(|id| index_of(ctx.document, *id))
                     {
-                        if next == index + 1
+                        if ctx.document.story_neighbor(index, true) == Some(next)
                             && ctx.document.paragraphs_share_a_container(index, next)
                         {
                             // Cancelling an inserted table removes it now;
