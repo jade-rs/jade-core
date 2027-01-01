@@ -134,7 +134,7 @@ def check_windows(executable, output, root=ROOT):
             extract_xps_fonts(checked_file(root, case['font_program_source']), fonts)
         else:
             extract_fonts(original_pdf, fonts)
-        options = ['--fonts-directory', str(fonts)]
+        options = ['--fonts-directory', str(fonts), '--include-pdf-layout']
         password = target / 'public-test-password.txt'
         if case['public_test_password']:
             password.write_text(case['public_test_password'], encoding='utf-8')
@@ -147,15 +147,21 @@ def check_windows(executable, output, root=ROOT):
             require(actual['input_sha256'] == case['source']['sha256'], 'Wrong rendered input')
             require_original_font_programs_registered(fonts, actual)
             compare(drawing, actual, case['name'] + '/EMF')
-            compare(pdf_origins(original_pdf, True), actual, case['name'] + '/PDF-unclipped')
+            # The printer records integer-dot EMF positions, then converts
+            # each interval to PDF text units. Even the original Word
+            # outputs can differ by over half a point on a long line.
+            # Check both native passes against their respective originals.
+            original_full = pdf_origins(original_pdf, True)
+            compare(original_full, actual['pdf_layout'], case['name'] + '/PDF-unclipped')
             visible_path = target / 'visible.json'
             subprocess.run([str(executable), str(source), str(visible_path), 'windows',
                             *options], check=True)
             visible = pdf_origins(original_pdf)
             rendered_visible = read_json(visible_path)
             require_original_font_programs_registered(fonts, rendered_visible)
-            compare(visible, rendered_visible, case['name'] + '/PDF-visible')
+            compare(visible, rendered_visible['pdf_layout'], case['name'] + '/PDF-visible')
             require(painted_path.read_bytes() != original_pdf.read_bytes(), 'Word self-comparison')
+            compare(original_full, pdf_origins(painted_path, True), case['name'] + '/painted-PDF-unclipped')
             compare(visible, pdf_origins(painted_path), case['name'] + '/painted-PDF')
             if case.get('no_visible_vector_ink'):
                 require(not has_visible_vector_ink(original_pdf),
@@ -165,7 +171,7 @@ def check_windows(executable, output, root=ROOT):
             if case.get('solid_paragraph_background'):
                 from paragraph_backgrounds import compare_paragraph_backgrounds
                 compare_paragraph_backgrounds(source, original_pdf, painted_path, case['name'])
-            print(case['name'], case['word_product_version'], 'four coordinate planes: PASS', flush=True)
+            print(case['name'], case['word_product_version'], 'five coordinate planes: PASS', flush=True)
         finally:
             password.unlink(missing_ok=True)
 

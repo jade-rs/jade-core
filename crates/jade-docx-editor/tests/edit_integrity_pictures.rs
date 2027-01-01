@@ -1631,6 +1631,22 @@ fn header_story_picture_gets_a_document_unique_doc_pr_id() {
     )]);
 }
 
+/// A small drawing in an empty paragraph must retain its font's line
+/// metrics on save, including the baseline of the paragraph that follows.
+#[test]
+fn a_picture_in_an_empty_paragraph_preserves_the_following_baseline() {
+    run_edits_on(
+        &seed_with(false),
+        &[Edit::Body(PictureEdit::Insert {
+            paragraph: 3,
+            offset: 0,
+            payload: 0,
+            width: 1,
+            height: 1,
+        })],
+    );
+}
+
 /// Regression: a body picture took the next id after the body's own, the id
 /// the header's picture already had. Word tolerates ids repeated across
 /// parts in files it wrote, but a drawing the editor adds repeats none.

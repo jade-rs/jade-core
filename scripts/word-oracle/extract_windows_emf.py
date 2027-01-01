@@ -38,7 +38,12 @@ def _integer_reference_canvas(scale, canvas, frame, device, millimeters, page_po
         dpi = round(canvas[axis] * 1440 / twips)
         if dpi <= 0 or abs(device[axis] * 25.4 / dpi - millimeters[axis]) > 0.5:
             return False
-        if canvas[axis] != (twips * dpi + 720) // 1440:
+        # The page edge is stored in 1/4096 pt before it is rounded to
+        # printer pixels. For example, 11898 twips lies just below the
+        # nominal 4957.5-dot tie at 600 dpi after that first conversion.
+        units = (twips * 4096 + 10) // 20
+        dots = (units * dpi + 36 * 4096) // (72 * 4096)
+        if canvas[axis] != dots:
             return False
         if abs(reference_scale * canvas[axis] - frame[axis]) > 0.5 * reference_scale + 1.0:
             return False
@@ -177,7 +182,13 @@ def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *,
                 raise ValueError('Advanced text requires a whole-page device-pixel canvas')
             if graphics_modes is not None:
                 graphics_modes.add(mode)
-            if flags & ~(0x2016 if glyph_index_resolver is not None else 0x2006):
+            allowed_flags = 0x2006
+            if flags & 0x10:
+                if glyph_index_resolver is not None:
+                    allowed_flags |= 0x10
+            else:
+                allowed_flags |= 0x0800  # ETO_NUMERICSLATIN, checked below
+            if flags & ~allowed_flags:
                 raise ValueError(f'Unsupported text options {flags:#x}')
             stride = 2 if flags & 0x2000 else 1
             if count > 1_000_000 or text_at < 76 or text_at + count * 2 > size:
@@ -195,6 +206,11 @@ def emf_glyphs(data, page, width_pt, height_pt, graphics_modes=None, *,
                 text = ''.join(scalars)
             else:
                 text = record[text_at:text_at + count * 2].decode('utf-16-le')
+                # Word also sets ETO_NUMERICSLATIN on symbol-font bullets.
+                # The record is literal when no decimal digit can be replaced.
+                # Keep rejecting any run that might require substitution.
+                if flags & 0x0800 and any(c.isdecimal() and not c.isascii() for c in text):
+                    raise ValueError('Unsupported numeric substitution in text')
             advances = struct.unpack_from('<' + 'i' * (count * stride), record, dx_at)
             # Word emits a right-aligned space after RTL paragraph text.
             # A whitespace record has no visible origins to compare.

@@ -32,6 +32,8 @@ pub enum PaintOp {
     Translate(f64, f64),
     Scale(f64, f64),
     Rotate(f64),
+    TextBoxLayer([f64; 4], Rc<[PaintOp]>),
+    TextSceneLayer([f64; 4], Rc<[PaintOp]>),
     SetFillStyle(Rc<str>),
     SetStrokeStyle(Rc<str>),
     SetLineWidth(f64),
@@ -45,6 +47,9 @@ pub enum PaintOp {
     SetFont(Rc<str>),
     SetTextBaseline(Rc<str>),
     FillText(Rc<str>, f64, f64),
+    /// A scaled face at an unscaled origin. Keep the point coordinates
+    /// until the PDF painter has chosen its page transform.
+    FillScaledScalar(char, f64, f64, f64),
     FillTextWithShapingContext(Rc<str>, Rc<str>, f64, f64),
     FillUprightText(Rc<str>, f64, f64),
     OutlineText(Rc<str>, OutlineText),
@@ -137,6 +142,14 @@ pub fn replay<P: Painter>(
     painter: &P,
     mut on_marker: impl FnMut(usize),
 ) -> Result<(), P::Error> {
+    replay_layer(ops, painter, &mut on_marker)
+}
+
+fn replay_layer<P: Painter>(
+    ops: &[PaintOp],
+    painter: &P,
+    on_marker: &mut dyn FnMut(usize),
+) -> Result<(), P::Error> {
     for op in ops {
         match op {
             PaintOp::DrawImage {
@@ -152,6 +165,15 @@ pub fn replay<P: Painter>(
             PaintOp::Translate(x, y) => painter.translate(*x, *y)?,
             PaintOp::Scale(x, y) => painter.scale(*x, *y)?,
             PaintOp::Rotate(angle) => painter.rotate(*angle)?,
+            PaintOp::TextBoxLayer(bounds, children) => {
+                painter
+                    .with_text_box_layer(*bounds, || replay_layer(children, painter, on_marker))?;
+            }
+            PaintOp::TextSceneLayer(bounds, children) => {
+                painter.with_text_scene_layer(*bounds, || {
+                    replay_layer(children, painter, on_marker)
+                })?;
+            }
             PaintOp::SetFillStyle(value) => painter.set_fill_style_str(value),
             PaintOp::SetStrokeStyle(value) => painter.set_stroke_style_str(value),
             PaintOp::SetLineWidth(width) => painter.set_line_width(*width),
@@ -165,6 +187,9 @@ pub fn replay<P: Painter>(
             PaintOp::SetFont(value) => painter.set_font_rc(value),
             PaintOp::SetTextBaseline(value) => painter.set_text_baseline(value),
             PaintOp::FillText(text, x, y) => painter.fill_text(text, *x, *y)?,
+            PaintOp::FillScaledScalar(ch, x, y, scale) => {
+                painter.fill_scaled_scalar(*ch, *x, *y, *scale)?;
+            }
             PaintOp::FillTextWithShapingContext(text, shaped_text, x, y) => {
                 painter.fill_text_with_shaping_context(text, shaped_text, *x, *y)?;
             }
@@ -299,6 +324,30 @@ impl<P: Painter> Painter for RoutedPainter<P> {
         self.inner.rotate(angle)
     }
 
+    fn with_text_box_layer<T>(&self, bounds: [f64; 4], draw: impl FnOnce() -> T) -> T {
+        let Some(sink) = &self.sink else {
+            return self.inner.with_text_box_layer(bounds, draw);
+        };
+        let start = sink.borrow().len();
+        let result = draw();
+        let mut ops = sink.borrow_mut();
+        let children = ops.split_off(start);
+        ops.push(PaintOp::TextBoxLayer(bounds, children.into()));
+        result
+    }
+
+    fn with_text_scene_layer<T>(&self, bounds: [f64; 4], draw: impl FnOnce() -> T) -> T {
+        let Some(sink) = &self.sink else {
+            return self.inner.with_text_scene_layer(bounds, draw);
+        };
+        let start = sink.borrow().len();
+        let result = draw();
+        let mut ops = sink.borrow_mut();
+        let children = ops.split_off(start);
+        ops.push(PaintOp::TextSceneLayer(bounds, children.into()));
+        result
+    }
+
     fn set_fill_style_str(&self, value: &str) {
         if !self.record(|| PaintOp::SetFillStyle(Rc::from(value))) {
             self.inner.set_fill_style_str(value);
@@ -386,6 +435,19 @@ impl<P: Painter> Painter for RoutedPainter<P> {
             return Ok(());
         }
         self.inner.fill_text(text, x, y)
+    }
+
+    fn fill_scaled_scalar(
+        &self,
+        scalar: char,
+        x: f64,
+        y: f64,
+        scale_x: f64,
+    ) -> Result<(), Self::Error> {
+        if self.record(|| PaintOp::FillScaledScalar(scalar, x, y, scale_x)) {
+            return Ok(());
+        }
+        self.inner.fill_scaled_scalar(scalar, x, y, scale_x)
     }
 
     fn fill_text_with_shaping_context(
@@ -825,6 +887,34 @@ mod tests {
     }
 
     #[test]
+    fn recorded_box_layers_keep_nested_operations_and_markers_in_order() {
+        let surface = RecordingPainter::new();
+        let sink = new_sink();
+        let captured = RoutedPainter::new(surface.clone(), Some(sink.clone()));
+        let bounds = [1.0, 2.0, 30.0, 10.0];
+        captured.save();
+        let value = captured.with_text_box_layer(bounds, || {
+            captured.fill_rect(1.0, 2.0, 3.0, 4.0);
+            captured.with_text_box_layer(bounds, || sink.borrow_mut().push(PaintOp::Marker(9)));
+            42
+        });
+        captured.restore();
+        assert_eq!(value, 42);
+        assert!(surface.ops().is_empty());
+        let ops = sink.borrow();
+        assert!(
+            matches!(ops.as_slice(), [PaintOp::Save, PaintOp::TextBoxLayer(rect, _), PaintOp::Restore] if *rect == bounds)
+        );
+        let mut seen = Vec::new();
+        replay(&ops, &surface, |id| seen.push((id, surface.ops().len()))).unwrap();
+        assert_eq!(seen, vec![(9, 2)]);
+        assert_eq!(
+            surface.ops(),
+            vec![Op::Save, Op::FillRect(1.0, 2.0, 3.0, 4.0), Op::Restore]
+        );
+    }
+
+    #[test]
     fn markers_hand_control_back_to_the_caller() {
         let surface = RecordingPainter::new();
         let mut seen = Vec::new();
@@ -858,6 +948,22 @@ mod tests {
         assert!(!captured
             .try_fill_glyph_run_batch("ab", &[0.0, 1.0], 0.0)
             .unwrap());
+    }
+
+    #[test]
+    fn captured_scaled_scalar_keeps_its_origin_and_scale_on_replay() {
+        let source = new_sink();
+        let destination = new_sink();
+        let first = RoutedPainter::new(RecordingPainter::new(), Some(source.clone()));
+        let second = RoutedPainter::new(RecordingPainter::new(), Some(destination.clone()));
+        let x = 117.62 * 4.0 / 3.0;
+        let scale = 41.0 / 42.0;
+        first.fill_scaled_scalar('春', x, 90.0, scale).unwrap();
+        replay(&source.borrow(), &second, |_| {}).unwrap();
+        assert_eq!(
+            destination.borrow().as_slice(),
+            &[PaintOp::FillScaledScalar('春', x, 90.0, scale)]
+        );
     }
 
     #[test]

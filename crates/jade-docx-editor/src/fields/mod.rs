@@ -128,6 +128,14 @@ impl Default for FieldEnvironment {
     }
 }
 
+pub(crate) fn undefined_bookmark_message(japanese: bool) -> &'static str {
+    if japanese {
+        "エラー! ブックマークが定義されていません。"
+    } else {
+        "Error! Bookmark not defined."
+    }
+}
+
 /// Which fields an operation reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldScope {

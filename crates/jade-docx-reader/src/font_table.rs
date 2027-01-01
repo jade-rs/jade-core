@@ -185,10 +185,15 @@ impl FontTablePart {
 
     /// Windows Word's measured missing-face candidates. Explicit alt names
     /// and known aliases retain precedence; an installed primary still wins.
-    /// PANOSE-qualified designs need independent measurements.
+    /// SHIFTJIS_CHARSET spans both Japanese and Latin text. Its fallback
+    /// is independent of the generic family and the PANOSE serif style.
     pub fn windows_fallback_names(&self) -> impl Iterator<Item = (&str, &'static str)> {
         self.fonts.iter().filter_map(|font| {
-            if font.panose.is_some() {
+            if font.charset.as_deref() == Some("80") {
+                return (!font.name.eq_ignore_ascii_case("Yu Gothic"))
+                    .then_some((font.name.as_str(), "Yu Gothic"));
+            }
+            if font.panose.is_some() && !matches!(font.charset.as_deref(), Some("00" | "01")) {
                 return None;
             }
             let fallback = match font.family.as_deref()? {
@@ -243,6 +248,23 @@ fn attr_value(element: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_script_precedes_family_and_serif_style_for_missing_fonts() {
+        let part = FontTablePart::from_xml(
+            r#"<w:fonts xmlns:w="w">
+          <w:font w:name="Japanese"><w:charset w:val="80"/><w:family w:val="roman"/>
+            <w:panose1 w:val="02020300000000000000"/></w:font>
+          <w:font w:name="Western"><w:charset w:val="00"/><w:family w:val="roman"/>
+            <w:panose1 w:val="02020300000000000000"/></w:font>
+        </w:fonts>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            part.windows_fallback_names().collect::<Vec<_>>(),
+            vec![("Japanese", "Yu Gothic"), ("Western", "Cambria")]
+        );
+    }
 
     #[test]
     fn missing_family_candidates_require_a_measured_class_without_panose() {

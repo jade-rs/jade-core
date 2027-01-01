@@ -23,7 +23,9 @@
 use crate::font_measurer::{
     parse_font_descriptor, pick_font_index, ParsedFontDescriptor, RegisteredFontStyle,
 };
-use crate::font_resolver::{resolve_run_style_for_wrap, ResolvedRunStyle};
+use crate::font_resolver::{
+    resolve_run_style_for_wrap, FaceLineBox, FaceLineBoxes, ResolvedRunStyle,
+};
 use crate::layout_cache::{TextMeasureCache, TextMeasurer};
 use crate::line_wrap::LineWrapContext;
 use crate::units::points_to_px;
@@ -126,6 +128,32 @@ impl ShapingFont {
             _bytes: bytes,
         })
     }
+}
+
+/// Word's line box for a face without East Asian glyphs. Word widens the box of
+/// a face that has them, see
+/// [`crate::line_metrics::word_east_asian_font_vertical_metrics_px`].
+fn latin_line_box(
+    face: &Face<'static>,
+    weight: u16,
+    style: RegisteredFontStyle,
+) -> Option<FaceLineBox> {
+    if ['一', 'あ', '가']
+        .into_iter()
+        .any(|ch| face.glyph_index(ch).is_some())
+    {
+        return None;
+    }
+    let hhea = face.tables().hhea;
+    let em = face.units_per_em() as f32;
+    let ascent = (f32::from(hhea.ascender) + f32::from(hhea.line_gap).max(0.0)) / em;
+    let descent = -f32::from(hhea.descender) / em;
+    (ascent > 0.0 && descent >= 0.0).then_some(FaceLineBox {
+        weight,
+        italic: style == RegisteredFontStyle::Italic,
+        ascent,
+        descent,
+    })
 }
 
 struct RegisteredFace {
@@ -272,6 +300,7 @@ pub struct ShapingMeasurer {
     default_font_size_pt: f32,
     options: ShapingOptions,
     faces: Vec<RegisteredFace>,
+    face_line_boxes: Rc<FaceLineBoxes>,
     has_document_fonts: bool,
     descriptor_cache: RefCell<HashMap<String, Rc<ResolvedStack>>>,
     uncovered: RefCell<BTreeSet<char>>,
@@ -287,6 +316,7 @@ impl ShapingMeasurer {
             default_font_size_pt,
             options,
             faces: Vec::new(),
+            face_line_boxes: Rc::default(),
             has_document_fonts: false,
             descriptor_cache: RefCell::new(HashMap::new()),
             uncovered: RefCell::new(BTreeSet::new()),
@@ -379,6 +409,13 @@ impl ShapingMeasurer {
         document_font: bool,
     ) {
         let family = family.into();
+        if let Some(line_box) = latin_line_box(&font.face, weight, style) {
+            let boxes = Rc::make_mut(&mut self.face_line_boxes)
+                .entry(family.trim().to_ascii_lowercase())
+                .or_default();
+            // The document's own face is the one drawn when both exist.
+            boxes.insert(if document_font { 0 } else { boxes.len() }, line_box);
+        }
         let aptos_subset_metrics =
             aptos_short_shaping::subset_face(&font.face, &family, weight, style);
         self.faces.push(RegisteredFace {
@@ -393,6 +430,12 @@ impl ShapingMeasurer {
         });
         self.has_document_fonts |= document_font;
         self.descriptor_cache.borrow_mut().clear();
+    }
+
+    /// The line boxes of the registered Latin faces, for
+    /// [`crate::font_resolver::set_host_face_line_boxes`].
+    pub fn face_line_boxes(&self) -> Rc<FaceLineBoxes> {
+        Rc::clone(&self.face_line_boxes)
     }
 
     /// Full line box height, matching the browser's
@@ -531,6 +574,8 @@ impl ShapingMeasurer {
             && (face.family.eq_ignore_ascii_case("Aptos")
                 || face.family.eq_ignore_ascii_case("Aptos Display")
                 || face.family.eq_ignore_ascii_case("Arial")
+                || face.family.eq_ignore_ascii_case("Calibri")
+                || face.family.eq_ignore_ascii_case("Cambria")
                 || face.family.eq_ignore_ascii_case("Times New Roman")
                 || face.family.eq_ignore_ascii_case("Courier New"))
         {
@@ -928,6 +973,10 @@ impl ShapingLineWrapContext {
 impl LineWrapContext for ShapingLineWrapContext {
     type Error = Box<dyn Error>;
 
+    fn face_line_boxes(&self) -> Rc<FaceLineBoxes> {
+        self.measurer.face_line_boxes()
+    }
+
     fn measure_arabic_clusters(&self, text: &str, font: &str) -> Option<Vec<(usize, f64)>> {
         self.measurer.measure_arabic_clusters(text, font)
     }
@@ -1114,7 +1163,7 @@ mod tests {
         let normal12 = measurer.measure_text("AV", "12pt 'Noto Sans JP'").unwrap();
         let fallback14 = measurer.measure_text("AV", "14pt Aptos").unwrap();
         assert!((fallback14 / normal12 - 18.66 / 16.0).abs() < 1e-12);
-        for family in ["Aptos", "Aptos Display", "Arial"] {
+        for family in ["Aptos", "Aptos Display", "Arial", "Cambria", "Calibri"] {
             measurer
                 .register_font_path(
                     family,
@@ -1134,7 +1183,7 @@ mod tests {
         }
         let normal14 = measurer.measure_text("AV", "14pt 'Noto Sans JP'").unwrap();
         assert!((normal14 - fallback14).abs() < 1e-12);
-        for family in ["aptos", "APTOS DISPLAY", "ARIAL"] {
+        for family in ["aptos", "APTOS DISPLAY", "ARIAL", "cambria", "CALIBRI"] {
             let mut registered =
                 ShapingMeasurer::with_options(12.0, ShapingOptions::CHROMIUM_PARITY);
             registered

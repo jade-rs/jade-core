@@ -280,6 +280,9 @@ pub struct HeadlessWorkbook {
     /// The model the last write replaced, with the package it was read from:
     /// Undo and Redo go back to it rather than reading that package again.
     displaced: Option<(Vec<jade_opc::EntryFingerprint>, Workbook)>,
+    /// The rows or columns inserted or deleted since, when that is all the
+    /// recalculation about to run has to follow.
+    restructured: Option<StructureChange>,
     /// The package as it was when a view last asked for the typed changes,
     /// and so laid itself out.
     laid_out: Option<Vec<jade_opc::EntryFingerprint>>,
@@ -375,20 +378,17 @@ impl TypedReversal {
         }
         for typed in self.cells.iter().rev() {
             let sheet = &mut sheets[typed.sheet];
-            if let Ok(row) = sheet
+            if let Some(cell) = &typed.cell {
+                *cell_entry(sheet, typed.at) = cell.clone();
+            } else if let Ok(row) = sheet
                 .rows
                 .binary_search_by_key(&typed.at.row, |row| row.index)
             {
                 let cells = &mut sheet.rows[row].cells;
-                let found =
-                    cells.binary_search_by_key(&typed.at.column, |cell| cell.reference.column);
-                match (&typed.cell, found) {
-                    (Some(cell), Ok(found)) => cells[found] = cell.clone(),
-                    (Some(cell), Err(position)) => cells.insert(position, cell.clone()),
-                    (None, Ok(found)) => {
-                        cells.remove(found);
-                    }
-                    (None, Err(_)) => {}
+                if let Ok(found) =
+                    cells.binary_search_by_key(&typed.at.column, |cell| cell.reference.column)
+                {
+                    cells.remove(found);
                 }
                 if !typed.row_existed && cells.is_empty() {
                     sheet.rows.remove(row);
@@ -402,6 +402,30 @@ impl TypedReversal {
                 Some(reading) => sheet.phonetic_readings.insert(typed.at, reading.clone()),
                 None => sheet.phonetic_readings.remove(&typed.at),
             };
+        }
+    }
+
+    /// What brings back the model as `workbook` holds it now, before this
+    /// is applied; `after` is the package this one leads to.
+    fn inverse(&self, workbook: &Workbook, after: Vec<jade_opc::EntryFingerprint>) -> Self {
+        Self {
+            after,
+            cells: self
+                .cells
+                .iter()
+                .map(|typed| TypedCell::of(&workbook.sheets[typed.sheet], typed.sheet, typed.at))
+                .collect(),
+            formulas: self
+                .formulas
+                .iter()
+                .filter_map(|(sheet, at, _)| {
+                    let cell = workbook.sheets[*sheet].cell_at(*at)?;
+                    Some((*sheet, *at, cell.value.clone()))
+                })
+                .collect(),
+            full_calculation_on_load: workbook.full_calculation_on_load,
+            calculation: self.calculation,
+            styles: self.styles.as_ref().map(|_| workbook.styles.clone()),
         }
     }
 
@@ -540,6 +564,7 @@ impl HeadlessWorkbook {
                 typed_changes: None,
                 recalculated: None,
                 displaced: None,
+                restructured: None,
                 laid_out: None,
                 calculation_time_zone: self.calculation_time_zone.clone(),
                 document: self.document.clone(),
@@ -936,7 +961,7 @@ impl HeadlessWorkbook {
         if visibility_changed {
             self.recalculate_after_edit();
         }
-        Ok(())
+        self.carry_calc_session()
     }
 
     /// Applies an automatic row fit without pinning future wrapped content.
@@ -944,13 +969,16 @@ impl HeadlessWorkbook {
         if sizes.is_empty() {
             return Ok(());
         }
-        let written = jade_xlsx_writer::dimensions::set_fitted_row_sizes(
-            &self.source,
-            &self.workbook,
-            sheet,
-            sizes,
-        )?;
-        self.commit_axis_sizes(written)
+        self.guard_axis_format(self.sheet_index(sheet)?, Axis::Rows)?;
+        self.packing_quickly(|book| {
+            let written = jade_xlsx_writer::dimensions::set_fitted_row_sizes(
+                &book.source,
+                &book.workbook,
+                sheet,
+                sizes,
+            )?;
+            book.commit_axis_sizes(written)
+        })
     }
 
     /// Applies a default and sparse row exceptions as one undo transaction.
@@ -961,15 +989,18 @@ impl HeadlessWorkbook {
         overrides: &BTreeMap<u32, f32>,
         custom_height: bool,
     ) -> Result<()> {
-        let written = jade_xlsx_writer::dimensions::set_row_sizes_with_default(
-            &self.source,
-            &self.workbook,
-            sheet,
-            default,
-            overrides,
-            custom_height,
-        )?;
-        self.commit_axis_sizes(written)
+        self.guard_axis_format(self.sheet_index(sheet)?, Axis::Rows)?;
+        self.packing_quickly(|book| {
+            let written = jade_xlsx_writer::dimensions::set_row_sizes_with_default(
+                &book.source,
+                &book.workbook,
+                sheet,
+                default,
+                overrides,
+                custom_height,
+            )?;
+            book.commit_axis_sizes(written)
+        })
     }
 
     pub fn set_axis_size(
@@ -995,14 +1026,16 @@ impl HeadlessWorkbook {
             .into());
         }
         if axis == Axis::Rows && first == 0 && last == limit - 1 {
-            let written = jade_xlsx_writer::dimensions::set_all_row_sizes(
-                &self.source,
-                &self.workbook,
-                sheet,
-                size,
-            )?;
-            let state = self.filter_state_for_all_row_sizes(sheet, size);
-            return self.commit_axis_sizes_with_filter_state(written, Some(state));
+            return self.packing_quickly(|book| {
+                let written = jade_xlsx_writer::dimensions::set_all_row_sizes(
+                    &book.source,
+                    &book.workbook,
+                    sheet,
+                    size,
+                )?;
+                let state = book.filter_state_for_all_row_sizes(sheet, size);
+                book.commit_axis_sizes_with_filter_state(written, Some(state))
+            });
         }
         if (last - first + 1) as usize > jade_xlsx_writer::dimensions::AXIS_SIZE_LIMIT {
             return Err(jade_xlsx_writer::WriteError::AxisFormatLimit {
@@ -1088,6 +1121,7 @@ impl HeadlessWorkbook {
             typed_changes: None,
             recalculated: None,
             displaced: None,
+            restructured: None,
             laid_out: None,
             calculation_time_zone: time_zone.to_string(),
             document: Default::default(),
@@ -1118,6 +1152,119 @@ impl HeadlessWorkbook {
         self.displaced = jade_opc::package_fingerprint(&self.source)
             .ok()
             .map(|print| (print, replaced));
+    }
+
+    /// Keeps the calculation model in step after `source` followed
+    /// [`Self::adopt`] and nothing is to be recalculated: formats, sizes and
+    /// notes, which no formula reads, and Undo, whose values the model takes
+    /// with the next ones typed.
+    fn carry_calc_session(&mut self) -> Result<()> {
+        self.carry_calc_session_to(false)
+    }
+
+    /// [`Self::carry_calc_session`], or with `evaluates` for an evaluation
+    /// that follows at once and sees to what formulas read besides cells.
+    fn carry_calc_session_to(&mut self, evaluates: bool) -> Result<()> {
+        let (Some((print, session)), Some((left, was))) = (&mut self.calc_session, &self.displaced)
+        else {
+            return Ok(());
+        };
+        if print != left {
+            return Ok(());
+        }
+        let cells: usize = {
+            let rows = self.workbook.sheets.iter().flat_map(|sheet| &sheet.rows);
+            rows.map(|row| row.cells.len()).sum()
+        };
+        // Past a quarter of the cells a model built anew takes no longer, and
+        // Undo of a large change is not to wait on what the next edit needs.
+        let most = (cells / if evaluates { 4 } else { 50 }).max(1000);
+        let room = most.saturating_sub(session.waiting());
+        let Some(changes) = changed_values(was, &self.workbook, evaluates, room) else {
+            return Ok(());
+        };
+        session.put_back(changes.values, changes.formulas);
+        *print = jade_opc::package_fingerprint(&self.source)?;
+        Ok(())
+    }
+
+    /// Evaluates in the model kept from before the last write, given the
+    /// values that write changed. `None` when there is none to do it in.
+    fn evaluate_in_kept_model(
+        &mut self,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> Result<Option<(jade_xlsx_calc::Recalculated, jade_xlsx_calc::Session)>> {
+        if let Some(change) = self.restructured.take() {
+            return self.evaluate_in_shifted_model(&change, manual);
+        }
+        self.carry_calc_session_to(true)?;
+        let Some((print, mut session)) = self.calc_session.take() else {
+            return Ok(None);
+        };
+        if print != jade_opc::package_fingerprint(&self.source)? {
+            return Ok(None);
+        }
+        let outcome = jade_xlsx_calc::with_document(self.calculation_document(), || {
+            jade_xlsx_calc::reevaluate(
+                &mut session,
+                &self.workbook,
+                &self.calculation_time_zone,
+                manual,
+                &[],
+                true,
+            )
+        });
+        let Ok(Some(outcome)) = outcome else {
+            return Ok(None);
+        };
+        debug_assert!(
+            self.answers_as_a_fresh_model(&outcome, manual),
+            "the kept model answers as a model built afresh"
+        );
+        let outcome = jade_xlsx_calc::Recalculated {
+            cells: outcome.cells,
+            ..Default::default()
+        };
+        Ok(Some((outcome, session)))
+    }
+
+    /// [`Self::evaluate_in_kept_model`] after rows or columns were inserted
+    /// or deleted, in the model of the workbook as it was before.
+    fn evaluate_in_shifted_model(
+        &mut self,
+        change: &StructureChange,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> Result<Option<(jade_xlsx_calc::Recalculated, jade_xlsx_calc::Session)>> {
+        let (Some((print, mut session)), Some((left, was))) =
+            (self.calc_session.take(), &self.displaced)
+        else {
+            return Ok(None);
+        };
+        if print != *left {
+            return Ok(None);
+        }
+        let outcome = jade_xlsx_calc::with_document(self.calculation_document(), || {
+            jade_xlsx_calc::evaluate_shifted(
+                &mut session,
+                was,
+                &self.workbook,
+                change,
+                &self.calculation_time_zone,
+                manual,
+            )
+        });
+        let Ok(Some(outcome)) = outcome else {
+            return Ok(None);
+        };
+        debug_assert!(
+            self.answers_as_a_fresh_model(&outcome, manual),
+            "the moved model answers as a model built afresh"
+        );
+        let outcome = jade_xlsx_calc::Recalculated {
+            cells: outcome.cells,
+            ..Default::default()
+        };
+        Ok(Some((outcome, session)))
     }
 
     pub fn calculation_time_zone(&self) -> &str {
@@ -1203,7 +1350,8 @@ impl HeadlessWorkbook {
             // tables, which wait for Calculate Now.
             self.data_tables_wait =
                 self.workbook.calculation_mode == jade_xlsx_reader::CalculationMode::AutoNoTable;
-            let _ = self.recalculate();
+            // The model stays, for the next edit to evaluate in.
+            let _ = self.recalculate_with_dependencies(false, true);
             self.data_tables_wait = false;
         }
     }
@@ -1355,38 +1503,89 @@ impl HeadlessWorkbook {
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
+        self.carry_calc_session()?;
         Ok(true)
     }
 
     /// Takes back the last write in place when it was typing the model took
-    /// in place, in the time zone and calculation settings still in force:
-    /// the bytes swapped back and the cells it overwrote put back, rather
-    /// than the package read again. `false`, changing nothing, otherwise.
+    /// in place (see [`Self::swap_typing`]). `false`, changing nothing,
+    /// otherwise.
     fn undo_typing(&mut self) -> Result<bool> {
         let Some(previous) = self.history.last().cloned() else {
             return Ok(false);
         };
-        let Some(reversal) = previous.typed.as_ref().filter(|reversal| {
-            previous.time_zone == self.calculation_time_zone
+        let Some(current) = self.swap_typing(&previous)? else {
+            return Ok(false);
+        };
+        self.history.pop();
+        self.future.push(std::sync::Arc::new(current));
+        Ok(true)
+    }
+
+    /// Reapplies in place typing that [`Self::undo_typing`] took back.
+    fn redo_typing(&mut self) -> Result<bool> {
+        let Some(next) = self.future.last().cloned() else {
+            return Ok(false);
+        };
+        let Some(current) = self.swap_typing(&next)? else {
+            return Ok(false);
+        };
+        self.future.pop();
+        self.history.push(std::sync::Arc::new(current));
+        Ok(true)
+    }
+
+    /// Goes to `target`, one typing write away, in the time zone and
+    /// calculation settings still in force: the bytes swapped and the cells
+    /// that differ put in the model, rather than the package read again.
+    /// Gives the snapshot that leads back; `None`, changing nothing, when
+    /// more than that sets the two apart.
+    fn swap_typing(&mut self, target: &HistorySnapshot) -> Result<Option<HistorySnapshot>> {
+        let Some(reversal) = target.typed.as_ref().filter(|reversal| {
+            target.time_zone == self.calculation_time_zone
                 && reversal.calculation
                     == (
                         self.workbook.calculation_mode,
                         self.workbook.calculate_on_save,
                     )
         }) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let after_print = jade_opc::package_fingerprint(&self.source)?;
-        if after_print != reversal.after {
-            return Ok(false);
+        let left_print = jade_opc::package_fingerprint(&self.source)?;
+        if left_print != reversal.after {
+            return Ok(None);
         }
-        // Validate both packages before changing the source or history.
-        let before_print = jade_opc::package_fingerprint(&previous.bytes)?;
-        self.history.pop();
-        let after = std::mem::replace(&mut self.source, previous.bytes.clone());
+        // Validate both packages before changing the source or the model.
+        let target_print = jade_opc::package_fingerprint(&target.bytes)?;
+        let left = std::mem::replace(&mut self.source, target.bytes.clone());
         // Typing changed values only: what each sheet protects is as it was.
-        self.carry_sheet_states(&after_print, &before_print);
+        self.carry_sheet_states(&left_print, &target_print);
+        let inverse = reversal.inverse(&self.workbook, target_print.clone());
         reversal.apply(&mut self.workbook);
+        // The engine's model follows, unless a formula was typed over: it is
+        // then still in step with the package left, should that come back.
+        let holds_formula = |typed: &TypedCell| {
+            typed
+                .cell
+                .as_ref()
+                .is_some_and(|cell| cell.formula.is_some())
+        };
+        if let Some((print, session)) = &mut self.calc_session {
+            if *print == left_print
+                && !reversal.cells.iter().any(holds_formula)
+                && !inverse.cells.iter().any(holds_formula)
+            {
+                session.put_back(
+                    reversal.cells.iter().map(|typed| {
+                        let cell = typed.cell.as_ref();
+                        let value = cell.map_or(CellValue::Empty, |cell| cell.value.clone());
+                        (typed.sheet, typed.at, value)
+                    }),
+                    reversal.formulas.iter().map(|(sheet, at, _)| (*sheet, *at)),
+                );
+                print.clone_from(&target_print);
+            }
+        }
         // The view lays out again only the rows of the cells put back.
         let mut cells: Vec<(usize, CellRef)> = reversal
             .cells
@@ -1395,33 +1594,35 @@ impl HeadlessWorkbook {
             .collect();
         cells.extend(reversal.formulas.iter().map(|(sheet, at, _)| (*sheet, *at)));
         self.typed_changes = Some(TypedChanges {
-            before: after_print,
-            after: before_print,
+            before: left_print,
+            after: target_print,
             cells,
         });
         debug_assert_eq!(
             Some(&self.workbook),
             jade_xlsx_reader::read_xlsx(&self.source).ok().as_ref(),
-            "typing taken back in place reads as the package it restores"
+            "typing taken back or reapplied in place reads as the package it gives"
         );
         let current = HistorySnapshot {
-            bytes: after,
-            time_zone: std::mem::replace(&mut self.source_time_zone, previous.time_zone.clone()),
+            bytes: left,
+            time_zone: std::mem::replace(&mut self.source_time_zone, target.time_zone.clone()),
             filter_row_state: std::mem::replace(
                 &mut self.filter_row_state,
-                previous.filter_row_state.clone(),
+                target.filter_row_state.clone(),
             ),
-            typed: None,
+            typed: Some(inverse),
         };
-        self.future.push(std::sync::Arc::new(current));
         self.prune_range_grants();
         self.automatic_height_base = None;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
-        Ok(true)
+        Ok(Some(current))
     }
 
     /// Reapplies the last undone write. Returns `false` when there is none.
     pub fn redo(&mut self) -> Result<bool> {
+        if self.redo_typing()? {
+            return Ok(true);
+        }
         let Some(next) = self.future.last().cloned() else {
             return Ok(false);
         };
@@ -1442,6 +1643,7 @@ impl HeadlessWorkbook {
         self.prune_range_grants();
         self.automatic_height_base = restored.automatic_height_base;
         self.range_auth_generation = self.range_auth_generation.wrapping_add(1);
+        self.carry_calc_session()?;
         Ok(true)
     }
 
@@ -2096,6 +2298,12 @@ impl HeadlessWorkbook {
             jade_xlsx_reader::read_xlsx(&written).ok().as_ref(),
             "formats taken in place read as the written package does"
         );
+        // No formula reads formats here, unless values are as displayed.
+        if let Some((kept, _)) = &mut self.calc_session {
+            if *kept == print && self.workbook.full_precision {
+                kept.clone_from(&after);
+            }
+        }
         self.typed_changes = Some(TypedChanges {
             before: print,
             after,
@@ -2211,6 +2419,7 @@ impl HeadlessWorkbook {
                         &self.calculation_time_zone,
                         &manual,
                         &typed,
+                        charts,
                     )
                 }) {
                     kept = Some((outcome, session));
@@ -2219,19 +2428,17 @@ impl HeadlessWorkbook {
         }
         let (outcome, session) = match kept {
             Some((outcome, session)) => {
-                debug_assert_eq!(
-                    Some(&outcome.cells),
-                    jade_xlsx_calc::evaluate_with_manual_filter_rows(
-                        &self.workbook,
-                        &self.calculation_time_zone,
-                        &manual,
-                    )
-                    .ok()
-                    .as_ref()
-                    .map(|fresh| &fresh.cells),
+                debug_assert!(
+                    self.answers_as_a_fresh_model(&outcome, &manual),
                     "the kept model answers as a model built afresh"
                 );
-                (outcome, Some(session))
+                (
+                    jade_xlsx_calc::Recalculated {
+                        cells: outcome.cells,
+                        ..Default::default()
+                    },
+                    Some(session),
+                )
             }
             None if !calculates => (
                 jade_xlsx_calc::Recalculated {
@@ -2398,6 +2605,97 @@ impl HeadlessWorkbook {
         Ok(true)
     }
 
+    /// Whether every formula holds its value still, after a write to the
+    /// package `before` that left the cells and the hidden rows as they were:
+    /// the model kept in step with that package says so, and stays in step.
+    /// `false` when there is none, or a formula now gives something else.
+    pub(crate) fn values_stand_since(
+        &mut self,
+        before: &[jade_opc::EntryFingerprint],
+    ) -> Result<bool> {
+        let Some((print, mut session)) = self.calc_session.take() else {
+            return Ok(false);
+        };
+        if print != before
+            || !self.workbook.calculation_mode.calculates_on_edit()
+            || self.workbook.full_calculation_on_load
+            || self
+                .workbook
+                .sheets
+                .iter()
+                .any(|sheet| sheet.shapes.iter().any(|shape| shape.chart.is_some()))
+        {
+            return Ok(false);
+        }
+        let manual = self.manual_filter_rows();
+        let document = self.calculation_document();
+        let outcome = jade_xlsx_calc::with_document(document, || {
+            jade_xlsx_calc::reevaluate(
+                &mut session,
+                &self.workbook,
+                &self.calculation_time_zone,
+                &manual,
+                &[],
+                false,
+            )
+        });
+        let Ok(Some(outcome)) = outcome else {
+            return Ok(false);
+        };
+        let stands = |cell: &jade_xlsx_calc::ComputedCell| {
+            self.cached_value(cell.sheet, cell.reference) == cell.value
+        };
+        if !outcome.cells.iter().all(stands) {
+            return Ok(false);
+        }
+        debug_assert!(
+            self.answers_as_a_fresh_model(&outcome, &manual),
+            "the kept model answers as a model built afresh"
+        );
+        self.calc_session = Some((jade_opc::package_fingerprint(&self.source)?, session));
+        Ok(true)
+    }
+
+    /// Whether the kept model's answer is what evaluating the workbook from
+    /// its cells gives, the formulas it left alone holding their values. Where
+    /// one gives something else every time, there is nothing to compare.
+    fn answers_as_a_fresh_model(
+        &self,
+        outcome: &jade_xlsx_calc::Reevaluated,
+        manual: &BTreeMap<String, HashSet<u32>>,
+    ) -> bool {
+        let changes_by_itself = |(_, _, formula): (_, _, &Option<String>)| {
+            formula.as_deref().is_some_and(|formula| {
+                let formula = formula.to_ascii_uppercase();
+                formula.contains("RAND") || formula.contains("NOW(")
+            })
+        };
+        let mut cells = self.workbook.sheets.iter().flat_map(holding_cells);
+        if cells.any(changes_by_itself) {
+            return true;
+        }
+        let Ok(fresh) = jade_xlsx_calc::evaluate_with_manual_filter_rows(
+            &self.workbook,
+            &self.calculation_time_zone,
+            manual,
+        ) else {
+            return false;
+        };
+        if outcome.every {
+            return outcome.cells == fresh.cells;
+        }
+        let mut again = outcome.cells.iter().peekable();
+        let same = fresh.cells.iter().all(|cell| {
+            let found = again
+                .next_if(|found| (found.sheet, found.reference) == (cell.sheet, cell.reference));
+            match found {
+                Some(found) => found == cell,
+                None => self.cached_value(cell.sheet, cell.reference) == cell.value,
+            }
+        });
+        same && again.next().is_none()
+    }
+
     /// The cells the last write changed when it was typing — the values typed
     /// and the formulas they recalculated, by sheet index — and nothing has
     /// written the workbook since; `None` otherwise. Taken once: a view lays
@@ -2445,11 +2743,10 @@ impl HeadlessWorkbook {
     /// Replaces whole parts — one undo step, no recalculation, since no
     /// cell changed.
     fn replace_parts(&mut self, parts: Vec<(String, String)>) -> Result<()> {
-        let written = jade_xlsx_writer::write_xlsx_with_parts(&self.source, None, &[], &parts)?;
-        self.adopt_written(&written)?;
-        let before = std::mem::replace(&mut self.source, written);
-        self.remember(before);
-        Ok(())
+        self.packing_quickly(|book| {
+            let written = jade_xlsx_writer::write_xlsx_with_parts(&book.source, None, &[], &parts)?;
+            book.replace_source(written)
+        })
     }
 
     /// Changes the sheet's page header and footer: each section given is
@@ -2771,9 +3068,11 @@ impl HeadlessWorkbook {
             )?;
         }
         package.replace(&part_name, xml.into_bytes());
-        let written = package.write()?;
-        // Hidden detail changes what SUBTOTAL and AGGREGATE see.
-        self.commit_axis_sizes(written)?;
+        self.packing_quickly(|book| {
+            let written = package.write()?;
+            // Hidden detail changes what SUBTOTAL and AGGREGATE see.
+            book.commit_axis_sizes(written)
+        })?;
         Ok(true)
     }
 
@@ -2873,11 +3172,17 @@ impl HeadlessWorkbook {
     /// Makes an edited package the workbook — one undo step, no
     /// recalculation, since no cell changed.
     fn replace_package(&mut self, package: jade_opc::OpcPackage) -> Result<()> {
-        let written = package.write()?;
+        self.packing_quickly(|book| {
+            let written = package.write()?;
+            book.replace_source(written)
+        })
+    }
+
+    fn replace_source(&mut self, written: Vec<u8>) -> Result<()> {
         self.adopt_written(&written)?;
         let before = std::mem::replace(&mut self.source, written);
         self.remember(before);
-        Ok(())
+        self.carry_calc_session()
     }
 
     /// Puts `text` in the shape called `shape` (its name, `TextBox 1`, or
@@ -3155,6 +3460,7 @@ impl HeadlessWorkbook {
             self.adopt_written(&result.bytes)?;
             let before_bytes = std::mem::replace(&mut self.source, result.bytes);
             self.remember(before_bytes);
+            self.carry_calc_session()?;
             return Ok(SetFormatSummary {
                 sheet: self.workbook.sheets[index].name.clone(),
                 range: format_range(range),
@@ -3341,7 +3647,9 @@ impl HeadlessWorkbook {
             }
         }
         self.persist_filter_row_state(sheet)?;
+        self.restructured = Some(change.clone());
         self.recalculate_after_edit();
+        self.restructured = None;
         Ok(StructureSummary {
             sheet: change.sheet,
             axis: match axis {
@@ -3389,9 +3697,16 @@ impl HeadlessWorkbook {
         Option<jade_xlsx_calc::ValueDependencies>,
     )> {
         let manual = self.manual_filter_rows();
+        let kept = if keep && !trace {
+            self.evaluate_in_kept_model(&manual)?
+        } else {
+            None
+        };
         let document = self.calculation_document();
         let (outcome, session) = jade_xlsx_calc::with_document(document, || {
-            jade_xlsx_calc::Result::Ok(if trace {
+            jade_xlsx_calc::Result::Ok(if let Some((outcome, session)) = kept {
+                (outcome, Some(session))
+            } else if trace {
                 let outcome = jade_xlsx_calc::evaluate_with_value_dependencies(
                     &self.workbook,
                     &self.calculation_time_zone,
@@ -4696,4 +5011,112 @@ fn shape_view(shape: &Shape) -> ShapeView {
         },
         text: shape.text.clone(),
     }
+}
+
+/// What an edit changed, for the calculation model to take: see
+/// [`changed_values`].
+struct ChangedValues {
+    values: Vec<(usize, CellRef, CellValue)>,
+    /// The formulas holding another cached value.
+    formulas: Vec<(usize, CellRef)>,
+}
+
+/// The plain values that differ between `was` and `is`; `None` when a formula
+/// or anything else they read does too. An evaluation that follows
+/// (`evaluates`) takes hidden rows, furigana and formats as they are then, so
+/// those may differ. `None` too when more than `most` values changed.
+fn changed_values(
+    was: &Workbook,
+    is: &Workbook,
+    evaluates: bool,
+    most: usize,
+) -> Option<ChangedValues> {
+    let settings = |book: &Workbook| (book.date_system, book.calculation_mode, book.full_precision);
+    let same = settings(was) == settings(is)
+        && is.full_precision
+        && (evaluates || !(was.full_calculation_on_load || is.full_calculation_on_load))
+        && was.iteration == is.iteration
+        && was.compatibility_version == is.compatibility_version
+        && was.defined_names == is.defined_names
+        && was.pivots == is.pivots
+        && was.sheets.len() == is.sheets.len()
+        && was.sheets.iter().zip(&is.sheets).all(|(was, is)| {
+            was.name == is.name
+                && was.tables == is.tables
+                && was.array_formulas == is.array_formulas
+                && was.data_tables == is.data_tables
+                && was.merges == is.merges
+                && (evaluates
+                    || was.default_rows_hidden == is.default_rows_hidden
+                        && was.filter_row_state == is.filter_row_state
+                        && was.phonetic_readings == is.phonetic_readings
+                        && hidden_rows(was).eq(hidden_rows(is)))
+        });
+    if !same {
+        return None;
+    }
+    let mut changes = ChangedValues {
+        values: Vec::new(),
+        formulas: Vec::new(),
+    };
+    for (index, (was, is)) in was.sheets.iter().zip(&is.sheets).enumerate() {
+        let plain = is.array_formulas.is_empty() && is.data_tables.is_empty();
+        let place = |at: CellRef| (at.row, at.column);
+        let (mut before, mut after) = (holding_cells(was).peekable(), holding_cells(is).peekable());
+        let mut last = None;
+        loop {
+            let at = match (before.peek(), after.peek()) {
+                (None, None) => break,
+                (Some(one), None) | (None, Some(one)) => one.0,
+                (Some(one), Some(other)) if place(one.0) <= place(other.0) => one.0,
+                (Some(_), Some(other)) => other.0,
+            };
+            // Cells out of order in the file cannot be told apart this way.
+            if last.is_some_and(|last| last >= place(at)) {
+                return None;
+            }
+            last = Some(place(at));
+            let left = before.next_if(|cell| cell.0 == at);
+            let right = after.next_if(|cell| cell.0 == at);
+            let value = right.map_or(&CellValue::Empty, |(_, value, _)| value);
+            let differs = left.map_or(&CellValue::Empty, |(_, value, _)| value) != value;
+            let reads = right.and_then(|(_, _, formula)| formula.as_deref());
+            if left.and_then(|(_, _, formula)| formula.as_deref()) != reads {
+                return None;
+            }
+            if !evaluates && reads.is_some_and(asks_for_looks) {
+                return None;
+            }
+            if differs && reads.is_some() {
+                changes.formulas.push((index, at));
+            } else if differs {
+                if !plain || changes.values.len() == most {
+                    return None;
+                }
+                changes.values.push((index, at, value.clone()));
+            }
+        }
+    }
+    Some(changes)
+}
+
+/// Whether a formula asks how a cell looks, or where the book is.
+fn asks_for_looks(formula: &str) -> bool {
+    let mut parts = formula.as_bytes().windows(5);
+    parts.any(|part| part.eq_ignore_ascii_case(b"CELL("))
+}
+
+fn hidden_rows(sheet: &Sheet) -> impl Iterator<Item = (u32, bool)> + '_ {
+    let rows = sheet.rows.iter().map(|row| (row.index, row.hidden));
+    rows.filter(|(_, hidden)| *hidden != sheet.default_rows_hidden)
+}
+
+/// The cells with something in them, and not only a format.
+fn holding_cells(
+    sheet: &Sheet,
+) -> impl Iterator<Item = (CellRef, &CellValue, &Option<String>)> + '_ {
+    let cells = sheet.rows.iter().flat_map(|row| &row.cells);
+    cells
+        .map(|cell| (cell.reference, &cell.value, &cell.formula))
+        .filter(|(_, value, formula)| !value.is_empty() || formula.is_some())
 }

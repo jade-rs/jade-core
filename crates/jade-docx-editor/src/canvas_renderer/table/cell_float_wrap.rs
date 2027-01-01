@@ -55,7 +55,7 @@ impl Obstacle {
 
 /// The drawings a cell's text wraps around, collected paragraph by paragraph.
 pub(super) struct CellFloatWrap {
-    active: bool,
+    platform: Option<WordLayoutPlatform>,
     cell: CellAnchorFrame,
     obstacles: Vec<Obstacle>,
 }
@@ -65,7 +65,7 @@ impl CellFloatWrap {
     pub(super) fn new(horizontal_text: bool, content_width: f64, padding: &CellPadding) -> Self {
         let platform = jade_docx_layout::line_metrics::word_layout_platform();
         Self {
-            active: horizontal_text && platform == WordLayoutPlatform::Mac,
+            platform: horizontal_text.then_some(platform),
             cell: CellAnchorFrame {
                 cell_left: -padding.left,
                 cell_width: content_width + padding.horizontal(),
@@ -86,7 +86,7 @@ impl CellFloatWrap {
         line_height: f64,
         compatibility_mode: Option<u32>,
     ) {
-        if !self.active {
+        if self.platform != Some(WordLayoutPlatform::Mac) {
             return;
         }
         for object in objects {
@@ -144,43 +144,87 @@ impl CellFloatWrap {
         }
     }
 
-    /// Places a table floating from the paragraph at `top` and wraps the text
-    /// around it. Word for Mac 16.118 counts its horizontal position from the
-    /// cell's text edges for every `w:horzAnchor`. Returns the table's left
-    /// edge from the cell's text and its top edge from `top`.
+    /// Places a table floating from the paragraph at `top`. The returned
+    /// origin is relative to the cell's text edge and the paragraph top.
     pub(super) fn anchor_table(
         &mut self,
         layout: &NestedTableLayout,
         top: f64,
+        parent_rules: [f64; 2],
+        parent_origin: CellPrintOrigin,
+        modern: bool,
     ) -> Option<(f64, f64)> {
         let table = &layout.table;
+        let platform = self.platform?;
         let from_text = table
             .style
             .get("table-position-vertical-anchor")
-            .is_some_and(|anchor| anchor.trim().eq_ignore_ascii_case("text"));
-        if !self.active || !from_text {
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("text"));
+        if !from_text || !table_floats(table) {
+            return None;
+        }
+        let windows = platform == WordLayoutPlatform::Windows;
+        // Word's cell-relative margin frame applies to imported w:tblpPr.
+        // Programmatic tables use the renderer's page margin frame. Facing
+        // anchors and negative offsets also need the final page geometry.
+        if windows
+            && (!table.style.contains_key("ooxml-table")
+                || floating_table_facing_alignment(table).is_some()
+                || windows_floating_y_twips(table) < 0)
+        {
             return None;
         }
         let width = self.cell.content_width;
-        // Word positions the outer edges of the rules.
-        let leading = leading_cell_border_half_px(table, false);
-        let trailing = trailing_cell_border_half_px(table);
+        let mut leading = leading_cell_border_half_px(table, false);
+        let mut trailing = trailing_cell_border_half_px(table);
+        let mut page_left = 0.0;
+        let mut page_width = width;
+        let mut correction = 0.0;
+        if windows {
+            // Word treats the inside of the cell rules as its page.
+            // The text and margin anchors both use the padded interval.
+            let [left, right] = parent_rules.map(|rule| (rule * 7.5).floor() / 15.0);
+            page_left = self.cell.cell_left + left;
+            page_width = self.cell.cell_width - left - right;
+            leading = (leading * 15.0).round() / 15.0;
+            if trailing == 0.0 && !floating_trailing_rule_is_hidden(table) {
+                trailing = points_to_px(0.75);
+            } else if !modern {
+                trailing = (trailing * 15.0).floor() / 15.0;
+            }
+            // Use the same origin as the parent text at half-rule ties.
+            use jade_docx_layout::windows_print::position_units;
+            correction = parent_origin.offset_units / position_units(1.0) - parent_origin.offset_px;
+        }
         let frame_width = leading + layout.width + trailing;
-        let left = compute_floating_table_x_in_frames(
+        let mut left = compute_floating_table_x_in_frames(
             0.0,
             width,
-            width,
+            page_width,
             0.0,
             width,
             frame_width,
             table,
             1,
         )?;
-        let y = compute_floating_table_y(0.0, 0.0, 0.0, 0.0, layout.height, table)?;
+        if windows
+            && table
+                .style
+                .get("table-position-horizontal-anchor")
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("page"))
+        {
+            left += page_left;
+        }
+        if windows && !modern {
+            left = (left * 15.0 + 1e-8).floor() / 15.0;
+        }
+        // A paragraph-relative displacement is independent of page parity.
+        let y = compute_floating_table_y(0.0, 0.0, 0.0, 0.0, layout.height, table, None, 1)?;
         let bounds = floating_table_text_exclusion(
             table,
             FloatingTableFrame {
                 page_number: 1,
+                first_paragraph: 0,
                 left,
                 right: left + frame_width,
                 top: top + y,
@@ -197,7 +241,7 @@ impl CellFloatWrap {
             legacy: false,
             table: true,
         });
-        Some((left + leading, y))
+        Some((left + leading + correction, y))
     }
 
     /// The lanes, from `left`, for lines of `line_height` from `top` down to

@@ -115,7 +115,7 @@ fn mac_nested_table_starts_where_its_cells_text_does() {
 /// `w:numId w:val="0"` on a paragraph takes away the left and first-line
 /// indent of its style, and not the paragraph's own.
 #[test]
-fn mac_numbering_taken_off_drops_the_indent_of_the_style() {
+fn numbering_taken_off_drops_the_indent_of_the_style_on_both_platforms() {
     let styles = StylesPart::from_xml(
         r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Indented"><w:pPr><w:ind w:left="1620" w:hanging="1260" w:right="200"/></w:pPr></w:style></w:styles>"#,
     )
@@ -163,6 +163,16 @@ fn mac_numbering_taken_off_drops_the_indent_of_the_style() {
     );
     assert_eq!(
         indent(WordLayoutPlatform::Windows, None),
-        (Some(81.0), Some(63.0), Some(10.0))
+        (None, None, Some(10.0))
+    );
+    assert_eq!(
+        indent(
+            WordLayoutPlatform::Windows,
+            Some(Indent {
+                left: Some(18.0),
+                ..Indent::default()
+            }),
+        ),
+        (Some(18.0), None, Some(10.0))
     );
 }

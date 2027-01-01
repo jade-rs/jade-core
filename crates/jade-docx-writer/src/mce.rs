@@ -208,44 +208,44 @@ pub fn repair_markup_compatibility_root_tag(xml: &[u8]) -> Option<RepairedRootTa
     // Prefixes referenced from compatibility attributes anywhere in the part.
     // `Requires` sits on `mc:Choice` elements deep in the body, so the whole
     // part is scanned for those.
-    let mut referenced: Vec<String> = Vec::new();
-    let mut push_tokens = |value: &str| {
+    fn push_tokens<'a>(referenced: &mut Vec<&'a str>, value: &'a str) {
         for token in value.split_ascii_whitespace() {
-            if !referenced.iter().any(|existing| existing == token) {
-                referenced.push(token.to_string());
+            if !referenced.contains(&token) {
+                referenced.push(token);
             }
         }
-    };
+    }
+    let mut referenced = Vec::new();
     for attribute in &attributes {
         if attribute.name == "mc:Ignorable" || attribute.name == "mc:MustUnderstand" {
-            push_tokens(&attribute.value);
+            push_tokens(&mut referenced, attribute.value);
         }
     }
     // `Requires` sits on `mc:Choice` deep in the body. A part that never
     // declares `mc` cannot contain one, so skip the whole-part scan for it.
     if declared.contains(&"mc") {
-        for choice in element_start_tags(xml, "mc:Choice") {
+        for choice in choice_start_tags(xml) {
             let Ok(choice) = std::str::from_utf8(&xml[choice.start..choice.end]) else {
                 continue;
             };
             for attribute in parse_attributes(choice) {
                 if attribute.name == "Requires" || attribute.name == "mc:Requires" {
-                    push_tokens(&attribute.value);
+                    push_tokens(&mut referenced, attribute.value);
                 }
             }
         }
     }
 
     let mut additions = String::new();
-    let mut unresolved: Vec<String> = Vec::new();
+    let mut unresolved: Vec<&str> = Vec::new();
     for prefix in referenced {
-        if declared.iter().any(|known| *known == prefix) {
+        if declared.contains(&prefix) {
             continue;
         }
-        match well_known_namespace(&prefix) {
+        match well_known_namespace(prefix) {
             Some(uri) => {
                 additions.push_str(" xmlns:");
-                additions.push_str(&prefix);
+                additions.push_str(prefix);
                 additions.push_str("=\"");
                 additions.push_str(uri);
                 additions.push('"');
@@ -272,7 +272,7 @@ pub fn repair_markup_compatibility_root_tag(xml: &[u8]) -> Option<RepairedRootTa
             let kept: Vec<&str> = attribute
                 .value
                 .split_ascii_whitespace()
-                .filter(|token| !unresolved.iter().any(|dropped| dropped == token))
+                .filter(|token| !unresolved.contains(token))
                 .collect();
             new_tag.push_str(&tag[cursor..attribute.value_start]);
             new_tag.push_str(&kept.join(" "));
@@ -321,10 +321,10 @@ fn root_start_tag(xml: &[u8]) -> Option<Span> {
     None
 }
 
-/// Every start tag named `name` in document order.
-fn element_start_tags<'a>(xml: &'a [u8], name: &str) -> impl Iterator<Item = Span> + 'a {
-    let needle = format!("<{name}").into_bytes();
-    let finder = memchr::memmem::Finder::new(&needle).into_owned();
+/// Every mc:Choice start tag in document order.
+fn choice_start_tags(xml: &[u8]) -> impl Iterator<Item = Span> + '_ {
+    let needle = b"<mc:Choice";
+    let finder = memchr::memmem::Finder::new(needle);
     let mut cursor = 0;
     std::iter::from_fn(move || {
         loop {
@@ -345,34 +345,28 @@ fn element_start_tags<'a>(xml: &'a [u8], name: &str) -> impl Iterator<Item = Spa
 /// End (exclusive) of the start tag beginning at `start`, honouring quoted
 /// attribute values that may contain `>`.
 fn start_tag_end(xml: &[u8], start: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (index, byte) in xml.iter().enumerate().skip(start + 1) {
-        match quote {
-            Some(open) => {
-                if *byte == open {
-                    quote = None;
-                }
-            }
-            None => match byte {
-                b'"' | b'\'' => quote = Some(*byte),
-                b'>' => return Some(index + 1),
-                _ => {}
-            },
+    let mut cursor = start + 1;
+    loop {
+        cursor += memchr::memchr3(b'>', b'"', b'\'', &xml[cursor..])?;
+        let delimiter = xml[cursor];
+        cursor += 1;
+        if delimiter == b'>' {
+            return Some(cursor);
         }
+        cursor += memchr::memchr(delimiter, &xml[cursor..])? + 1;
     }
-    None
 }
 
 #[derive(Debug)]
-struct RawAttribute {
-    name: String,
-    value: String,
+struct RawAttribute<'a> {
+    name: &'a str,
+    value: &'a str,
     /// Byte offsets of the value (excluding quotes), relative to the tag.
     value_start: usize,
     value_end: usize,
 }
 
-fn parse_attributes(tag: &str) -> Vec<RawAttribute> {
+fn parse_attributes(tag: &str) -> Vec<RawAttribute<'_>> {
     let bytes = tag.as_bytes();
     let mut attributes = Vec::new();
     // Skip `<name`.
@@ -392,7 +386,7 @@ fn parse_attributes(tag: &str) -> Vec<RawAttribute> {
         {
             cursor += 1;
         }
-        let name = tag[name_start..cursor].to_string();
+        let name = &tag[name_start..cursor];
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
@@ -411,13 +405,13 @@ fn parse_attributes(tag: &str) -> Vec<RawAttribute> {
             break;
         }
         let value_start = cursor + 1;
-        let Some(length) = bytes[value_start..].iter().position(|byte| *byte == quote) else {
+        let Some(length) = memchr::memchr(quote, &bytes[value_start..]) else {
             break;
         };
         let value_end = value_start + length;
         attributes.push(RawAttribute {
             name,
-            value: tag[value_start..value_end].to_string(),
+            value: &tag[value_start..value_end],
             value_start,
             value_end,
         });
@@ -433,6 +427,26 @@ mod tests {
     const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
     const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+
+    #[test]
+    fn choice_attributes_can_borrow_non_ascii_values_containing_delimiters() {
+        let xml = format!(
+            r#"<w:a xmlns:w="{W}" xmlns:mc='{MC}' label='春>"空'><mc:Choices Requires="w15"/><mc:Choice note="山>'" Requires='w14 w14'/></w:a>"#
+        );
+        let result = repair(&xml).unwrap();
+        assert_eq!(
+            result,
+            xml.replacen(
+                "><mc:Choices",
+                &format!(" xmlns:w14=\"{W14}\"><mc:Choices"),
+                1
+            )
+        );
+        assert!(repair(&result).is_none());
+        for truncated in [r#"<t x="a>b"#, "<t x='a>b", "<t a='x'"] {
+            assert!(start_tag_end(truncated.as_bytes(), 0).is_none());
+        }
+    }
 
     fn repair(xml: &str) -> Option<String> {
         repair_markup_compatibility_prefixes(xml.as_bytes())

@@ -123,6 +123,7 @@ struct StyleState {
     requested_weight: i32,
     requested_italic: bool,
     font_descriptor: Rc<str>,
+    cambria_regular: bool,
     /// Canvas's shadow, which Word's shadow, emboss and imprint character
     /// effects are drawn with. Transparent means no shadow, as on a canvas.
     shadow_color: Color4f,
@@ -132,6 +133,8 @@ struct StyleState {
     stroke_text_paths: bool,
     decorative_text: bool,
     decorative_text_path: bool,
+    // The f32 canvas matrix loses a one-unit DrawingML rotation near 90°.
+    print_rotation_deg: f64,
     /// What the `y` given to `fill_text` means, as canvas's `textBaseline`.
     /// Skia always draws from the alphabetic baseline, so this decides how far
     /// the `y` has to be moved before the glyphs land where the caller meant.
@@ -194,6 +197,7 @@ impl Default for StyleState {
             requested_weight: 400,
             requested_italic: false,
             font_descriptor: Rc::from("16px sans-serif"),
+            cambria_regular: false,
             shadow_color: Color4f::new(0.0, 0.0, 0.0, 0.0),
             shadow_blur: 0.0,
             shadow_offset: (0.0, 0.0),
@@ -201,6 +205,7 @@ impl Default for StyleState {
             stroke_text_paths: false,
             decorative_text: false,
             decorative_text_path: false,
+            print_rotation_deg: 0.0,
             text_baseline: TextBaseline::Alphabetic,
         }
     }
@@ -212,6 +217,47 @@ struct RegisteredTypeface {
     italic: bool,
     typeface: Typeface,
     document_font: bool,
+}
+
+// Word's Windows PDF export assigns Unicode equivalents to these
+// Wingdings characters. Keep the original glyph IDs, advances and typeface.
+// For the rest of the symbol cmap Word retains the private-use code.
+fn wingdings_pdf_text(text: &str, font: &Font) -> Option<&'static str> {
+    let symbol = match text {
+        "\u{f04a}" => "☺",
+        "\u{f06c}" => "⚫",
+        "\u{f06e}" => "◼",
+        "\u{f071}" => "❑",
+        "\u{f073}" => "⬧",
+        "\u{f074}" => "⧫",
+        "\u{f075}" => "◆",
+        "\u{f076}" => "❖",
+        "\u{f0a7}" => "▪",
+        "\u{f0d8}" => "➢",
+        "\u{f0e0}" => "→",
+        "\u{f0e8}" => "➔",
+        "\u{f0fc}" => "✓",
+        _ => return None,
+    };
+    font.typeface()
+        .family_name()
+        .eq_ignore_ascii_case("Wingdings")
+        .then_some(symbol)
+}
+
+// Windows Word exports one Unicode spelling per physical glyph.
+// Keep the map scoped to one PDF, even when two documents use the
+// same typeface. Glyph IDs, advances and the source text stay intact.
+#[derive(Default)]
+struct PdfSpellings {
+    alternates: HashMap<(u32, u16), &'static str>,
+    latin: HashMap<(u32, u16), char>,
+}
+type PdfGlyphs = Rc<RefCell<PdfSpellings>>;
+
+enum PdfInkClip {
+    Outside,
+    Sliver(Path),
 }
 
 struct TextSegment<'a> {
@@ -387,6 +433,7 @@ struct SharedSurface {
     fonts: RefCell<Vec<RegisteredTypeface>>,
     font_choices: RefCell<HashMap<Rc<str>, FontChoice>>,
     outline_text_programs: RefCell<HashMap<u32, (FontProgram, bool)>>,
+    pdf_glyphs: std::cell::OnceCell<PdfGlyphs>,
     images: RefCell<HashMap<String, skia_safe::Image>>,
     fill_text_calls: std::cell::Cell<u64>,
     effect_text: RefCell<Vec<pdf_text::RecordedText>>,
@@ -643,6 +690,7 @@ impl SkiaPainter {
                 fonts: RefCell::new(Vec::new()),
                 font_choices: RefCell::new(HashMap::new()),
                 outline_text_programs: RefCell::new(HashMap::new()),
+                pdf_glyphs: std::cell::OnceCell::new(),
                 images: RefCell::new(HashMap::new()),
                 fill_text_calls: std::cell::Cell::new(0),
                 effect_text: RefCell::new(Vec::new()),
@@ -1084,22 +1132,18 @@ impl SkiaPainter {
     // overlap that conservative box while its actual outline lies wholly
     // beyond a fractional PDF cell edge. Retain that culled text too, using
     // the existing clipped/invisible text layer, without changing any ink.
-    fn exact_ink_outside_pdf_clip(
+    fn clipped_pdf_ink(
         &self,
         canvas: &skia_safe::Canvas,
         font: &Font,
         glyphs: &[u16],
         origin: (f32, f32),
         bounds: &Rect,
-    ) -> bool {
-        let Some(clip) = self.shared.style.borrow().pdf_rect_clip else {
-            return false;
-        };
-        let Some([a, b, c, d, e, f]) = canvas.local_to_device_as_3x3().to_affine() else {
-            return false;
-        };
+    ) -> Option<PdfInkClip> {
+        let clip = self.shared.style.borrow().pdf_rect_clip?;
+        let [a, b, c, d, e, f] = canvas.local_to_device_as_3x3().to_affine()?;
         if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
-            return false;
+            return None;
         }
         let mapped = |rect: Rect| {
             let mut left = f32::INFINITY;
@@ -1129,16 +1173,14 @@ impl SkiaPainter {
             && conservative.right() <= clip.right()
             && conservative.bottom() <= clip.bottom()
         {
-            return false;
+            return None;
         }
         let mut widths = vec![0.0; glyphs.len()];
         font.get_widths(glyphs, &mut widths);
         let mut ink: Option<Rect> = None;
         let mut advance = 0.0;
         for (&glyph, width) in glyphs.iter().zip(widths) {
-            let Some(path) = font.get_path(glyph) else {
-                return false;
-            };
+            let path = font.get_path(glyph)?;
             if !path.is_empty() {
                 let next = path.bounds().with_offset((advance, 0.0));
                 ink = Some(ink.map_or(next, |old| {
@@ -1152,16 +1194,75 @@ impl SkiaPainter {
             }
             advance += width;
         }
-        let Some(ink) = ink.map(mapped) else {
-            return false;
-        };
-        [ink.left(), ink.top(), ink.right(), ink.bottom()]
+        let ink = ink.map(mapped)?;
+        if ![ink.left(), ink.top(), ink.right(), ink.bottom()]
             .iter()
             .all(|v| v.is_finite())
-            && (ink.right() <= clip.left()
-                || ink.left() >= clip.right()
-                || ink.bottom() <= clip.top()
-                || ink.top() >= clip.bottom())
+        {
+            return None;
+        }
+        if ink.right() <= clip.left()
+            || ink.left() >= clip.right()
+            || ink.bottom() <= clip.top()
+            || ink.top() >= clip.bottom()
+        {
+            return Some(PdfInkClip::Outside);
+        }
+        // Only take the outline path when the horizontal ink intersection
+        // collapses at device-pixel precision. A fractional intersection can
+        // still span a pixel. Keep those visible glyphs in reading order.
+        if let [glyph] = glyphs {
+            if clip.right().round() <= ink.left().round()
+                || ink.right().round() <= clip.left().round()
+            {
+                return font.get_path(*glyph).map(PdfInkClip::Sliver);
+            }
+        }
+        None
+    }
+
+    /// Use the same PDF glyph mappings for another page of this document.
+    /// Call this before drawing the first glyph on the new page.
+    pub fn share_pdf_glyph_mappings(&self, first: &Self) {
+        self.shared
+            .pdf_glyphs
+            .get_or_init(|| Rc::clone(first.shared.pdf_glyphs.get_or_init(Default::default)));
+    }
+
+    fn pdf_spelling(&self, text: &str, glyphs: &[u16], font: &Font) -> Option<&'static str> {
+        let &[glyph] = glyphs else { return None };
+        if glyph == 0 {
+            return None;
+        }
+        let source = match text {
+            "〜" if font.unichar_to_glyph('～' as i32) == glyph => "〜",
+            "～" if font.unichar_to_glyph('〜' as i32) == glyph => "～",
+            _ => {
+                let (joined, split) = jade_painter::kana::spellings(text)?;
+                // Only the one-glyph form can share the first spelling.
+                // Yu faces draw the combining mark independently.
+                if font.unichar_to_glyph(joined.chars().next()? as i32) != glyph {
+                    return None;
+                }
+                if text == joined {
+                    joined
+                } else {
+                    split
+                }
+            }
+        };
+        let map = self.shared.pdf_glyphs.get_or_init(Default::default);
+        let key = (font.typeface().unique_id(), glyph);
+        Some(*map.borrow_mut().alternates.entry(key).or_insert(source))
+    }
+
+    // In the Windows PDF a decomposed accent and its unaccented
+    // counterpart use the same base glyph. Its first Unicode value
+    // follows it across runs, point sizes and pages.
+    fn pdf_latin_spelling(&self, font: &Font, glyph: u16, source: char) -> char {
+        let key = (font.typeface().unique_id(), glyph);
+        let map = self.shared.pdf_glyphs.get_or_init(Default::default);
+        *map.borrow_mut().latin.entry(key).or_insert(source)
     }
 
     fn draw_glyphs(
@@ -1224,6 +1325,33 @@ impl SkiaPainter {
                 .alloc_run(font, glyphs.len(), (0.0, 0.0), None)
                 .copy_from_slice(glyphs);
         } else {
+            let text = if vector_pdf
+                && matches!(text.as_bytes().first().copied(), Some(0xef | 0xe3))
+                && self.shared.text_output_dpi.get().is_some()
+            {
+                if text.as_bytes()[0] == 0xe3 || text == "～" {
+                    self.pdf_spelling(text, glyphs, paint_font)
+                } else {
+                    wingdings_pdf_text(text, paint_font)
+                }
+                .unwrap_or(text)
+            } else {
+                text
+            };
+            let mut encoded = [0_u8; 4];
+            let text: &str = if vector_pdf
+                && self.shared.text_output_dpi.get().is_some()
+                && text.len() == 1
+                && text.as_bytes()[0].is_ascii_alphabetic()
+                && self.shared.style.borrow().cambria_regular
+                && glyphs.len() == 1
+                && glyphs[0] != 0
+            {
+                self.pdf_latin_spelling(paint_font, glyphs[0], text.as_bytes()[0] as char)
+                    .encode_utf8(&mut encoded)
+            } else {
+                text
+            };
             let (run, utf8, clusters) =
                 builder.alloc_run_text(paint_font, glyphs.len(), (0.0, 0.0), text.len(), None);
             run.copy_from_slice(glyphs);
@@ -1278,19 +1406,21 @@ impl SkiaPainter {
                 }
             }
             if !path_text && editor_scale.is_none() {
-                if self.shared.preserve_clipped_pdf_text.get()
+                let clipped = if vector_pdf
+                    && self.shared.preserve_clipped_pdf_text.get()
                     && !decorative
                     && glyphs.len() == text.chars().count()
                     && !text.chars().all(char::is_whitespace)
-                    && (canvas.quick_reject(&blob.bounds().with_offset((x, y)))
-                        || self.exact_ink_outside_pdf_clip(
-                            canvas,
-                            font,
-                            glyphs,
-                            (x, y),
-                            blob.bounds(),
-                        ))
                 {
+                    if canvas.quick_reject(&blob.bounds().with_offset((x, y))) {
+                        Some(PdfInkClip::Outside)
+                    } else {
+                        self.clipped_pdf_ink(canvas, font, glyphs, (x, y), blob.bounds())
+                    }
+                } else {
+                    None
+                };
+                if let Some(clipped) = clipped {
                     let clip = self.shared.style.borrow().pdf_rect_clip;
                     let typeface = font.typeface();
                     if let (Some(clip), Some(data)) = (clip, Self::shaping_data(&typeface)) {
@@ -1322,6 +1452,13 @@ impl SkiaPainter {
                                         clip,
                                     },
                                 );
+                                if let PdfInkClip::Sliver(outline) = clipped {
+                                    canvas.save();
+                                    canvas.translate((x, y));
+                                    canvas.draw_path(&outline, paint);
+                                    canvas.restore();
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1666,19 +1803,62 @@ impl SkiaPainter {
             })
             .collect();
         let shaped = rustybuzz::shape(&face, &features, buffer);
+        let paint = self.fill_paint();
+        let in_points = self.record_text_in_points(&paint);
+        let mut font = font;
+        let units = if in_points {
+            // Keep the layout's f64 cluster positions until they have
+            // been converted to the PDF's physical coordinate system.
+            font.set_size(font.size() * 0.75);
+            0.75
+        } else {
+            1.0
+        };
         let scale = font.size() / f32::from(face.units_per_em() as u16);
         let infos = shaped.glyph_infos();
         let positions = shaped.glyph_positions();
-        let paint = self.fill_paint();
-        let baseline_y = self.baseline_y(&font, y);
+        let baseline_y = self.baseline_y(&font, y * units);
         let cluster_x = |byte: usize| -> f32 {
             let at = clusters.partition_point(|(start, _)| *start <= byte);
-            clusters[at.saturating_sub(1)].1 as f32
+            (clusters[at.saturating_sub(1)].1 * units) as f32
         };
+        // Only remap a one-scalar cluster that the font has actually
+        // split. Keep all of the shaped glyphs and all GPOS offsets.
+        // The mark has a blank ToUnicode entry in the Word PDF.
+        let composed = (in_points
+            && self.shared.text_output_dpi.get().is_some()
+            && self.shared.style.borrow().cambria_regular
+            && descriptor.starts_with("ot:ccmp,-liga,-clig,-kern ")
+            && infos.len() > text.chars().count()
+            && infos.iter().all(|info| info.glyph_id != 0)
+            && infos
+                .iter()
+                .map(|info| info.cluster as usize)
+                .filter({
+                    let mut last = None;
+                    move |byte| last.replace(*byte) != Some(*byte)
+                })
+                .eq(text.char_indices().map(|(i, _)| i)))
+        .then(|| {
+            let mut spelling = String::new();
+            let mut offsets = Vec::with_capacity(infos.len());
+            let mut previous = None;
+            for info in infos {
+                offsets.push(spelling.len() as u32);
+                if previous.replace(info.cluster) == Some(info.cluster) {
+                    spelling.push(' ');
+                } else {
+                    let c = text[info.cluster as usize..].chars().next().unwrap();
+                    spelling.push(self.pdf_latin_spelling(&font, info.glyph_id as u16, c));
+                }
+            }
+            (spelling, offsets)
+        });
+        let spelling = composed.as_ref().map_or(text, |(s, _)| s.as_str());
         let mut builder = skia_safe::TextBlobBuilder::new();
         let (glyphs, points, utf8, blob_clusters) =
-            builder.alloc_run_text_pos(&font, infos.len(), text.len(), None);
-        utf8.copy_from_slice(text.as_bytes());
+            builder.alloc_run_text_pos(&font, infos.len(), spelling.len(), None);
+        utf8.copy_from_slice(spelling.as_bytes());
         let mut pen = 0.0_f32;
         let mut cluster_pen = 0.0_f32;
         let mut current_cluster = None;
@@ -1688,7 +1868,9 @@ impl SkiaPainter {
                 cluster_pen = pen;
             }
             glyphs[index] = info.glyph_id as u16;
-            blob_clusters[index] = info.cluster;
+            blob_clusters[index] = composed
+                .as_ref()
+                .map_or(info.cluster, |(_, offsets)| offsets[index]);
             points[index] = skia_safe::Point::new(
                 cluster_x(info.cluster as usize)
                     + (pen - cluster_pen)
@@ -1701,9 +1883,24 @@ impl SkiaPainter {
             return false;
         };
         self.with_canvas(|canvas| {
+            if in_points {
+                canvas.save();
+                canvas.scale((4.0 / 3.0, 4.0 / 3.0));
+            }
             canvas.draw_text_blob(&blob, (0.0, baseline_y), &paint);
+            if in_points {
+                canvas.restore();
+            }
         });
         true
+    }
+
+    fn record_text_in_points(&self, paint: &Paint) -> bool {
+        self.shared.text_output_dpi.get().is_some()
+            && self.shared.style.borrow().text_baseline == TextBaseline::Alphabetic
+            && paint.style() == skia_safe::paint::Style::Fill
+            && paint.image_filter().is_none()
+            && paint.mask_filter().is_none()
     }
 
     /// PNG bytes of everything painted so far.
@@ -2277,6 +2474,51 @@ impl SkiaPainter {
 
     /// Draws `text` from `x`, each segment in its face, on the first
     /// segment's baseline.
+    fn print_kana_glyph(&self, text: &str) -> Option<(Font, u16)> {
+        let (joined, _) = jade_painter::kana::spellings(text)?;
+        let font = self.font_covering(joined);
+        if !jade_painter::kana::combines_marks(&font.typeface().family_name()) {
+            return None;
+        }
+        let glyph = font.unichar_to_glyph(joined.chars().next()? as i32);
+        (glyph != 0).then_some((font, glyph))
+    }
+
+    // Convert the origin to points before narrowing to SkScalar. A round
+    // trip through CSS pixels loses precision on the PDF's 72/96 scale.
+    fn draw_at_point(
+        &self,
+        text: &str,
+        font: &Font,
+        origin: (f64, f64),
+        paint: &Paint,
+        composed: Option<u16>,
+    ) {
+        let mut point_font = font.clone();
+        point_font.set_size(font.size() * 0.75);
+        let x = (origin.0 * 0.75) as f32;
+        let y = (origin.1 * 0.75) as f32;
+        self.with_canvas(|canvas| {
+            canvas.save();
+            canvas.scale((4.0 / 3.0, 4.0 / 3.0));
+        });
+        if let Some(glyph) = composed {
+            self.draw_glyphs(
+                text,
+                &[glyph],
+                &point_font,
+                (x, y),
+                paint,
+                Some(ClusterGlyph::Variation(glyph)),
+            );
+        } else {
+            self.draw_text(text, &point_font, x, y, paint);
+        }
+        self.with_canvas(|canvas| {
+            canvas.restore();
+        });
+    }
+
     fn draw_segments(&self, text: &str, x: f64, y: f64, paint: &Paint) {
         #[cfg(target_os = "windows")]
         if let Some(ch) = text.chars().next().filter(|ch| {
@@ -2297,6 +2539,20 @@ impl SkiaPainter {
             return;
         }
 
+        let record_points = self.record_text_in_points(paint);
+        // Windows positions a voiced kana as one grapheme. Record a single
+        // glyph at the original point origin with the complete UTF-8 cluster.
+        if record_points && text.len() == 6 {
+            if let Some((font, glyph)) = self.print_kana_glyph(text) {
+                self.draw_at_point(text, &font, (x, y), paint, Some(glyph));
+                return;
+            }
+        }
+        let point_origin = record_points
+            && text
+                .chars()
+                .next()
+                .is_some_and(|c| c.len_utf8() == text.len());
         let text = jade_painter::bidi::VisualText::new(text);
         let mut segments = text.iter().flat_map(|run| self.segments(run)).peekable();
         let Some(first) = segments.peek() else {
@@ -2323,6 +2579,8 @@ impl SkiaPainter {
             } else if let Some(shaped) = self.shape_contextual_paint(&font, run) {
                 self.draw_contextual_text(&font, run, &shaped, (pen, baseline_y), paint, &[]);
                 pen += shaped.advance(&font);
+            } else if point_origin {
+                self.draw_at_point(run, &font, (x, y), paint, None);
             } else {
                 self.draw_text(run, &font, pen, baseline_y, paint);
                 pen += font.measure_str(run, Some(paint)).0;
@@ -2492,6 +2750,11 @@ impl SkiaPainter {
             synthetic_bold: false,
         });
         FontChoice {
+            cambria_regular: !italic
+                && weight == 400
+                && fonts
+                    .get(first.index)
+                    .is_some_and(|face| face.family.eq_ignore_ascii_case("Cambria")),
             first,
             fallbacks: Rc::from(chain.get(1..).unwrap_or(&[]).to_vec()),
             weight,
@@ -2577,6 +2840,7 @@ struct ResolvedFont {
 /// is registered, the faces of the later ones, and the weight and style asked.
 #[derive(Clone)]
 struct FontChoice {
+    cambria_regular: bool,
     first: ResolvedFont,
     fallbacks: Rc<[ResolvedFont]>,
     weight: i32,
@@ -2752,6 +3016,12 @@ impl Painter for SkiaPainter {
     }
 
     fn scale(&self, x: f64, y: f64) -> Result<(), Self::Error> {
+        if self.shared.text_output_dpi.get().is_some()
+            && x.is_sign_negative() != y.is_sign_negative()
+        {
+            let mut style = self.shared.style.borrow_mut();
+            style.print_rotation_deg = -style.print_rotation_deg;
+        }
         self.with_canvas(|canvas| {
             canvas.scale((x as f32, y as f32));
         });
@@ -2760,10 +3030,77 @@ impl Painter for SkiaPainter {
 
     fn rotate(&self, angle: f64) -> Result<(), Self::Error> {
         // Canvas rotates in radians, Skia in degrees.
+        if self.shared.text_output_dpi.get().is_some() {
+            self.shared.style.borrow_mut().print_rotation_deg += angle.to_degrees();
+        }
         self.with_canvas(|canvas| {
             canvas.rotate(angle.to_degrees() as f32, None);
         });
         Ok(())
+    }
+
+    fn with_text_box_layer<T>(
+        &self,
+        [x, y, width, height]: [f64; 4],
+        draw: impl FnOnce() -> T,
+    ) -> T {
+        // On Windows a shape rotated by a non-integral number of quarter
+        // turns is printed as a 200 dpi image. Preserve the original story
+        // for layout, editing, and ordinary vector and raster surfaces.
+        let angle = self.shared.style.borrow().print_rotation_deg;
+        if (angle - (angle / 90.0).round() * 90.0).abs() < 1e-8 {
+            return draw();
+        }
+        self.with_text_scene_layer([x, y, width, height], draw)
+    }
+
+    fn with_text_scene_layer<T>(
+        &self,
+        [x, y, width, height]: [f64; 4],
+        draw: impl FnOnce() -> T,
+    ) -> T {
+        // Both oblique text boxes and upright DrawingML text scenes
+        // are emitted as 200 dpi images by the Windows print target.
+        if self.shared.text_output_dpi.get().is_none()
+            || !matches!(
+                &*self.shared.surface.borrow(),
+                PaintSurface::Recording {
+                    raster_scale: None,
+                    ..
+                }
+            )
+        {
+            return draw();
+        }
+        let scale = 200.0 / 96.0;
+        let w = (width * scale).round() as i32;
+        let h = (height * scale).round() as i32;
+        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 16 * 1024 * 1024 {
+            return draw();
+        }
+        let Some(mut layer) = surfaces::raster_n32_premul((w, h)) else {
+            return draw();
+        };
+        let canvas = layer.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.scale(((w as f64 / width) as f32, (h as f64 / height) as f32));
+        canvas.translate((-(x as f32), -(y as f32)));
+        // An empty layer has no text pixels. Do not emit a
+        // transparent image over the vector outline in that case.
+        let before = layer.generation_id();
+        let parent = self.shared.surface.replace(PaintSurface::Raster(layer));
+        let result = draw();
+        if let PaintSurface::Raster(mut layer) = self.shared.surface.replace(parent) {
+            if layer.generation_id() == before {
+                return result;
+            }
+            let image = layer.image_snapshot();
+            let rect = Rect::from_xywh(x as f32, y as f32, width as f32, height as f32);
+            self.with_canvas(|canvas| {
+                canvas.draw_image_rect(&image, None, rect, &Paint::default());
+            });
+        }
+        result
     }
 
     fn set_fill_style_str(&self, value: &str) {
@@ -2832,6 +3169,7 @@ impl Painter for SkiaPainter {
         style.requested_weight = choice.weight;
         style.requested_italic = choice.italic;
         style.font_descriptor = descriptor;
+        style.cambria_regular = choice.cambria_regular;
     }
 
     fn set_text_baseline(&self, value: &str) {
@@ -2977,6 +3315,32 @@ impl Painter for SkiaPainter {
                     transform,
                 });
         });
+    }
+
+    fn fill_scaled_scalar(
+        &self,
+        scalar: char,
+        x: f64,
+        y: f64,
+        scale_x: f64,
+    ) -> Result<(), Self::Error> {
+        let mut bytes = [0; 4];
+        let text = scalar.encode_utf8(&mut bytes);
+        let mut font = self.font_covering(text);
+        let paint = self.fill_paint();
+        let scale = font.scale_x() * scale_x as f32;
+        font.set_scale_x(scale);
+        self.shared
+            .fill_text_calls
+            .set(self.shared.fill_text_calls.get() + 1);
+        // Keep the original point origin through PDF serialization.
+        // Scaling the canvas and dividing x first can shift a glyph by one ulp.
+        if self.record_text_in_points(&paint) {
+            self.draw_at_point(text, &font, (x, y), &paint, None);
+        } else {
+            self.draw_text(text, &font, x as f32, self.baseline_y(&font, y), &paint);
+        }
+        Ok(())
     }
 
     fn fill_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error> {
@@ -3605,6 +3969,83 @@ impl Painter for SkiaPainter {
 mod print_target_tests {
     use super::*;
     use jade_painter::capture::RoutedPainter;
+
+    #[test]
+    fn upright_text_scenes_use_the_windows_print_layer_only() {
+        for windows in [false, true] {
+            let painter = SkiaPainter::new_recording(100.0, 100.0).unwrap();
+            if windows {
+                painter.set_text_output_dpi(Some(600.0));
+            }
+            let routed = RoutedPainter::direct(painter.clone());
+            routed.with_text_scene_layer([1.0, 1.0, 48.0, 20.0], || {
+                assert_eq!(
+                    matches!(&*painter.shared.surface.borrow(), PaintSurface::Raster(_)),
+                    windows
+                );
+                routed.fill_rect(2.0, 2.0, 25.0, 8.0);
+            });
+            assert!(matches!(
+                &*painter.shared.surface.borrow(),
+                PaintSurface::Recording { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn only_oblique_windows_print_stories_are_rasterized() {
+        for (units, windows, raster, empty) in [
+            (0, true, false, false),
+            (1, true, true, false),
+            (5_399_999, true, true, false),
+            (5_400_000, true, false, false),
+            (-5_400_000, true, false, false),
+            (5_400_001, true, true, false),
+            (1_800_000, false, false, false),
+            (1_800_000, true, true, true),
+        ] {
+            let painter = SkiaPainter::new_recording(160.0, 160.0).unwrap();
+            if windows {
+                painter.set_text_output_dpi(Some(600.0));
+            }
+            let routed = RoutedPainter::direct(painter.clone());
+            routed.save();
+            routed.translate(60.0, 60.0).unwrap();
+            routed
+                .rotate((f64::from(units) / 60_000.0).to_radians())
+                .unwrap();
+            let bounds = [0.0, 0.0, 48.0, 12.0];
+            routed.with_text_box_layer(bounds, || {
+                assert_eq!(
+                    matches!(&*painter.shared.surface.borrow(), PaintSurface::Raster(_)),
+                    raster
+                );
+                if !empty {
+                    routed.fill_rect(2.0, 2.0, 36.0, 7.0);
+                }
+            });
+            routed.restore();
+            routed.with_text_box_layer(bounds, || {
+                assert!(matches!(
+                    &*painter.shared.surface.borrow(),
+                    PaintSurface::Recording { .. }
+                ));
+            });
+            let pdf = SkiaPainter::encode_pdf(&[painter]).unwrap();
+            let pdf = lopdf::Document::load_mem(&pdf).unwrap();
+            let has_image = pdf.objects.values().any(|object| {
+                object.as_stream().is_ok_and(|image| {
+                    image
+                        .dict
+                        .get(b"Subtype")
+                        .and_then(lopdf::Object::as_name)
+                        .ok()
+                        == Some(b"Image".as_slice())
+                })
+            });
+            assert_eq!(has_image, raster && !empty, "angle {units}, empty {empty}");
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

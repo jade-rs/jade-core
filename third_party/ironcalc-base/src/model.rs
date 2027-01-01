@@ -241,7 +241,7 @@ pub struct Model<'a> {
     /// An instance of the parser
     pub(crate) parser: Parser<'a>,
     /// The list of cells with formulas that are evaluated or being evaluated
-    pub(crate) cells: HashMap<(u32, i32, i32), CellState>,
+    pub(crate) cells: HashMap<(u32, i32, i32), CellState, BuildIndexHasher>,
     /// The locale of the model
     pub(crate) locale: &'a Locale,
     /// The language used
@@ -267,8 +267,8 @@ pub struct Model<'a> {
     pub(crate) cf_cache: HashMap<(u32, i32, i32), Vec<CfCellResult>>,
     /// Iterative calculation and precision as displayed.
     pub(crate) calculation: crate::calculation::Calculation,
-    /// Whether this pass met a cell still being calculated, which iterative
-    /// calculation takes as a circular reference to go round again.
+    /// Whether this pass met a cell still being calculated: a circular
+    /// reference, which iterative calculation goes round again.
     pub(crate) circular: bool,
 }
 
@@ -414,7 +414,7 @@ impl<'a> Model<'a> {
         self.last_variable_id += 1;
         id
     }
-    fn clear_variable_stack(&mut self) {
+    pub(crate) fn clear_variable_stack(&mut self) {
         self.variable_stack.clear();
         self.last_variable_id = 0;
     }
@@ -423,7 +423,7 @@ impl<'a> Model<'a> {
         self.last_lambda_id += 1;
         id
     }
-    fn clear_lambdas(&mut self) {
+    pub(crate) fn clear_lambdas(&mut self) {
         self.lambdas.clear();
         self.last_lambda_id = 0;
     }
@@ -1974,10 +1974,10 @@ impl<'a> Model<'a> {
                 if let Some(state) = self.cells.get(&key) {
                     match state {
                         CellState::Evaluating => {
+                            self.circular = true;
                             if self.calculation.iteration.is_some() {
                                 // Iterative calculation: the value from the
                                 // pass before, 0 on the first.
-                                self.circular = true;
                                 return match &original_cell {
                                     Cell::CellFormula {
                                         v: FormulaValue::Unevaluated,
@@ -2251,7 +2251,7 @@ impl<'a> Model<'a> {
         //     tables.push(tables_in_sheet);
         // }
 
-        let cells = HashMap::new();
+        let cells = HashMap::default();
         let locale =
             get_locale(&workbook.settings.locale).map_err(|_| "Invalid locale".to_string())?;
         let tz = Tz::parse(&workbook.settings.tz)?;

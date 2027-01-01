@@ -463,7 +463,7 @@ pub(super) fn is_revision_element(name: &str) -> bool {
 /// the largest it has handed out, and a fresh id here repeats none of them.
 pub(super) fn write_plan(root: &XmlElement, floor: u64) -> WritePlan {
     let mut walk = Walk::default();
-    walk.visit(root);
+    walk.visit(root, false);
     let first = walk.maximum.max(floor) + 1;
     WritePlan {
         namespaces: namespace_fix(root, &walk.missing),
@@ -539,17 +539,24 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn visit(&mut self, element: &'a XmlElement) {
+    fn visit(&mut self, element: &'a XmlElement, mut word_declared: bool) {
         let depth = self.scope.len();
         let checked_depth = self.checked.len();
         for attribute in &element.attributes {
             if let Some(prefix) = attribute.name.strip_prefix("xmlns:") {
                 self.scope.push(prefix);
+                word_declared |= prefix == "w";
             }
         }
-        self.check_prefix(&element.name);
+        // The common prefix can be checked once per declaration. Passing
+        // its scope by value keeps a child's declaration out of siblings.
+        if !word_declared || !element.name.starts_with("w:") {
+            self.check_prefix(&element.name);
+        }
         for attribute in &element.attributes {
-            self.check_prefix(&attribute.name);
+            if !word_declared || !attribute.name.starts_with("w:") {
+                self.check_prefix(&attribute.name);
+            }
             if attribute.name == "w:id" {
                 if let Ok(value) = attribute.value.parse::<u64>() {
                     self.maximum = self.maximum.max(value);
@@ -562,7 +569,7 @@ impl<'a> Walk<'a> {
         }
         for child in &element.children {
             if let XmlNode::Element(child) = child {
-                self.visit(child);
+                self.visit(child, word_declared);
             }
         }
         if self.scope.len() > depth {
@@ -773,6 +780,22 @@ mod tests {
     }
 
     const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    #[test]
+    fn word_prefix_declared_on_a_child_does_not_cover_a_sibling() {
+        for sibling in ["<w:t/>", "<item w:val='x'/>"] {
+            let xml = format!("<root><group {W}><w:p/></group>{sibling}</root>");
+            let doc = DocxXmlDocument::parse(&xml).unwrap();
+            let mut walk = super::Walk::default();
+            walk.visit(doc.root(), false);
+            assert!(walk.missing.contains("w"));
+        }
+        let xml = format!("<root><group {W}><w:p w:val='x'/></group><item/></root>");
+        let doc = DocxXmlDocument::parse(&xml).unwrap();
+        let mut walk = super::Walk::default();
+        walk.visit(doc.root(), false);
+        assert!(walk.missing.is_empty());
+    }
 
     fn rewrite(body: &str) -> String {
         let xml = format!(r#"<w:document {W}><w:body>{body}</w:body></w:document>"#);

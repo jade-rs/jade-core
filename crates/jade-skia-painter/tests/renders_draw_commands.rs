@@ -135,7 +135,7 @@ fn a_glyph_run_lands_at_its_declared_offsets() {
             x: 20.0,
             y: 40.0,
             style: style(),
-            fonts: vec![Rc::from(FONT)],
+            fonts: vec![Rc::from(FONT)].into(),
             glyphs,
         }],
     )

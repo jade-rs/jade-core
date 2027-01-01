@@ -129,8 +129,11 @@ impl ParsedReference {
 pub(crate) fn value_needs_quoting(value: &str, language: &Language) -> bool {
     value.starts_with(['=', '+', '-'])
         || value.parse::<f64>().is_ok()
-        || value.to_lowercase().parse::<bool>().is_ok()
-        || get_error_by_name(&value.to_uppercase(), language).is_some()
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("false")
+        // Error names start with `#` in every language.
+        || (value.starts_with('#')
+            && get_error_by_name(&value.to_uppercase(), language).is_some())
 }
 
 /// Gets all timezones

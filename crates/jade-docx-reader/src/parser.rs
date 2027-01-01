@@ -93,6 +93,9 @@ struct ActiveField {
     instruction: Option<String>,
     // Where each run of the instruction starts in it, and its formatting.
     instruction_formats: Vec<(usize, crate::document::EqArgumentFormat)>,
+    // The run containing the first letter of a page counter's field
+    // code supplies its character format when Word updates the result.
+    counter_format: Option<Box<RunProperties>>,
     // A field opened while its parent is still reading instruction text is an
     // operand, not visible document content. Its cached result is substituted
     // into the parent instruction when this frame closes.
@@ -122,6 +125,42 @@ struct DeferredNestedField {
 
 const DEFERRED_NESTED_FIELD_PREFIX: &str = "\u{e000}jade-nested-field:";
 const DEFERRED_NESTED_FIELD_SUFFIX: char = '\u{e001}';
+
+// Repeated w:rFonts tags are common across runs and paragraph marks.
+// Keep one parsed value per document and compare the complete source bytes.
+// Applying a second tag to existing slots still requires the normal merge.
+#[derive(Default)]
+struct RecentRunFonts {
+    attributes: Vec<u8>,
+    fonts: Option<RunFonts>,
+    family: Option<Rc<str>>,
+    east_asia_hint: Option<bool>,
+    east_asia_name: Option<bool>,
+}
+
+impl RecentRunFonts {
+    fn apply(&mut self, element: &BytesStart<'_>, props: &mut RunProperties) {
+        let raw = element.attributes_raw();
+        // Avoid retaining large payloads from arbitrary extension attributes.
+        if props.fonts.is_some() || props.font_family.is_some() || raw.len() > 512 {
+            DocumentParser::apply_run_fonts(element, props);
+            return;
+        }
+        if self.fonts.is_some() && raw == self.attributes {
+            props.fonts.clone_from(&self.fonts);
+            props.font_family.clone_from(&self.family);
+            props.authored_east_asia_font_hint = self.east_asia_hint;
+            props.authored_east_asia_font_name = self.east_asia_name;
+            return;
+        }
+        DocumentParser::apply_run_fonts(element, props);
+        raw.clone_into(&mut self.attributes);
+        self.fonts.clone_from(&props.fonts);
+        self.family.clone_from(&props.font_family);
+        self.east_asia_hint = props.authored_east_asia_font_hint;
+        self.east_asia_name = props.authored_east_asia_font_name;
+    }
+}
 
 /// Collected state for a `w:ruby` (phonetic guide, ECMA-376 Part 1 §17.3.3.25)
 /// element while the parser is inside it. The `w:rt` guide text is consumed by
@@ -362,6 +401,7 @@ impl XmlEventSource for RawTreeTeeReader<'_> {
 pub struct DocumentParser {
     text_box_depth: usize,
     marks_field_results: bool,
+    windows_counter_format: bool,
 }
 
 impl DocumentParser {
@@ -389,6 +429,13 @@ impl DocumentParser {
     /// are laid out by it, so it is off by default.
     pub fn marking_field_results(mut self, marks: bool) -> Self {
         self.marks_field_results = marks;
+        self
+    }
+
+    /// Apply the character formatting used at print time to live page
+    /// counters. Keep this off when reading the saved result for editing.
+    pub fn formatting_windows_counters(mut self, enabled: bool) -> Self {
+        self.windows_counter_format = enabled;
         self
     }
 
@@ -508,6 +555,7 @@ impl DocumentParser {
                 .map(XmlNodeId::new)
         };
         let mut buf = Vec::new();
+        let mut recent_fonts = RecentRunFonts::default();
         let mut document = Document::default();
         let mut current_paragraph: Option<Paragraph> = None;
         // Word serializes display equations as `w:p > m:oMathPara`. The
@@ -515,6 +563,9 @@ impl DocumentParser {
         // editable paragraph shifts every later editor coordinate by one.
         let mut current_paragraph_is_math_wrapper = false;
         let mut current_run: Option<Run> = None;
+        let mut paragraph_session = 0;
+        let mut run_sessions = (0, 0);
+        let mut previous_sessions = None;
         let mut current_run_image: Option<RunImage> = None;
         // Where each of the run's drawings came among its text, and
         // whether one of them floats.
@@ -590,6 +641,7 @@ impl DocumentParser {
         let mut revision_stack: Vec<RevisionMark> = Vec::new();
         let mut hyperlink_stack: Vec<RunHyperlink> = Vec::new();
         let mut pending_ruby: Option<PendingRuby> = None;
+        let mut header_footer = false;
 
         loop {
             buf.clear();
@@ -597,6 +649,7 @@ impl DocumentParser {
                 Ok(Event::Start(ref e)) => {
                     match e.name().as_ref() {
                         b"w:body" | b"w:hdr" | b"w:ftr" => {
+                            header_footer = e.name().as_ref() != b"w:body";
                             document.body = Some(Body {
                                 elements: Vec::new(),
                             });
@@ -611,7 +664,9 @@ impl DocumentParser {
                                 comment_markers: Vec::new(),
                             });
                             current_paragraph_props = Some(ParagraphProperties::default());
-                            current_paragraph_para_id = Self::parse_para_id(e.attributes());
+                            current_paragraph_para_id = Self::parse_para_id(e);
+                            paragraph_session = Self::default_run_session(e);
+                            previous_sessions = None;
                             current_paragraph_run_props = None;
                             paragraph_text_len = 0;
                             // Comment ranges may span multiple paragraphs. A range
@@ -1349,6 +1404,7 @@ impl DocumentParser {
                             }
                         }
                         b"w:r" => {
+                            run_sessions = Self::run_session_ids(e, paragraph_session);
                             current_run = Some(Run {
                                 text: String::new(),
                                 properties: None,
@@ -1412,7 +1468,8 @@ impl DocumentParser {
                         // above; `w:rubyPr` / `w:rt` are consumed by subtree
                         // walks so the guide text never contaminates the body
                         // text (or selection offsets).
-                        b"w14:glow" | b"w14:textOutline" | b"w14:stylisticSets"
+                        b"w14:glow" | b"w14:textOutline" | b"w14:scene3d"
+                        | b"w14:stylisticSets"
                             if parsing_run_props =>
                         {
                             let name = e.name().as_ref().to_vec();
@@ -2077,7 +2134,7 @@ impl DocumentParser {
                                     parsing_paragraph_run_props,
                                     &mut current_paragraph_run_props,
                                     &mut current_run_props,
-                                    |props| Self::apply_run_fonts(e, props),
+                                    |props| recent_fonts.apply(e, props),
                                 );
                             }
                         }
@@ -2340,11 +2397,9 @@ impl DocumentParser {
                         Self::parse_page_background_fill(e, &mut document);
                     }
                     b"w:p" => {
-                        let props = Self::parse_para_id(e.attributes()).map(|para_id| {
-                            ParagraphProperties {
-                                para_id: Some(para_id.into()),
-                                ..ParagraphProperties::default()
-                            }
+                        let props = Self::parse_para_id(e).map(|para_id| ParagraphProperties {
+                            para_id: Some(para_id.into()),
+                            ..ParagraphProperties::default()
                         });
                         Self::push_paragraph(
                             &mut document,
@@ -3233,7 +3288,7 @@ impl DocumentParser {
                             );
                         }
                     }
-                    b"w14:glow" | b"w14:textOutline" if parsing_run_props => {
+                    b"w14:glow" | b"w14:textOutline" | b"w14:scene3d" if parsing_run_props => {
                         Self::apply_to_active_run_props(
                             parsing_paragraph_run_props,
                             &mut current_paragraph_run_props,
@@ -3894,7 +3949,7 @@ impl DocumentParser {
                                 parsing_paragraph_run_props,
                                 &mut current_paragraph_run_props,
                                 &mut current_run_props,
-                                |props| Self::apply_run_fonts(e, props),
+                                |props| recent_fonts.apply(e, props),
                             );
                         }
                     }
@@ -3956,6 +4011,12 @@ impl DocumentParser {
                         {
                             if let Some(buffer) = field.instruction.as_mut() {
                                 let props = current_run_props.as_ref();
+                                if self.windows_counter_format
+                                    && buffer.trim().is_empty()
+                                    && !current_instr_text.trim().is_empty()
+                                {
+                                    field.counter_format = props.cloned().map(Box::new);
+                                }
                                 let half_points = |points: f32| (points * 2.0).round();
                                 field.instruction_formats.push((
                                     buffer.len(),
@@ -3996,6 +4057,15 @@ impl DocumentParser {
                         if let (Some(mut run), Some(ref mut paragraph)) =
                             (current_run.take(), &mut current_paragraph)
                         {
+                            if !run.text.is_empty()
+                                && previous_sessions
+                                    .replace(run_sessions)
+                                    .is_some_and(|prev| prev != run_sessions)
+                            {
+                                run.text_controls
+                                    .get_or_insert_with(Default::default)
+                                    .starts_print_record = true;
+                            }
                             run.properties = current_run_props.take();
                             run.image = current_run_image.take();
                             run.text_box = current_run_text_box.take();
@@ -4064,6 +4134,15 @@ impl DocumentParser {
                                             .rev()
                                             .find(|field| field.kind.as_ref() == Some(&kind))
                                         {
+                                            if let Some(format) = &field.counter_format {
+                                                if kind.is_page_counter()
+                                                    && (!kind.is_locked()
+                                                        || header_footer
+                                                            && kind.live_in_windows_header_footer())
+                                                {
+                                                    run.properties = Some((**format).clone());
+                                                }
+                                            }
                                             field.has_result_run = true;
                                         }
                                         // A HYPERLINK field carries interaction
@@ -7560,6 +7639,7 @@ impl DocumentParser {
         let parser = DocumentParser {
             text_box_depth: self.text_box_depth + 1,
             marks_field_results: self.marks_field_results,
+            windows_counter_format: self.windows_counter_format,
         };
         let document = parser.parse_document_xml(&xml)?;
 
@@ -9031,9 +9111,7 @@ impl DocumentParser {
         props.authored_east_asia_font_name = Some(authored_name);
         fonts.drop_names_shadowed_by_themes();
         if props.font_family.is_none() {
-            if let Some(family) = fonts.preferred_latin() {
-                props.font_family = Some(Rc::from(family));
-            }
+            props.font_family = fonts.ascii.as_ref().or(fonts.h_ansi.as_ref()).cloned();
         }
     }
 
@@ -9390,13 +9468,50 @@ impl DocumentParser {
         Some(format!("#{}", value.to_ascii_uppercase()))
     }
 
-    /// Reads the `w:color` of a `<w:background>` element (a `<w:document>`
-    /// child, ECMA-376 Part 1 §17.2.1) and normalizes it to `#RRGGBB`. Returns
-    /// `None` for `auto` / missing / empty so the page keeps its default.
-    /// Reads the `w14:paraId` attribute (matched by local name, ignoring the
-    /// namespace prefix) off a `<w:p>` element, if present and non-empty.
-    fn parse_para_id(attributes: Attributes<'_>) -> Option<String> {
-        for attr in attributes.flatten() {
+    // The two run stamps and the paragraph default are ST_LongHexNumber.
+    // Parse the eight ASCII nibbles in place, including lower-case hex.
+    fn session_id(value: &[u8]) -> u32 {
+        const HEX: [u8; 256] = {
+            let mut table = [u8::MAX; 256];
+            let mut i = 0;
+            while i < 10 {
+                table[b'0' as usize + i] = i as u8;
+                i += 1;
+            }
+            i = 0;
+            while i < 6 {
+                table[b'a' as usize + i] = i as u8 + 10;
+                table[b'A' as usize + i] = i as u8 + 10;
+                i += 1;
+            }
+            table
+        };
+        let Ok(digits) = <&[u8; 8]>::try_from(value) else {
+            return std::str::from_utf8(value)
+                .ok()
+                .and_then(|id| u32::from_str_radix(id, 16).ok())
+                .unwrap_or_default();
+        };
+        let mut result = 0;
+        for &digit in digits {
+            let n = HEX[usize::from(digit)];
+            if n == u8::MAX {
+                return 0;
+            }
+            result = (result << 4) | u32::from(n);
+        }
+        result
+    }
+
+    fn parse_para_id(element: &BytesStart<'_>) -> Option<String> {
+        // Word emits a fixed-width paragraph identifier first. Other
+        // prefixes, lengths and mixed quotes use the general XML path.
+        if let Some(rest) = element.attributes_raw().strip_prefix(b" w14:paraId=\"") {
+            if rest.get(8) == Some(&b'"') && rest[..8].iter().all(u8::is_ascii_hexdigit) {
+                return String::from_utf8(rest[..8].to_vec()).ok();
+            }
+        }
+        for attr in element.attributes().flatten() {
             let key = attr.key.as_ref();
             let local = key.rsplit(|&b| b == b':').next().unwrap_or(key);
             if local == b"paraId" {
@@ -9407,6 +9522,69 @@ impl DocumentParser {
             }
         }
         None
+    }
+
+    /// Word normally writes the paragraph ID first and the default session
+    /// near the end. Avoid decoding all the intervening attributes. Delegate
+    /// mixed quoting and noncanonical whitespace to the XML reader.
+    fn default_run_session(element: &BytesStart<'_>) -> u32 {
+        const KEY: &[u8] = b"w:rsidRDefault";
+        // The searcher precomputes the same needle for every paragraph.
+        static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+            std::sync::LazyLock::new(|| memchr::memmem::Finder::new(KEY));
+        let raw = element.attributes_raw();
+        // A short attribute list often contains only a paragraph ID.
+        // Skip the substring search when the key cannot fit, even for
+        // documents using a non-padded run session.
+        const PARA_ID: &[u8] = b" w14:paraId=";
+        if raw.len() < KEY.len()
+            || raw.len() < PARA_ID.len() + KEY.len() && raw.starts_with(PARA_ID)
+        {
+            return 0;
+        }
+        let Some(start) = FINDER.find(raw) else {
+            return 0;
+        };
+        let rest = &raw[start + KEY.len()..];
+        if start > 0
+            && raw[start - 1].is_ascii_whitespace()
+            && rest.starts_with(b"=\"")
+            && rest.get(10) == Some(&b'"')
+            && memchr::memchr(b'\'', &raw[..start]).is_none()
+        {
+            return Self::session_id(&rest[2..10]);
+        }
+        element
+            .attributes()
+            .flatten()
+            .find(|attr| attr.key.as_ref() == KEY)
+            .map_or(0, |attr| Self::session_id(&attr.value))
+    }
+
+    /// The insertion and formatting sessions of a text run. Word starts
+    /// another print record when either changes, including within a word.
+    fn run_session_ids(element: &BytesStart<'_>, default_session: u32) -> (u32, u32) {
+        let raw = element.attributes_raw();
+        if raw.is_empty() {
+            return (default_session, 0);
+        }
+        // A lone formatting session is common in documents saved by Word.
+        if let Some(value) = raw
+            .strip_prefix(b" w:rsidRPr=\"")
+            .and_then(|s| s.strip_suffix(b"\""))
+            .filter(|s| s.len() == 8)
+        {
+            return (default_session, Self::session_id(value));
+        }
+        let mut sessions = (default_session, 0);
+        for attr in element.attributes().flatten() {
+            match attr.key.as_ref() {
+                b"w:rsidR" => sessions.0 = Self::session_id(&attr.value),
+                b"w:rsidRPr" => sessions.1 = Self::session_id(&attr.value),
+                _ => {}
+            }
+        }
+        sessions
     }
 
     /// `v:background` (its `fillcolor`) and its `v:fill` under
@@ -9968,6 +10146,13 @@ impl DocumentParser {
         color: Option<&str>,
         alpha: Option<f32>,
     ) {
+        if element.name().as_ref() == b"w14:scene3d" {
+            props
+                .text_effects
+                .get_or_insert_with(Default::default)
+                .scene_3d = Some(true);
+            return;
+        }
         let size_attribute: &[u8] = if element.name().as_ref() == b"w14:glow" {
             b"w14:rad"
         } else {
@@ -10219,6 +10404,7 @@ impl DocumentParser {
                     operand_result: String::new(),
                     saved_instruction: Some(String::new()),
                     instruction_formats: Vec::new(),
+                    counter_format: None,
                     word_mac_body_result: None,
                     paragraph_run_start: None,
                     sequence_result_run: None,
@@ -10244,6 +10430,16 @@ impl DocumentParser {
                     }
                     if let Some(kind) = Self::parse_field_instruction(&instr) {
                         let field = &mut active_fields[pos];
+                        if field.counter_format.is_some()
+                            && crate::field_format::FieldCode::parse(&instr).is_some_and(|code| {
+                                code.format
+                                    .formats
+                                    .iter()
+                                    .any(|switch| switch.eq_ignore_ascii_case("MERGEFORMAT"))
+                            })
+                        {
+                            field.counter_format = None;
+                        }
                         let kind =
                             with_eq_argument_formats(kind, &instr, &field.instruction_formats);
                         field.kind = Some(kind.with_lock(field.locked));
@@ -10351,6 +10547,7 @@ impl DocumentParser {
                         operand_result: String::new(),
                         saved_instruction: None,
                         instruction_formats: Vec::new(),
+                        counter_format: None,
                         word_mac_body_result: None,
                         paragraph_run_start: Some(paragraph_run_start),
                         sequence_result_run: None,
@@ -13946,6 +14143,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_run_fonts_preserve_hints_themes_and_existing_slots() {
+        let mut cache = RecentRunFonts::default();
+        let mut plain = BytesStart::new("w:rFonts");
+        plain.push_attribute(("w:ascii", "Face"));
+        let mut themed = plain.clone();
+        themed.push_attribute(("w:eastAsia", "Shadowed"));
+        themed.push_attribute(("w:eastAsiaTheme", "minorEastAsia"));
+        themed.push_attribute(("w:hint", "eastAsia"));
+        let empty = BytesStart::new("w:rFonts");
+        for element in [&empty, &themed, &plain, &themed] {
+            let mut expected = RunProperties::default();
+            DocumentParser::apply_run_fonts(element, &mut expected);
+            let mut actual = RunProperties::default();
+            cache.apply(element, &mut actual);
+            assert_eq!(actual, expected);
+            let mut repeated = RunProperties::default();
+            cache.apply(element, &mut repeated);
+            assert_eq!(repeated, expected);
+            if let (Some(before), Some(after)) = (&actual.font_family, &repeated.font_family) {
+                assert!(std::rc::Rc::ptr_eq(before, after));
+            }
+            let mut merged = RunProperties {
+                fonts: Some(RunFonts {
+                    complex: Some("Keep".into()),
+                    ..Default::default()
+                }),
+                font_family: Some("Existing".into()),
+                ..Default::default()
+            };
+            let mut expected = merged.clone();
+            DocumentParser::apply_run_fonts(element, &mut expected);
+            cache.apply(element, &mut merged);
+            assert_eq!(merged, expected);
+        }
+    }
+
+    #[test]
     fn run_font_attributes_keep_existing_slots_and_raw_values() {
         let mut props = RunProperties {
             font_family: Some("keep family".into()),
@@ -16289,6 +16523,50 @@ mod tests {
             _ => panic!("expected paragraph"),
         };
         assert_eq!(paragraph.runs[0].text, "abc\u{2011}def");
+    }
+
+    #[test]
+    fn insertion_session_respects_xml_attribute_boundaries() {
+        for attrs in [
+            r#"w14:paraId="12345678" w:rsidRDefault="00aB1200" w:rsidP="00000001""#,
+            "w:rsidRDefault = '00AB1200'",
+            "w:rsidRDefault='ab1200'",
+            r#"note=' w:rsidRDefault="11223344"' w:rsidRDefault="00AB1200""#,
+            r#"xw:rsidRDefault="11223344" w:rsidRDefault="00AB1200""#,
+        ] {
+            let source = format!("<w:p {attrs}/>");
+            let mut reader = Reader::from_str(&source);
+            let Event::Empty(element) = reader.read_event().unwrap() else {
+                panic!("empty paragraph")
+            };
+            assert_eq!(DocumentParser::default_run_session(&element), 0x00ab1200);
+        }
+    }
+
+    #[test]
+    fn only_a_change_of_editing_session_starts_a_print_record() {
+        let document = parse_document_from_body(
+            r#"<w:p w:rsidRDefault="003E01F1">
+          <w:r><w:t>A</w:t></w:r>
+          <w:r w:rsidR="003E01F1"><w:t xml:space="preserve"> </w:t></w:r>
+          <w:r w:rsidRPr="00557C51"><w:t xml:space="preserve"> </w:t></w:r>
+          <w:r w:rsidR="003E01F1" w:rsidRPr = "00557c51"><w:t>B</w:t></w:r>
+          <w:r w:rsidRPr="003E01F1"><w:t>AT</w:t></w:r>
+          <w:r w:rsidRPr="003E01F1" w:rsidR="001243AB"><w:t>C</w:t></w:r>
+        </w:p><w:p><w:r><w:t>D</w:t></w:r></w:p>"#,
+        );
+        let body = document.body.unwrap();
+        let runs = &body.elements[0].as_paragraph().unwrap().runs;
+        assert_eq!(
+            runs.iter()
+                .map(Run::starts_print_record)
+                .collect::<Vec<_>>(),
+            [false, false, true, false, true, true]
+        );
+        assert!(runs[4].with_text_range(0..1).starts_print_record());
+        assert!(!runs[4].with_text_range(1..2).starts_print_record());
+        assert!(runs[2].with_text_range(0..0).text_controls.is_none());
+        assert!(!body.elements[1].as_paragraph().unwrap().runs[0].starts_print_record());
     }
 
     #[test]

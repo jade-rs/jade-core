@@ -251,7 +251,11 @@ pub(crate) fn patch_defaults(
                                 ),
                             });
                         }
-                        if empty && !rows.is_empty() {
+                        // The cells are read only for rows to change.
+                        if rows.is_empty() {
+                            break;
+                        }
+                        if empty {
                             splices.push(Splice {
                                 start,
                                 end,
@@ -288,6 +292,9 @@ pub(crate) fn patch_defaults(
                                     empty,
                                 )?,
                             });
+                        }
+                        if rows.is_empty() {
+                            break;
                         }
                         if !empty {
                             reader.read_to_end(QName(&name))?;

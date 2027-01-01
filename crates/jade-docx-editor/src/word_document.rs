@@ -1471,6 +1471,9 @@ pub struct WordDocument {
     /// (pictures' data URIs included). See [`HfStoryCacheEntry`].
     #[serde(skip)]
     hf_story_cache: RefCell<HashMap<String, HfStoryCacheEntry>>,
+    /// Text-piece boundaries before style inheritance obscures the source records.
+    #[serde(skip)]
+    pub(crate) initial_print_pieces: Option<Rc<crate::PrintPieces>>,
     /// Retain one compressed source archive to copy untouched members during
     /// export. Clones and undo snapshots share these bytes rather than copying
     /// large embedded media or recompressing it on every save.
@@ -1647,11 +1650,7 @@ enum ParagraphSurface {
         path: Vec<PathEntry>,
     },
     /// A display equation in the body, a text box or a note.
-    Math {
-        path: Option<Vec<PathEntry>>,
-        text_box: Option<TextBoxMathLocation>,
-        note: Option<NoteMathLocation>,
-    },
+    Math(MathLocation),
     TextBox {
         host_path: Vec<PathEntry>,
         run_index: usize,
@@ -1662,6 +1661,16 @@ enum ParagraphSurface {
         note_id: String,
         path: Vec<PathEntry>,
     },
+}
+
+/// Only one story owns a display equation. Keeping its location in one
+/// variant also keeps unrelated body surfaces small when a split shifts
+/// the rest of the surface list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MathLocation {
+    Body(Vec<PathEntry>),
+    TextBox(TextBoxMathLocation),
+    Note(NoteMathLocation),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3048,7 +3057,9 @@ impl WordDocument {
     /// Edits through the headless API, the command executor and story
     /// replacement build the tree first; [`Self::export_docx`] before it
     /// writes the document as loaded. A document whose first paint depends
-    /// on the tree (a legacy check box, an HTML altChunk) gets it here.
+    /// on the tree (a legacy check box, an HTML altChunk, or a dirty
+    /// Windows table of contents) gets it here. Unlike the editing loader,
+    /// this refreshes unlocked dirty tables of contents for first paint.
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(data_len = data.len())))]
     pub async fn load_for_initial_render(
         data: &[u8],
@@ -3067,11 +3078,15 @@ impl WordDocument {
 
     /// The parser for stories that are laid out under `settings`.
     fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
+        // The Windows printer also starts a fresh text matrix at both
+        // edges of the result in documents that retain automatic spacing.
         DocumentParser::new().marking_field_results(
-            jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
-                &settings.compat,
-                settings.compatibility_mode,
-            ),
+            word_layout_platform() == WordLayoutPlatform::Windows
+                || jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
+                    &settings.compat,
+                    settings.compatibility_mode,
+                ),
         )
     }
 
@@ -3089,6 +3104,7 @@ impl WordDocument {
             package: Some(package),
             settings_protection_mention_cache: RefCell::new(None),
             hf_story_cache: RefCell::default(),
+            initial_print_pieces: None,
             source_archive: Some(Rc::from(data)),
             binary_parts: HashMap::new(),
             removed_parts: HashSet::new(),
@@ -3136,6 +3152,7 @@ impl WordDocument {
         document.load_part(&doc_target)?;
         document.document_part = document.parts.get(&doc_target).cloned();
 
+        let mut refresh_contents = false;
         // Parse the document XML if loaded
         if let Some(doc_part) = document.document_part.clone() {
             // Text that names a theme colour takes it from the theme, as Word
@@ -3170,7 +3187,11 @@ impl WordDocument {
                 reading_theme.as_ref(),
                 &reading_settings.color_scheme_mapping,
             );
-            let parser = Self::story_parser(&reading_settings);
+            let windows_first_paint = !parse_roundtrip_xml
+                && jade_docx_reader::word_platform::word_layout_platform()
+                    == jade_docx_reader::word_platform::WordLayoutPlatform::Windows;
+            let parser = Self::story_parser(&reading_settings)
+                .formatting_windows_counters(windows_first_paint);
             // When the raw tree is needed, one tokenization feeds both the
             // layout model and the lossless tree patched on save. Initial
             // rendering can defer building that tree until the first edit.
@@ -3179,8 +3200,17 @@ impl WordDocument {
             // document with them builds the tree now: a legacy check box draws
             // its box from a result only the tree supplies, and an HTML
             // altChunk inserts paragraphs that a later attach would misalign.
-            let parse_roundtrip_xml =
-                parse_roundtrip_xml || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
+            // A dirty TOC can span paragraphs inside a content control. The
+            // field markers, lock and XML insertion point live in the tree.
+            // Full round-trip loads also run inside edits that deliberately
+            // write a dirty field. Refreshing there would overwrite an edit
+            // and invalidate its bookmark, comment and selection offsets.
+            refresh_contents = windows_first_paint
+                && doc_part.content.contains("dirty")
+                && doc_part.content.contains("instrText");
+            let parse_roundtrip_xml = parse_roundtrip_xml
+                || refresh_contents
+                || Self::first_paint_needs_roundtrip_xml(&doc_part.content);
             let mut parsed_doc = if parse_roundtrip_xml {
                 let (parsed_doc, raw_document) =
                     parser.parse_normalized_document_xml_with_raw_tree(&doc_part.content)?;
@@ -3570,16 +3600,24 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
-            if jade_docx_reader::word_platform::word_layout_platform()
-                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
-            {
-                let web_settings = document.loaded_related_part(RelationshipTypes::WebSettings);
-                if let (Some(web_settings), Some(body)) = (web_settings, parsed_doc.body.as_mut()) {
-                    let margins = jade_docx_reader::web_settings::div_left_margins(web_settings);
+            if let (Some(web_settings), Some(body)) = (
+                document.loaded_related_part(RelationshipTypes::WebSettings),
+                parsed_doc.body.as_mut(),
+            ) {
+                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
+                if !margins.is_empty() {
                     Self::apply_web_div_margins(&mut body.elements, &margins);
                 }
             }
 
+            // Windows allocates the header stories while reading the source.
+            // Capture only the sparse boundaries. The cascade below fills in
+            // missing properties, so it cannot tell us what occupied the pages.
+            let print_pieces = if windows_first_paint && doc_settings.has_header_shape_defaults {
+                crate::PrintPieces::with_header_stories(&parsed_doc, document.styles_part.as_ref())
+            } else {
+                None
+            };
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
             // be read with, which it is saved as once edited.
@@ -3633,7 +3671,10 @@ impl WordDocument {
             // Last, once the styles and the theme have filled the text in:
             // a fitted box keeps Word's extent until its text changes.
             crate::text_box_fit::record_fit_baselines(&mut parsed_doc);
-            document.document = Some(Rc::new(parsed_doc));
+            let parsed_doc = Rc::new(parsed_doc);
+            document.initial_print_pieces =
+                print_pieces.map(|pieces| Rc::new(pieces.for_source(&parsed_doc)));
+            document.document = Some(parsed_doc);
             document.header_lines = header_lines;
             document.footer_lines = footer_lines;
             document.header_lines_first = header_lines_first;
@@ -3643,6 +3684,9 @@ impl WordDocument {
         }
 
         document.rebuild_paragraph_surfaces();
+        if refresh_contents {
+            document.refresh_dirty_tables_of_contents();
+        }
         document.refresh_revision_counter();
         if options.record_changes_enabled()
             || document.saved_change_tracking_enabled()
@@ -3752,15 +3796,23 @@ impl WordDocument {
             })
     }
 
-    /// Word for Mac 16.118 moves a paragraph with a `w:divId` right by its
-    /// `div`'s left margin, on top of the paragraph's own indent.
-    fn apply_web_div_margins(elements: &mut [BodyElement], margins: &HashMap<String, f32>) {
+    /// Word on Windows and Mac adds the enclosing HTML divisions'
+    /// margins to the paragraph's own indents in print layout.
+    fn apply_web_div_margins(
+        elements: &mut [BodyElement],
+        margins: &HashMap<String, jade_docx_reader::web_settings::DivMargins>,
+    ) {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
                     if let Some(props) = paragraph.properties.as_mut() {
-                        if let Some(left) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
-                            props.div_left_margin = *left;
+                        if let Some(div) = props.div_id.as_deref().and_then(|id| margins.get(id)) {
+                            props.div_left_margin = div.left;
+                            if jade_docx_reader::word_platform::word_layout_platform()
+                                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+                            {
+                                props.div_right_margin = div.right;
+                            }
                         }
                     }
                 }
@@ -4290,6 +4342,7 @@ impl WordDocument {
                         &mut counter,
                         referenced.contains(&index).then_some(index),
                         &mut labels,
+                        false,
                     );
                 }
             }
@@ -4336,14 +4389,15 @@ impl WordDocument {
     }
 
     /// Advances the list counters through `element` in document order and
-    /// records the label when this top-level paragraph is referenced and its
-    /// level text names only its own level.
+    /// records the label of a selected top-level paragraph. A TOC includes
+    /// ancestor numbers. A numbered REF is limited to its own level.
     fn count_list_labels(
         element: &BodyElement,
         numbering: &NumberingPart,
         counter: &mut NumberingCounter,
         top_level_index: Option<usize>,
         labels: &mut HashMap<usize, String>,
+        include_ancestors: bool,
     ) {
         match element {
             BodyElement::Paragraph(paragraph) => {
@@ -4375,7 +4429,7 @@ impl WordDocument {
                     text.match_indices('%')
                         .all(|(at, _)| text[at..].starts_with(&own))
                 });
-                if own_level_only {
+                if include_ancestors || own_level_only {
                     // The number without the level's suffix (space or tab).
                     let label = numbering.format_number(num_id, level, counter);
                     labels.insert(index, label.trim_end().to_string());
@@ -4388,7 +4442,14 @@ impl WordDocument {
                     .flat_map(|row| row.cells.iter())
                     .flat_map(|cell| cell.blocks.iter())
                 {
-                    Self::count_list_labels(block, numbering, counter, None, labels);
+                    Self::count_list_labels(
+                        block,
+                        numbering,
+                        counter,
+                        None,
+                        labels,
+                        include_ancestors,
+                    );
                 }
             }
             BodyElement::Math(_) => {}
@@ -4995,19 +5056,19 @@ impl WordDocument {
             paragraph_style_id.and_then(|style_id| styles.resolve_paragraph_properties(style_id))
         {
             let mut keeps_style_indent = false;
-            if jade_docx_reader::word_platform::word_layout_platform()
+            let numbering = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.numbering.as_ref());
+            if numbering.is_some_and(|n| n.id.as_deref() == Some("0")) {
+                // Explicitly cancelling numbering also cancels the style's
+                // left and first-line indent on both platforms. The paragraph's
+                // own indent and any style tab stops still apply.
+                style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
+            } else if jade_docx_reader::word_platform::word_layout_platform()
                 == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
             {
-                let numbering = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.numbering.as_ref());
-                if numbering.is_some_and(|numbering| numbering.id.as_deref() == Some("0")) {
-                    // Taking the numbering off a paragraph takes away the
-                    // style's left and first-line indent too, whether or not
-                    // the style numbers its paragraphs.
-                    style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
-                } else if let Some(numbering) = numbering {
+                if let Some(numbering) = numbering {
                     keeps_style_indent =
                         numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
                 } else if let Some((own, indent)) =
@@ -5773,14 +5834,15 @@ impl WordDocument {
     /// numbering at edit time, as a load resolves it. `direct_indent` is the
     /// paragraph's own `w:ind`. A numbered paragraph takes the level's
     /// left/hanging indent wherever its own leaves a group unset (the
-    /// style-filled values are dropped), and a paragraph that lost its
-    /// numbering takes the style's again. Word inherits per group: a direct
+    /// style-filled values are dropped). Removing the property restores
+    /// inheritance, but an explicit zero still suppresses it. Word inherits
+    /// per group: a direct
     /// `w:firstLine` alone kept the style's left indent in place of the
     /// level's, so the list drew at the style's indent until reopened.
     pub(crate) fn apply_numbering_indent_precedence(
         &mut self,
         paragraph_index: usize,
-        numbered: bool,
+        has_numbering_override: bool,
         direct_indent: Option<Indent>,
     ) {
         let style_indent = {
@@ -5810,18 +5872,50 @@ impl WordDocument {
             return;
         };
         let props = paragraph.properties.get_or_insert_with(Default::default);
-        let fallback = if numbered {
+        let fallback = if has_numbering_override {
             style_indent.as_ref().map(Self::right_indent_only)
         } else {
             style_indent
         };
         props.indent = match (direct_indent, fallback) {
             (Some(mut direct), Some(fallback)) => {
-                Self::fill_missing_indent_groups(&mut direct, &fallback);
+                Self::fill_missing_style_indent(&mut direct, &fallback);
                 Some(direct)
             }
             (direct, fallback) => direct.or(fallback),
         };
+    }
+
+    fn fill_missing_style_indent(target: &mut Indent, fallback: &Indent) {
+        // Windows Word cascades the character units separately from
+        // the twip values. A paragraph can repeat w:left and w:hanging
+        // in twips while retaining the style's w:leftChars. An authored
+        // character value, including zero, replaces the inherited unit.
+        if jade_docx_reader::word_platform::word_layout_platform()
+            == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+        {
+            if (target.left.is_some() || target.start.is_some())
+                && target.left_chars.is_none()
+                && target.start_chars.is_none()
+            {
+                target.left_chars = fallback.left_chars.filter(|&v| v != 0);
+                target.start_chars = fallback.start_chars.filter(|&v| v != 0);
+            }
+            if (target.hanging.is_some() || target.first_line.is_some())
+                && target.hanging_chars.is_none()
+                && target.first_line_chars.is_none()
+            {
+                target.hanging_chars = fallback.hanging_chars.filter(|&v| v != 0);
+                target.first_line_chars = fallback.first_line_chars.filter(|&v| v != 0);
+            } else if target.hanging_chars == Some(0)
+                && target.hanging.is_none()
+                && target.first_line.is_none()
+            {
+                target.hanging = fallback.hanging;
+                target.first_line = fallback.first_line;
+            }
+        }
+        Self::fill_missing_indent_groups(target, fallback);
     }
 
     fn fill_missing_indent_groups(target: &mut Indent, fallback: &Indent) {
@@ -5914,7 +6008,7 @@ impl WordDocument {
                         &Self::right_indent_only(fallback_indent),
                     );
                 } else {
-                    Self::fill_missing_indent_groups(target_indent, fallback_indent);
+                    Self::fill_missing_style_indent(target_indent, fallback_indent);
                 }
             }
             _ => {}
@@ -6127,6 +6221,7 @@ impl WordDocument {
             package: None,
             settings_protection_mention_cache: RefCell::new(None),
             hf_story_cache: RefCell::default(),
+            initial_print_pieces: None,
             source_archive: None,
             binary_parts: HashMap::new(),
             removed_parts: HashSet::new(),
@@ -6411,11 +6506,7 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math {
-                        path: Some(path.clone()),
-                        text_box: None,
-                        note: None,
-                    });
+                    out.push(ParagraphSurface::Math(MathLocation::Body(path.clone())));
                     path.pop();
                 }
             }
@@ -6463,15 +6554,13 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math {
-                        path: None,
-                        text_box: None,
-                        note: Some(NoteMathLocation {
+                    out.push(ParagraphSurface::Math(MathLocation::Note(
+                        NoteMathLocation {
                             kind,
                             note_id: note_id.to_string(),
                             path: path.clone(),
-                        }),
-                    });
+                        },
+                    )));
                     path.pop();
                 }
             }
@@ -6537,15 +6626,13 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math {
-                        path: None,
-                        text_box: Some(TextBoxMathLocation {
+                    out.push(ParagraphSurface::Math(MathLocation::TextBox(
+                        TextBoxMathLocation {
                             host_path: host_path.clone(),
                             run_index,
                             block_path: path.clone(),
-                        }),
-                        note: None,
-                    });
+                        },
+                    )));
                     path.pop();
                 }
             }
@@ -7957,6 +8044,9 @@ impl WordDocument {
     }
 
     pub(crate) fn body_index_for_surface(&self, surface_index: usize) -> Option<usize> {
+        if self.body_surface_indices.len() == self.paragraph_surfaces.len() {
+            return (surface_index < self.paragraph_surfaces.len()).then_some(surface_index);
+        }
         self.body_surface_indices.binary_search(&surface_index).ok()
     }
 
@@ -8149,7 +8239,7 @@ impl WordDocument {
         surface_index: usize,
     ) -> Option<ParagraphStoryPosition> {
         match self.paragraph_surfaces.get(surface_index)? {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { .. } => Some(ParagraphStoryPosition {
                 story: "body",
                 index: self.body_index_for_surface(surface_index)?,
@@ -8202,7 +8292,7 @@ impl WordDocument {
     /// equation outside any paragraph and past the last surface.
     pub fn paragraph_story(&self, surface: usize) -> Option<ParagraphStory> {
         match self.paragraph_surfaces.get(surface)? {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { .. } => Some(ParagraphStory::Body {
                 index: self.body_index_for_surface(surface)?,
             }),
@@ -10934,7 +11024,7 @@ impl WordDocument {
     /// A note with no body reference has no section context.
     pub fn section_index_for_paragraph(&self, paragraph_index: usize) -> Option<usize> {
         let path = match self.paragraph_surfaces.get(paragraph_index)? {
-            ParagraphSurface::Math { .. } => return None,
+            ParagraphSurface::Math(_) => return None,
             ParagraphSurface::Body { path } => path,
             ParagraphSurface::TextBox { host_path, .. } => host_path,
             ParagraphSurface::Note { kind, note_id, .. } => self
@@ -14081,8 +14171,9 @@ impl WordDocument {
         }
 
         Ok(if let Some(source) = self.source_archive.as_deref() {
-            jade_docx_writer::write_docx_preserving_archive(
+            jade_docx_writer::write_docx_preserving_archive_with_parts(
                 source,
+                &package.files,
                 &overrides,
                 &self.removed_parts,
             )?
@@ -14203,7 +14294,8 @@ impl WordDocument {
         }
     }
 
-    /// [`Self::package_state`] moved out, for a caller about to replace it.
+    /// [`Self::package_state`] moved out instead of copied. Call
+    /// [`Self::restore_package_state`] next: it replaces every field.
     fn take_package_state(&mut self) -> PackageStateSnapshot {
         PackageStateSnapshot {
             comments: std::mem::take(&mut self.comments),
@@ -18114,6 +18206,7 @@ impl WordDocument {
             paragraph.runs.extend(tail);
             run_index
         };
+        self.apply_run_font_defaults_at(paragraph_index);
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
         self.rebuild_paragraph_surfaces();
         Ok(inserted_run_index)
@@ -18292,6 +18385,9 @@ impl WordDocument {
             run_index
         };
 
+        // An empty paragraph has no neighbouring run to copy. Resolve the
+        // drawing font as on load, keeping inherited formatting out of rPr.
+        self.apply_run_font_defaults_at(paragraph_index);
         self.sync_paragraph_text_preserving_drawings(paragraph_index);
         self.rebuild_paragraph_surfaces();
         Ok(inserted_run_index)
@@ -18473,26 +18569,15 @@ impl WordDocument {
         raw_omml: &str,
     ) -> Result<(), String> {
         match (self.paragraph_surfaces.get(paragraph).cloned(), run_index) {
-            (
-                Some(ParagraphSurface::Math {
-                    path: Some(path), ..
-                }),
-                _,
-            ) => self.replace_display_equation(paragraph, &path, raw_omml),
-            (
-                Some(ParagraphSurface::Math {
-                    text_box: Some(location),
-                    ..
-                }),
-                _,
-            ) => self.replace_text_box_display_equation(&location, raw_omml),
-            (
-                Some(ParagraphSurface::Math {
-                    note: Some(location),
-                    ..
-                }),
-                _,
-            ) => self.replace_note_display_equation(paragraph, &location, raw_omml),
+            (Some(ParagraphSurface::Math(MathLocation::Body(path))), _) => {
+                self.replace_display_equation(paragraph, &path, raw_omml)
+            }
+            (Some(ParagraphSurface::Math(MathLocation::TextBox(location))), _) => {
+                self.replace_text_box_display_equation(&location, raw_omml)
+            }
+            (Some(ParagraphSurface::Math(MathLocation::Note(location))), _) => {
+                self.replace_note_display_equation(paragraph, &location, raw_omml)
+            }
             (
                 Some(
                     ParagraphSurface::Body { .. }
@@ -18613,7 +18698,7 @@ impl WordDocument {
         // of its XML.
         let ordinal = self.paragraph_surfaces[..surface]
             .iter()
-            .filter(|s| matches!(s, ParagraphSurface::Math { path: Some(_), .. }))
+            .filter(|s| matches!(s, ParagraphSurface::Math(MathLocation::Body(_))))
             .count();
         let raw = self
             .raw_document
@@ -18719,7 +18804,7 @@ impl WordDocument {
         let ordinal = self.paragraph_surfaces[..surface]
             .iter()
             .filter(|candidate| {
-                matches!(candidate, ParagraphSurface::Math { note: Some(other), .. }
+                matches!(candidate, ParagraphSurface::Math(MathLocation::Note(other))
                 if other.kind == location.kind && other.note_id == location.note_id)
             })
             .count();
@@ -23392,7 +23477,7 @@ impl WordDocument {
                     note_id,
                     path,
                 } => Some(Key::Note(*kind, note_id, path)),
-                ParagraphSurface::Math { .. } => None,
+                ParagraphSurface::Math(_) => None,
             }
         }
         let indices: HashMap<_, _> = (0..after.paragraph_count())
@@ -23475,10 +23560,12 @@ impl WordDocument {
                     run_index,
                     ..
                 } => Story::TextBox(host_path, *run_index),
-                ParagraphSurface::Math { text_box, note, .. } => match (text_box, note) {
-                    (Some(location), _) => Story::TextBox(&location.host_path, location.run_index),
-                    (None, Some(location)) => Story::Note(location.kind, &location.note_id),
-                    (None, None) => Story::Main,
+                ParagraphSurface::Math(location) => match location {
+                    MathLocation::TextBox(location) => {
+                        Story::TextBox(&location.host_path, location.run_index)
+                    }
+                    MathLocation::Note(location) => Story::Note(location.kind, &location.note_id),
+                    MathLocation::Body(_) => Story::Main,
                 },
             }
         }
@@ -23507,8 +23594,8 @@ impl WordDocument {
     pub fn story_neighbor(&self, index: usize, forward: bool) -> Option<usize> {
         let hosted = |surface: &ParagraphSurface| match surface {
             ParagraphSurface::Note { .. } | ParagraphSurface::TextBox { .. } => true,
-            ParagraphSurface::Math { text_box, note, .. } => text_box.is_some() || note.is_some(),
-            ParagraphSurface::Body { .. } => false,
+            ParagraphSurface::Math(MathLocation::TextBox(_) | MathLocation::Note(_)) => true,
+            ParagraphSurface::Body { .. } | ParagraphSurface::Math(MathLocation::Body(_)) => false,
         };
         let mut neighbor = index;
         loop {
@@ -26959,7 +27046,7 @@ impl WordDocument {
                 .cloned()
                 .ok_or_else(|| "anchor paragraph is unavailable".to_string())?
             {
-                ParagraphSurface::Math { .. } => {
+                ParagraphSurface::Math(_) => {
                     return Err("insert_table does not support math blocks".to_string())
                 }
                 ParagraphSurface::Body { path } => Some(path),
@@ -27591,19 +27678,89 @@ impl WordDocument {
             .into_iter()
             .nth(index)
             .ok_or_else(|| "no table of contents found to update".to_string())?;
-        if self.validate_field_block(&block)? {
+        self.update_table_of_contents_block(&block, false)
+    }
+
+    /// Windows Word refreshes a dirty TOC on open, even if the saved
+    /// result already has text. A dirty nested PAGEREF is independent.
+    fn refresh_dirty_tables_of_contents(&mut self) {
+        let blocks = self.tables_of_contents();
+        if blocks.is_empty() || self.document_protection().is_some_and(|p| p.enforced) {
+            return;
+        }
+        // In reverse order an inserted entry cannot move an earlier block.
+        for block in blocks.iter().rev() {
+            let Some(raw) = self.raw_document.as_ref() else {
+                return;
+            };
+            let Some(first) = self
+                .paragraph(block.start)
+                .and_then(|p| p.node_id)
+                .and_then(|id| raw.element(id))
+            else {
+                continue;
+            };
+            let mut begin = None;
+            Self::visit_field_markers(first, &mut |marker| {
+                if let FieldMarker::Begin(id, locked) = marker {
+                    begin.get_or_insert((id, locked));
+                }
+            });
+            let Some((id, false)) = begin else { continue };
+            let dirty = raw.element(id).is_some_and(|element| {
+                element.attributes.iter().any(|attr| {
+                    attr.name == "w:dirty" && matches!(attr.value.as_str(), "1" | "true" | "on")
+                })
+            });
+            if !dirty
+                || self
+                    .edit_refusal(
+                        TextPosition::new(block.start, 0),
+                        TextPosition::new(block.end, self.rendered_paragraph_len(block.end)),
+                        true,
+                    )
+                    .is_some()
+            {
+                continue;
+            }
+            // A regeneration can fail after removing the saved result.
+            // Fall back to it atomically, including bookmarks and node IDs.
+            if let Some(snapshot) = self.snapshot() {
+                if self.update_table_of_contents_block(block, true).is_err() {
+                    self.restore_snapshot(snapshot);
+                }
+            }
+        }
+    }
+
+    fn update_table_of_contents_block(
+        &mut self,
+        block: &FieldBlock,
+        on_open: bool,
+    ) -> Result<usize, String> {
+        if self.validate_field_block(block)? {
             return Err("the table of contents is locked".to_string());
         }
         let options = crate::document::parse_toc_switches(&block.instruction);
-        let leader = self.toc_leader(&block);
+        let leader = self.toc_leader(block);
         Self::validate_toc_input(&options, &leader)?;
-        self.replace_field_block_content(&block, |document, start, location, tab_twips| {
+        self.replace_field_block_content(block, |document, start, location, tab_twips| {
+            // The generated page-number tab is half a point inside the
+            // right margin (9350 twips for a 6.5-inch text column).
+            let tab_twips = if on_open {
+                (tab_twips - 10).max(0)
+            } else {
+                tab_twips
+            };
             document.generate_and_insert_toc_at(
                 start,
                 &options,
                 &leader,
                 Some(location),
-                Some(&block.instruction),
+                Some(TocRefresh {
+                    instruction: &block.instruction,
+                    on_open,
+                }),
                 Some(tab_twips),
             )
         })
@@ -27719,7 +27876,7 @@ impl WordDocument {
         options: &TocOptions,
         leader: &str,
         location: Option<(XmlNodeId, usize)>,
-        original_instruction: Option<&str>,
+        refresh: Option<TocRefresh<'_>>,
         tab_twips: Option<i64>,
     ) -> Result<usize, String> {
         Self::validate_toc_input(options, leader)?;
@@ -27805,8 +27962,8 @@ impl WordDocument {
         }
         // Updating the result does not edit the field's code. Keep switches
         // that TocOptions does not model, including general format switches.
-        if let Some(original) = original_instruction {
-            toc_instruction = original.to_string();
+        if let Some(original) = refresh {
+            toc_instruction = original.instruction.to_string();
         }
         // Word does not fail when a generated table of contents collects no
         // headings — it inserts the field with the placeholder result
@@ -27847,24 +28004,38 @@ impl WordDocument {
 
         let tab_pos_twips =
             tab_twips.unwrap_or_else(|| self.field_tab_position_twips_at(body_insert_index));
-        let tab_pos_pt = tab_pos_twips as f32 / 20.0;
 
-        // Build the model paragraphs and the matching raw <w:p> XML fragment.
-        let entry_count = entries.len();
-        let mut model_paragraphs: Vec<Paragraph> = Vec::with_capacity(entry_count);
+        // Word puts the closing field run on a line of its own when it
+        // refreshes a TOC on open. This line contributes to pagination and
+        // bookmark offsets, but is not itself an entry.
+        let separate_end = refresh.is_some_and(|r| r.on_open);
+        let numbered = if options.caption_label.is_none()
+            && !options.use_toc_entry_fields
+            && jade_docx_reader::word_platform::word_layout_platform()
+                == jade_docx_reader::word_platform::WordLayoutPlatform::Windows
+        {
+            self.numbered_toc_headings(&entries)
+        } else {
+            HashMap::new()
+        };
+        let paragraph_count = entries.len() + usize::from(separate_end);
         let mut xml = String::from(
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
         );
         for (index, entry) in entries.iter().enumerate() {
             let is_first = index == 0;
-            let is_last = index + 1 == entry_count;
+            let is_last = index + 1 == paragraph_count;
             let bookmark = entry.bookmark.as_deref().unwrap_or("_Toc0");
             let hide_page_number =
                 entry.hide_page_number || options.hides_page_number_at_level(entry.level);
             let paragraph_style = if options.caption_label.is_some() {
                 "TableofFigures".to_string()
             } else {
-                format!("TOC{}", entry.level)
+                self.styles_part
+                    .as_ref()
+                    .and_then(|styles| styles.toc_paragraph_style_id(entry.level))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("TOC{}", entry.level))
             };
             // `TOC \\s IDENTIFIER` prefixes the page number with the latest
             // matching SEQ result at the source paragraph. Keep that prefix in
@@ -27880,19 +28051,6 @@ impl WordDocument {
                         format!("{}{}", value, sequence.separator.as_deref().unwrap_or("-"))
                     })
             });
-            model_paragraphs.push(Self::build_toc_entry_paragraph(
-                entry,
-                bookmark,
-                tab_pos_pt,
-                TocEntryModelOptions {
-                    leader,
-                    hide_page_number,
-                    hyperlinks: options.hyperlinks,
-                    page_number_separator: page_number_separator.as_deref(),
-                    sequence_page_prefix: sequence_page_prefix.as_deref(),
-                    paragraph_style: &paragraph_style,
-                },
-            ));
             xml.push_str(&Self::build_toc_entry_xml(
                 entry,
                 bookmark,
@@ -27907,15 +28065,19 @@ impl WordDocument {
                     page_number_separator: page_number_separator.as_deref(),
                     sequence_page_prefix: sequence_page_prefix.as_deref(),
                     paragraph_style: &paragraph_style,
+                    heading_number: numbered.get(&entry.paragraph),
                 },
             ));
+        }
+        if separate_end {
+            xml.push_str(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
         }
         xml.push_str("</w:body></w:document>");
         let model_paragraphs = self.read_generated_paragraphs(&xml)?;
 
         // Parse the fragment and lift the generated <w:p> nodes.
         let raw_paragraphs = Self::parse_body_paragraph_nodes(&xml)?;
-        if raw_paragraphs.len() != entry_count || model_paragraphs.len() != entry_count {
+        if raw_paragraphs.len() != paragraph_count || model_paragraphs.len() != paragraph_count {
             return Err("failed to build table-of-contents XML".to_string());
         }
 
@@ -27933,14 +28095,13 @@ impl WordDocument {
                 body.elements
                     .insert(insert_at + offset, BodyElement::from_paragraph(paragraph));
             }
-            // The bookmarks after the contents — the headings' among them —
-            // move down with their paragraphs.
+            // The bookmarks after the contents move down with their paragraphs.
             for bookmark in &mut document.bookmarks {
                 if bookmark.start_paragraph >= insert_at {
-                    bookmark.start_paragraph += entry_count;
+                    bookmark.start_paragraph += paragraph_count;
                 }
                 if bookmark.end_paragraph >= insert_at {
-                    bookmark.end_paragraph += entry_count;
+                    bookmark.end_paragraph += paragraph_count;
                 }
             }
         }
@@ -27954,7 +28115,7 @@ impl WordDocument {
             Self::rebuild_section_ranges(document);
         }
         self.rebuild_paragraph_surfaces();
-        Ok(entry_count)
+        Ok(entries.len())
     }
 
     /// Inserts a `TOC` field whose only result is the placeholder line
@@ -28094,75 +28255,115 @@ impl WordDocument {
         }
     }
 
-    /// Builds the model paragraph for a single TOC entry: heading text, the
-    /// default tab or `\p` separator, and a `PAGEREF` page-number run. When
-    /// enabled, all three pieces carry the entry hyperlink.
-    fn build_toc_entry_paragraph(
-        entry: &TocEntry,
-        bookmark: &str,
-        tab_pos_pt: f32,
-        options: TocEntryModelOptions,
-    ) -> Paragraph {
-        let hyperlink = options.hyperlinks.then(|| RunHyperlink {
-            anchor: Some(bookmark.to_string()),
-            ..RunHyperlink::default()
-        });
-        let mut text_run = blank_run(&entry.text);
-        text_run.hyperlink = hyperlink.clone();
-        let mut runs = vec![text_run];
-        let mut tabs = Vec::new();
-        if !options.hide_page_number {
-            let mut separator_run = blank_run(options.page_number_separator.unwrap_or("\t"));
-            separator_run.hyperlink = hyperlink.clone();
-            let sequence_run = options.sequence_page_prefix.map(|prefix| {
-                let mut run = blank_run(prefix);
-                run.hyperlink = hyperlink.clone();
-                run
-            });
-            let mut page_run = blank_run("");
-            page_run.field = Some(RunField {
-                word_mac_body_result: None,
-                kind: RunFieldKind::PageRef {
-                    name: bookmark.to_string(),
-                    hyperlink: options.hyperlinks,
-                    relative_position: false,
-                },
-                cached_text: Some("1".to_string()),
-                source_field_id: None,
-                resolved_value: None,
-            });
-            page_run.hyperlink = hyperlink;
-            runs.push(separator_run);
-            if let Some(sequence_run) = sequence_run {
-                runs.push(sequence_run);
-            }
-            runs.push(page_run);
-            // A custom `\p` separator replaces the complete default tab
-            // presentation, including its right alignment and dot leader.
-            if options.page_number_separator.is_none() {
-                tabs.push(TabStop {
-                    kind: Some("right".to_string()),
-                    position: Some(tab_pos_pt),
-                    leader: Some(options.leader.to_string()),
+    /// Walk all lists in document order, including items outside the
+    /// TOC. Only headings acquire a number in their generated text.
+    fn numbered_toc_headings(&self, entries: &[TocEntry]) -> HashMap<usize, TocHeadingNumber> {
+        let mut result = HashMap::new();
+        let Some(doc) = self.document.as_ref() else {
+            return result;
+        };
+        let (Some(body), Some(numbering)) = (&doc.body, self.numbering_part.as_ref()) else {
+            return result;
+        };
+        let wanted: HashSet<_> = entries.iter().map(|e| e.paragraph).collect();
+        let mut counter = NumberingCounter::new();
+        let mut labels = HashMap::new();
+        for (i, element) in body.elements.iter().enumerate() {
+            Self::count_list_labels(
+                element,
+                numbering,
+                &mut counter,
+                wanted.contains(&i).then_some(i),
+                &mut labels,
+                true,
+            );
+        }
+        if labels.is_empty() {
+            return result;
+        }
+        // The built-in TOC styles progress by one Japanese character.
+        // A document can replace the stops, including with zero indents.
+        const STEP: i64 = 210;
+        let styles = self.styles_part.as_ref();
+        let levels: Vec<_> = (1_u8..=9)
+            .map(|level| {
+                let indent = styles.and_then(|s| s.toc_level_indent(level));
+                let left = indent.as_ref().map_or(i64::from(level - 1) * STEP, |i| {
+                    (i.physical_left(false).unwrap_or_default() * 20.0).round() as i64
                 });
-            }
+                let chars = indent
+                    .and_then(|i| i.physical_left_chars(false))
+                    .map(|chars| i64::from(chars) * STEP / 100);
+                (left, chars)
+            })
+            .collect();
+        for entry in entries {
+            let index = entry.paragraph;
+            let Some(label) = labels.remove(&index).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(props) = body
+                .elements
+                .get(index)
+                .and_then(BodyElement::as_paragraph)
+                .and_then(|p| p.properties.as_ref())
+                .and_then(|p| p.numbering.as_ref())
+            else {
+                continue;
+            };
+            let info = props
+                .list_id()
+                .and_then(|id| numbering.get_level_info(id, props.level?));
+            let Some(info) = info else { continue };
+            let Some(&(left, chars)) = levels.get(usize::from(entry.level.saturating_sub(1)))
+            else {
+                continue;
+            };
+            let fonts = info.run_props.as_ref().and_then(|r| r.fonts.clone());
+            let tab = if info.suffix.as_deref().is_none_or(|s| s == "tab") {
+                let declared = styles
+                    .and_then(|s| s.resolve_run_properties(s.toc_paragraph_style_id(entry.level)?));
+                let east_asia = fonts
+                    .as_ref()
+                    .and_then(|f| f.east_asia.as_deref())
+                    .or_else(|| declared.as_ref()?.fonts.as_ref()?.east_asia.as_deref());
+                let style = styles.and_then(|s| {
+                    let label_style = fonts.clone().map(|f| RunProperties {
+                        fonts: Some(f),
+                        ..Default::default()
+                    });
+                    s.resolve_effective_run_properties(
+                        s.toc_paragraph_style_id(entry.level),
+                        label_style.as_ref(),
+                    )
+                });
+                let width = crate::windows_toc_label_width_twips(style.as_ref(), east_asia, &label);
+                let edge = chars.unwrap_or(left) + width + STEP;
+                Some(
+                    levels
+                        .iter()
+                        .map(|&(pos, _)| pos)
+                        .filter(|&pos| pos > edge)
+                        .min()
+                        .unwrap_or_else(|| (edge / STEP + 1) * STEP),
+                )
+            } else {
+                None
+            };
+            result.insert(
+                index,
+                TocHeadingNumber {
+                    label,
+                    fonts,
+                    tab,
+                    left: chars,
+                },
+            );
         }
-        Paragraph {
-            runs,
-            properties: Some(ParagraphProperties {
-                style: Some(options.paragraph_style.into()),
-                tabs,
-                ..ParagraphProperties::default()
-            }),
-            node_id: None,
-            comment_ranges: Vec::new(),
-            comment_markers: Vec::new(),
-        }
+        result
     }
 
-    /// Builds the raw `<w:p>` XML for a single TOC entry. The first entry opens
-    /// the `TOC` field (begin/instr/separate) and the last closes it (end), so
-    /// the generated block round-trips as a recognizable TOC field.
+    /// Build the entry's result and its share of the enclosing field.
     fn build_toc_entry_xml(
         entry: &TocEntry,
         bookmark: &str,
@@ -28171,7 +28372,36 @@ impl WordDocument {
         field_options: TocEntryFieldOptions,
     ) -> String {
         let bm = xml_escape_attr(bookmark);
-        let text_runs = toc_entry_text_runs_xml(&entry.text);
+        let mut text_runs = String::new();
+        let mut indent = String::new();
+        let mut stops = String::new();
+        if let Some(number) = field_options.heading_number {
+            // List typography belongs to the label. The tab and heading
+            // text use the TOC paragraph's own font slots.
+            text_runs.push_str("<w:r>");
+            if let Some(fonts) = number.fonts.as_ref().filter(|f| !f.is_empty()) {
+                text_runs.push_str("<w:rPr><w:rFonts");
+                for (name, value) in Self::run_font_attributes(fonts) {
+                    if let Some(value) = value {
+                        text_runs.push_str(&format!(r#" {name}="{}""#, xml_escape_attr(value)));
+                    }
+                }
+                text_runs.push_str("/></w:rPr>");
+            }
+            text_runs.push_str("<w:t xml:space=\"preserve\">");
+            text_runs.push_str(&xml_escape_text(&number.label));
+            text_runs.push_str("</w:t></w:r>");
+            if let Some(left) = number.left {
+                indent = format!(r#"<w:ind w:left="{left}"/>"#);
+            }
+            if let Some(pos) = number.tab {
+                stops = format!(r#"<w:tab w:val="left" w:pos="{pos}"/>"#);
+                text_runs.push_str("<w:r><w:tab/></w:r>");
+            } else {
+                text_runs.push_str("<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+            }
+        }
+        text_runs.push_str(&toc_entry_text_runs_xml(&entry.text));
         let field_begin = if field_options.is_first {
             format!(
                 "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
@@ -28187,15 +28417,16 @@ impl WordDocument {
         } else {
             String::new()
         };
-        let tabs = if field_options.hide_page_number
-            || field_options.page_number_separator.is_some()
-        {
+        if !field_options.hide_page_number && field_options.page_number_separator.is_none() {
+            stops.push_str(&format!(
+                "<w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{tab_pos_twips}\"/>",
+                field_options.leader
+            ));
+        }
+        let tabs = if stops.is_empty() {
             String::new()
         } else {
-            format!(
-                "<w:tabs><w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{tab_pos_twips}\"/></w:tabs>",
-                field_options.leader
-            )
+            format!("<w:tabs>{stops}</w:tabs>")
         };
         let page_number = if field_options.hide_page_number {
             String::new()
@@ -28236,7 +28467,7 @@ impl WordDocument {
         };
         format!(
             "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>\
-             {tabs}</w:pPr>\
+             {tabs}{indent}</w:pPr>\
              {begin}\
              {entry_contents}\
              {end}</w:p>",
@@ -38425,16 +38656,25 @@ impl WordDocument {
         }
     }
 
+    /// [`Self::surface_body_element`] of paragraph surface `index`.
+    pub(crate) fn containing_body_index(&self, index: usize) -> Option<usize> {
+        self.paragraph_surfaces
+            .get(index)
+            .and_then(Self::surface_body_element)
+    }
+
     /// The top-level body element that holds a surface, a text box counting
     /// with the paragraph it hangs from; `None` for a note.
     fn surface_body_element(surface: &ParagraphSurface) -> Option<usize> {
         let path = match surface {
-            ParagraphSurface::Body { path } => path,
+            ParagraphSurface::Body { path } | ParagraphSurface::Math(MathLocation::Body(path)) => {
+                path
+            }
             ParagraphSurface::TextBox { host_path, .. } => host_path,
-            ParagraphSurface::Math { path, text_box, .. } => path
-                .as_ref()
-                .or_else(|| text_box.as_ref().map(|location| &location.host_path))?,
-            ParagraphSurface::Note { .. } => return None,
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => &location.host_path,
+            ParagraphSurface::Note { .. } | ParagraphSurface::Math(MathLocation::Note(_)) => {
+                return None
+            }
         };
         match path.first() {
             Some(PathEntry::Element(index)) => Some(*index),
@@ -38647,21 +38887,15 @@ impl WordDocument {
     pub fn math_paragraph(&self, surface: usize) -> Option<&MathParagraph> {
         let document = self.document.as_ref()?;
         match self.paragraph_surfaces.get(surface)? {
-            ParagraphSurface::Math {
-                path: Some(path), ..
-            } => Self::locate_math(&document.body.as_ref()?.elements, path),
-            ParagraphSurface::Math {
-                text_box: Some(location),
-                ..
-            } => {
+            ParagraphSurface::Math(MathLocation::Body(path)) => {
+                Self::locate_math(&document.body.as_ref()?.elements, path)
+            }
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => {
                 let text_box =
                     Self::locate_text_box(document, &location.host_path, location.run_index)?;
                 Self::locate_math(&text_box.blocks, &location.block_path)
             }
-            ParagraphSurface::Math {
-                note: Some(location),
-                ..
-            } => {
+            ParagraphSurface::Math(MathLocation::Note(location)) => {
                 let note = location.kind.notes(document).get(&location.note_id)?;
                 Self::locate_math(&note.body, &location.path)
             }
@@ -38696,7 +38930,7 @@ impl WordDocument {
     pub(crate) fn is_math_surface(&self, index: usize) -> bool {
         matches!(
             self.paragraph_surfaces.get(index),
-            Some(ParagraphSurface::Math { .. })
+            Some(ParagraphSurface::Math(_))
         )
     }
 
@@ -39398,7 +39632,38 @@ impl WordDocument {
         ))
     }
 
+    // On ordinary body text both coordinate systems count the same UTF-8
+    // bytes. Check once instead of collecting marks, objects and field spans
+    // separately (including the lock on the field display cache).
+    fn plain_body_text_len(&self, index: usize) -> Option<usize> {
+        if !matches!(
+            self.paragraph_surfaces.get(index),
+            Some(ParagraphSurface::Body { .. })
+        ) {
+            return None;
+        }
+        let mut len = 0;
+        for run in &self.paragraph(index)?.runs {
+            if run.field.is_some()
+                || run.math.is_some()
+                || run.image.is_some()
+                || run.text_box.is_some()
+                || !run.footnote_reference_ids.is_empty()
+                || !run.endnote_reference_ids.is_empty()
+            {
+                return None;
+            }
+            len += run.text.len();
+        }
+        Some(len)
+    }
+
     pub fn rendered_to_model_text_position(&self, position: TextPosition) -> TextPosition {
+        if position.offset <= isize::MAX as usize
+            && self.plain_body_text_len(position.paragraph).is_some()
+        {
+            return position;
+        }
         self.rendered_to_model_base(self.without_field_display(position).0)
     }
 
@@ -39865,6 +40130,9 @@ impl WordDocument {
     /// the very end ("Hello¹"), which `model_to_rendered_text_position` keeps
     /// in front of the caret, so the caret Word puts after the mark is valid.
     pub fn rendered_paragraph_len(&self, index: usize) -> usize {
+        if let Some(len) = self.plain_body_text_len(index) {
+            return len;
+        }
         let Some(len) = self.paragraph(index).map(paragraph_text_len) else {
             return 0;
         };
@@ -39893,6 +40161,11 @@ impl WordDocument {
     }
 
     pub fn model_to_rendered_text_position(&self, position: TextPosition) -> TextPosition {
+        if position.offset <= isize::MAX as usize
+            && self.plain_body_text_len(position.paragraph).is_some()
+        {
+            return position;
+        }
         let base = self.model_to_rendered_base(position);
         let extra = self.field_display_extra(position.paragraph, position.offset, false);
         TextPosition::new(
@@ -40289,7 +40562,7 @@ impl WordDocument {
                 .any(|entry| matches!(entry, PathEntry::TableCell { .. }))
         };
         match surface {
-            ParagraphSurface::Math { .. } => false,
+            ParagraphSurface::Math(_) => false,
             ParagraphSurface::Body { path } => contains_table_path(path),
             ParagraphSurface::TextBox { host_path, .. } => contains_table_path(host_path),
             ParagraphSurface::Note { path, .. } => contains_table_path(path),
@@ -40362,7 +40635,7 @@ impl WordDocument {
         surface: &ParagraphSurface,
     ) -> Option<&'a Paragraph> {
         match surface {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { path } => {
                 let body = doc.body.as_ref()?;
                 Self::locate_paragraph(&body.elements, path)
@@ -40389,7 +40662,7 @@ impl WordDocument {
     pub fn paragraph_mut(&mut self, index: usize) -> Option<&mut Paragraph> {
         let surface = self.paragraph_surfaces.get(index)?;
         match surface {
-            ParagraphSurface::Math { .. } => None,
+            ParagraphSurface::Math(_) => None,
             ParagraphSurface::Body { path } => {
                 let doc = self.document.as_mut().map(Rc::make_mut)?;
                 let body = doc.body.as_mut()?;
@@ -40425,10 +40698,7 @@ impl WordDocument {
     fn surface_text_box_host(surface: &ParagraphSurface) -> Option<&[PathEntry]> {
         match surface {
             ParagraphSurface::TextBox { host_path, .. } => Some(host_path),
-            ParagraphSurface::Math {
-                text_box: Some(location),
-                ..
-            } => Some(&location.host_path),
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => Some(&location.host_path),
             _ => None,
         }
     }
@@ -40445,14 +40715,26 @@ impl WordDocument {
     }
 
     pub fn remove_paragraph_at(&mut self, index: usize) -> bool {
-        let surface = match self.paragraph_surfaces.get(index).cloned() {
+        self.remove_paragraph_at_impl(index, true)
+    }
+
+    /// Remove a split-off body paragraph while its edit journal still
+    /// owns the corresponding XML insertion. Rolling back that insertion
+    /// will remove the element and restore all the original node bindings.
+    pub(crate) fn remove_body_paragraph_before_xml_rollback(&mut self, index: usize) -> bool {
+        debug_assert!(self.is_body_paragraph_surface(index));
+        self.remove_paragraph_at_impl(index, false)
+    }
+
+    fn remove_paragraph_at_impl(&mut self, index: usize, update_body_xml: bool) -> bool {
+        let surface = match self.paragraph_surfaces.get(index) {
             Some(surface) => surface,
             None => return false,
         };
 
         let mut removed_top_level = None;
         let removed = match surface {
-            ParagraphSurface::Math { .. } => false,
+            ParagraphSurface::Math(_) => false,
             ParagraphSurface::Body { path } => {
                 // A plain top-level removal leaves the existing surface order
                 // intact. Notes may change their placement or cross-references,
@@ -40482,25 +40764,25 @@ impl WordDocument {
                         removed_top_level = Some(*body_index);
                     }
                 }
-                let Some(doc) = self.document_mut() else {
+                let Some(doc) = self.document.as_mut().map(Rc::make_mut) else {
                     return false;
                 };
                 let Some(body) = doc.body.as_mut() else {
                     return false;
                 };
                 let previous_body_len = body.elements.len();
-                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, &path);
+                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, path);
                 // An ordinary paragraph shifts the existing ranges. If a
                 // section break or the last block of a section went away,
                 // derive the new sections and their inherited properties.
                 if path.len() == 1
                     && !removed_top_level.is_some_and(|body_index| {
-                        Self::shift_sections_after_body_removal(doc, body_index, previous_body_len)
+                        Self::shift_section_ranges(doc, body_index, previous_body_len, -1)
                     })
                 {
                     Self::rebuild_section_ranges(doc);
                 }
-                if let Some(node_id) = removed_id {
+                if let Some(node_id) = removed_id.filter(|_| update_body_xml) {
                     if let Some(raw) = self.raw_document.as_mut() {
                         if let Some(node_path) = raw.path(node_id) {
                             // `remove_node` already rebuilds the node index
@@ -40522,13 +40804,13 @@ impl WordDocument {
                 // model alone lost it on screen and saved it, so joining two
                 // paragraphs wrote the second one's text twice.
                 let element_ids = self.text_box_paragraph_element_ids(index);
-                let Some(doc) = self.document_mut() else {
+                let Some(doc) = self.document.as_mut().map(Rc::make_mut) else {
                     return false;
                 };
-                let Some(text_box) = Self::locate_text_box_mut(doc, &host_path, run_index) else {
+                let Some(text_box) = Self::locate_text_box_mut(doc, host_path, *run_index) else {
                     return false;
                 };
-                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, &block_path);
+                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, block_path);
                 if removed.is_some() {
                     Self::refresh_text_box_text(text_box);
                 }
@@ -40546,6 +40828,9 @@ impl WordDocument {
                 note_id,
                 path,
             } => {
+                // Editing the note's XML also mutates the surface index.
+                // Only note removal needs a path that outlives the borrow.
+                let (kind, note_id, path) = (*kind, note_id.clone(), path.clone());
                 let Some((ordinal, count)) = self.document.as_ref().and_then(|doc| {
                     let note = kind.notes(doc).get(&note_id)?;
                     let ordinal = Self::paragraph_ordinal_for_path(&note.body, &path)?;
@@ -40638,34 +40923,26 @@ impl WordDocument {
         surface_index: usize,
         body_index: usize,
     ) -> bool {
-        let Ok(body_surface) = self.body_surface_indices.binary_search(&surface_index) else {
+        let Some(body_surface) = self.body_index_for_surface(surface_index) else {
             return false;
         };
+        let only_body = self.body_surface_indices.len() == self.paragraph_surfaces.len();
         self.paragraph_surfaces.remove(surface_index);
         for surface in &mut self.paragraph_surfaces[surface_index..] {
-            let path = match surface {
-                ParagraphSurface::Body { path }
-                | ParagraphSurface::Math {
-                    path: Some(path),
-                    text_box: None,
-                    note: None,
-                } => path,
-                ParagraphSurface::TextBox { host_path, .. } => host_path,
-                ParagraphSurface::Math {
-                    text_box: Some(location),
-                    ..
-                } => &mut location.host_path,
-                _ => continue,
-            };
-            if let Some(PathEntry::Element(index)) = path.first_mut() {
+            if let Some([PathEntry::Element(index), ..]) = Self::surface_body_path_mut(surface) {
                 if *index > body_index {
                     *index -= 1;
                 }
             }
         }
-        self.body_surface_indices.remove(body_surface);
-        for index in &mut self.body_surface_indices[body_surface..] {
-            *index -= 1;
+        if only_body {
+            // In a body-only document the ordinal map is 0..len.
+            self.body_surface_indices.pop();
+        } else {
+            self.body_surface_indices.remove(body_surface);
+            for index in &mut self.body_surface_indices[body_surface..] {
+                *index -= 1;
+            }
         }
         self.text_metrics_cache.get_mut().invalidate_all();
         true
@@ -41560,7 +41837,7 @@ impl WordDocument {
         };
 
         match surface {
-            ParagraphSurface::Math { .. } => false,
+            ParagraphSurface::Math(_) => false,
             ParagraphSurface::Body { .. } => {
                 let Some(body_index) = self.body_index_for_surface(index) else {
                     return false;
@@ -41613,8 +41890,13 @@ impl WordDocument {
                     let head_runs = Self::locate_paragraph(&body.elements, &original_path)
                         .map(Self::split_head_run_ids)
                         .unwrap_or_default();
-                    if result.body_insert_index.is_some() {
-                        Self::rebuild_section_ranges(doc);
+                    if let Some(inserted) = result.body_insert_index {
+                        // The original paragraph mark, including its section break,
+                        // moves to the tail. Extend the section containing the head.
+                        let previous_len = body.elements.len() - 1;
+                        if !Self::shift_section_ranges(doc, inserted - 1, previous_len, 1) {
+                            Self::rebuild_section_ranges(doc);
+                        }
                     }
 
                     (result.source_node_id, head_runs)
@@ -41983,15 +42265,6 @@ impl WordDocument {
             &original_host_path,
             &mut original_text_boxes,
         );
-        // An equation in a text box is listed as a math surface, which names
-        // no host: the patch below cannot tell it from what follows the
-        // paragraph, kept it, and listed it twice.
-        if original_text_boxes
-            .iter()
-            .any(|surface| matches!(surface, ParagraphSurface::Math { .. }))
-        {
-            return false;
-        }
 
         let Some(body_index) = self.body_index_for_surface(surface_index) else {
             return false;
@@ -41999,10 +42272,7 @@ impl WordDocument {
         let start = surface_index + 1;
         let suffix = self.paragraph_surfaces[start..]
             .iter()
-            .position(|surface| {
-                !matches!(surface, ParagraphSurface::TextBox { host_path, .. }
-                    if host_path.as_slice() == original_path)
-            })
+            .position(|surface| Self::surface_text_box_host(surface) != Some(original_path))
             .map(|offset| start + offset)
             .unwrap_or(self.paragraph_surfaces.len());
         let mut new_text_boxes = Vec::new();
@@ -42011,14 +42281,47 @@ impl WordDocument {
         let tail_surface = start + original_text_boxes.len();
         let removed = suffix - start;
         let added = original_text_boxes.len() + 1 + new_text_boxes.len();
-        for surface in &mut self.paragraph_surfaces[suffix..] {
-            Self::bump_surface_path_after_insert(surface, prefix, insert_index);
+        // Every later top-level host moves by one. In a table only
+        // siblings in the same cell and their descendants move.
+        let rest = &mut self.paragraph_surfaces[suffix..];
+        if prefix.is_empty() {
+            for surface in rest {
+                if let Some([PathEntry::Element(index), ..]) = Self::surface_body_path_mut(surface)
+                {
+                    debug_assert!(*index >= insert_index);
+                    *index += 1;
+                }
+            }
+        } else {
+            for surface in rest {
+                if let Some(path) = Self::surface_body_path_mut(surface) {
+                    if !path.starts_with(prefix) {
+                        continue;
+                    }
+                    if let Some(PathEntry::Element(index)) = path.get_mut(prefix.len()) {
+                        if *index >= insert_index {
+                            *index += 1;
+                        }
+                    }
+                }
+            }
         }
-        let replacement = original_text_boxes
-            .into_iter()
-            .chain(std::iter::once(ParagraphSurface::Body { path: new_path }))
-            .chain(new_text_boxes);
-        drop(self.paragraph_surfaces.splice(start..suffix, replacement));
+        let tail = ParagraphSurface::Body { path: new_path };
+        if removed == 0 && added == 1 {
+            let len = self.paragraph_surfaces.len();
+            self.paragraph_surfaces.insert(start, tail);
+            if self.body_surface_indices.len() == len {
+                // A split without auxiliary stories extends the identity map.
+                self.body_surface_indices.push(len);
+                return true;
+            }
+        } else {
+            let replacement = original_text_boxes
+                .into_iter()
+                .chain(std::iter::once(tail))
+                .chain(new_text_boxes);
+            drop(self.paragraph_surfaces.splice(start..suffix, replacement));
+        }
 
         // The replacement range previously held only text-box surfaces. Keep
         // the body prefix and rebase the ordinals' surface indices after it.
@@ -42030,37 +42333,18 @@ impl WordDocument {
         true
     }
 
-    fn bump_surface_path_after_insert(
-        surface: &mut ParagraphSurface,
-        prefix: &[PathEntry],
-        insert_index: usize,
-    ) {
+    fn surface_body_path_mut(surface: &mut ParagraphSurface) -> Option<&mut [PathEntry]> {
         match surface {
-            ParagraphSurface::Math { .. } => {}
-            ParagraphSurface::Body { path } => {
-                Self::bump_path_after_insert(path, prefix, insert_index);
+            ParagraphSurface::Body { path } | ParagraphSurface::Math(MathLocation::Body(path)) => {
+                Some(path)
             }
-            ParagraphSurface::TextBox { host_path, .. } => {
-                Self::bump_path_after_insert(host_path, prefix, insert_index);
+            ParagraphSurface::TextBox { host_path, .. } => Some(host_path),
+            ParagraphSurface::Math(MathLocation::TextBox(location)) => {
+                Some(&mut location.host_path)
             }
-            ParagraphSurface::Note { .. } => {}
+            _ => None,
         }
     }
-
-    fn bump_path_after_insert(path: &mut [PathEntry], prefix: &[PathEntry], insert_index: usize) {
-        if path.len() <= prefix.len() {
-            return;
-        }
-        if !path.iter().take(prefix.len()).eq(prefix.iter()) {
-            return;
-        }
-        if let Some(PathEntry::Element(idx)) = path.get_mut(prefix.len()) {
-            if *idx >= insert_index {
-                *idx = idx.saturating_add(1);
-            }
-        }
-    }
-
     /// Locates the mutable container that owns the paragraph referenced by the
     /// zero-based `remaining` counter, returning both the owning vector pointer
     /// and the element index.
@@ -42407,14 +42691,19 @@ impl WordDocument {
     }
 
     pub(crate) fn rebuild_section_ranges(document: &mut Document) {
-        document.sections = Self::section_ranges(document);
+        Self::fill_section_ranges(
+            document.body.as_ref(),
+            document.default_section.as_ref(),
+            &mut document.sections,
+        );
         document.sync_page_settings_with_first_section();
     }
 
-    fn shift_sections_after_body_removal(
+    fn shift_section_ranges(
         document: &mut Document,
         body_index: usize,
         previous_body_len: usize,
+        delta: isize,
     ) -> bool {
         if document
             .sections
@@ -42433,94 +42722,70 @@ impl WordDocument {
         else {
             return false;
         };
-        if section.start > body_index || section.end - section.start == 1 {
+        if section.start > body_index || delta < 0 && section.end - section.start == 1 {
             return false;
         }
-        section.end -= 1;
+        section.end = section.end.saturating_add_signed(delta);
         for range in following {
-            range.start -= 1;
-            range.end -= 1;
+            range.start = range.start.saturating_add_signed(delta);
+            range.end = range.end.saturating_add_signed(delta);
         }
         document.sync_page_settings_with_first_section();
         true
     }
 
+    #[cfg(any(test, debug_assertions))]
     fn section_ranges(document: &Document) -> Vec<SectionRange> {
-        let Some(body) = document.body.as_ref() else {
-            return Vec::new();
+        let mut sections = Vec::new();
+        Self::fill_section_ranges(
+            document.body.as_ref(),
+            document.default_section.as_ref(),
+            &mut sections,
+        );
+        sections
+    }
+
+    fn fill_section_ranges(
+        body: Option<&Body>,
+        default_section: Option<&SectionProperties>,
+        sections: &mut Vec<SectionRange>,
+    ) {
+        // Insert and undo often rebuild the same ranges. Keep their storage,
+        // and clone each section's properties only into its final range.
+        sections.clear();
+        let Some(body) = body else {
+            return;
         };
 
-        if body.elements.is_empty() {
-            return Vec::new();
+        let mut start = 0;
+        for (index, element) in body.elements.iter().enumerate() {
+            let BodyElement::Paragraph(paragraph) = element else {
+                continue;
+            };
+            let Some(section) = paragraph
+                .properties
+                .as_ref()
+                .and_then(|props| props.section.as_ref())
+            else {
+                continue;
+            };
+            let end = index + 1;
+            sections.push(SectionRange {
+                start,
+                end,
+                properties: Some(section.clone()),
+            });
+            start = end;
         }
 
-        struct TempSection {
-            start: usize,
-            end: usize,
-            props: Option<SectionProperties>,
-        }
-
-        let mut segments: Vec<TempSection> = Vec::new();
-        let mut start_idx = 0usize;
-
-        for (idx, element) in body.elements.iter().enumerate() {
-            if let BodyElement::Paragraph(paragraph) = element {
-                if let Some(section_props) = paragraph
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.section.clone())
-                {
-                    segments.push(TempSection {
-                        start: start_idx,
-                        end: idx + 1,
-                        props: Some(section_props),
-                    });
-                    start_idx = idx + 1;
-                }
-            }
-        }
-
-        if start_idx < body.elements.len() {
-            segments.push(TempSection {
-                start: start_idx,
+        // Only an unterminated tail takes the body-level w:sectPr.
+        if start < body.elements.len() {
+            sections.push(SectionRange {
+                start,
                 end: body.elements.len(),
-                props: None,
+                properties: default_section.cloned(),
             });
         }
-
-        if segments.is_empty() {
-            segments.push(TempSection {
-                start: 0,
-                end: body.elements.len(),
-                props: None,
-            });
-        }
-
-        let mut section_ranges: Vec<SectionRange> = vec![SectionRange::default(); segments.len()];
-        let mut next_props = document.default_section.clone();
-
-        for index in (0..segments.len()).rev() {
-            let segment = &segments[index];
-            let mut effective_props = match &segment.props {
-                Some(props) => {
-                    next_props = Some(props.clone());
-                    Some(props.clone())
-                }
-                None => next_props.clone(),
-            };
-
-            if effective_props.is_none() {
-                effective_props = next_props.clone();
-            }
-
-            section_ranges[index] = SectionRange {
-                start: segment.start,
-                end: segment.end,
-                properties: effective_props,
-            };
-        }
-
-        section_ranges
     }
 
     /// Splits the run sequence at `offset`, returning the trailing runs while
@@ -42894,40 +43159,56 @@ impl WordDocument {
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
-        let mut original = raw.element(paragraph_id).cloned()?;
-        let (mut head_children, tail_children) = Self::split_paragraph_anchor_children(
-            raw,
-            &original.children,
-            offset,
-            objects_before,
-            head_runs,
-        );
-        // The tail keeps the original paragraph mark: its section break (see
-        // the model split) and its revision.
-        Self::remove_original_mark_properties_from_paragraph_children(&mut head_children);
-        if let Some(source) = raw.element_mut(paragraph_id) {
-            source.children = head_children;
+        let original = raw.element(paragraph_id)?;
+        // Runs are templates for the later text sync. With no anchors or
+        // wrappers to partition, the head already has the right templates.
+        // Clone only the tail, before changing the original paragraph mark.
+        let (head_children, tail) = if original.children.iter().all(|child| {
+            matches!(child, XmlNode::Element(element) if matches!(element.name.as_str(), "w:r" | "w:pPr"))
+        }) {
+            (None, original.clone())
+        } else {
+            let (head, children) = Self::split_paragraph_anchor_children(
+                raw,
+                &original.children,
+                offset,
+                objects_before,
+                head_runs,
+            );
+            (Some(head), XmlElement {
+                id: paragraph_id,
+                name: original.name.clone(),
+                attributes: original.attributes.clone(),
+                children,
+            })
+        };
+
+        let head = raw.element_mut(paragraph_id)?;
+        if let Some(children) = head_children {
+            head.children = children;
         }
-        original.children = tail_children;
-        let tail = original.clone();
+        // The tail keeps the original paragraph mark, its section break and revision.
+        Self::remove_original_mark_properties_from_paragraph_children(&mut head.children);
         let insert_index = path
             .as_slice()
             .last()
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
+        let mut copies = HashMap::new();
         let new_node_id = raw
-            .insert_node(parent_id, insert_index, XmlNode::Element(original))
+            .insert_node_with_ids(
+                parent_id,
+                insert_index,
+                XmlNode::Element(tail),
+                |source, copy| {
+                    copies.insert(source, copy);
+                },
+            )
             .ok()
             .flatten()?;
         if let Some(element) = raw.element_mut(new_node_id) {
             Self::refresh_paragraph_identity(element);
-        }
-        // Insertion gives the copy fresh ids and leaves its shape alone, so
-        // walking both in step pairs every element with its copy.
-        let mut copies = HashMap::new();
-        if let Some(copy) = raw.element(new_node_id) {
-            Self::pair_copied_element_ids(&tail, copy, &mut copies);
         }
         Some((new_node_id, SplitTailCopies { copies }))
     }
@@ -42940,19 +43221,6 @@ impl WordDocument {
                 .iter()
                 .find_map(|child| Self::find_element_node(child, id)),
             _ => None,
-        }
-    }
-
-    fn pair_copied_element_ids(
-        original: &XmlElement,
-        copy: &XmlElement,
-        pairs: &mut HashMap<XmlNodeId, XmlNodeId>,
-    ) {
-        pairs.insert(original.id, copy.id);
-        for (original, copy) in original.children.iter().zip(&copy.children) {
-            if let (XmlNode::Element(original), XmlNode::Element(copy)) = (original, copy) {
-                Self::pair_copied_element_ids(original, copy, pairs);
-            }
         }
     }
 
@@ -44766,14 +45034,8 @@ impl WordDocument {
         let same_boxes = !another_box_follows
             && current.iter().zip(&hosted).all(|pair| match pair {
                 (
-                    ParagraphSurface::Math {
-                        text_box: Some(current),
-                        ..
-                    },
-                    ParagraphSurface::Math {
-                        text_box: Some(updated),
-                        ..
-                    },
+                    ParagraphSurface::Math(MathLocation::TextBox(current)),
+                    ParagraphSurface::Math(MathLocation::TextBox(updated)),
                 ) => {
                     current.host_path == updated.host_path
                         && current.block_path == updated.block_path
@@ -44887,7 +45149,7 @@ impl WordDocument {
         };
 
         match surface {
-            ParagraphSurface::Math { .. } => return,
+            ParagraphSurface::Math(_) => return,
             ParagraphSurface::Body { .. } => {
                 let paragraph_ptr = match self.paragraph_mut(paragraph_index) {
                     Some(paragraph) => paragraph as *mut Paragraph,
@@ -48494,6 +48756,25 @@ impl WordDocument {
         }
     }
 
+    fn run_font_attributes(fonts: &RunFonts) -> [(&'static str, Option<&str>); 9] {
+        let hint = fonts.hint.as_ref().map(|hint| match hint {
+            FontHint::Default => "default",
+            FontHint::EastAsia => "eastAsia",
+            FontHint::Complex => "cs",
+        });
+        [
+            ("w:ascii", fonts.ascii.as_deref()),
+            ("w:hAnsi", fonts.h_ansi.as_deref()),
+            ("w:eastAsia", fonts.east_asia.as_deref()),
+            ("w:cs", fonts.complex.as_deref()),
+            ("w:asciiTheme", fonts.ascii_theme.as_deref()),
+            ("w:hAnsiTheme", fonts.h_ansi_theme.as_deref()),
+            ("w:eastAsiaTheme", fonts.east_asia_theme.as_deref()),
+            ("w:cstheme", fonts.complex_theme.as_deref()),
+            ("w:hint", hint),
+        ]
+    }
+
     fn upsert_run_fonts_child(
         doc: &mut DocxXmlDocument,
         element: &mut XmlElement,
@@ -48504,22 +48785,7 @@ impl WordDocument {
             return;
         }
 
-        let hint = fonts.hint.as_ref().map(|hint| match hint {
-            FontHint::Default => "default",
-            FontHint::EastAsia => "eastAsia",
-            FontHint::Complex => "cs",
-        });
-        let values = [
-            ("w:ascii", fonts.ascii.as_deref()),
-            ("w:hAnsi", fonts.h_ansi.as_deref()),
-            ("w:eastAsia", fonts.east_asia.as_deref()),
-            ("w:cs", fonts.complex.as_deref()),
-            ("w:asciiTheme", fonts.ascii_theme.as_deref()),
-            ("w:hAnsiTheme", fonts.h_ansi_theme.as_deref()),
-            ("w:eastAsiaTheme", fonts.east_asia_theme.as_deref()),
-            ("w:cstheme", fonts.complex_theme.as_deref()),
-            ("w:hint", hint),
-        ];
+        let values = Self::run_font_attributes(fonts);
         let attribute_count = values.iter().filter(|(_, value)| value.is_some()).count();
         if attribute_count == 0 {
             Self::remove_run_property_child(element, "w:rFonts");
@@ -50820,6 +51086,7 @@ impl WordDocument {
                 symbols,
                 source_alternate: None,
                 in_field_result: false,
+                starts_print_record: false,
             })
         });
         Some((combined, pieces.len()))
@@ -53429,17 +53696,21 @@ fn collect_max_revision_id(element: &XmlElement) -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct TocEntryModelOptions<'a> {
-    leader: &'a str,
-    hide_page_number: bool,
-    hyperlinks: bool,
-    page_number_separator: Option<&'a str>,
-    sequence_page_prefix: Option<&'a str>,
-    paragraph_style: &'a str,
+struct TocRefresh<'a> {
+    instruction: &'a str,
+    on_open: bool,
+}
+
+struct TocHeadingNumber {
+    label: String,
+    fonts: Option<RunFonts>,
+    tab: Option<i64>,
+    left: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
 struct TocEntryFieldOptions<'a> {
+    heading_number: Option<&'a TocHeadingNumber>,
     leader: &'a str,
     is_first: bool,
     is_last: bool,
@@ -56006,6 +56277,7 @@ mod tests {
             9000,
             r#"TOC \o "1-3" \p "&""#,
             TocEntryFieldOptions {
+                heading_number: None,
                 leader: "dot",
                 is_first: true,
                 is_last: true,
@@ -56042,6 +56314,7 @@ mod tests {
             9000,
             r#"TOC \o "1-3" \w \x"#,
             TocEntryFieldOptions {
+                heading_number: None,
                 leader: "dot",
                 is_first: true,
                 is_last: true,
@@ -71763,6 +72036,51 @@ mod tests {
     }
 
     #[test]
+    fn split_and_undo_keep_section_ranges_in_sync_with_the_body() {
+        use crate::commands::{
+            insert_paragraph_break::InsertParagraphBreakCommand, CommandContext, CommandExecutor,
+        };
+        use jade_docx_layout::selection::{SelectionRange, TextPosition};
+
+        for fixture in ["header-footer-sections.docx", "hello.docx"] {
+            let data = std::fs::read(fixture_path(fixture)).unwrap();
+            let mut edited =
+                executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+            for index in 0..edited.paragraph_count() {
+                if !edited.is_top_level_body_paragraph_surface(index) {
+                    continue;
+                }
+                let check = |edited: &WordDocument| {
+                    let doc = edited.document.as_ref().unwrap();
+                    let expected = WordDocument::section_ranges(doc);
+                    assert_eq!(doc.sections.len(), expected.len(), "{fixture} {index}");
+                    for (actual, expected) in doc.sections.iter().zip(expected) {
+                        assert_eq!(
+                            (actual.start, actual.end, &actual.properties),
+                            (expected.start, expected.end, &expected.properties),
+                            "{fixture} {index}"
+                        );
+                    }
+                };
+                let mut history = CommandExecutor::new();
+                let caret = SelectionRange::collapsed(TextPosition::new(index, 0));
+                let mut selection = Some(caret);
+                history
+                    .execute(
+                        Box::new(InsertParagraphBreakCommand::new(caret)),
+                        &mut CommandContext::new(&mut edited, &mut selection),
+                    )
+                    .unwrap();
+                check(&edited);
+                assert!(history
+                    .undo(&mut CommandContext::new(&mut edited, &mut selection))
+                    .unwrap());
+                check(&edited);
+            }
+        }
+    }
+
+    #[test]
     fn removing_a_body_paragraph_keeps_the_same_ranges_as_rebuilding() {
         for fixture in ["header-footer-sections.docx", "hello.docx"] {
             let data = std::fs::read(fixture_path(fixture)).unwrap();
@@ -71787,6 +72105,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rebuild_section_ranges_keeps_explicit_ends_and_replaces_only_the_tail() {
+        let paragraph = |name: Option<&str>| {
+            BodyElement::Paragraph(Box::new(Paragraph {
+                runs: Vec::new(),
+                properties: name.map(|name| ParagraphProperties {
+                    section: Some(SectionProperties {
+                        header_reference: Some(name.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                node_id: None,
+                comment_ranges: Vec::new(),
+                comment_markers: Vec::new(),
+            }))
+        };
+        let mut document = Document {
+            body: Some(Body {
+                elements: vec![
+                    paragraph(None),
+                    paragraph(Some("a")),
+                    paragraph(Some("b")),
+                    paragraph(None),
+                ],
+            }),
+            default_section: Some(SectionProperties {
+                header_reference: Some("body".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fn ranges(document: &mut Document) -> Vec<(usize, usize, Option<&str>)> {
+            WordDocument::rebuild_section_ranges(document);
+            document
+                .sections
+                .iter()
+                .map(|s| {
+                    (
+                        s.start,
+                        s.end,
+                        s.properties
+                            .as_ref()
+                            .and_then(|p| p.header_reference.as_deref()),
+                    )
+                })
+                .collect()
+        }
+        assert_eq!(
+            ranges(&mut document),
+            [(0, 2, Some("a")), (2, 3, Some("b")), (3, 4, Some("body"))]
+        );
+        document.body.as_mut().unwrap().elements.truncate(3);
+        assert_eq!(
+            ranges(&mut document),
+            [(0, 2, Some("a")), (2, 3, Some("b"))]
+        );
+        document.body.as_mut().unwrap().elements.clear();
+        assert!(ranges(&mut document).is_empty());
+        document.body = None;
+        assert!(ranges(&mut document).is_empty());
     }
 
     /// The final section range mirrors the body-level `w:sectPr`. A toggle
@@ -75339,6 +75720,15 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_surface_only_reserves_space_for_one_equation_location() {
+        use std::mem::size_of;
+        assert!(
+            size_of::<ParagraphSurface>()
+                <= size_of::<TextBoxMathLocation>() + 2 * size_of::<usize>()
+        );
+    }
+
+    #[test]
     fn math_blocks_reserve_surfaces_in_notes_and_text_boxes() {
         let blocks = vec![
             BodyElement::from_paragraph(make_paragraph("Before")),
@@ -75354,7 +75744,8 @@ mod tests {
             &mut note_surfaces,
         );
         assert_eq!(note_surfaces.len(), 3);
-        assert!(matches!(note_surfaces[1], ParagraphSurface::Math { .. }));
+        assert!(matches!(&note_surfaces[1],
+        ParagraphSurface::Math(MathLocation::Note(location)) if location.kind == NoteKind::Footnote && location.note_id == "1" && location.path == [PathEntry::Element(1)]));
         assert!(matches!(note_surfaces[2], ParagraphSurface::Note { .. }));
 
         let mut text_box_surfaces = Vec::new();
@@ -75367,13 +75758,33 @@ mod tests {
         );
         assert_eq!(text_box_surfaces.len(), 3);
         assert!(matches!(
-            text_box_surfaces[1],
-            ParagraphSurface::Math { .. }
+            &text_box_surfaces[1],
+            ParagraphSurface::Math(MathLocation::TextBox(location))
+                if location.run_index == 0 && location.host_path.is_empty()
+                    && location.block_path == [PathEntry::Element(1)]
         ));
         assert!(matches!(
             text_box_surfaces[2],
             ParagraphSurface::TextBox { .. }
         ));
+    }
+
+    #[test]
+    fn plain_body_positions_count_utf8_bytes_across_runs() {
+        let mut paragraph = make_paragraph("aあ");
+        paragraph.runs.extend(make_paragraph("🦀z").runs);
+        let doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(paragraph)],
+            }),
+            ..Document::default()
+        });
+        assert_eq!(doc.rendered_paragraph_len(0), 9);
+        for offset in [0, 1, 4, 8, 9, 12] {
+            let point = TextPosition::new(0, offset);
+            assert_eq!(doc.rendered_to_model_text_position(point), point);
+            assert_eq!(doc.model_to_rendered_text_position(point), point);
+        }
     }
 
     #[test]
@@ -78138,6 +78549,32 @@ mod tests {
     }
 
     #[test]
+    fn split_updates_equations_in_the_body_and_in_following_text_boxes() {
+        let mut host = make_paragraph("box");
+        host.runs[0].text_box = Some(crate::document::RunTextBox {
+            blocks: vec![BodyElement::from_math_paragraph(MathParagraph::default())],
+            ..Default::default()
+        });
+        let mut doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: vec![
+                    BodyElement::from_paragraph(make_paragraph("abcd")),
+                    BodyElement::from_math_paragraph(MathParagraph::default()),
+                    BodyElement::from_paragraph(host),
+                ],
+            }),
+            ..Default::default()
+        });
+        assert!(doc.math_paragraph(1).is_some() && doc.math_paragraph(3).is_some());
+        assert!(doc.split_paragraph_at(0, 2));
+        assert_eq!(doc.body_surface_indices, [0, 1, 3]);
+        assert!(doc.math_paragraph(2).is_some() && doc.math_paragraph(4).is_some());
+        let updated = doc.paragraph_surfaces.clone();
+        doc.rebuild_paragraph_surfaces();
+        assert_eq!(updated, doc.paragraph_surfaces);
+    }
+
+    #[test]
     fn split_body_paragraph_updates_surface_paths_for_table() {
         use crate::document::{StyleMap, Table, TableCell, TableRow};
 
@@ -78217,6 +78654,16 @@ mod tests {
         assert_eq!(paragraph_text(second), "World");
         assert_eq!(paragraph_text(table_paragraph), "Cell");
         assert_eq!(paragraph_text(last), "After");
+        assert_eq!(word_doc.body_surface_indices, [0, 1, 2, 3]);
+        assert!(word_doc.split_paragraph_at(2, 2));
+        assert_eq!(word_doc.body_surface_indices, [0, 1, 2, 3, 4]);
+        assert_eq!(
+            word_doc.paragraph(4).map(paragraph_text).as_deref(),
+            Some("After")
+        );
+        let updated = word_doc.paragraph_surfaces.clone();
+        word_doc.rebuild_paragraph_surfaces();
+        assert_eq!(updated, word_doc.paragraph_surfaces);
     }
 
     #[test]
@@ -78392,6 +78839,42 @@ mod tests {
         );
         assert!(head.comment_markers.is_empty());
         assert_eq!(tail.comment_markers[0].position, 1);
+    }
+
+    #[test]
+    fn split_plain_run_templates_keeps_the_original_mark_in_the_tail_and_rolls_back() {
+        let mut raw = DocxXmlDocument::parse(concat!(
+            "<w:body><w:p><w:pPr><w:rPr><w:b/><w:ins w:id=\"5\"/></w:rPr>",
+            "<w:sectPr/></w:pPr><w:r><w:t>AB</w:t></w:r>",
+            "<w:r><w:br w:type=\"page\"/><w:t>CD</w:t></w:r></w:p></w:body>",
+        ))
+        .unwrap();
+        let original = raw.to_string().unwrap();
+        let XmlNode::Element(paragraph) = &raw.root().children[0] else {
+            unreachable!();
+        };
+        let id = paragraph.id;
+        raw.begin_edit_journal();
+        let (tail_id, _) = WordDocument::split_paragraph_element(&mut raw, id, 2, 0, None).unwrap();
+        assert_ne!(tail_id, id);
+        let journal = raw.finish_edit_journal().unwrap();
+        let split = raw.to_string().unwrap();
+        let (head, tail) = split.split_once("</w:p>").unwrap();
+        for template in [head, tail] {
+            assert!(template.contains("<w:b/"));
+            assert!(template.contains("<w:br "));
+            assert!(template.contains(">AB</w:t>"));
+            assert!(template.contains(">CD</w:t>"));
+        }
+        for mark in ["<w:sectPr", "<w:ins "] {
+            assert!(!head.contains(mark));
+            assert!(tail.contains(mark));
+        }
+
+        raw.roll_back(journal).unwrap();
+        assert_eq!(raw.to_string().unwrap(), original);
+        assert!(raw.element(id).is_some());
+        assert!(raw.element(tail_id).is_none());
     }
 
     #[test]

@@ -83,6 +83,24 @@ pub(crate) mod text_box_fit;
 #[path = "../../jade-docx-editor/src/word_document.rs"]
 pub mod word_document;
 
+// The shared loader records text pieces only for a renderer. Headless
+// documents have no print pass and need no layout data or extra scans.
+#[derive(Debug, Clone)]
+pub(crate) struct PrintPieces;
+
+impl PrintPieces {
+    pub(crate) fn with_header_stories(
+        _document: &document::Document,
+        _styles: Option<&styles::StylesPart>,
+    ) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn for_source(self, _document: &std::rc::Rc<document::Document>) -> Self {
+        self
+    }
+}
+
 /// Logical selection primitives shared with the visual layout layer.
 pub mod selection {
     pub use jade_selection::{CellRectSelection, GridCell, SelectionRange, TextPosition};
@@ -100,6 +118,21 @@ pub(crate) fn windows_nested_resize_grid(
     _text_width: f32,
 ) -> Option<(Vec<f32>, f32)> {
     None
+}
+
+// Without a font resolver, reserve half and full cells at the TOC style's
+// point size. The built-in Japanese TOC styles use a 10.5 pt character.
+pub(crate) fn windows_toc_label_width_twips(
+    style: Option<&document::RunProperties>,
+    _east_asia: Option<&str>,
+    label: &str,
+) -> i64 {
+    let em = style.and_then(|r| r.font_size).unwrap_or(10.5);
+    let half_cells: usize = label
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum();
+    (half_cells as f64 * f64::from(em) * 10.0).round() as i64
 }
 
 // The document core stays layout-free: fontTable substitutes are parsed into

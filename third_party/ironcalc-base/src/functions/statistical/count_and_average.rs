@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use crate::constants::{LAST_COLUMN, LAST_ROW};
+
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::Function;
@@ -411,9 +413,21 @@ impl<'a> Model<'a> {
             _ => return CalcResult::new_error(Error::VALUE, cell, "Expected a reference".into()),
         };
 
-        let mut result = 0.0;
-        for row in left.row..=right.row {
-            for column in left.column..=right.column {
+        // Past the used cells a whole row or column is blank.
+        let (mut last_row, mut last_column) = (right.row, right.column);
+        if last_row == LAST_ROW || last_column == LAST_COLUMN {
+            if let Ok(sheet) = self.workbook.worksheet(left.sheet) {
+                let used = sheet.dimension();
+                last_row = last_row.min(used.max_row).max(left.row - 1);
+                last_column = last_column.min(used.max_column).max(left.column - 1);
+            }
+        }
+        let area = |last_row: i32, last_column: i32| {
+            i64::from(last_row - left.row + 1) * i64::from(last_column - left.column + 1)
+        };
+        let mut result = (area(right.row, right.column) - area(last_row, last_column)) as f64;
+        for row in left.row..=last_row {
+            for column in left.column..=last_column {
                 match self.evaluate_cell(CellReferenceIndex {
                     sheet: left.sheet,
                     row,

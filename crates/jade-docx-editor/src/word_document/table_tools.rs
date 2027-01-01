@@ -966,15 +966,11 @@ impl WordDocument {
                     note_id,
                     ..
                 }
-                | ParagraphSurface::Math {
-                    note:
-                        Some(NoteMathLocation {
-                            kind: NoteKind::Footnote,
-                            note_id,
-                            ..
-                        }),
+                | ParagraphSurface::Math(MathLocation::Note(NoteMathLocation {
+                    kind: NoteKind::Footnote,
+                    note_id,
                     ..
-                } => notes.contains(note_id),
+                })) => notes.contains(note_id),
                 _ => false,
             })
             .count();

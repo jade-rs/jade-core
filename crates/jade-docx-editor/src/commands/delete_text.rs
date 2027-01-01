@@ -1,5 +1,6 @@
 use unicode_segmentation::UnicodeSegmentation;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::document::{BodyElement, Paragraph, RevisionKind, RevisionMark, Run};
@@ -1694,6 +1695,23 @@ fn adjacent_reference_mark(
     None
 }
 
+// Graphemes can straddle formatting boundaries. Borrow an uninterrupted
+// run (including when surrounded by empty marker runs), and only join
+// text when multiple runs actually contribute bytes.
+fn deletion_text(runs: &[Run]) -> Cow<'_, str> {
+    let mut texts = runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .filter(|text| !text.is_empty());
+    let Some(first) = texts.next() else {
+        return Cow::Borrowed("");
+    };
+    let Some(second) = texts.next() else {
+        return Cow::Borrowed(first);
+    };
+    Cow::Owned([first, second].into_iter().chain(texts).collect())
+}
+
 /// How many characters (code points) one Backspace / Delete removes at the
 /// rendered `caret`: the whole grapheme cluster next to it, as Word and the
 /// caret movement treat an IVS (葛󠄀), a flag (🇯🇵) or a letter with combining
@@ -1718,7 +1736,7 @@ pub(crate) fn grapheme_delete_count(
     let Some(paragraph) = document.paragraph(caret.paragraph) else {
         return 1;
     };
-    let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
+    let text = deletion_text(&paragraph.runs);
     let offset = document.rendered_to_model_text_position(caret).offset;
     let cluster = match direction {
         DeleteDirection::Backward => text
@@ -2716,7 +2734,7 @@ impl DeleteTextRunCommand {
         // falls through to `None` and the run is taken one character at a time,
         // exactly as it was before.
         let runs = &ctx.document.paragraph(paragraph)?.runs;
-        let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+        let text = deletion_text(runs);
         // Tracked, struck-out text is stepped over rather than counted, as
         // Word does: the span ends at the `count`th character still there.
         let struck = if ctx.document.revision_session().is_some() {
@@ -2847,15 +2865,15 @@ impl Command for DeleteTextRunCommand {
                     TextPosition::new(start.paragraph, span_start),
                     TextPosition::new(start.paragraph, span_end),
                 );
-                let length_before = ctx.document.rendered_paragraph_len(start.paragraph);
+                let length_before = (self.direction == DeleteDirection::Forward
+                    && ctx.document.revision_session().is_some())
+                .then(|| ctx.document.rendered_paragraph_len(start.paragraph));
                 self.apply_step(ctx, range)?;
                 // Tracked, Delete leaves the caret past what it struck out,
                 // as Word does, so the next press goes on from there. Text
                 // the author inserted themselves is gone outright and
                 // does not count.
-                let caret = if ctx.document.revision_session().is_some()
-                    && self.direction == DeleteDirection::Forward
-                {
+                let caret = if let Some(length_before) = length_before {
                     let removed = length_before
                         .saturating_sub(ctx.document.rendered_paragraph_len(start.paragraph));
                     span_end.saturating_sub(removed).max(span_start)
@@ -3412,6 +3430,27 @@ mod tests {
     fn load_hello() -> WordDocument {
         let data = std::fs::read(fixture_path("hello.docx")).expect("read fixture");
         executor::block_on(WordDocument::load(&data, &Options::default())).expect("load docx")
+    }
+
+    #[test]
+    fn deletion_reads_plain_text_in_place_and_joins_split_clusters() {
+        let mut doc = sample_document("e");
+        let runs = &mut doc.paragraph_mut(0).unwrap().runs;
+        let mut extra = runs[0].clone();
+        extra.text.clear();
+        runs.push(extra);
+        assert!(matches!(deletion_text(runs), Cow::Borrowed("e")));
+        runs[1].text.push('\u{301}');
+        assert_eq!(deletion_text(runs), "e\u{301}");
+        for (offset, direction) in [
+            (3, DeleteDirection::Backward),
+            (0, DeleteDirection::Forward),
+        ] {
+            assert_eq!(
+                grapheme_delete_count(&doc, TextPosition::new(0, offset), direction),
+                2
+            );
+        }
     }
 
     fn run_delete(

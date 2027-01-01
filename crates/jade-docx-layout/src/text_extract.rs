@@ -444,8 +444,8 @@ pub fn paragraph_indent_char_unit_pt_with_grid(
     base
 }
 
-/// The units of a paragraph's character indents. Word for Mac 16.118 counts
-/// the left and right indents in characters of the default paragraph style and
+/// Both Word platforms count the left and right indents in characters
+/// of the default paragraph style and
 /// the first line's in those of the paragraph's first text: with a 9pt Normal
 /// style and 10pt text, 100 units are 9pt and 10pt. The first line's character
 /// carries its tracking, twice under `w:balanceSingleByteDoubleByteWidth`,
@@ -458,9 +458,6 @@ pub fn paragraph_indent_char_unit(
     balance_single_byte_double_byte_width: bool,
 ) -> IndentCharUnit {
     let whole = paragraph_indent_char_unit_pt_with_grid(paragraph, styles, doc_grid, snap_to_grid);
-    if crate::line_metrics::word_layout_platform() != crate::line_metrics::WordLayoutPlatform::Mac {
-        return whole.into();
-    }
     let grid_pt = doc_grid
         .filter(|_| snap_to_grid && doc_grid_has_active_char_grid(doc_grid))
         .and_then(|grid| grid.char_space)
@@ -712,11 +709,28 @@ fn paragraph_spacing_px(
     line_height_points: f32,
     grid_pitch_pt: Option<f32>,
 ) -> f64 {
-    match amount {
+    let windows = crate::line_metrics::word_layout_platform()
+        == crate::line_metrics::WordLayoutPlatform::Windows;
+    let pixels = match amount {
         ParagraphSpacingAmount::Points(points) => points_to_px(points),
         ParagraphSpacingAmount::Lines(lines) => {
-            points_to_px(paragraph_spacing_line_unit_pt(line_height_points, grid_pitch_pt) * lines)
+            let unit = paragraph_spacing_line_unit_pt(line_height_points, grid_pitch_pt);
+            if windows {
+                // Word first resolves the authored hundredths of a line to
+                // a whole number of twips. Preserve that truncation before
+                // converting each paragraph's advance to the point grid.
+                let twips = (f64::from(unit) * 20.0).round();
+                let hundredths = (f64::from(lines) * 100.0).round();
+                (twips * hundredths / 100.0).trunc() / 15.0
+            } else {
+                points_to_px(unit * lines)
+            }
         }
+    };
+    if windows {
+        crate::windows_print::vertical_advance_px(pixels)
+    } else {
+        pixels
     }
 }
 
@@ -945,6 +959,40 @@ fn paragraph_line_height_points<C: LineWrapContext>(
         .properties
         .as_ref()
         .and_then(|props| props.spacing.as_ref());
+    // On Windows a blank line uses the paragraph mark's face. There is no
+    // text run to contribute its metrics to paragraph_word_font_lines_pt.
+    if text.is_empty()
+        && crate::line_metrics::word_layout_platform()
+            == crate::line_metrics::WordLayoutPlatform::Windows
+        && word_east_asian_font_line_box_applies(
+            spacing,
+            snap_to_grid,
+            document.east_asian_line_breaking.use_east_asian_layout,
+        )
+    {
+        if let Some(mark) = paragraph
+            .properties
+            .as_ref()
+            .and_then(|props| props.mark_run_properties.as_ref())
+        {
+            let effective = layout_context.formatting_styles.and_then(|styles| {
+                let style = paragraph
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.style.as_deref());
+                styles.resolve_effective_run_properties(style, Some(mark))
+            });
+            let resolved = layout_context
+                .context
+                .resolve_run_style(effective.as_ref().or(Some(mark)))?;
+            if let Some(height) = crate::line_metrics::word_face_line_height_pt(
+                &resolved.font_descriptor_latin_ascii,
+                true,
+            ) {
+                return Ok((height, None));
+            }
+        }
+    }
     let line_height = resolve_line_height_points_with_default_multiplier(
         font_size,
         spacing,
@@ -1081,14 +1129,15 @@ fn build_paragraph_input<C: LineWrapContext>(
 ) -> Result<Option<ParagraphLayoutInput>, C::Error> {
     let document = layout_context.document;
     let table_cell_doc_grid;
+    let section_grid = paragraph_doc_grid(document).map(crate::line_metrics::section_doc_grid);
     let doc_grid = if in_table_cell {
         table_cell_doc_grid = crate::line_metrics::doc_grid_for_table_cells(
-            paragraph_doc_grid(document),
+            section_grid.as_deref(),
             document.adjust_line_height_in_table,
         );
         table_cell_doc_grid.as_ref()
     } else {
-        paragraph_doc_grid(document)
+        section_grid.as_deref()
     };
     let allow_font_size_defaults = paragraph_allows_style_font_size_defaults(document, doc_grid);
     let protect_explicit_east_asian_paragraph =
@@ -1140,6 +1189,14 @@ fn build_paragraph_input<C: LineWrapContext>(
             paragraph_run_fallback.as_ref(),
             allow_font_size_defaults,
         );
+        if let (Some(styles), Some(props)) = (layout_context.styles, properties.as_mut()) {
+            crate::font_resolver::apply_windows_default_east_asia(
+                styles,
+                paragraph_style_id,
+                run.properties.as_ref(),
+                props,
+            );
+        }
         if let Some(resolved) = resolved_formatting.as_ref() {
             // Visual formatting comes from the complete style cascade regardless of
             // the font-default suppression used for explicit East Asian faces.
@@ -1332,6 +1389,7 @@ fn build_paragraph_input<C: LineWrapContext>(
                 report_x_offsets = offsets;
             }
         }
+        paragraph_style.right_indent += points_to_px(props.div_right_margin);
         if props.numbering.is_some()
             && layout_context.oracle_advances_px_by_paragraph.is_some()
             && document
@@ -3841,6 +3899,8 @@ fn layout_parsed_docx_lines_from_package_with_oracle_advances<C: LineWrapContext
         // Each backend owns its font inventory. Clear a previous renderer's
         // inventory when the current headless context cannot report one.
         crate::font_resolver::set_host_font_families(context.registered_font_families());
+    } else {
+        crate::font_resolver::set_host_face_line_boxes(context.face_line_boxes());
     }
     layout_document_lines_with_styles_and_oracle(
         &document,
@@ -4675,7 +4735,8 @@ mod tests {
             assert_eq!(spacing_before_px(&paragraph, font_box) * 0.75, 6.0);
         }
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert!((spacing_after_px(&paragraph, 20.0) * 0.75 - 3.96).abs() < 1e-5);
+        // 33 hundredths of 240 twips is 79 twips in Windows Word.
+        assert_eq!(spacing_after_px(&paragraph, 20.0) * 0.75, 16179.0 / 4096.0);
     }
 
     #[test]

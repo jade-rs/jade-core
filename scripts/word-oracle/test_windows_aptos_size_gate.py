@@ -52,5 +52,19 @@ class AptosSizeGate(unittest.TestCase):
                     else:model['page_count']=2
                     with self.assertRaises(ValueError):gate.assert_outputs(*models,'invalid-origin-set')
 
+    def test_logical_and_serialized_pdf_origins_are_independently_checked(self):
+        # A long line can have different EMF and PDF positions in Word.
+        # The PDF layout must match Word before and after serialization.
+        models = self.models()[:6]
+        for model in models:
+            model['glyphs'][0][2] -= .5
+        gate.assert_pdf_outputs(*models, 'pdf')
+        for plane in range(2, 6):
+            for axis in (2, 3):
+                moved = deepcopy(models)
+                moved[plane]['glyphs'][0][axis] += .376
+                with self.subTest(plane=plane, axis=axis), self.assertRaises(ValueError):
+                    gate.assert_pdf_outputs(*moved, 'moved')
+
 
 if __name__=='__main__':unittest.main()

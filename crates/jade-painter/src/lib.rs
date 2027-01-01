@@ -22,6 +22,7 @@
 pub mod bidi;
 pub mod capture;
 pub mod font_features;
+pub mod kana;
 pub mod paper;
 pub mod recording;
 
@@ -207,6 +208,43 @@ pub trait Painter {
         None
     }
     fn fill_text(&self, text: &str, x: f64, y: f64) -> Result<(), Self::Error>;
+
+    /// Draw one pre-positioned character. Horizontal scaling applies to
+    /// the glyph only. Its origin is already in the page coordinate system.
+    fn fill_scaled_scalar(
+        &self,
+        scalar: char,
+        x: f64,
+        y: f64,
+        scale_x: f64,
+    ) -> Result<(), Self::Error> {
+        self.save();
+        let result = self
+            .translate(x, y)
+            .and_then(|()| self.scale(scale_x, 1.0))
+            .and_then(|()| self.fill_text(scalar.encode_utf8(&mut [0; 4]), 0.0, 0.0));
+        self.restore();
+        result
+    }
+
+    /// Draws a text box in local coordinates. Print targets can composite
+    /// the story as a single image under an oblique transform.
+    fn with_text_box_layer<T>(&self, _bounds: [f64; 4], draw: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        draw()
+    }
+
+    /// Draw the content of a DrawingML text scene. Ordinary screen and
+    /// vector painters retain their normal glyph operations.
+    fn with_text_scene_layer<T>(&self, _bounds: [f64; 4], draw: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        draw()
+    }
+
     /// Draws a span with additional invisible shaping context when supported.
     /// Text extraction should retain the source text.
     fn fill_text_with_shaping_context(

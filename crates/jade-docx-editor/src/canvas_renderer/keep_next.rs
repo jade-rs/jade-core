@@ -9,6 +9,9 @@ mod topology_tests;
 pub(super) enum Measure {
     /// A keepNext group: up to the lines of its tail that cannot split.
     GroupHead,
+    /// All paragraphs before a drawing's anchor must fit in full. At
+    /// the anchor, apply the usual keepNext and widow constraints.
+    Anchor { offset: usize, past: f64 },
     /// Every element whole, stopping once the height is past `past`.
     Whole { past: f64 },
     /// As [`Self::Whole`], counting every line of a paragraph that may
@@ -490,7 +493,7 @@ where
         std::mem::swap(&mut measurer.math_fonts, &mut self.math_fonts);
         // A group ending at a table, a page break or the section end can
         // have no tail paragraph.
-        let group_head = matches!(measure, Measure::GroupHead);
+        let group_head = matches!(measure, Measure::GroupHead | Measure::Anchor { .. });
         let tail = elements.len().checked_sub(1).filter(|&last| {
             group_head
                 && elements[last].as_paragraph().is_some_and(|paragraph| {
@@ -502,7 +505,9 @@ where
                 })
         });
         let past = match measure {
-            Measure::Whole { past } | Measure::EveryLine { past } => Some(past),
+            Measure::Whole { past }
+            | Measure::EveryLine { past }
+            | Measure::Anchor { past, .. } => Some(past),
             Measure::GroupHead => None,
         };
         let every_line = matches!(measure, Measure::EveryLine { .. });
@@ -525,7 +530,13 @@ where
                 // `keep_next_tail_pending`).
                 measurer.keep_next_tail_pending = element
                     .as_paragraph()
-                    .filter(|_| !every_line)
+                    .filter(|_| {
+                        !every_line
+                            && !matches!(
+                                measure,
+                                Measure::Anchor { offset: anchor, .. } if offset < anchor
+                            )
+                    })
                     .is_some()
                     .then_some(Some(offset) == tail);
                 measurer.keep_next_table_prefix = group_head

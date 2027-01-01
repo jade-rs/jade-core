@@ -9,6 +9,7 @@ jade-opc = { path = "../jade-opc" }
 jade-xlsx-headless-api = { path = "../jade-xlsx-headless-api" }
 jade-xlsx-reader = { path = "../jade-xlsx-reader" }
 jade-xlsx-layout = { path = "../jade-xlsx-layout" }
+memchr = "2.7"
 quick-xml = "0.39"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"

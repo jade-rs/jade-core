@@ -96,7 +96,11 @@ class DeviceRemainders(unittest.TestCase):
         # comparisons run separately against immutable Word drawing files.
         model = dict(input_sha256=row['source']['sha256'], page_count=1,
                      glyphs=[[1, 'y', 10.0 + i * 5, 20.0] for i in range(row['glyph_count'])])
-        return [deepcopy(model) for _ in range(8)]
+        models = [deepcopy(model) for _ in range(8)]
+        models[0]['metafiles'] = [dict(page=1, width_pt=864, height_pt=841.9)]
+        for index in (4, 5):
+            models[index]['pdf_layout'] = deepcopy(model)
+        return models
 
     def test_every_case_rejects_screen_xps_drift_and_wrong_rendered_source(self):
         for row, *_ in self.cases:
@@ -123,17 +127,29 @@ class DeviceRemainders(unittest.TestCase):
                     with self.subTest(name=row['name'], plane=plane, mutation=kind), self.assertRaises(ValueError):
                         check.assert_models(row, *models)
 
-    def test_all_thirty_one_required_pdf_cases_reject_xy_displacement(self):
-        required = 0
+    def test_all_36_cases_reject_subpixel_displacement_in_each_pdf_plane(self):
+        self.assertEqual(len(self.cases), 36)
         for row, *_ in self.cases:
-            if row['name'] in self.pending: continue
-            required += 1
-            for plane in (6, 7):
+            for plane in (4, 5, 6, 7):
                 for axis in (2, 3):
-                    models = self.coherent_models(row); models[plane]['glyphs'][0][axis] += 1
+                    models = self.coherent_models(row)
+                    output = models[plane]
+                    if plane in (4, 5):
+                        output = output['pdf_layout']
+                    output['glyphs'][-1][axis] += 1 / 4096
                     with self.subTest(name=row['name'], plane=plane, axis=axis), self.assertRaises(ValueError):
                         check.assert_models(row, *models)
-        self.assertEqual(required, 31)
+
+    def test_emf_uses_device_dots_and_pdf_uses_its_own_layout(self):
+        row = self.cases[0][0]
+        models = self.coherent_models(row)
+        for plane in (0, 3, 4, 5):
+            models[plane]['glyphs'][0][2] += 0.48
+        check.assert_models(row, *models)
+        for plane in (4, 5):
+            models[plane]['glyphs'][0][2] += 0.12
+        with self.assertRaisesRegex(ValueError, 'expected EMF'):
+            check.assert_models(row, *models)
 
 
 if __name__ == '__main__': unittest.main()

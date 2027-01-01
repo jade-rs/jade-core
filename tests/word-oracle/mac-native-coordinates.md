@@ -326,6 +326,9 @@ Pages, lists and fields:
 | `EQ \o` with two strings | As wide as the wider one; `\ad` spreads both, the others align the narrower |
 | `EQ \o\ac` enclosure | Each argument keeps its own font, size and position, and the line holds both |
 | Embedded font (`w:embedRegular`) | Used only when Word has no face of that family. An installed face or one Office can fetch wins, also over a different version |
+| Line of a face without East Asian glyphs | As tall as the face's `hhea` ascent, descent and line gap, with the gap above the glyphs. Measured with 33 Latin families |
+| Line in `Helvetica` | `hhea` box plus 0.2em above |
+| Text in `Times` or `Courier` | Set in Times New Roman or Courier New |
 
 ## Running and updating
 

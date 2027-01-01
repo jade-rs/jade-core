@@ -1131,6 +1131,10 @@ fn plan(body: &XBody, op: &Op) -> Option<(Vec<HeadlessCommand>, Expect)> {
         }
         Op::InsertTable { p, rows, columns } => {
             let paragraphs: Vec<usize> = body.surfaces.iter().flatten().copied().collect();
+            // TextToTable can consume the last top-level paragraph.
+            if paragraphs.is_empty() {
+                return None;
+            }
             (
                 vec![HeadlessCommand::InsertTable {
                     after_paragraph: paragraphs[p % paragraphs.len()],

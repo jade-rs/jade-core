@@ -80,7 +80,9 @@ def verify(root=ROOT):
 
 def check(executable, output, root=ROOT):
     cases, pending = verify(root)
-    return render_cases(executable, output, cases, pending)
+    # The promotion list is retained to validate the original archive.
+    # Require the same exact output for all 192 inputs, including its pending set.
+    return render_cases(executable, output, cases, pending, exact_origins=True)
 
 
 if __name__ == '__main__':
@@ -90,6 +92,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.native_executable:
         print('Checked', check(args.native_executable.resolve(), args.output_directory.resolve()),
-              'positive-kern screen cases /92 required PDF cases;100 PDF differences retained')
+              'positive-kern screen and exact PDF cases')
     else:
         print('Verified', len(verify()[0]), 'versioned original positive-kern controls')

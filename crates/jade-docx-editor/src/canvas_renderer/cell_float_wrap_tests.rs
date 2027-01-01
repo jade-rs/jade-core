@@ -315,6 +315,42 @@ fn mac_page_break_keeps_the_parts_of_a_line_beside_a_box_together() {
 }
 
 #[test]
+fn windows_cell_text_flows_around_a_nested_table_in_its_anchor_frame() {
+    // Word 16.0.19127 at 600 dpi, relative to the unoccupied cell's
+    // text origin. The page frame extends under both 5.4pt margins.
+    let windows = WordLayoutPlatform::Windows;
+    for mode in [14, 15] {
+        let (x, y, _) = plain(windows, mode);
+        for anchor in ["page", "text", "margin"] {
+            let inset = if anchor == "page" { 5.4 } else { 0.0 };
+            for (align, left, text) in [
+                ("left", 1.0 - inset, 101.0 - inset),
+                ("center", 40.85, 0.0),
+                ("right", 80.7 + inset, 0.0),
+            ] {
+                let position = format!(r#"w:horzAnchor="{anchor}" w:tblpXSpec="{align}""#);
+                let content = floating_table(&position) + &paragraph("Axx") + &paragraph("Bxx");
+                let at = words(windows, mode, &table(&[content], ""), "NABZ");
+                for (i, expected) in [left, text, text].into_iter().enumerate() {
+                    assert!(
+                        (at[i].1 - x - expected).abs() < 0.1,
+                        "{mode} {anchor} {align} x={x} index={i} {at:?}"
+                    );
+                }
+                assert!(
+                    (at[0].2 - y).abs() < 0.1 && (at[1].2 - y).abs() < 0.1,
+                    "{mode} {anchor} {align} y={y} {at:?}"
+                );
+                assert!(
+                    (at[3].2 - y - 60.0).abs() < 0.1,
+                    "{mode} {anchor} {align} y={y} {at:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn windows_cell_text_still_runs_under_a_box() {
     let (x, y, _) = plain(WordLayoutPlatform::Windows, 15);
     let body = table(&[boxed(&square("largest"), CENTER, (40, 20), 0, WORDS)], "");

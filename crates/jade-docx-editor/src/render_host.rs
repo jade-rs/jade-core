@@ -81,6 +81,29 @@ pub trait CanvasRenderHost {
 
     /// Returns the current device pixel ratio used for canvas scaling.
     fn device_pixel_ratio(&self) -> f64;
+    /// Supply section orientation and two-up layout when selecting a
+    /// printer device for vector export.
+    fn set_windows_print_sheet(&mut self, _sheet: jade_docx_layout::windows_print::PrintSheet) {}
+
+    /// Font offsets for an explicitly aligned Windows print line.
+    fn windows_aligned_font(
+        &self,
+        _descriptor: &str,
+        _share: f64,
+    ) -> Option<jade_docx_layout::windows_print::AlignedFont> {
+        None
+    }
+
+    /// Optional Windows reference printer. Unlike raster density this is
+    /// fixed for a document, including when zooming or replaying a page.
+    /// Hosts without a reference device work entirely in logical pixels.
+    fn windows_print_page(
+        &self,
+        _width_px: f64,
+        _height_px: f64,
+    ) -> Option<jade_docx_layout::windows_print::PrintPage> {
+        None
+    }
     /// Refreshes the cached device pixel ratio and rebuilds the drawing
     /// context when the value changes. Returns `true` if the ratio changed.
     fn update_device_pixel_ratio(&mut self) -> Result<bool, JsValue>;
@@ -270,6 +293,11 @@ pub trait CanvasRenderHost {
         None
     }
 
+    /// Line boxes of the faces the host has loaded. A browser cannot read them.
+    fn face_line_boxes(&self) -> Rc<jade_docx_layout::font_resolver::FaceLineBoxes> {
+        Rc::default()
+    }
+
     /// The host's own text measurement, when it does not ask its painter.
     fn text_width_measurer(&self) -> Option<TextWidthMeasurer> {
         None
@@ -401,6 +429,15 @@ pub trait CanvasRenderHost {
     /// for hosts that never shrink page backings.
     fn page_has_rendered_pixels(&self, _page_index: usize) -> bool {
         true
+    }
+
+    fn copy_page_rows_to(
+        &self,
+        page_index: usize,
+        target: &OffscreenCanvasRenderingContext2d,
+        _rows: (u32, u32),
+    ) -> Result<(), JsValue> {
+        self.copy_page_pixels_to(page_index, target)
     }
 
     fn copy_page_pixels_to(
@@ -1530,16 +1567,19 @@ impl CanvasRenderHost for OffscreenRenderHost {
             }
             // The slot may represent another logical page. Reset clears pixels
             // and the complete drawing-state stack (including clips) before the
-            // standard DPR/default state is restored.
-            recycled.context.reset();
-            Self::initialize_scaled_context(&recycled.context, self.device_pixel_ratio)?;
-            self.context_rebuilds += 1;
+            // standard DPR/default state is restored. A placeholder shows
+            // nothing: it is reset and restored once it takes a page's size.
+            if keep {
+                recycled.context.reset();
+                Self::initialize_scaled_context(&recycled.context, self.device_pixel_ratio)?;
+                self.context_rebuilds += 1;
+            }
 
             self.extra_canvases.push(recycled.canvas.clone());
             self.extra_contexts.push(Some(recycled.context.clone()));
             self.page_logical_sizes.push((width, height));
             self.page_materialized.push(false);
-            self.extra_context_needs_rebuild.push(false);
+            self.extra_context_needs_rebuild.push(!keep);
             self.current_canvas = recycled.canvas;
             self.context = recycled.context;
             return Ok(());
@@ -2044,6 +2084,15 @@ impl CanvasRenderHost for OffscreenRenderHost {
         page_index: usize,
         target: &OffscreenCanvasRenderingContext2d,
     ) -> Result<(), JsValue> {
+        self.copy_page_rows_to(page_index, target, (0, u32::MAX))
+    }
+
+    fn copy_page_rows_to(
+        &self,
+        page_index: usize,
+        target: &OffscreenCanvasRenderingContext2d,
+        rows: (u32, u32),
+    ) -> Result<(), JsValue> {
         if self.pageless_mode || !self.page_has_rendered_pixels(page_index) {
             return Err(JsValue::from_str("Page has no rendered pixels to copy"));
         }
@@ -2058,6 +2107,12 @@ impl CanvasRenderHost for OffscreenRenderHost {
         if destination == *source {
             return Err(JsValue::from_str("Page copy requires a separate canvas"));
         }
+        let height = source.height();
+        let bottom = rows.1.min(height);
+        let partial = rows.0 < bottom
+            && (rows.0 > 0 || bottom < height)
+            && destination.width() == source.width()
+            && destination.height() == height;
         if destination.width() != source.width() {
             destination.set_width(source.width());
         }
@@ -2068,8 +2123,20 @@ impl CanvasRenderHost for OffscreenRenderHost {
         let result = (|| {
             target.reset_transform()?;
             target.set_global_alpha(1.0);
-            target.set_global_composite_operation("copy")?;
-            target.draw_image_with_offscreen_canvas(source, 0.0, 0.0)
+            if !partial {
+                target.set_global_composite_operation("copy")?;
+                return target.draw_image_with_offscreen_canvas(source, 0.0, 0.0);
+            }
+            // Clear only the replaced rows so transparent source pixels erase old
+            // glyphs. A clipped "copy" also needs a new path on every keystroke.
+            let y = f64::from(rows.0);
+            let w = f64::from(source.width());
+            let h = f64::from(bottom - rows.0);
+            target.set_global_composite_operation("source-over")?;
+            target.clear_rect(0.0, y, w, h);
+            target.draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                source, 0.0, y, w, h, 0.0, y, w, h,
+            )
         })();
         target.restore();
         result

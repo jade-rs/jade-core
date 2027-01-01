@@ -28,6 +28,7 @@ pub mod text_box_geometry;
 pub mod text_extract;
 pub mod units;
 pub mod vertical_forms;
+pub mod windows_print;
 pub mod word_kinsoku;
 
 pub mod paragraph_pagination;

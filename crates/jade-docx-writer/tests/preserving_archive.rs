@@ -138,6 +138,44 @@ proptest! {
 }
 
 #[test]
+fn loaded_word_parts_keep_repairs_overrides_and_original_compressed_bytes() {
+    let loaded=HashMap::from([
+        ("word/document.xml".into(),b"<original/>".to_vec()),
+        ("word/styles.xml".into(),br#"<styles xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"/>"#.to_vec()),
+        ("word/numbering.xml".into(),format!("<numbering>{}</numbering>","<num/>".repeat(2048)).into_bytes()),
+        ("word/footer1.xml".into(),b"<footer/>".to_vec()),
+    ]);
+    let changes = HashMap::from([("word/document.xml".into(), b"<changed/>".to_vec())]);
+    let removed = HashSet::from(["word/footer1.xml".into()]);
+    for stored in [false, true] {
+        let archive = source(&loaded, stored);
+        let expected = write_docx_preserving_archive(&archive, &changes, &removed).unwrap();
+        for parts in [
+            &loaded,
+            &HashMap::from([("word/document.xml".into(), b"<original/>".to_vec())]),
+        ] {
+            let actual = jade_docx_writer::write_docx_preserving_archive_with_parts(
+                &archive, parts, &changes, &removed,
+            )
+            .unwrap();
+            let files = inflated(&actual);
+            assert_eq!(files, inflated(&expected));
+            assert_eq!(files["word/document.xml"], b"<changed/>");
+            assert!(!files.contains_key("word/footer1.xml"));
+            assert!(
+                std::str::from_utf8(&files["word/styles.xml"])
+                    .unwrap()
+                    .contains("xmlns:w14=")
+            );
+            assert_eq!(
+                raw_member(&actual, "word/numbering.xml"),
+                raw_member(&archive, "word/numbering.xml")
+            );
+        }
+    }
+}
+
+#[test]
 fn repairs_untouched_and_overridden_word_xml_instead_of_raw_copying_it() {
     let invalid = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body/></w:document>"#.to_vec();
     let source = source(

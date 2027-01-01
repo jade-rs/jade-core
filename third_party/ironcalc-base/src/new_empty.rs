@@ -719,7 +719,7 @@ impl<'a> Model<'a> {
         let worksheets = &workbook.worksheets;
         let worksheet_names = worksheets.iter().map(|s| s.get_name()).collect();
         let parser = Parser::new(worksheet_names, vec![], HashMap::new(), locale, language);
-        let cells = HashMap::new();
+        let cells = HashMap::default();
 
         let mut model = Model {
             source_formulas: std::collections::HashMap::new(),

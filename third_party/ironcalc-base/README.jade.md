@@ -197,3 +197,13 @@ order pivot cache refresh, rechecking changing footprints/dependencies and
 refusing cycles within an atomic batch. Tests cover model isolation, optional
 tracing, edge budgets, range compaction and lazy branches; broader scheduling
 and application oracles remain incomplete.
+
+`Model::formula_reads()` and `Model::evaluate_affected()` (`affected.rs`)
+evaluate only the formulas that changed values reach. `Model::shift_cells()`
+(`shift.rs`) moves the cells of a sheet past inserted or deleted rows and
+columns with their values, and names the formulas whose parsed form or value may
+differ after it; the host, which has rewritten the formulas, sets those again
+with `respell_formula()` and `share_formula()`. It refuses models with array
+formulas or conditional formats. A host that moves a kept model has to give the
+source texts of the formulas again. Tests are in
+`crates/jade-xlsx-headless-editor/tests/evaluating_moved_cells.rs`.

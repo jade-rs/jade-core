@@ -5,7 +5,7 @@ use crate::{
         apply, attribute, detach_edited_shared_formulas, escape, namespace_prefix, push_head,
         Splice,
     },
-    shift::{range_text, reference_text},
+    shift::{formula_at, push_reference, range_text, reference_text},
     CellEdit, NewValue, Result, WriteError,
 };
 use jade_opc::OpcPackage;
@@ -232,8 +232,13 @@ pub(crate) fn tag_end(xml: &str) -> Option<usize> {
     None
 }
 
+/// `contains`, for the few words looked for through a whole sheet.
+fn mentions(xml: &str, word: &str) -> bool {
+    memchr::memmem::find(xml.as_bytes(), word.as_bytes()).is_some()
+}
+
 fn check_formula_regions(xml: &str, range: CellRange) -> Result<()> {
-    if !xml.contains("array") && !xml.contains("dataTable") {
+    if !mentions(xml, "array") && !mentions(xml, "dataTable") {
         return Ok(());
     }
     let mut reader = NsReader::from_str(xml);
@@ -280,29 +285,48 @@ fn check_formula_regions(xml: &str, range: CellRange) -> Result<()> {
     }
     Ok(())
 }
-
-/// `order[destination - range.start.row]` contains the original source row.
-/// Row sizes and row defaults stay at their worksheet positions; cell formats
-/// become explicit where necessary so inherited source formatting moves too.
-pub fn permute_rows(
+/// Sorts `range`: its lines along `axis` are put in the given order, and what
+/// `state` says is saved as the way to sort them again — nothing, dropping
+/// what was saved, when `None`. `table` names the table whose rows they are.
+///
+/// `order[destination - first]` is the source line, `first` being where
+/// `range` starts along `axis`. Row sizes and row defaults stay at their
+/// worksheet positions; cell formats become explicit where necessary so
+/// inherited source formatting moves too.
+pub fn sort(
     original: &[u8],
     sheet: &Sheet,
+    table: Option<&str>,
     range: CellRange,
+    axis: Axis,
     order: &[u32],
+    state: Option<&SortState>,
 ) -> Result<Vec<u8>> {
-    permute(original, sheet, range, Axis::Rows, order)
+    let mut package = OpcPackage::open(original)?;
+    permute(&mut package, original, sheet, range, axis, order)?;
+    match state {
+        Some(state) => write_sort_state(&mut package, sheet, table, range, state)?,
+        None => clear_sort_state(&mut package, sheet, table, range)?,
+    }
+    Ok(package.write()?)
 }
 
-/// [`permute_rows`] along either axis: with [`Axis::Columns`],
-/// `order[destination - range.start.column]` is the source column, as a
-/// left-to-right sort moves them.
-pub fn permute(
+/// How a sort by value is saved, for the file to sort the same way again.
+pub struct SortState {
+    /// Each key's column, whether it descends, and the custom list it follows,
+    /// its entries joined by commas.
+    pub keys: Vec<(u32, bool, Option<String>)>,
+    pub case_sensitive: bool,
+}
+
+fn permute(
+    package: &mut OpcPackage,
     original: &[u8],
     sheet: &Sheet,
     range: CellRange,
     axis: Axis,
     order: &[u32],
-) -> Result<Vec<u8>> {
+) -> Result<()> {
     let lines = match axis {
         Axis::Rows => range.start.row..=range.end.row,
         Axis::Columns => range.start.column..=range.end.column,
@@ -351,10 +375,9 @@ pub fn permute(
     }) {
         return Err(error("sorting anchored drawings is not supported yet"));
     }
-    let mut package = OpcPackage::open(original)?;
     let (styles_part, styles) = crate::styles_part(original)?;
     if package.part(&styles_part).is_none() {
-        crate::styles::install_styles_relationship(&mut package, &styles_part)?;
+        crate::styles::install_styles_relationship(package, &styles_part)?;
         package.replace(&styles_part, styles.into_bytes());
     }
     let xml = package
@@ -370,7 +393,7 @@ pub fn permute(
     }) {
         return Err(error("protected/pivot sheets cannot yet be sorted"));
     }
-    let expanded = if xml.contains("shared") {
+    let expanded = if mentions(&xml, "shared") {
         let touched: Vec<_> = cells(&xml, range, false)?
             .iter()
             .map(|cell| CellEdit {
@@ -429,8 +452,8 @@ pub fn permute(
             .ok_or_else(|| WriteError::MissingPart(part.clone()))?;
         package.replace(&part, relocate_vml(&xml, range, &moved_to)?.into_bytes());
     }
-    crate::mark_package_for_recalculation(&mut package)?;
-    Ok(package.write()?)
+    crate::mark_package_for_recalculation(package)?;
+    Ok(())
 }
 /// Each cell of `range` a permutation fills, as `(from, to)`.
 fn moves(
@@ -465,7 +488,7 @@ fn permuted_in_place(
     order: &[u32],
 ) -> Result<Option<String>> {
     // Outlined sheets are refused by the full path.
-    if xml.contains("outlineLevel") {
+    if mentions(xml, "outlineLevel") {
         return Ok(None);
     }
     let Some(grid) = jade_xlsx_reader::cell_content::plain_spans(xml)? else {
@@ -479,56 +502,143 @@ fn permuted_in_place(
             _ => rows.push((span.at.row, index..index + 1)),
         }
     }
-    let find = |at: CellRef| {
-        let row = rows.binary_search_by_key(&at.row, |(row, _)| *row).ok()?;
-        let cells = rows[row].1.clone();
+    // The cells of the row last asked for are kept: a move of rows asks for a
+    // whole row at a time, mostly one cell after the other.
+    type Kept = Option<(u32, std::ops::Range<usize>, usize)>;
+    let find = |kept: &mut Kept, at: CellRef| {
+        if kept.as_ref().is_none_or(|(row, ..)| *row != at.row) {
+            let row = rows.binary_search_by_key(&at.row, |(row, _)| *row).ok()?;
+            let (row, cells) = rows[row].clone();
+            *kept = Some((row, cells.clone(), cells.start));
+        }
+        let (_, cells, next) = kept.as_mut()?;
+        if cells.contains(next) && spans[*next].at == at {
+            *next += 1;
+            return Some(*next - 1);
+        }
         spans[cells.clone()]
             .binary_search_by_key(&at.column, |span| span.at.column)
             .ok()
-            .map(|index| cells.start + index)
+            .map(|index| {
+                *next = cells.start + index + 1;
+                *next - 1
+            })
     };
-    let mut placed = Vec::new();
+    let (mut from_row, mut to_row) = (None, None);
+    let mut placed = Vec::with_capacity(spans.len());
     for (from, to) in moves(range, axis, order) {
         // A cell on one side only is made, or leaves a format behind.
-        let (Some(source), Some(target)) = (find(from), find(to)) else {
+        let (Some(source), Some(target)) = (find(&mut from_row, from), find(&mut to_row, to))
+        else {
             return Ok(None);
         };
-        let cell = sheet.row(from.row).and_then(|row| row.cell(from.column));
+        placed.push((target, source, from, to));
+    }
+    placed.sort_unstable_by_key(|(target, ..)| *target);
+    let mut written = String::with_capacity(xml.len() + xml.len() / 16);
+    let mut copied = 0;
+    let (mut reference, mut style_text) = (String::new(), String::new());
+    let mut styled = None;
+    // The row last read from, and where its next cell is.
+    let (mut read, mut next) = (None::<&jade_xlsx_reader::Row>, 0);
+    for (target, source, from, to) in placed {
+        written.push_str(&xml[copied..spans[target].start]);
+        copied = spans[target].end;
+        if read.is_none_or(|row| row.index != from.row) {
+            (read, next) = (sheet.row(from.row), 0);
+        }
+        let cell = read.and_then(|row| {
+            let beside = row.cells.get(next).filter(|cell| cell.reference == from);
+            beside.or_else(|| row.cell(from.column))
+        });
+        next += 1;
         let style = sheet
-            .effective_style_index(from, cell.and_then(|cell| cell.style_index))
+            .effective_style_index_in_row(from, cell.and_then(|cell| cell.style_index), read)
             .unwrap_or(0);
         let formula = cell
             .and_then(|cell| cell.formula.as_ref())
             .map(|formula| jade_xlsx_reader::translate_formula(formula, from, to));
         let raw = &xml[spans[source].start..spans[source].end];
-        let moved = match tag_end(raw).filter(|_| formula.is_none() && !raw.contains("<f")) {
-            Some(head) => {
-                let mut moved = String::with_capacity(raw.len() + 8);
-                push_head(
-                    &mut moved,
-                    &raw[..head],
-                    &mut [
-                        (" r=\"", &reference_text(to)),
-                        (" s=\"", &style.to_string()),
-                    ],
-                );
-                moved.push_str(&raw[head..]);
-                moved
-            }
-            None => relocate_cell(raw, to, style, formula.as_deref())?,
+        let head = tag_end(raw);
+        // Where the formula is, when the cell has one: a plain `<f>`, alone.
+        let inside = head.unwrap_or(0);
+        let found = formula_at(&raw[inside..]).map(|at| inside + at);
+        let formula_range = match (found, &formula) {
+            (None, None) => Some(raw.len()..raw.len()),
+            (Some(at), Some(_)) if raw[at..].starts_with("<f>") => raw[at..]
+                .find("</f>")
+                .map(|end| at..at + end + "</f>".len())
+                .filter(|range| formula_at(&raw[range.end..]).is_none()),
+            _ => None,
         };
-        placed.push((target, moved));
-    }
-    placed.sort_unstable_by_key(|(target, _)| *target);
-    let mut written = String::with_capacity(xml.len() + xml.len() / 16);
-    let mut copied = 0;
-    for (target, text) in placed {
-        written.push_str(&xml[copied..spans[target].start]);
-        written.push_str(&text);
-        copied = spans[target].end;
+        let (Some(head), Some(formula_range)) = (head, formula_range) else {
+            written.push_str(&relocate_cell(raw, to, style, formula.as_deref())?);
+            continue;
+        };
+        reference.clear();
+        push_reference(&mut reference, to);
+        if styled != Some(style) {
+            styled = Some(style);
+            style_text = style.to_string();
+        }
+        match after_place_and_style(&raw[..head]) {
+            Some(rest) => {
+                written.push_str("<c r=\"");
+                written.push_str(&reference);
+                written.push_str("\" s=\"");
+                written.push_str(&style_text);
+                written.push_str(rest);
+            }
+            None => match after_place_unstyled(&raw[..head]) {
+                Some((rest, close)) => {
+                    let parts = [
+                        "<c r=\"",
+                        &reference,
+                        rest,
+                        " s=\"",
+                        &style_text,
+                        "\"",
+                        close,
+                    ];
+                    parts.iter().for_each(|part| written.push_str(part));
+                }
+                None => push_head(
+                    &mut written,
+                    &raw[..head],
+                    [(" r=\"", &reference), (" s=\"", &style_text)],
+                ),
+            },
+        }
+        written.push_str(&raw[head..formula_range.start]);
+        if let Some(formula) = &formula {
+            written.push_str("<f>");
+            written.push_str(&escape(formula));
+            written.push_str("</f>");
+        }
+        written.push_str(&raw[formula_range.end..]);
     }
     written.push_str(&xml[copied..]);
     Ok(Some(written))
+}
+
+/// What follows the style of a cell's tag written `<c r="…" s="…`, as Excel
+/// writes them; `None` for any other.
+fn after_place_and_style(head: &str) -> Option<&str> {
+    let (_, rest) = head.strip_prefix("<c r=\"")?.split_once('"')?;
+    let rest = rest.strip_prefix(" s=\"")?;
+    rest.find('"').map(|at| &rest[at..])
+}
+
+/// What follows the place of a cell's tag written `<c r="…"` and without a
+/// style, from the quote on, and how the tag closes; `None` for any other.
+fn after_place_unstyled(head: &str) -> Option<(&str, &str)> {
+    let from = head.strip_prefix("<c r=\"")?;
+    let rest = &from[from.find('"')?..];
+    if rest.as_bytes().windows(3).any(|part| part == b" s=") {
+        return None;
+    }
+    let close = if rest.ends_with("/>") { 2 } else { 1 };
+    Some(rest.split_at(rest.len() - close))
 }
 
 /// The sheet with the cells of `range` in the places `order` gives them.
@@ -661,7 +771,7 @@ fn relocate_comments(xml: &str, range: CellRange, order: &Moved<'_>) -> Result<S
     Ok(apply(xml, splices))
 }
 fn relocate_hyperlinks(xml: &str, range: CellRange, order: &Moved<'_>) -> Result<String> {
-    if !xml.contains("hyperlink") {
+    if !mentions(xml, "hyperlink") {
         return Ok(xml.into());
     }
     let mut reader = NsReader::from_str(xml);
@@ -861,7 +971,7 @@ struct SavedSort {
     xml: String,
 }
 fn saved_sorts(xml: &str) -> Result<Vec<SavedSort>> {
-    if !xml.contains("sortState") {
+    if !mentions(xml, "sortState") {
         return Ok(Vec::new());
     }
     let mut reader = NsReader::from_str(xml);
@@ -933,13 +1043,12 @@ fn saved_sorts(xml: &str) -> Result<Vec<SavedSort>> {
 }
 /// Discard saved value-sort instructions for an unsupported sort kind.
 /// Keep unrelated auto-filter ranges and foreign-namespace metadata intact.
-pub fn clear_sort_state(
-    original: &[u8],
+fn clear_sort_state(
+    package: &mut OpcPackage,
     sheet: &Sheet,
     table: Option<&str>,
     range: CellRange,
-) -> Result<Vec<u8>> {
-    let mut package = OpcPackage::open(original)?;
+) -> Result<()> {
     let part = match table {
         Some(name) => sheet
             .tables
@@ -963,18 +1072,21 @@ pub fn clear_sort_state(
         })
         .collect();
     package.replace(part, apply(&xml, splices).into_bytes());
-    package.write().map_err(Into::into)
+    Ok(())
 }
 
 /// Record standard value-sort keys without serializing unrelated metadata.
-pub fn write_sort_state(
-    original: &[u8],
+fn write_sort_state(
+    package: &mut OpcPackage,
     sheet: &Sheet,
     table: Option<&str>,
     range: CellRange,
-    keys: &[(u32, bool, Option<String>)],
-    case_sensitive: bool,
-) -> Result<Vec<u8>> {
+    state: &SortState,
+) -> Result<()> {
+    let SortState {
+        keys,
+        case_sensitive,
+    } = state;
     if range.start.row > range.end.row
         || range.start.column > range.end.column
         || keys.is_empty()
@@ -985,7 +1097,6 @@ pub fn write_sort_state(
     {
         return Err(error("invalid sort state"));
     }
-    let mut package = OpcPackage::open(original)?;
     let table = table
         .map(|name| {
             sheet
@@ -1042,7 +1153,7 @@ pub fn write_sort_state(
             &head_attribute(
                 &head_attribute(&old.xml[node.start..node.head], "ref", &range_text(range))?,
                 "caseSensitive",
-                &u8::from(case_sensitive).to_string(),
+                &u8::from(*case_sensitive).to_string(),
             )?,
             "columnSort",
             "0",
@@ -1087,7 +1198,7 @@ pub fn write_sort_state(
         format!(
             "<{prefix}sortState ref=\"{}\" caseSensitive=\"{}\">{conditions}</{prefix}sortState>",
             range_text(range),
-            u8::from(case_sensitive)
+            u8::from(*case_sensitive)
         )
     };
     let insertion = chosen.map(|sort| sort.start).unwrap_or_else(|| {
@@ -1150,7 +1261,7 @@ pub fn write_sort_state(
         });
     }
     package.replace(part, apply(&xml, splices).into_bytes());
-    package.write().map_err(Into::into)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1205,6 +1316,24 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn formulas_are_moved_as_patching_moves_them() {
+        let xml = sheet(concat!(
+            "<row r=\"1\"><c r=\"A1\"><f>B1&amp;\"&lt;\"</f><v>1</v></c><c r=\"B1\"><v>1</v></c></row>",
+            "<row r=\"2\"><c r=\"A2\"><f ca=\"1\">NOW()</f><v>2</v></c><c r=\"B2\"><v>2</v></c></row>",
+            "<row r=\"3\"><c r=\"A3\" s=\"5\"/><c s=\"2\" r=\"B3\"><f>A3*2</f></c></row>",
+        ));
+        let model = read(&xml);
+        for order in [[2, 0, 1], [1, 2, 0], [0, 1, 2]] {
+            assert_eq!(
+                permuted_in_place(&xml, &model, range("A1:B3"), Axis::Rows, &order)
+                    .unwrap()
+                    .expect("an ordinary, filled range"),
+                permuted(&xml, &model, range("A1:B3"), Axis::Rows, &order).unwrap()
+            );
+        }
     }
 
     #[test]

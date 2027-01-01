@@ -1,12 +1,17 @@
 use super::*;
 use jade_xlsx_headless_api::{AutoFilterChange, AutoFilterSummary, AutoFilterTarget};
-use std::collections::BTreeSet;
 
 fn overlaps(a: CellRange, b: CellRange) -> bool {
     a.start.column <= b.end.column
         && b.start.column <= a.end.column
         && a.start.row <= b.end.row
         && b.start.row <= a.end.row
+}
+/// Whether any of `sorted` lies from `first` through `last`.
+fn any_within(sorted: &[u32], first: u32, last: u32) -> bool {
+    sorted
+        .get(sorted.partition_point(|index| *index < first))
+        .is_some_and(|index| *index <= last)
 }
 fn range_text(range: CellRange) -> String {
     let cell =
@@ -36,10 +41,13 @@ impl HeadlessWorkbook {
             start: seed,
             end: seed,
         });
-        let mut rows: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        let mut columns: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        // The columns with data in each row and the rows with data in each
+        // column, sorted.
+        let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut columns: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let mut inspected = 0u64;
         for row in &sheet.rows {
+            let mut filled: Option<(u32, &mut Vec<u32>)> = None;
             for cell in &row.cells {
                 inspected += 1;
                 if inspected > RANGE_CELL_LIMIT {
@@ -48,14 +56,22 @@ impl HeadlessWorkbook {
                     ));
                 }
                 if cell.formula.is_some() || !cell.value.is_empty() {
-                    rows.entry(cell.reference.row)
-                        .or_default()
-                        .insert(cell.reference.column);
-                    columns
-                        .entry(cell.reference.column)
-                        .or_default()
-                        .insert(cell.reference.row);
+                    let CellRef { row, column } = cell.reference;
+                    match &mut filled {
+                        Some((known, cells)) if *known == row => cells.push(column),
+                        _ => {
+                            let cells = rows.entry(row).or_default();
+                            cells.push(column);
+                            filled = Some((row, cells));
+                        }
+                    }
                 }
+            }
+        }
+        for (row, cells) in &mut rows {
+            cells.sort_unstable();
+            for column in cells {
+                columns.entry(*column).or_default().push(*row);
             }
         }
         inspected += sheet.merges.len() as u64;
@@ -69,17 +85,13 @@ impl HeadlessWorkbook {
             .iter()
             .filter(|range| {
                 rows.get(&range.start.row)
-                    .is_some_and(|row| row.contains(&range.start.column))
+                    .is_some_and(|row| row.binary_search(&range.start.column).is_ok())
             })
             .copied()
             .collect();
         let occupied = rows
             .range(bounds.start.row..=bounds.end.row)
-            .any(|(_, row)| {
-                row.range(bounds.start.column..=bounds.end.column)
-                    .next()
-                    .is_some()
-            });
+            .any(|(_, row)| any_within(row, bounds.start.column, bounds.end.column));
         if !occupied {
             return Ok(range_text(bounds));
         }
@@ -91,12 +103,12 @@ impl HeadlessWorkbook {
             let bottom = (bounds.end.row + 1).min(jade_xlsx_reader::model::MAX_ROW_COUNT - 1);
             let row_has_data = |row| {
                 rows.get(&row)
-                    .is_some_and(|cells| cells.range(left..=right).next().is_some())
+                    .is_some_and(|cells| any_within(cells, left, right))
             };
             let col_has_data = |column| {
                 columns
                     .get(&column)
-                    .is_some_and(|cells| cells.range(top..=bottom).next().is_some())
+                    .is_some_and(|cells| any_within(cells, top, bottom))
             };
             if row_has_data(top) {
                 bounds.start.row = top;

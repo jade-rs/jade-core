@@ -109,7 +109,19 @@ pub fn format_value(value: &CellValue, code: Option<&str>, dates: DateSystem) ->
     if let CellValue::Number(number) = value {
         return formatted_number(*number, code, dates);
     }
+    if let (CellValue::Text(text), true) = (value, shows_text_as_is(code)) {
+        return Formatted::plain(text.clone());
+    }
     format_uncached(value, code, dates)
+}
+
+/// Whether text under `code` shows as it is, as a glance tells: most codes
+/// place no text and have too few sections for one about text. `false`
+/// where only reading the code can tell.
+fn shows_text_as_is(code: Option<&str>) -> bool {
+    code.is_none_or(|code| {
+        code == "@" || (!code.contains('@') && code.bytes().filter(|b| *b == b';').count() < 3)
+    })
 }
 
 /// Numbers formatted under one code, by their bits and whether the 1904
@@ -1748,4 +1760,42 @@ fn weekday_of(year: i64, month: u32, day: u32) -> u32 {
     // 1970-01-01 was a Thursday, so the epoch sits at index 4.
     let days = days_from_civil(year, month, day);
     (((days % 7) + 11) % 7) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_told_at_a_glance_shows_as_reading_the_code_shows_it() {
+        let codes = [
+            "General",
+            "@",
+            "#,##0",
+            "0;-0;0",
+            "0;-0;0;@",
+            "0;-0;0;[Red]@",
+            "0;-0;0;\"text\"",
+            "\"a;b;c;d\"",
+            "\"@\"",
+            "@*.",
+            "_(@_)",
+            "[Red]0",
+            "0;;;",
+            "",
+        ];
+        for code in codes.map(Some).into_iter().chain([None]) {
+            for text in ["", "plain", "\u{E000}\0\u{E000}", "=1;@"] {
+                let value = CellValue::Text(text.to_string());
+                assert_eq!(
+                    format!("{:?}", format_value(&value, code, DateSystem::Nineteen00)),
+                    format!(
+                        "{:?}",
+                        format_uncached(&value, code, DateSystem::Nineteen00)
+                    ),
+                    "{code:?} {text:?}"
+                );
+            }
+        }
+    }
 }

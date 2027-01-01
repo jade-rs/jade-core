@@ -27,7 +27,9 @@ fn key(paragraph: &Paragraph) -> Key {
 }
 fn contributing_runs(paragraph: &Paragraph) -> impl Iterator<Item = &Run> {
     paragraph.runs.iter().filter(|run| {
-        (!run.text.is_empty() || run.note_separator.is_some())
+        (!run.text.is_empty()
+            || run.note_separator.is_some()
+            || jade_docx_layout::line_metrics::windows_page_counter(run))
             && !run.suppresses_line_height_contribution()
     })
 }

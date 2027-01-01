@@ -3081,6 +3081,19 @@ impl RunFieldKind {
         matches!(self, Self::Locked { .. })
     }
 
+    pub fn is_page_counter(&self) -> bool {
+        matches!(
+            self.base_kind(),
+            Self::PageNumber | Self::NumPages | Self::SectionNumber | Self::SectionPages
+        )
+    }
+
+    /// Word for Windows evaluates PAGE and NUMPAGES on each printed
+    /// header and footer even when the field has a saved, locked result.
+    pub fn live_in_windows_header_footer(&self) -> bool {
+        matches!(self.base_kind(), Self::PageNumber | Self::NumPages)
+    }
+
     /// Original semantic kind, for formatting/inspection rather than refresh.
     pub fn base_kind(&self) -> &Self {
         let mut kind = self;
@@ -4499,6 +4512,39 @@ impl TextBoxBorderStyle {
 mod tests {
 
     #[test]
+    fn direct_font_capture_refreshes_sizes_languages_and_removed_faces() {
+        use super::{RunFonts, RunProperties};
+        let mut props = RunProperties {
+            fonts: Some(RunFonts {
+                ascii: Some("Arial".into()),
+                east_asia_theme: Some("minorEastAsia".into()),
+                ..Default::default()
+            }),
+            font_size: Some(11.0),
+            language: Some("en-US".into()),
+            ..Default::default()
+        };
+        props.capture_direct_font_properties();
+        let first = &props.direct_font_properties;
+        assert!(first.known && first.language && !first.east_asia_language);
+        assert_eq!(first.fonts, props.fonts);
+        assert_eq!(first.font_size, Some(11.0));
+
+        props.fonts = None;
+        props.font_size = None;
+        props.language = None;
+        props.east_asia_language = Some("ja-JP".into());
+        props.capture_direct_font_properties();
+        let next = &props.direct_font_properties;
+        assert!(next.known && !next.language && next.east_asia_language);
+        assert!(next.fonts.is_none() && next.font_size.is_none());
+
+        props.kerning = Some(7.0);
+        props.capture_direct_font_properties();
+        assert_eq!(props.direct_font_properties.kerning, Some(7.0));
+    }
+
+    #[test]
     fn text_snapshots_include_computed_fields_without_changing_editable_text() {
         use super::{Run, RunField, RunFieldKind};
         let mut run: Run = serde_json::from_value(serde_json::json!({
@@ -5408,7 +5454,27 @@ impl ParagraphFrame {
         {
             return None;
         }
-        Self::geometry_from_attributes(attribute)
+        Self::geometry_from_attributes(attribute).filter(|frame| !frame.is_unpositioned())
+    }
+
+    /// Whether every attribute has the value of a paragraph without a frame:
+    /// a frame needs a position, size, anchor or wrap other than the default
+    /// ([MS-DOC] 2.6.2, `sprmPFrameTextFlow` and `sprmPPc`). Some producers
+    /// write the defaults out in `w:pPrDefault`, and a paste copies them into
+    /// a style.
+    fn is_unpositioned(&self) -> bool {
+        let unset = |twips: Option<i32>| twips.is_none_or(|value| value == 0);
+        self.width_twips.is_none()
+            && self.height_twips.is_none()
+            && unset(self.x_twips)
+            && unset(self.y_twips)
+            && unset(self.h_space_twips)
+            && unset(self.v_space_twips)
+            && matches!(self.x_align, None | Some(FrameAlign::Start))
+            && matches!(self.y_align, None | Some(FrameAlign::Inline))
+            && matches!(self.h_anchor, None | Some(FrameAnchor::Text))
+            && matches!(self.v_anchor, None | Some(FrameAnchor::Margin))
+            && self.wrap.is_none()
     }
 
     /// Parses the geometry attributes of a `w:framePr` element, whether or
@@ -5611,6 +5677,10 @@ pub struct ParagraphProperties {
     /// adds to. Set when the document is loaded.
     #[serde(skip)]
     pub div_left_margin: f32,
+    /// Right margin of the enclosing divisions in points. Like the left
+    /// margin this is resolved from web settings, never a paragraph edit.
+    #[serde(skip)]
+    pub div_right_margin: f32,
     /// Whether the paragraph's formatting carries a tracked change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_format_change: bool,
@@ -6607,6 +6677,10 @@ impl PartialEq for PreservedRunProps {
 #[derive(Debug, Clone, Default)]
 pub struct DirectRunFontProperties {
     pub known: bool,
+    /// Which editing languages were stated on this run before defaults
+    /// were applied. Clearing font formatting preserves language.
+    pub language: bool,
+    pub east_asia_language: bool,
     pub font_size: Option<f32>,
     pub font_size_complex: Option<f32>,
     pub kerning: Option<f32>,
@@ -6867,15 +6941,21 @@ pub struct RunProperties {
 }
 
 impl RunProperties {
+    #[inline]
     pub fn capture_direct_font_properties(&mut self) {
-        self.direct_font_properties = DirectRunFontProperties {
-            known: true,
-            font_size: self.font_size,
-            font_size_complex: self.font_size_complex,
-            kerning: self.kerning,
-            text_scale: self.text_scale,
-            fonts: self.fonts.clone(),
-        };
+        let direct = &mut self.direct_font_properties;
+        direct.known = true;
+        direct.language = self.language.is_some();
+        direct.east_asia_language = self.east_asia_language.is_some();
+        direct.font_size = self.font_size;
+        direct.font_size_complex = self.font_size_complex;
+        direct.kerning = self.kerning;
+        direct.text_scale = self.text_scale;
+        // A run often specifies only the point size. Avoid moving the eight
+        // font slots in that case, but clear any previously captured faces.
+        if self.fonts.is_some() || direct.fonts.is_some() {
+            direct.fonts.clone_from(&self.fonts);
+        }
     }
 
     /// Drops the inherited font values a load filled in, keeping only those
@@ -7098,6 +7178,10 @@ impl HyphenationSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTextEffects {
+    /// The run has a DrawingML scene (`w14:scene3d`). Even a front
+    /// view with zero extrusion is composited on Windows print targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_3d: Option<bool>,
     /// `w14:ligatures/@w14:val`: `none`, `standard`, `contextual`, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ligatures: Option<Rc<str>>,

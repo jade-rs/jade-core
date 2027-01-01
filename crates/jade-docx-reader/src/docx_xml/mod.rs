@@ -537,7 +537,11 @@ impl DocxXmlDocument {
             .try_for_each(|entry| match entry {
                 JournalEntry::Modified { id, before } => self.restore_element(id, before),
                 JournalEntry::Inserted { parent, index } => {
-                    self.remove_child_nodes(parent, &[index]).map(|_| ())
+                    let mut positions = [0; 8];
+                    let path = self
+                        .validated_path_with_scratch(parent, &mut positions)
+                        .ok_or(DocxXmlError::UnknownNode(parent))?;
+                    self.remove_child_at(path.as_ref(), index).map(drop)
                 }
                 JournalEntry::Removed {
                     parent,
@@ -582,10 +586,13 @@ impl DocxXmlDocument {
 
     fn restore_element(&mut self, id: XmlNodeId, before: XmlElement) -> Result<(), DocxXmlError> {
         self.mark_changed(id);
-        let path = self.path(id).ok_or(DocxXmlError::UnknownNode(id))?;
-        let Self { root, index, .. } = self;
-        let element = Self::element_by_path_mut(root, path.as_slice())
+        let mut positions = [0; 8];
+        let path = self
+            .validated_path_with_scratch(id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(id))?;
+        let Self { root, index, .. } = self;
+        let element =
+            Self::element_by_path_mut(root, path.as_ref()).ok_or(DocxXmlError::UnknownNode(id))?;
         let current = std::mem::replace(element, before);
         Self::remove_subtree_from_index_recursive(&current, index);
         Self::index_descendants(element, index);
@@ -641,10 +648,11 @@ impl DocxXmlDocument {
         index: usize,
         node: XmlNode,
     ) -> Result<(), DocxXmlError> {
+        let mut positions = [0; 8];
         let parent_path = self
-            .path(parent_id)
+            .validated_path_with_scratch(parent_id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_ref())
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
         if index > parent.children.len() {
             return Err(DocxXmlError::InvalidInsertion(format!(
@@ -654,7 +662,7 @@ impl DocxXmlDocument {
         }
         parent.children.insert(index, node);
         self.mark_changed(parent_id);
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path.as_ref(), index);
         Ok(())
     }
 
@@ -858,19 +866,32 @@ impl DocxXmlDocument {
         index: usize,
         node: XmlNode,
     ) -> Result<Option<XmlNodeId>, DocxXmlError> {
+        self.insert_node_with_ids(parent_id, index, node, |_, _| {})
+    }
+
+    /// Insert a detached tree as in [`Self::insert_node`]. Report each
+    /// element's original and new ID in preorder as the IDs are allocated.
+    /// A caller retaining bindings should use them only on success.
+    pub fn insert_node_with_ids(
+        &mut self,
+        parent_id: XmlNodeId,
+        index: usize,
+        mut node: XmlNode,
+        mut record: impl FnMut(XmlNodeId, XmlNodeId),
+    ) -> Result<Option<XmlNodeId>, DocxXmlError> {
+        let mut positions = [0; 8];
         let parent_path = self
-            .path(parent_id)
+            .validated_path_with_scratch(parent_id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
 
-        let mut node = node;
         let inserted_id = if let XmlNode::Element(element) = &mut node {
-            self.reassign_ids(element);
+            self.reassign_ids(element, &mut record);
             Some(element.id)
         } else {
             None
         };
 
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_ref())
             .ok_or(DocxXmlError::UnknownNode(parent_id))?;
 
         if index > parent.children.len() {
@@ -882,7 +903,7 @@ impl DocxXmlDocument {
 
         parent.children.insert(index, node);
         self.mark_changed(parent_id);
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path.as_ref(), index);
         self.record(|| JournalEntry::Inserted {
             parent: parent_id,
             index,
@@ -981,16 +1002,21 @@ impl DocxXmlDocument {
             ));
         }
 
-        let parent_path = path
-            .parent()
-            .ok_or_else(|| DocxXmlError::InvalidInsertion("invalid path".into()))?;
-        let parent = Self::element_by_path_mut(&mut self.root, parent_path.as_slice())
-            .ok_or(DocxXmlError::Malformed("parent not found".into()))?;
-        let parent_id = parent.id;
-        let index = *path
+        let (&index, parent_path) = path
             .as_slice()
-            .last()
+            .split_last()
             .ok_or_else(|| DocxXmlError::InvalidInsertion("empty path".into()))?;
+        self.remove_child_at(parent_path, index)
+    }
+
+    fn remove_child_at(
+        &mut self,
+        parent_path: &[usize],
+        index: usize,
+    ) -> Result<XmlNode, DocxXmlError> {
+        let parent = Self::element_by_path_mut(&mut self.root, parent_path)
+            .ok_or_else(|| DocxXmlError::Malformed("parent not found".into()))?;
+        let parent_id = parent.id;
 
         if index >= parent.children.len() {
             return Err(DocxXmlError::InvalidInsertion(
@@ -1012,7 +1038,7 @@ impl DocxXmlDocument {
         }
         // 2) 同じ親の下で、削除位置より後ろにあった兄弟の位置を 1 つ前へ詰める
         //    （子孫は親からの相対位置で持つので触らない）。
-        self.reindex_children_from(parent_path.as_slice(), index);
+        self.reindex_children_from(parent_path, index);
         self.record(|| JournalEntry::Removed {
             parent: parent_id,
             index,
@@ -1327,16 +1353,22 @@ impl DocxXmlDocument {
     fn assign_new_ids_for_children(&mut self, children: &mut [XmlNode]) {
         for child in children.iter_mut() {
             if let XmlNode::Element(element) = child {
-                self.reassign_ids(element);
+                self.reassign_ids(element, &mut |_, _| {});
             }
         }
     }
 
-    fn reassign_ids(&mut self, element: &mut XmlElement) {
+    fn reassign_ids(
+        &mut self,
+        element: &mut XmlElement,
+        record: &mut impl FnMut(XmlNodeId, XmlNodeId),
+    ) {
+        let old = element.id;
         element.id = self.allocate_id();
+        record(old, element.id);
         for child in &mut element.children {
             if let XmlNode::Element(child_element) = child {
-                self.reassign_ids(child_element);
+                self.reassign_ids(child_element, record);
             }
         }
     }
@@ -1745,9 +1777,13 @@ impl XmlElement {
         parent: Option<&str>,
     ) -> Result<(), DocxXmlError> {
         fn push_attribute(buffer: &mut String, name: &str, value: &str) {
-            buffer.push(' ');
-            buffer.push_str(name);
-            buffer.push_str("=\"");
+            if name == "w:val" {
+                buffer.push_str(" w:val=\"");
+            } else {
+                buffer.push(' ');
+                buffer.push_str(name);
+                buffer.push_str("=\"");
+            }
             push_escaped_attribute(buffer, value);
             buffer.push('"');
         }
@@ -1792,19 +1828,9 @@ impl XmlElement {
 
         buffer.push('>');
 
-        let order = schema::schema_order(self, parent);
-        let children = order
-            .iter()
-            .flat_map(schema::SchemaOrder::iter)
-            .map(|index| &self.children[index])
-            .chain(
-                order
-                    .is_none()
-                    .then_some(self.children.iter())
-                    .into_iter()
-                    .flatten(),
-            );
-        for child in children {
+        // A single child is already in schema order. In particular, each
+        // w:t can write its text directly without constructing an order.
+        let mut write_child = |child: &XmlNode| -> Result<(), DocxXmlError> {
             match child {
                 XmlNode::Element(element) => {
                     element.write_with(buffer, None, renumbered, Some(&self.name))?
@@ -1820,6 +1846,18 @@ impl XmlElement {
                     buffer.push_str(comment);
                     buffer.push_str("-->");
                 }
+            }
+            Ok(())
+        };
+        if let [only] = self.children.as_slice() {
+            write_child(only)?;
+        } else if let Some(order) = schema::schema_order(self, parent) {
+            for index in order.iter() {
+                write_child(&self.children[index])?;
+            }
+        } else {
+            for child in &self.children {
+                write_child(child)?;
             }
         }
 
@@ -1904,36 +1942,68 @@ impl XmlAttribute {
     /// hanging on whether the optimizer inlines quick-xml's attribute
     /// iterator here. Anything else returns `None` for the checked path.
     fn parse_plain_attributes(raw: &[u8]) -> Option<Vec<Self>> {
-        // Each attribute has an '='. Values may contain it too, so this is
-        // only a bounded capacity hint.
-        let capacity = raw.iter().filter(|&&byte| byte == b'=').count().min(8);
-        let mut attributes = Vec::<Self>::with_capacity(capacity);
+        // A quoted value ends at its own quote. References and the three
+        // normalized whitespace bytes need quick-xml. Form feed stays literal.
+        const fn stops(quote: u8) -> [bool; 256] {
+            let mut stop = [false; 256];
+            stop[quote as usize] = true;
+            stop[b'&' as usize] = true;
+            stop[b'\t' as usize] = true;
+            stop[b'\n' as usize] = true;
+            stop[b'\r' as usize] = true;
+            stop
+        }
+        const DOUBLE: [bool; 256] = stops(b'"');
+        const SINGLE: [bool; 256] = stops(b'\'');
+        if raw.is_empty() {
+            return Some(Vec::new());
+        }
+        // Many run and paragraph properties consist of a single w:val.
+        // A second attribute would put another quote inside this slice.
+        if let Some(value) = raw
+            .strip_prefix(b" w:val=\"")
+            .and_then(|v| v.strip_suffix(b"\""))
+        {
+            if !value.iter().any(|&byte| DOUBLE[byte as usize]) {
+                return Some(vec![Self {
+                    name: "w:val".to_owned(),
+                    value: String::from_utf8(value.to_vec()).ok()?,
+                }]);
+            }
+        }
+        let mut attributes = Vec::<Self>::new();
         // XML whitespace excludes form feed, unlike trim_ascii_*.
         let mut rest = quick_xml::utils::trim_xml_start(raw);
         while !rest.is_empty() {
-            let eq = rest.iter().position(|&byte| byte == b'=')?;
-            let name = quick_xml::utils::trim_xml_end(&rest[..eq]);
+            // Locate the name and check its delimiters in the same pass.
+            // Leave unusual whitespace or quotes for quick-xml.
+            let end = rest
+                .iter()
+                .position(|&byte| matches!(byte, 0..=b' ' | b'=' | b'"' | b'\''))?;
+            let name = &rest[..end];
             if name.is_empty()
-                || name
-                    .iter()
-                    .any(|&byte| byte.is_ascii_whitespace() || byte == b'"' || byte == b'\'')
                 || attributes
                     .iter()
                     .any(|previous| previous.name.as_bytes() == name)
             {
                 return None;
             }
-            let after = quick_xml::utils::trim_xml_start(&rest[eq + 1..]);
-            let quote = *after
-                .first()
-                .filter(|&&byte| byte == b'"' || byte == b'\'')?;
+            let sep = &rest[end..];
+            let after = if sep[0] == b'=' {
+                &sep[1..]
+            } else {
+                quick_xml::utils::trim_xml_start(sep).strip_prefix(b"=")?
+            };
+            let after = quick_xml::utils::trim_xml_start(after);
+            let quote = *after.first()?;
+            let stop = match quote {
+                b'"' => &DOUBLE,
+                b'\'' => &SINGLE,
+                _ => return None,
+            };
             let body = &after[1..];
-            let end = body.iter().position(|&byte| byte == quote)?;
-            let value = &body[..end];
-            if value
-                .iter()
-                .any(|&byte| matches!(byte, b'&' | b'\t' | b'\r' | b'\n'))
-            {
+            let end = body.iter().position(|&byte| stop[byte as usize])?;
+            if body[end] != quote {
                 return None;
             }
             rest = &body[end + 1..];
@@ -1944,9 +2014,16 @@ impl XmlAttribute {
             {
                 return None;
             }
+            if attributes.is_empty() {
+                // A typical run property has zero or one attribute. Count
+                // only the unread suffix for the bounded capacity hint.
+                // An '=' inside a value can overestimate the amount.
+                let more = rest.iter().filter(|&&byte| byte == b'=').count().min(7);
+                attributes = Vec::with_capacity(1 + more);
+            }
             attributes.push(Self {
                 name: String::from_utf8(name.to_vec()).ok()?,
-                value: String::from_utf8(value.to_vec()).ok()?,
+                value: String::from_utf8(body[..end].to_vec()).ok()?,
             });
             rest = quick_xml::utils::trim_xml_start(rest);
         }
@@ -2071,37 +2148,45 @@ impl std::error::Error for DocxXmlError {}
 /// grown a character at a time; on a large `document.xml` that was a sizeable
 /// share of each export. Unescaped stretches are copied as whole slices.
 fn push_escaped_text(buffer: &mut String, value: &str) {
-    push_escaped(buffer, value, |byte| match byte {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
+    const TEXT: [&str; 64] = {
+        let mut entries = [""; 64];
+        entries[b'&' as usize] = "&amp;";
+        entries[b'<' as usize] = "&lt;";
+        entries[b'>' as usize] = "&gt;";
         // XML 1.0 normalizes literal CR/CRLF before parsing text.
-        b'\r' => Some("&#13;"),
-        _ => None,
-    });
+        entries[b'\r' as usize] = "&#13;";
+        entries
+    };
+    push_escaped(buffer, value, &TEXT);
 }
 
-/// Appends `value` with `&`, `<`, `"` and `'` escaped.
 fn push_escaped_attribute(buffer: &mut String, value: &str) {
-    push_escaped(buffer, value, |byte| match byte {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'"' => Some("&quot;"),
-        b'\'' => Some("&apos;"),
-        // XML 属性の空白正規化で値が変わらないよう、制御文字は文字参照にする。
-        b'\n' => Some("&#10;"),
-        b'\r' => Some("&#13;"),
-        b'\t' => Some("&#9;"),
-        _ => None,
-    });
+    const ATTRIBUTE: [&str; 64] = {
+        let mut entries = [""; 64];
+        entries[b'&' as usize] = "&amp;";
+        entries[b'<' as usize] = "&lt;";
+        entries[b'"' as usize] = "&quot;";
+        entries[b'\'' as usize] = "&apos;";
+        // Character references preserve whitespace through XML normalization.
+        entries[b'\n' as usize] = "&#10;";
+        entries[b'\r' as usize] = "&#13;";
+        entries[b'\t' as usize] = "&#9;";
+        entries
+    };
+    push_escaped(buffer, value, &ATTRIBUTE);
 }
 
-fn push_escaped(buffer: &mut String, value: &str, entity: impl Fn(u8) -> Option<&'static str>) {
-    // Every escaped character is ASCII, and ASCII bytes never occur inside a
-    // multi-byte UTF-8 sequence, so each match is also a char boundary.
+#[inline(always)]
+fn push_escaped(buffer: &mut String, value: &str, escapes: &[&str; 64]) {
+    // Every escaped character is below '@'. The remaining bytes, including
+    // every byte of non-ASCII text, can pass through without a lookup.
     let mut start = 0;
     for (index, byte) in value.bytes().enumerate() {
-        if let Some(entity) = entity(byte) {
+        if byte >= 64 {
+            continue;
+        }
+        let entity = escapes[usize::from(byte)];
+        if !entity.is_empty() {
             buffer.push_str(&value[start..index]);
             buffer.push_str(entity);
             start = index + 1;
@@ -2112,6 +2197,18 @@ fn push_escaped(buffer: &mut String, value: &str, entity: impl Fn(u8) -> Option<
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn xml_escapes_preserve_wide_characters_and_attribute_whitespace() {
+        let value = "前&<>\"'\n\r\t@後😺";
+        let mut text = String::new();
+        let mut attr = String::new();
+        super::push_escaped_text(&mut text, value);
+        super::push_escaped_attribute(&mut attr, value);
+        assert_eq!(text, "前&amp;&lt;&gt;\"'\n&#13;\t@後😺");
+        assert_eq!(attr, "前&amp;&lt;>&quot;&apos;&#10;&#13;&#9;@後😺");
+        assert!(super::XmlAttribute::parse_plain_attributes(b" a=\"ok\" b=\"\xff\"").is_none());
+    }
+
     #[test]
     fn plain_attributes_read_as_quick_xml_reads_them() {
         use quick_xml::events::Event;
@@ -2137,6 +2234,10 @@ pub(crate) mod tests {
             "<a/>",
             "<a   />",
             r#"<w:t xml:space="preserve"/>"#,
+            r#"<w:b w:val=""/>"#,
+            r#"<w:sz w:val="21"/>"#,
+            r#"<w:rStyle w:val="日本語=A"/>"#,
+            r#"<w:u w:val="single" w:color="002345"/>"#,
             r#"<a x="1" y='two' z = "=3" />"#,
             "<a x=\"\u{5b57}\" y=\"\"/>",
             "<a\n\tx=\"1\"\r\n y=\"2\"/>",
@@ -2155,6 +2256,9 @@ pub(crate) mod tests {
         // valueless names all take the checked path.
         for tag in [
             r#"<a x="&amp;"/>"#,
+            r#"<w:b w:val="1" w:val="0"/>"#,
+            r#"<w:rStyle w:val="x&amp;y"/>"#,
+            "<w:rStyle w:val=\"a\tb\"/>",
             "<a x=\"1\n2\"/>",
             r#"<a x="1" x="2"/>"#,
             "<a x=1/>",
@@ -2390,6 +2494,9 @@ pub(crate) mod tests {
         for content in [
             "r",
             r#"r a="x" b='日本語' xmlns:w="urn:word" w:id="&#49;&amp;""#,
+            r#"r w:val="日本語=a=b""#,
+            r#"r w:val='x "quoted"'  "#,
+            r#"r a="x" b="y=z" c="escaped &amp; text""#,
             r#"r a="a=b=c=d=e=f=g=h=i=j" b="" c='日本語=値'"#,
             r#"r a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8" i="9" j="10""#,
             r#"r a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8" a=unquoted"#,
@@ -3704,6 +3811,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_insert_keeps_shallow_and_deep_child_paths_and_marks_the_parent() {
+        for depth in [0usize, 2, 8, 12] {
+            let xml = format!(
+                "{}<p><a/><!-- keep --><b/></p>{}",
+                "<x>".repeat(depth),
+                "</x>".repeat(depth)
+            );
+            let mut doc = DocxXmlDocument::parse(&xml).unwrap();
+            let original = doc.to_string().unwrap();
+            let parent = DocxXmlDocument::element_by_path(doc.root(), &vec![0; depth])
+                .unwrap()
+                .id;
+            let subtree = DocxXmlDocument::parse("<item><child/></item>")
+                .unwrap()
+                .root()
+                .clone();
+            doc.begin_edit_journal();
+            let inserted = doc
+                .insert_node(parent, 1, XmlNode::Element(subtree))
+                .unwrap()
+                .unwrap();
+            doc.insert_node(parent, 2, XmlNode::Text("after".into()))
+                .unwrap();
+            assert_index_matches_tree(&doc);
+            let journal = doc.finish_edit_journal().unwrap();
+            doc.track_changes();
+            doc.roll_back(journal).unwrap();
+            assert_eq!(doc.changed_elements().unwrap(), vec![parent]);
+            assert!(doc.element(inserted).is_none());
+            assert_eq!(doc.to_string().unwrap(), original);
+            assert_index_matches_tree(&doc);
+        }
+    }
+
+    #[test]
     fn scattered_child_removal_preserves_order_and_rolls_back() {
         let xml = "<root><a/><!-- first --><b/><c/><!-- second --><d/><e/><f/><g/><h/><i/></root>";
         let mut document = DocxXmlDocument::parse(xml).unwrap();
@@ -4086,6 +4228,27 @@ pub(crate) mod tests {
                 };
                 assert_eq!(assigned.id.raw(), expected_next - 1);
             }
+        }
+    }
+
+    #[test]
+    fn inserting_a_copy_reports_the_corresponding_element_ids_in_order() {
+        let mut doc = DocxXmlDocument::parse("<body><p><r>text<t/></r><a/></p></body>").unwrap();
+        let root = doc.root().id;
+        let node = doc.root().children[0].clone();
+        let mut pairs = Vec::new();
+        let copy = doc
+            .insert_node_with_ids(root, 1, node, |old, new| pairs.push((old, new)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pairs[0].1, copy);
+        assert_eq!(pairs.len(), 4);
+        for ((old, new), name) in pairs.into_iter().zip(["p", "r", "t", "a"]) {
+            assert_ne!(old, new);
+            assert_eq!(doc.element(old).unwrap().name, name);
+            assert_eq!(doc.element(new).unwrap().name, name);
+            assert_eq!(doc.path(old).unwrap().as_slice()[0], 0);
+            assert_eq!(doc.path(new).unwrap().as_slice()[0], 1);
         }
     }
 

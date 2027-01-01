@@ -57,6 +57,11 @@ pub(crate) fn paragraph_mark_font_descriptor(descriptor: &str) -> String {
     }
 }
 
+/// Font descriptors indexed by a text run's glyphs. Most runs use one
+/// descriptor, which fits inline in the space of an ordinary vector.
+/// Serde still encodes the same sequence for both single and mixed runs.
+pub type TextRunFonts = smallvec::SmallVec<[Rc<str>; 1]>;
+
 /// Immutable command text with drawing flags resolved at construction, including
 /// when loading the legacy string-only wire representation.
 #[derive(Clone, PartialEq, Eq)]
@@ -71,6 +76,7 @@ impl CommandText {
     const SOFT_HYPHEN: u8 = 1 << 0;
     const ZERO_WIDTH_CONTROLS: u8 = 1 << 1;
     const ARABIC: u8 = 1 << 2;
+    const BMP_STRIDE_SHIFT: u32 = 3;
 
     /// U+00AD starts with C2 in UTF-8. Reject ordinary ASCII/CJK spans with
     /// one byte search before checking the complete scalar, so C2-prefixed
@@ -113,6 +119,13 @@ impl CommandText {
         self.flags() & Self::ARABIC != 0
     }
 
+    /// Byte stride for an all-ASCII or all-three-byte BMP run. Zero means
+    /// that replay must check the UTF-8 width of each glyph separately.
+    #[inline]
+    fn bmp_stride(&self) -> usize {
+        usize::from(self.flags() >> Self::BMP_STRIDE_SHIFT)
+    }
+
     pub(crate) fn from_plan(text: &str, has_soft_hyphen: bool) -> Self {
         Self::from_text(text, Some(has_soft_hyphen))
     }
@@ -123,7 +136,18 @@ impl CommandText {
         let mut encoded = Rc::<[u8]>::new_uninit_slice(length);
         let buffer = Rc::get_mut(&mut encoded).expect("new command text must be unique");
         buffer[..text.len()].write_copy_of_slice(text.as_bytes());
-        let start = Self::first_text_flag_candidate(text, has_soft_hyphen.is_none());
+        let (start, stride) = if text.is_ascii() {
+            (text.len(), 1)
+        } else {
+            // On valid UTF-8, a three-byte lead at every third byte proves
+            // that every scalar occupies exactly one UTF-16 code unit.
+            let (triples, tail) = text.as_bytes().as_chunks::<3>();
+            let uniform = tail.is_empty() && triples.iter().all(|chunk| chunk[0] >> 4 == 0xe);
+            (
+                Self::first_text_flag_candidate(text, has_soft_hyphen.is_none()),
+                if uniform { 3 } else { 0 },
+            )
+        };
         let flags = if start == text.len() {
             u8::from(has_soft_hyphen.unwrap_or(false)) * Self::SOFT_HYPHEN
         } else {
@@ -135,9 +159,9 @@ impl CommandText {
                 | (u8::from(Self::text_has_zero_width_controls(suffix)) * Self::ZERO_WIDTH_CONTROLS)
                 | (u8::from(executor::text_has_arabic(suffix)) * Self::ARABIC)
         };
-        buffer[text.len()].write(flags);
+        buffer[text.len()].write(flags | (stride << Self::BMP_STRIDE_SHIFT));
         // SAFETY: every byte was initialized above, including the cached suffix.
-        // The source is valid UTF-8 and the three flag bits are ASCII (0..=7), so the
+        // The source is valid UTF-8 and the five flag bits are ASCII (0..=31), so the
         // complete allocation is also valid UTF-8. Both DSTs have the same
         // byte length/alignment. into_raw transfers this single Rc ownership
         // exactly once to from_raw; no alias is created or allocation copied.
@@ -150,9 +174,6 @@ impl CommandText {
 
     #[inline]
     fn first_text_flag_candidate(text: &str, check_soft_hyphen: bool) -> usize {
-        if text.is_ascii() {
-            return text.len();
-        }
         // E2 differs from the Arabic lead E0 by bit 1. Ignoring bit 5
         // as well includes the optional C2 lead; C0 is invalid UTF-8.
         let e0_mask = if check_soft_hyphen { 0xdd } else { 0xfd };
@@ -322,6 +343,9 @@ pub struct TextStyle {
 /// `w14:glow` and `w14:textOutline` as the painter draws them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextEffectStyle {
+    /// Composite a DrawingML text scene as a single image on Windows print surfaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scene_3d: bool,
     /// The glow's CSS colour (with its opacity) and blur radius in px.
     pub glow: Option<(Rc<str>, f64)>,
     /// The outline's CSS colour and line width in px, stroked over the fill.
@@ -446,7 +470,7 @@ pub enum DrawCommand {
         x: f64,
         y: f64,
         style: TextStyle,
-        fonts: Vec<Rc<str>>,
+        fonts: TextRunFonts,
         glyphs: Vec<GlyphRunStep>,
     },
 
@@ -1678,13 +1702,30 @@ mod tests {
     }
 
     #[test]
+    fn text_run_fonts_keep_the_sequence_format_across_inline_and_spilled_storage() {
+        assert_eq!(
+            std::mem::size_of::<TextRunFonts>(),
+            std::mem::size_of::<Vec<Rc<str>>>()
+        );
+        for values in [vec!["12pt Latin"], vec!["12pt Latin", "12pt East"]] {
+            let encoded = serde_json::to_string(&values).unwrap();
+            let mut fonts = TextRunFonts::new();
+            fonts.extend(values.iter().copied().map(Rc::<str>::from));
+            assert_eq!(fonts.spilled(), values.len() > 1);
+            assert_eq!(serde_json::to_string(&fonts).unwrap(), encoded);
+            let decoded: TextRunFonts = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, fonts);
+        }
+    }
+
+    #[test]
     fn test_draw_command_text_run_with_y_offset() {
         let cmd = DrawCommand::TextRun {
             text: "A".into(),
             x: 10.0,
             y: 100.0,
             style: TextStyle::default(),
-            fonts: vec![Rc::from("12pt Latin")],
+            fonts: vec![Rc::from("12pt Latin")].into(),
             glyphs: vec![GlyphRunStep {
                 text_start: 0,
                 text_end: 1,

@@ -856,3 +856,71 @@ fn disabling_one_active_owner_preserves_overlapping_exclusions_from_another() {
     assert!(hidden(&reopened, 7));
     assert_eq!(text(&reopened, "C6"), "60");
 }
+
+/// A filter that hides nothing changes no value: the formulas are left as
+/// they are, and what is typed next still reaches them.
+#[test]
+fn a_filter_hiding_no_row_leaves_the_values_and_the_next_edit_calculates() {
+    for volatile in [false, true] {
+        filters_between_edits(volatile);
+    }
+}
+
+fn filters_between_edits(volatile: bool) {
+    let mut book = HeadlessWorkbook::open_for_editing(include_bytes!(
+        "../../../public/fixtures/grid-operations-workbook.xlsx"
+    ))
+    .unwrap();
+    let sheet = book.workbook().sheets[0].name.clone();
+    let set = |book: &mut HeadlessWorkbook, at: &str, value: CellInput| {
+        book.set(&sheet, at, value).unwrap();
+    };
+    let shown = |book: &HeadlessWorkbook, at: &str| book.cell(&sheet, at).unwrap().display;
+    for row in 41..=44 {
+        set(
+            &mut book,
+            &format!("A{row}"),
+            CellInput::Number(f64::from(row)),
+        );
+    }
+    set(
+        &mut book,
+        "C40",
+        CellInput::Formula("SUBTOTAL(109,A41:A44)".into()),
+    );
+    set(
+        &mut book,
+        "C41",
+        CellInput::Formula(if volatile { "RAND()" } else { "A42*2" }.into()),
+    );
+    // Built anew, the calculation model stays for what follows.
+    book.insert_rows(&sheet, 60, 1).unwrap();
+    assert_eq!(shown(&book, "C40"), "170");
+    for change in [
+        AutoFilterChange::Enable {
+            target: AutoFilterTarget::Worksheet,
+            reference: Some("A40:A44".into()),
+        },
+        AutoFilterChange::Values {
+            target: AutoFilterTarget::Worksheet,
+            reference: None,
+            column: 0,
+            values: vec!["41".into(), "42".into()],
+            include_blank: false,
+        },
+        AutoFilterChange::Disable {
+            target: AutoFilterTarget::Worksheet,
+        },
+    ] {
+        let hides = matches!(change, AutoFilterChange::Values { .. });
+        book.change_auto_filter(&sheet, &change).unwrap();
+        assert_eq!(shown(&book, "C40"), if hides { "83" } else { "170" });
+        assert!(!book.workbook().full_calculation_on_load);
+        let read = jade_xlsx_reader::read_xlsx(book.bytes()).unwrap();
+        assert!(book.workbook() == &read, "the model reads as the file does");
+        set(&mut book, "A41", CellInput::Number(51.0));
+        assert_eq!(shown(&book, "C40"), if hides { "93" } else { "180" });
+        assert!(book.undo().unwrap());
+        assert_eq!(shown(&book, "C40"), if hides { "83" } else { "170" });
+    }
+}
