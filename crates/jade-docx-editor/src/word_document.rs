@@ -7279,7 +7279,7 @@ impl WordDocument {
 
     fn enumerate_paragraph_text_boxes(
         paragraph: &Paragraph,
-        host_path: &Vec<PathEntry>,
+        host_path: &[PathEntry],
         out: &mut Vec<ParagraphSurface>,
     ) {
         for (run_index, run) in paragraph.runs.iter().enumerate() {
@@ -7298,7 +7298,7 @@ impl WordDocument {
 
     fn enumerate_text_box_surfaces(
         elements: &[BodyElement],
-        host_path: &Vec<PathEntry>,
+        host_path: &[PathEntry],
         run_index: usize,
         path: &mut Vec<PathEntry>,
         out: &mut Vec<ParagraphSurface>,
@@ -7308,7 +7308,7 @@ impl WordDocument {
                 BodyElement::Paragraph(_) => {
                     path.push(PathEntry::Element(idx));
                     out.push(ParagraphSurface::TextBox {
-                        host_path: host_path.clone(),
+                        host_path: host_path.to_vec(),
                         run_index,
                         block_path: path.clone(),
                     });
@@ -7338,7 +7338,7 @@ impl WordDocument {
                     path.push(PathEntry::Element(idx));
                     out.push(ParagraphSurface::Math(MathLocation::TextBox(
                         TextBoxMathLocation {
-                            host_path: host_path.clone(),
+                            host_path: host_path.to_vec(),
                             run_index,
                             block_path: path.clone(),
                         },
@@ -8731,40 +8731,16 @@ impl WordDocument {
         None
     }
 
-    #[allow(clippy::ptr_arg)]
+    /// Model-only paragraphs have no XML node. Return the removed paragraph
+    /// so its missing node ID cannot hide a successful edit.
     fn remove_paragraph_by_path(
         elements: &mut Vec<BodyElement>,
         path: &[PathEntry],
-    ) -> Option<XmlNodeId> {
-        if path.is_empty() {
-            return None;
-        }
-
-        match path[0] {
-            PathEntry::Element(index) => {
-                if path.len() == 1 {
-                    if index >= elements.len() {
-                        return None;
-                    }
-                    match elements.remove(index) {
-                        BodyElement::Paragraph(paragraph) => paragraph.node_id,
-                        _ => None,
-                    }
-                } else {
-                    match elements.get_mut(index)? {
-                        BodyElement::Table(table) => {
-                            let PathEntry::TableCell { row, cell } = path.get(1)? else {
-                                return None;
-                            };
-                            let row_ref = table.rows.get_mut(*row)?;
-                            let cell_ref = row_ref.cells.get_mut(*cell)?;
-                            Self::remove_paragraph_by_path(&mut cell_ref.blocks, &path[2..])
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            PathEntry::TableCell { .. } => None,
+    ) -> Option<Box<Paragraph>> {
+        let (container, index) = Self::locate_paragraph_container_mut(elements, path)?;
+        match container.remove(index) {
+            BodyElement::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
         }
     }
 
@@ -28866,14 +28842,13 @@ impl WordDocument {
         }
 
         let mut nested = false;
-        let anchor_path = if self.paragraph_count() == 0 {
+        let anchor_path: Option<&[PathEntry]> = if self.paragraph_count() == 0 {
             None
         } else {
             let anchor_index = after_paragraph.min(self.paragraph_count().saturating_sub(1));
             match self
                 .paragraph_surfaces
                 .get(anchor_index)
-                .cloned()
                 .ok_or_else(|| "anchor paragraph is unavailable".to_string())?
             {
                 ParagraphSurface::Math(_) => {
@@ -28895,13 +28870,13 @@ impl WordDocument {
         let nested_width = self.nested_table_width(after_paragraph);
         let table = self.build_table_for_insert(rows, columns, column_widths, nested_width);
 
-        if nested || anchor_path.as_ref().is_some_and(|path| path.len() > 1) {
+        if nested || anchor_path.is_some_and(|path| path.len() > 1) {
             let paragraph = after_paragraph.min(self.paragraph_count().saturating_sub(1));
             let end = self.paragraph(paragraph).map_or(0, paragraph_text_len);
             return self.insert_nested_table(paragraph, end, false, table);
         }
 
-        let body_insert_index = match anchor_path.as_deref() {
+        let body_insert_index = match anchor_path {
             None => 0,
             Some([PathEntry::Element(body_index)]) => body_index.saturating_add(1),
             Some(_) => {
@@ -29032,12 +29007,12 @@ impl WordDocument {
         if rows == 0 || columns == 0 {
             return Err("insert_table requires rows >= 1 and columns >= 1".to_string());
         }
-        let path = match self.paragraph_surfaces.get(paragraph).cloned() {
+        let path: &[PathEntry] = match self.paragraph_surfaces.get(paragraph) {
             Some(ParagraphSurface::Body { path }) => path,
-            Some(ParagraphSurface::TextBox { .. }) => Vec::new(),
+            Some(ParagraphSurface::TextBox { .. }) => &[],
             _ => return self.insert_table_after_paragraph(paragraph, rows, columns, column_widths),
         };
-        let [PathEntry::Element(body_index)] = path.as_slice() else {
+        let [PathEntry::Element(body_index)] = path else {
             let width = self.nested_table_width(paragraph);
             let table = self.build_table_for_insert(rows, columns, column_widths, width);
             return self.insert_nested_table(paragraph, offset, offset == 0, table);
@@ -43331,7 +43306,9 @@ impl WordDocument {
                     return false;
                 };
                 let previous_body_len = body.elements.len();
-                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, path);
+                let Some(removed) = Self::remove_paragraph_by_path(&mut body.elements, path) else {
+                    return false;
+                };
                 // An ordinary paragraph shifts the existing ranges. If a
                 // section break or the last block of a section went away,
                 // derive the new sections and their inherited properties.
@@ -43342,7 +43319,7 @@ impl WordDocument {
                 {
                     Self::rebuild_section_ranges(doc);
                 }
-                if let Some(node_id) = removed_id.filter(|_| update_body_xml) {
+                if let Some(node_id) = removed.node_id.filter(|_| update_body_xml) {
                     if let Some(raw) = self.raw_document.as_mut() {
                         if let Some(node_path) = raw.path(node_id) {
                             // `remove_node` already rebuilds the node index
@@ -43353,7 +43330,7 @@ impl WordDocument {
                         }
                     }
                 }
-                removed_id.is_some()
+                true
             }
             ParagraphSurface::TextBox {
                 host_path,
@@ -43370,10 +43347,10 @@ impl WordDocument {
                 let Some(text_box) = Self::locate_text_box_mut(doc, host_path, *run_index) else {
                     return false;
                 };
-                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, block_path);
-                if removed.is_some() {
-                    Self::refresh_text_box_text(text_box);
+                if Self::remove_paragraph_by_path(&mut text_box.blocks, block_path).is_none() {
+                    return false;
                 }
+                Self::refresh_text_box_text(text_box);
                 if let Some(raw) = self.raw_document.as_mut() {
                     for element_id in element_ids {
                         if let Some(node_path) = raw.path(element_id) {
@@ -43381,7 +43358,7 @@ impl WordDocument {
                         }
                     }
                 }
-                removed.is_some()
+                true
             }
             ParagraphSurface::Note {
                 kind,
@@ -45099,10 +45076,9 @@ impl WordDocument {
         // the last paragraph was split: the paragraph count then disagreed
         // with the next full rebuild and a later join failed half-applied.
         let mut original_text_boxes = Vec::new();
-        let original_host_path = original_path.to_vec();
         Self::enumerate_paragraph_text_boxes(
             original_paragraph,
-            &original_host_path,
+            original_path,
             &mut original_text_boxes,
         );
 
@@ -79910,7 +79886,7 @@ mod tests {
         let mut text_box_surfaces = Vec::new();
         WordDocument::enumerate_text_box_surfaces(
             &blocks,
-            &Vec::new(),
+            &[],
             0,
             &mut Vec::new(),
             &mut text_box_surfaces,
@@ -82730,6 +82706,42 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_text_box_paragraph_without_xml_updates_the_host() {
+        let mut doc = text_box_host_document();
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_count(), 2);
+        assert_eq!(doc.paragraph(1).unwrap().runs[0].text, "World");
+        let host = doc.paragraph(0).unwrap();
+        assert_eq!(host.runs[0].text_box.as_ref().unwrap().text, "World");
+    }
+
+    #[test]
+    fn removing_a_paragraph_by_a_table_path_leaves_the_table_intact() {
+        let table = WordDocument::new_empty_table(1, 1, &[None]);
+        let mut blocks = vec![BodyElement::Table(Box::new(table))];
+        let path = [PathEntry::Element(0)];
+        assert!(WordDocument::remove_paragraph_by_path(&mut blocks, &path).is_none());
+        assert!(matches!(blocks.as_slice(), [BodyElement::Table(_)]));
+    }
+
+    #[test]
+    fn removing_a_paragraph_range_without_xml_rebuilds_surfaces() {
+        let mut doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: ["First", "Second", "Last"]
+                    .into_iter()
+                    .map(|text| BodyElement::from_paragraph(make_paragraph(text)))
+                    .collect(),
+            }),
+            ..Default::default()
+        });
+        assert!(doc.remove_paragraph_range_at(0, 1));
+        assert_eq!(doc.paragraph_count(), 1);
+        assert_eq!(doc.body_surface_indices, [0]);
+        assert_eq!(doc.paragraph(0).unwrap().runs[0].text, "Last");
+    }
+
+    #[test]
     fn split_updates_equations_in_the_body_and_in_following_text_boxes() {
         let mut host = make_paragraph("box");
         host.runs[0].text_box = Some(crate::document::RunTextBox {
@@ -82747,12 +82759,33 @@ mod tests {
             ..Default::default()
         });
         assert!(doc.math_paragraph(1).is_some() && doc.math_paragraph(3).is_some());
+        let original = doc.paragraph_surfaces.clone();
         assert!(doc.split_paragraph_at(0, 2));
         assert_eq!(doc.body_surface_indices, [0, 1, 3]);
         assert!(doc.math_paragraph(2).is_some() && doc.math_paragraph(4).is_some());
         let updated = doc.paragraph_surfaces.clone();
         doc.rebuild_paragraph_surfaces();
         assert_eq!(updated, doc.paragraph_surfaces);
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_surfaces, original);
+        assert_eq!(doc.body_surface_indices, [0, 2]);
+    }
+
+    #[test]
+    fn split_and_removal_before_a_table_match_a_full_rebuild() {
+        let mut doc = load_body_document(
+            "<w:p><w:r><w:t>AB</w:t></w:r></w:p>\
+             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+             <w:p><w:r><w:t>After</w:t></w:r></w:p>",
+        );
+        let original = doc.paragraph_surfaces.clone();
+        assert!(doc.split_paragraph_at(0, 1));
+        let shifted = doc.paragraph_surfaces.clone();
+        doc.rebuild_paragraph_surfaces();
+        assert_eq!(shifted, doc.paragraph_surfaces);
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_surfaces, original);
+        assert_eq!(doc.body_surface_indices, [0, 1, 2]);
     }
 
     #[test]
