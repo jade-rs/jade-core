@@ -934,7 +934,7 @@ mod kept_ranges;
 mod move_revisions;
 #[path = "word_document/ole_objects.rs"]
 pub mod ole_objects;
-
+#[path = "word_document/position_tabs.rs"]
 pub(crate) mod position_tabs;
 #[cfg(test)]
 #[path = "word_document/revision_dates.rs"]
