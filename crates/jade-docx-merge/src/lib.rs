@@ -27,6 +27,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result};
 use docx_diff::{BlockChange, ChangeKind, DocumentDiff, RowChange, TableChange};
+use jade_docx_reader::word_namespaces::with_word_prefix;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -69,6 +70,8 @@ fn merge_with(
     let mut new_parts = ZipArchive::new(Cursor::new(new_docx))?;
     let old_xml = read_part(&mut old_parts, DOCUMENT_PART).context("旧の document.xml")?;
     let new_xml = read_part(&mut new_parts, DOCUMENT_PART).context("新の document.xml")?;
+    // The diff numbers blocks as extraction reads them, under `w:` names.
+    let (old_xml, new_xml) = (with_word_prefix(&old_xml), with_word_prefix(&new_xml));
 
     let mut merger = Merger {
         old: Body::parse(&old_xml).context("旧の本文")?,
@@ -558,6 +561,44 @@ mod tests {
             })
             .collect();
         format!("<w:tbl><w:tblPr/>{rows}</w:tbl>")
+    }
+
+    /// 語を使う名前空間の接頭辞は `w` とは限らない。
+    #[test]
+    fn 接頭辞がwでない文書も合成する() {
+        let (old, new) = (p("甲") + &p("乙"), p("甲") + &p("丙"));
+        let expected = merged(&old, &new);
+        let aliased = |body: &str| {
+            let xml = format!("{HEAD}{body}{TAIL}")
+                .replace("<w:", "<ns0:")
+                .replace("</w:", "</ns0:")
+                .replace("xmlns:w=", "xmlns:ns0=");
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer
+                .start_file(DOCUMENT_PART, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let load = |bytes: &[u8]| load_document_bytes(bytes, &Limits::default()).unwrap();
+        for (old, new) in [
+            (aliased(&old), aliased(&new)),
+            (docx(&old), aliased(&new)),
+            (aliased(&old), docx(&new)),
+        ] {
+            let diff = diff_documents(
+                "old",
+                "new",
+                &load(&old),
+                &load(&new),
+                &DiffOptions::default(),
+            );
+            let bytes = merge(&old, &new, &diff).unwrap();
+            let mut archive = ZipArchive::new(Cursor::new(&bytes[..])).unwrap();
+            let xml = read_part(&mut archive, DOCUMENT_PART).unwrap();
+            assert!(xml.contains("xmlns:w="), "{xml}");
+            assert!(xml.contains(&expected), "{xml}");
+        }
     }
 
     #[test]

@@ -261,3 +261,22 @@ proptest! {
         prop_assert_eq!(repeated.as_ref(), normalized.as_ref());
     }
 }
+
+#[test]
+fn only_a_part_with_another_word_prefix_is_rewritten() {
+    use jade_docx_reader::word_namespaces::with_word_prefix;
+    use std::borrow::Cow;
+
+    let usual = format!(r#"<w:p xmlns:w="{WORD}"><w:r/></w:p>"#);
+    assert!(matches!(with_word_prefix(&usual), Cow::Borrowed(_)));
+
+    let canonical = format!(r#"<w:p xmlns:w="{WORD}" xmlns="{WORD}"><w:r w:x="1"/></w:p>"#);
+    let default = format!(r#"<p xmlns="{WORD}" xmlns:n="{WORD}"><r n:x="1"/></p>"#);
+    let rewritten = with_word_prefix(&default);
+    assert!(rewritten.contains(r#"<w:r w:x="1"/>"#), "{rewritten}");
+    assert_eq!(with_word_prefix(&canonical), canonical);
+
+    // `w` means something else here, so the part is left alone.
+    let foreign = format!(r#"<n:p xmlns:n="{WORD}" xmlns:w="urn:other"/>"#);
+    assert_eq!(with_word_prefix(&foreign), foreign);
+}

@@ -2,6 +2,7 @@ mod numbering;
 mod parser;
 mod styles;
 
+use jade_docx_reader::word_namespaces::with_word_prefix;
 use numbering::{NumberingCounter, NumberingDefinitions};
 pub use parser::TableCoord;
 use parser::{ParagraphData, ParagraphNumbering, TextSegmentKind};
@@ -87,15 +88,16 @@ pub fn extract_from_xml_parts(
     styles_xml: Option<&str>,
 ) -> Result<Vec<Paragraph>> {
     let numbering = numbering_xml
-        .map(NumberingDefinitions::from_xml)
+        .map(|xml| NumberingDefinitions::from_xml(&with_word_prefix(xml)))
         .transpose()
         .map_err(ExtractError::Xml)?;
     let styles = styles_xml
-        .map(Styles::from_xml)
+        .map(|xml| Styles::from_xml(&with_word_prefix(xml)))
         .transpose()
         .map_err(ExtractError::Xml)?;
 
-    let mut paragraphs = parser::parse_document(document_xml).map_err(ExtractError::Xml)?;
+    let mut paragraphs =
+        parser::parse_document(&with_word_prefix(document_xml)).map_err(ExtractError::Xml)?;
 
     assign_numbering(&mut paragraphs, numbering.as_ref(), styles.as_ref());
 
