@@ -5311,7 +5311,7 @@ impl OffscreenDocumentView {
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let snapshot = replacement
-            .snapshot_for_replacement()
+            .into_replacement_snapshot()
             .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
         let (before_doc, after_doc, after_cursor) = {
             let mut state = self.state.borrow_mut();
@@ -16825,20 +16825,24 @@ impl OffscreenDocumentView {
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let snapshot = replacement
-            .snapshot_for_replacement()
+            .into_replacement_snapshot()
             .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
+        // The one command built below takes these; neither is worth copying.
+        let expected = Cell::new(expected);
+        let snapshot = Cell::new(Some(snapshot));
         // Package edits may insert blocks before the caret, so invalidate from
         // the document start instead of reusing paragraph-local layout caches.
         self.renderer.borrow_mut().invalidate_layout_from(0);
         self.renderer.borrow_mut().clear_paragraph_render_cache();
+        let caret = caret_paragraph
+            .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0)));
         let payload = self.apply_inline_style_with_scope(
             |_| {},
             move |_| {
                 crate::commands::snapshot_edit::package_edit_command(
-                    expected.clone(),
-                    snapshot.clone(),
-                    caret_paragraph
-                        .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0))),
+                    expected.take(),
+                    snapshot.take().expect("one command replaces the document"),
+                    caret,
                 )
             },
             InlineEditScope::FullDocument,
