@@ -497,7 +497,11 @@ fn parse_package_xml(path: &str, bytes: &[u8]) -> Result<Option<DocxXmlDocument>
 }
 
 fn local_name(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
+    // Names are a few bytes long: too short for a substring search to pay.
+    match name.bytes().rposition(|byte| byte == b':') {
+        Some(colon) => &name[colon + 1..],
+        None => name,
+    }
 }
 
 fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {

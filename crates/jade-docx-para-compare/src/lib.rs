@@ -660,6 +660,35 @@ fn normalize_match_text(text: &str) -> String {
 
 /// `text` without what a match ignores: spacing, character width and digits.
 fn loose_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match plain_form(ch) {
+            Some(ch) if ch.is_whitespace() => {}
+            Some(ch) if ch.is_ascii_digit() => out.push('0'),
+            Some(ch) => out.push(ch),
+            None => return normalized_loose_text(text),
+        }
+    }
+    out
+}
+
+/// What NFKC makes of `ch`, for the characters it treats one by one and which
+/// make up most text. The marks that join the character before are not among
+/// them.
+fn plain_form(ch: char) -> Option<char> {
+    match ch {
+        '\0'..='\x7f' => Some(ch),
+        '\u{3000}' => Some(' '),
+        // 、。「」『』【】, hiragana, katakana and the unified ideographs.
+        '\u{3001}' | '\u{3002}' | '\u{300c}'..='\u{3011}' => Some(ch),
+        '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fc}' | '\u{4e00}'..='\u{9fff}' => Some(ch),
+        // Full-width ASCII.
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0),
+        _ => None,
+    }
+}
+
+fn normalized_loose_text(text: &str) -> String {
     text.nfkc()
         .filter(|ch| !ch.is_whitespace())
         .map(|ch| if ch.is_ascii_digit() { '0' } else { ch })
@@ -2219,6 +2248,21 @@ fn escape_xml_attribute(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_short_way_to_loose_text_gives_what_nfkc_gives() {
+        let plain: Vec<char> = ('\0'..='\u{ffff}')
+            .filter(|ch| plain_form(*ch).is_some())
+            .collect();
+        assert!(plain.len() > 21_000);
+        for (at, ch) in plain.iter().enumerate() {
+            // Beside different neighbours, as marks would join them.
+            let other = plain[(at * 7919) % plain.len()];
+            let text: String = [*ch, other, *ch, 'が', *ch, 'A'].iter().collect();
+            assert_eq!(loose_text(&text), normalized_loose_text(&text), "{text:?}");
+        }
+        assert_eq!(loose_text("か\u{3099}①ｶﾞ１ 2"), "が0ガ00");
+    }
     use std::io::{Cursor, Write};
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
