@@ -89,7 +89,7 @@ pub fn write_odt(document: &FlowDocument) -> Result<Vec<u8>, String> {
     story_styles.push_str(&writer.automatic);
     let styles = format!(
         r##"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-styles {NS} office:version="1.2"><office:font-face-decls>{fonts}</office:font-face-decls><office:styles><style:default-style style:family="paragraph"><style:text-properties style:font-name="{font}" fo:font-size="{size}pt" style:font-name-asian="{font}" style:font-size-asian="{size}pt"/></style:default-style><style:style style:name="Standard" style:family="paragraph" style:class="text"/>{headings}<style:style style:name="Title" style:family="paragraph" style:parent-style-name="Standard" style:class="chapter"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.17in" fo:margin-bottom="0.08in"/><style:text-properties fo:font-size="20pt" fo:font-weight="bold" style:font-weight-asian="bold"/></style:style><style:style style:name="Quotations" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-left="0.6in" fo:margin-right="0.6in"/><style:text-properties fo:font-style="italic"/></style:style><style:style style:name="Preformatted_20_Text" style:display-name="Preformatted Text" style:family="paragraph" style:parent-style-name="Standard"><style:text-properties style:font-name="Courier New" fo:font-size="10pt"/></style:style><style:style style:name="Internet_20_link" style:display-name="Internet link" style:family="text"><style:text-properties fo:color="#0563c1" style:text-underline-style="solid" style:text-underline-width="auto" style:text-underline-color="font-color"/></style:style></office:styles><office:automatic-styles>{layouts}{story_styles}</office:automatic-styles><office:master-styles>{masters}</office:master-styles></office:document-styles>"##,
+<office:document-styles {NS} office:version="1.2"><office:font-face-decls>{fonts}</office:font-face-decls><office:styles><style:default-style style:family="paragraph"><style:text-properties style:font-name="{font}" fo:font-size="{size}pt" style:font-name-asian="{font}" style:font-size-asian="{size}pt"/></style:default-style><style:style style:name="Standard" style:family="paragraph" style:class="text"/>{headings}<style:style style:name="Title" style:family="paragraph" style:parent-style-name="Standard" style:class="chapter"><style:paragraph-properties fo:margin-top="0.17in" fo:margin-bottom="0.08in"/><style:text-properties fo:font-size="20pt"/></style:style><style:style style:name="Quotations" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:margin-left="0.6in" fo:margin-right="0.6in"/></style:style><style:style style:name="Preformatted_20_Text" style:display-name="Preformatted Text" style:family="paragraph" style:parent-style-name="Standard"><style:text-properties style:font-name="Courier New" fo:font-size="10pt"/></style:style><style:style style:name="Internet_20_link" style:display-name="Internet link" style:family="text"><style:text-properties fo:color="#0563c1" style:text-underline-style="solid" style:text-underline-width="auto" style:text-underline-color="font-color"/></style:style></office:styles><office:automatic-styles>{layouts}{story_styles}</office:automatic-styles><office:master-styles>{masters}</office:master-styles></office:document-styles>"##,
         fonts = writer.font_faces(document),
         font = escape(
             document
@@ -175,7 +175,7 @@ fn heading_styles() -> String {
         let size = [16.0, 14.0, 13.0, 12.0, 11.0, 11.0, 10.5, 10.5, 10.5][level as usize - 1];
         let _ = write!(
             out,
-            r#"<style:style style:name="Heading_20_{level}" style:display-name="Heading {level}" style:family="paragraph" style:parent-style-name="Standard" style:next-style-name="Standard" style:default-outline-level="{level}" style:class="text"><style:paragraph-properties fo:margin-top="0.17in" fo:margin-bottom="0.04in" fo:keep-with-next="always"/><style:text-properties fo:font-size="{size}pt" fo:font-weight="bold" style:font-size-asian="{size}pt" style:font-weight-asian="bold"/></style:style>"#
+            r#"<style:style style:name="Heading_20_{level}" style:display-name="Heading {level}" style:family="paragraph" style:parent-style-name="Standard" style:next-style-name="Standard" style:default-outline-level="{level}" style:class="text"><style:paragraph-properties fo:margin-top="0.17in" fo:margin-bottom="0.04in" fo:keep-with-next="always"/><style:text-properties fo:font-size="{size}pt" style:font-size-asian="{size}pt"/></style:style>"#
         );
     }
     out
@@ -191,6 +191,8 @@ struct OdtWriter {
     section: usize,
     section_starts: bool,
     tables: usize,
+    /// The next paragraph starts a page.
+    page_break: bool,
 }
 
 fn length(twips: i64) -> String {
@@ -408,9 +410,20 @@ impl OdtWriter {
                     continue;
                 }
                 Block::Paragraph(paragraph) => self.paragraph(paragraph, width, out),
-                Block::Table(table) => self.table(table, width, out),
+                Block::Table(table) => {
+                    self.end_page(width, out);
+                    self.table(table, width, out)
+                }
             }
             index += 1;
+        }
+        self.end_page(width, out);
+    }
+
+    /// Writes a page break that no following paragraph has taken.
+    fn end_page(&mut self, width: u32, out: &mut String) {
+        if self.page_break {
+            self.paragraph(&Paragraph::default(), width, out);
         }
     }
 
@@ -456,7 +469,49 @@ impl OdtWriter {
         out.push_str("</text:list>");
     }
 
+    /// ODF breaks pages only between paragraphs, so a paragraph with a page
+    /// break inside is written as one paragraph per page.
     fn paragraph(&mut self, paragraph: &Paragraph, width: u32, out: &mut String) {
+        if !paragraph.inlines.contains(&Inline::PageBreak) {
+            return self.paragraph_on_page(paragraph, width, out);
+        }
+        let pages: Vec<&[Inline]> = paragraph
+            .inlines
+            .split(|inline| *inline == Inline::PageBreak)
+            .collect();
+        let last = pages.len() - 1;
+        for (index, inlines) in pages.into_iter().enumerate() {
+            // A break at the end moves what follows to the next page.
+            if index < last || !inlines.is_empty() {
+                let mut page = Paragraph {
+                    inlines: inlines.to_vec(),
+                    ..paragraph.clone()
+                };
+                if index > 0 {
+                    page.page_break_before = false;
+                    page.indent_first_line = 0;
+                    page.space_before = Some(0);
+                }
+                if index < last {
+                    page.space_after = Some(0);
+                }
+                self.paragraph_on_page(&page, width, out);
+            }
+            self.page_break |= index < last;
+        }
+    }
+
+    fn paragraph_on_page(&mut self, paragraph: &Paragraph, width: u32, out: &mut String) {
+        let broken;
+        let paragraph = if std::mem::take(&mut self.page_break) {
+            broken = Paragraph {
+                page_break_before: true,
+                ..paragraph.clone()
+            };
+            &broken
+        } else {
+            paragraph
+        };
         let (element, parent, level) = match paragraph.kind {
             ParagraphKind::Heading(level) => (
                 "text:h",
@@ -523,7 +578,8 @@ impl OdtWriter {
             }
             Inline::Tab => out.push_str("<text:tab/>"),
             Inline::LineBreak => out.push_str("<text:line-break/>"),
-            Inline::PageBreak => out.push_str("<text:soft-page-break/>"),
+            // Only a break inside ruby text gets here, and it has no page to end.
+            Inline::PageBreak => {}
             Inline::Image(image) => {
                 let mut image = image.clone();
                 image.fit_width(width as u64 * EMU_PER_TWIP);
@@ -685,12 +741,15 @@ fn cell_at(row: &Row, column: usize) -> Option<&Cell> {
 /// Text in ODF: runs of spaces as `text:s`, tabs and breaks as elements.
 fn push_odf_text(text: &str, out: &mut String) {
     let mut spaces = 0usize;
+    let start = out.len();
     let flush = |spaces: &mut usize, out: &mut String| {
-        if *spaces > 0 {
+        // A plain space at the edge of a paragraph is dropped by readers.
+        if *spaces > 0 && out.len() > start {
             out.push(' ');
-            if *spaces > 1 {
-                let _ = write!(out, r#"<text:s text:c="{}"/>"#, *spaces - 1);
-            }
+            *spaces -= 1;
+        }
+        if *spaces > 0 {
+            let _ = write!(out, r#"<text:s text:c="{spaces}"/>"#);
             *spaces = 0;
         }
     };
@@ -711,7 +770,9 @@ fn push_odf_text(text: &str, out: &mut String) {
             }
         }
     }
-    flush(&mut spaces, out);
+    if spaces > 0 {
+        let _ = write!(out, r#"<text:s text:c="{spaces}"/>"#);
+    }
 }
 
 // ---- reading ---------------------------------------------------------------
@@ -1390,7 +1451,8 @@ impl OdtReader {
                     let mut collapsed = String::with_capacity(value.len());
                     let mut last_space = false;
                     for ch in value.chars() {
-                        if ch.is_whitespace() {
+                        // Not U+3000 and the like, which indent Japanese text.
+                        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
                             if !last_space {
                                 collapsed.push(' ');
                             }
@@ -1807,6 +1869,76 @@ mod tests {
         assert_eq!(
             table.rows[1].cells[2].vertical_merge,
             VerticalMerge::Continue
+        );
+    }
+
+    #[test]
+    fn wide_spaces_and_page_breaks_come_back() {
+        let mut broken = Paragraph::with_text("\u{3000}第一条\u{3000}\u{3000}\u{2002}目的");
+        broken.inlines.push(Inline::PageBreak);
+        broken.push_text("次の頁", &CharFormat::default());
+        let mut title = Paragraph::with_text("契約書");
+        title.kind = ParagraphKind::Title;
+        let document = FlowDocument {
+            sections: vec![FlowSection {
+                blocks: [
+                    title,
+                    broken,
+                    Paragraph::default(),
+                    Paragraph::with_text("末尾"),
+                ]
+                .into_iter()
+                .map(Block::Paragraph)
+                .collect(),
+                ..FlowSection::default()
+            }],
+            ..FlowDocument::default()
+        };
+        let read = read_odt(&write_odt(&document).unwrap()).unwrap();
+        let paragraphs = read.paragraphs();
+        let texts: Vec<String> = paragraphs.iter().map(|p| p.text()).collect();
+        assert_eq!(
+            texts,
+            [
+                "契約書",
+                "\u{3000}第一条\u{3000}\u{3000}\u{2002}目的",
+                "次の頁",
+                "",
+                "末尾"
+            ]
+        );
+        assert_eq!(paragraphs[0].alignment, None);
+        let breaks: Vec<bool> = paragraphs.iter().map(|p| p.page_break_before).collect();
+        assert_eq!(breaks, [false, false, true, false, false]);
+    }
+
+    #[test]
+    fn a_page_break_at_the_end_moves_the_next_paragraph() {
+        let mut first = Paragraph::with_text("a");
+        first.inlines.push(Inline::PageBreak);
+        let document = FlowDocument {
+            sections: vec![FlowSection {
+                blocks: vec![
+                    Block::Paragraph(first),
+                    Block::Paragraph(Paragraph::with_text("b")),
+                ],
+                ..FlowSection::default()
+            }],
+            ..FlowDocument::default()
+        };
+        let read = read_odt(&write_odt(&document).unwrap()).unwrap();
+        let paragraphs = read.paragraphs();
+        assert_eq!(paragraphs.len(), 2);
+        assert!(!paragraphs[0].page_break_before && paragraphs[1].page_break_before);
+    }
+
+    #[test]
+    fn spaces_at_the_edges_are_written_as_elements() {
+        let mut out = String::new();
+        push_odf_text(" a  b ", &mut out);
+        assert_eq!(
+            out,
+            r#"<text:s text:c="1"/>a <text:s text:c="1"/>b<text:s text:c="1"/>"#
         );
     }
 }

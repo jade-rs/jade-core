@@ -2,8 +2,8 @@ use quick_xml::Reader;
 use quick_xml::Writer;
 use quick_xml::escape::{escape, unescape};
 use quick_xml::events::{BytesCData, BytesStart, BytesText, Event};
-use similar::{Algorithm, ChangeTag};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use similar::{Algorithm, DiffOp};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
@@ -76,7 +76,7 @@ enum ComparableUnit {
         line_count: usize,
     },
     Table {
-        keys: Vec<String>,
+        keys: MatchKeys,
         xml: String,
     },
 }
@@ -400,12 +400,12 @@ impl ParsedTableCellBlock {
         }
     }
 
-    fn match_keys(&self, block_index: usize) -> Vec<String> {
+    fn match_keys(&self) -> MatchKeys {
         match self {
             Self::Paragraph(paragraph) => {
-                paragraph_match_keys(paragraph.para_id.as_ref(), &paragraph.text)
+                paragraph_match_keys(paragraph.para_id.as_deref(), &paragraph.text)
             }
-            Self::Table(table) => table_match_keys_from_text(&table.text, block_index),
+            Self::Table(table) => table_match_keys(None, &table.text),
         }
     }
 }
@@ -658,72 +658,31 @@ fn normalize_match_text(text: &str) -> String {
     normalized.trim().to_string()
 }
 
-fn digits_to_zero(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii_digit() {
-                '0'
-            } else if ('０'..='９').contains(&ch) {
-                '０'
-            } else {
-                ch
-            }
-        })
+/// `text` without what a match ignores: spacing, character width and digits.
+fn loose_text(text: &str) -> String {
+    text.nfkc()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| if ch.is_ascii_digit() { '0' } else { ch })
         .collect()
 }
 
-fn remove_all_spaces(text: &str) -> String {
-    text.chars()
-        .filter(|ch| !ch.is_whitespace() && *ch != '\u{3000}')
-        .collect()
+/// What identifies a block or row, from the surest key to the weakest.
+type MatchKeys = [Option<String>; MATCH_LEVELS];
+const MATCH_LEVELS: usize = 4;
+
+/// `kind` keeps blocks of different kinds apart.
+fn match_keys(kind: char, id: Option<&str>, text: &str, loose: String) -> MatchKeys {
+    let key = |text: &str| Some(format!("{kind}{text}"));
+    let id = id.and_then(key);
+    if loose.is_empty() {
+        [id, None, None, key("")]
+    } else {
+        [id, key(text), key(&loose), None]
+    }
 }
 
-fn paragraph_match_variants(text: &str) -> Vec<String> {
-    let mut variants = Vec::new();
-    let normalized_space = normalize_match_text(text);
-    let nfc = text.nfc().collect::<String>();
-    let nfkc = text.nfkc().collect::<String>();
-    let normalized_nfc = normalize_match_text(&nfc);
-    let normalized_nfkc = normalize_match_text(&nfkc);
-    let candidates = vec![
-        text.to_string(),
-        normalized_space.clone(),
-        remove_all_spaces(text),
-        nfc.clone(),
-        nfkc.clone(),
-        normalized_nfc.clone(),
-        normalized_nfkc.clone(),
-        remove_all_spaces(&nfc),
-        remove_all_spaces(&nfkc),
-        remove_all_spaces(&normalized_space),
-        remove_all_spaces(&normalized_nfc),
-        remove_all_spaces(&normalized_nfkc),
-    ];
-
-    for candidate in candidates {
-        if candidate.is_empty() || variants.iter().any(|existing| existing == &candidate) {
-            continue;
-        }
-        variants.push(candidate.clone());
-
-        let digits_zero = digits_to_zero(&candidate);
-        if !digits_zero.is_empty() && !variants.iter().any(|existing| existing == &digits_zero) {
-            variants.push(digits_zero);
-        }
-    }
-
-    variants
-}
-
-fn paragraph_match_keys(para_id: Option<&String>, text: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    if let Some(para_id) = para_id {
-        keys.push(format!("p:{para_id}"));
-    }
-    for variant in paragraph_match_variants(text) {
-        keys.push(format!("p:text:{variant}"));
-    }
-    keys
+fn paragraph_match_keys(para_id: Option<&str>, text: &str) -> MatchKeys {
+    match_keys('p', para_id, text, loose_text(text))
 }
 
 fn table_text_signature(text: &str) -> Option<String> {
@@ -740,41 +699,9 @@ fn table_text_signature(text: &str) -> Option<String> {
     Some(normalized.chars().take(32).collect())
 }
 
-fn digit_normalized_text(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii_digit() || ('０'..='９').contains(&ch) {
-                '#'
-            } else {
-                ch
-            }
-        })
-        .collect()
-}
-
-fn table_match_keys(table: &TableBlock, block_index: usize) -> Vec<String> {
-    let mut keys = table_match_keys_from_text(&table.text, block_index);
-    if let Some(first_para_id) = table.para_ids.first() {
-        keys.push(format!("t:{first_para_id}"));
-    }
-    if keys.is_empty() {
-        keys.push(format!("t:no-table-id-{block_index}"));
-    }
-    keys
-}
-
-fn table_match_keys_from_text(text: &str, _block_index: usize) -> Vec<String> {
-    let mut keys = Vec::new();
-    if let Some(signature) = table_text_signature(text) {
-        for variant in paragraph_match_variants(&signature) {
-            keys.push(format!("t:sig:{variant}"));
-            let digit_normalized = digit_normalized_text(&variant);
-            if digit_normalized != variant {
-                keys.push(format!("t:sig-digits:{digit_normalized}"));
-            }
-        }
-    }
-    keys
+fn table_match_keys(para_id: Option<&str>, text: &str) -> MatchKeys {
+    let signature = table_text_signature(text).unwrap_or_default();
+    match_keys('t', para_id, text, loose_text(&signature))
 }
 
 fn collect_attributes(
@@ -812,10 +739,9 @@ fn is_direct_child_of_body(stack: &[Vec<u8>]) -> bool {
 fn units_from_blocks(blocks: &[DocumentBlock]) -> Vec<ComparableUnit> {
     let mut units = Vec::new();
 
-    for (block_index, block) in blocks.iter().enumerate() {
+    for block in blocks {
         match block {
             DocumentBlock::Paragraph(paragraph) => {
-                let _ = block_index;
                 units.push(ComparableUnit::Paragraph {
                     para_id: paragraph.para_id.clone(),
                     text: paragraph.text.clone(),
@@ -824,7 +750,7 @@ fn units_from_blocks(blocks: &[DocumentBlock]) -> Vec<ComparableUnit> {
             }
             DocumentBlock::Table(table) => {
                 units.push(ComparableUnit::Table {
-                    keys: table_match_keys(table, block_index),
+                    keys: table_match_keys(table.para_ids.first().map(String::as_str), &table.text),
                     xml: table.xml.clone(),
                 });
             }
@@ -846,58 +772,91 @@ fn align_units(new_units: &[ComparableUnit], old_units: &[ComparableUnit]) -> Ve
     align_match_keys(&new_keys, &old_keys)
 }
 
-fn align_match_keys(new_keys: &[Vec<String>], old_keys: &[Vec<String>]) -> Vec<AlignmentOp> {
-    let mut old_positions: HashMap<String, VecDeque<usize>> = HashMap::new();
-    for (index, keys) in old_keys.iter().enumerate() {
-        for key in keys {
-            old_positions
-                .entry(key.clone())
-                .or_default()
-                .push_back(index);
+/// (key number, index) of a unit.
+type NumberedUnit = (usize, usize);
+
+/// The units of each side whose key at `level` the other side has too. Leaving
+/// the others out keeps the diff small.
+fn shared_units(
+    new: &[MatchKeys],
+    old: &[MatchKeys],
+    level: usize,
+) -> (Vec<NumberedUnit>, Vec<NumberedUnit>) {
+    let mut numbers: HashMap<&str, (usize, bool)> = HashMap::new();
+    for key in old.iter().filter_map(|keys| keys[level].as_deref()) {
+        let next = numbers.len();
+        numbers.entry(key).or_insert((next, false));
+    }
+    let mut new_units = Vec::new();
+    for (index, keys) in new.iter().enumerate() {
+        if let Some((number, shared)) = keys[level].as_deref().and_then(|key| numbers.get_mut(key))
+        {
+            *shared = true;
+            new_units.push((*number, index));
         }
     }
+    let old_units = old
+        .iter()
+        .enumerate()
+        .filter_map(|(index, keys)| match numbers.get(keys[level].as_deref()?) {
+            Some((number, true)) => Some((*number, index)),
+            _ => None,
+        })
+        .collect();
+    (new_units, old_units)
+}
 
-    let mut last_old_index: Option<usize> = None;
-    let mut matches = Vec::new();
-    let mut used_old_indices = vec![false; old_keys.len()];
+/// The part of `units` with an index from `start` up to `end`.
+fn units_between(units: &[NumberedUnit], start: usize, end: usize) -> &[NumberedUnit] {
+    let from = units.partition_point(|(_, index)| *index < start);
+    let to = units.partition_point(|(_, index)| *index < end);
+    &units[from..to.max(from)]
+}
 
-    for (new_index, keys) in new_keys.iter().enumerate() {
-        let mut matched_old_index = None;
-
-        for key in keys {
-            let Some(queue) = old_positions.get_mut(key.as_str()) else {
-                continue;
-            };
-
-            if let Some(last) = last_old_index {
-                while let Some(front) = queue.front() {
-                    if *front <= last || used_old_indices[*front] {
-                        queue.pop_front();
-                    } else {
-                        break;
+/// Pairs the units in order. The surest key pairs as many units as it can, and
+/// each weaker key only pairs units between those already paired.
+fn align_match_keys(new_keys: &[MatchKeys], old_keys: &[MatchKeys]) -> Vec<AlignmentOp> {
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    for level in 0..MATCH_LEVELS {
+        let (new_units, old_units) = shared_units(new_keys, old_keys, level);
+        if new_units.is_empty() {
+            continue;
+        }
+        let mut paired = Vec::with_capacity(matches.len());
+        let (mut new_start, mut old_start) = (0, 0);
+        let end = (new_keys.len(), old_keys.len());
+        for (new_end, old_end) in matches.into_iter().chain([end]) {
+            let new_gap = units_between(&new_units, new_start, new_end);
+            let old_gap = units_between(&old_units, old_start, old_end);
+            if !new_gap.is_empty() && !old_gap.is_empty() {
+                let numbers = |units: &[NumberedUnit]| -> Vec<usize> {
+                    units.iter().map(|(number, _)| *number).collect()
+                };
+                let ops = similar::capture_diff_slices(
+                    Algorithm::Myers,
+                    &numbers(new_gap),
+                    &numbers(old_gap),
+                );
+                for op in ops {
+                    if let DiffOp::Equal {
+                        old_index: new_at,
+                        new_index: old_at,
+                        len,
+                    } = op
+                    {
+                        paired.extend(
+                            (0..len)
+                                .map(|step| (new_gap[new_at + step].1, old_gap[old_at + step].1)),
+                        );
                     }
                 }
             }
-
-            while let Some(front) = queue.front() {
-                if used_old_indices[*front] {
-                    queue.pop_front();
-                } else {
-                    break;
-                }
+            if (new_end, old_end) != end {
+                paired.push((new_end, old_end));
             }
-
-            if let Some(old_index) = queue.pop_front() {
-                matched_old_index = Some(old_index);
-                break;
-            }
+            (new_start, old_start) = (new_end + 1, old_end + 1);
         }
-
-        if let Some(old_index) = matched_old_index {
-            used_old_indices[old_index] = true;
-            matches.push((new_index, old_index));
-            last_old_index = Some(old_index);
-        }
+        matches = paired;
     }
 
     let mut operations = Vec::new();
@@ -944,10 +903,10 @@ fn align_match_keys(new_keys: &[Vec<String>], old_keys: &[Vec<String>]) -> Vec<A
 }
 
 impl ComparableUnit {
-    fn match_keys(&self) -> Vec<String> {
+    fn match_keys(&self) -> MatchKeys {
         match self {
             ComparableUnit::Paragraph { para_id, text, .. } => {
-                paragraph_match_keys(para_id.as_ref(), text)
+                paragraph_match_keys(para_id.as_deref(), text)
             }
             ComparableUnit::Table { keys, .. } => keys.clone(),
         }
@@ -1045,53 +1004,36 @@ fn render_delete_row(old: &ComparableUnit) -> ComparisonRow {
     }
 }
 
+/// The segments for the new side and for the old side.
 fn diff_text_segments(old_text: &str, new_text: &str) -> (Vec<StyledSegment>, Vec<StyledSegment>) {
+    let old: Vec<char> = old_text.chars().collect();
+    let new: Vec<char> = new_text.chars().collect();
+    let segment = |chars: &[char], style| StyledSegment {
+        text: chars.iter().collect(),
+        style,
+    };
     let mut left = Vec::new();
     let mut right = Vec::new();
-
-    for (tag, content) in similar::utils::diff_chars(Algorithm::Myers, old_text, new_text) {
-        if content.is_empty() {
+    for op in similar::capture_diff_slices(Algorithm::Myers, &old, &new) {
+        let (new_chars, old_chars) = (&new[op.new_range()], &old[op.old_range()]);
+        if matches!(op, DiffOp::Equal { .. }) {
+            left.push(segment(new_chars, TextStyle::Normal));
+            right.push(segment(old_chars, TextStyle::Normal));
             continue;
         }
-
-        let text = content.to_string();
-        match tag {
-            ChangeTag::Equal => {
-                left.push(StyledSegment {
-                    text: text.clone(),
-                    style: TextStyle::Normal,
-                });
-                right.push(StyledSegment {
-                    text,
-                    style: TextStyle::Normal,
-                });
-            }
-            ChangeTag::Insert => {
-                left.push(StyledSegment {
-                    text,
-                    style: TextStyle::Added,
-                });
-            }
-            ChangeTag::Delete => {
-                right.push(StyledSegment {
-                    text,
-                    style: TextStyle::Deleted,
-                });
-            }
+        if !new_chars.is_empty() {
+            left.push(segment(new_chars, TextStyle::Added));
+        }
+        if !old_chars.is_empty() {
+            right.push(segment(old_chars, TextStyle::Deleted));
         }
     }
 
     if left.is_empty() {
-        left.push(StyledSegment {
-            text: String::new(),
-            style: TextStyle::Normal,
-        });
+        left.push(segment(&[], TextStyle::Normal));
     }
     if right.is_empty() {
-        right.push(StyledSegment {
-            text: String::new(),
-            style: TextStyle::Normal,
-        });
+        right.push(segment(&[], TextStyle::Normal));
     }
 
     (coalesce_segments(left), coalesce_segments(right))
@@ -1613,14 +1555,12 @@ fn render_diff_table_with_spacing(
     let new_row_keys = new_table
         .rows
         .iter()
-        .enumerate()
-        .map(|(index, row)| table_row_match_keys(row, index))
+        .map(|row| table_match_keys(None, &row.text()))
         .collect::<Vec<_>>();
     let old_row_keys = old_table
         .rows
         .iter()
-        .enumerate()
-        .map(|(index, row)| table_row_match_keys(row, index))
+        .map(|row| table_match_keys(None, &row.text()))
         .collect::<Vec<_>>();
 
     for op in align_match_keys(&new_row_keys, &old_row_keys) {
@@ -1665,27 +1605,6 @@ fn render_diff_table_with_spacing(
         xml,
         trailing_spacing_twips,
     }
-}
-
-fn table_row_match_keys(row: &ParsedTableRow, row_index: usize) -> Vec<String> {
-    let text = row.text();
-    let mut keys = table_match_keys_from_text(&text, row_index);
-    for (cell_index, cell) in row.cells.iter().enumerate() {
-        let cell_text = cell.text();
-        if cell_text.trim().is_empty() {
-            continue;
-        }
-        for variant in paragraph_match_variants(&cell_text) {
-            keys.push(format!("tr:cell:{cell_index}:{variant}"));
-        }
-        if cell_index == 0 {
-            break;
-        }
-    }
-    if keys.is_empty() {
-        keys.push(format!("tr:{row_index}"));
-    }
-    keys
 }
 
 fn render_matched_table_row(
@@ -1789,14 +1708,12 @@ fn render_matched_table_cell_content(
     let new_keys = new_cell
         .blocks
         .iter()
-        .enumerate()
-        .map(|(index, block)| block.match_keys(index))
+        .map(ParsedTableCellBlock::match_keys)
         .collect::<Vec<_>>();
     let old_keys = old_cell
         .blocks
         .iter()
-        .enumerate()
-        .map(|(index, block)| block.match_keys(index))
+        .map(ParsedTableCellBlock::match_keys)
         .collect::<Vec<_>>();
 
     let mut xml = String::new();
@@ -2455,6 +2372,43 @@ mod tests {
         assert!(output_xml.contains("shared paragraph"));
         assert!(!output_xml.contains("（追加）"));
         assert!(!output_xml.contains("（削除）"));
+    }
+
+    fn plain_docx(paragraphs: &[&str]) -> Vec<u8> {
+        let body: String = paragraphs
+            .iter()
+            .map(|text| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
+            .collect();
+        make_minimal_docx(&format!(
+            r#"<w:document xmlns:w="{DEFAULT_W_NAMESPACE}"><w:body>{body}</w:body></w:document>"#
+        ))
+    }
+
+    fn stats(new: &[&str], old: &[&str]) -> (usize, usize, usize) {
+        let (_, stats) =
+            build_comparison_docx_with_stats(&plain_docx(new), &plain_docx(old)).unwrap();
+        (stats.matched, stats.added, stats.deleted)
+    }
+
+    #[test]
+    fn a_repeated_word_does_not_pull_the_rest_out_of_line() {
+        let old = ["甲", "乙", "丙", "丁", "以上"];
+        let new = ["以上", "甲", "乙", "丙", "丁", "以上"];
+        assert_eq!(stats(&new, &old), (5, 1, 0));
+    }
+
+    #[test]
+    fn empty_paragraphs_match_each_other() {
+        assert_eq!(stats(&["甲", "", "乙"], &["甲", "", "乙"]), (3, 0, 0));
+        assert_eq!(stats(&["甲", "", "乙"], &["甲", "乙"]), (2, 1, 0));
+    }
+
+    #[test]
+    fn the_same_text_wins_over_similar_text() {
+        assert_eq!(
+            stats(&["第2条", "第3条"], &["第1条", "第2条", "第3条"]),
+            (2, 0, 1)
+        );
     }
 
     #[test]

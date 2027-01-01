@@ -1,10 +1,17 @@
 ---
-source: crates/docx-extract/tests/snapshot_all.rs
+source: crates/jade-docx-extract/tests/snapshot_all.rs
 expression: paragraphs
 ---
 - text: 数式エディタについて（補足）
   numbering_text: ""
   accepted_text: 数式エディタについて（補足）
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
   accepted_numbering_text: ""
   in_table: false
   in_textbox: false
@@ -72,6 +79,13 @@ expression: paragraphs
   in_table: false
   in_textbox: false
   in_shape: false
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
 - text: 2. 数式（π）ボタンの利用
   numbering_text: ""
   accepted_text: 2. 数式（π）ボタンの利用
@@ -135,6 +149,13 @@ expression: paragraphs
   in_table: false
   in_textbox: true
   in_shape: true
+- text: ・任意の位置に配置するときは、あらかじめ数式を作成しておき、「挿入」タブ－「テキストボックス」を開いて、そこにコピー＆ペーストする。テキストボックスの囲み線は、右クリック‐「オブジェクトの書式設定」－「色と線」で、線を「色なし」にする。
+  numbering_text: ""
+  accepted_text: ・任意の位置に配置するときは、あらかじめ数式を作成しておき、「挿入」タブ－「テキストボックス」を開いて、そこにコピー＆ペーストする。テキストボックスの囲み線は、右クリック‐「オブジェクトの書式設定」－「色と線」で、線を「色なし」にする。
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
 - text: ・数式のフォントサイズは10.5ptが基本であるが、サイズを変えたいときは、数式を選択後、ホームタブのフォントサイズを変更する。下の数式は8ptに変更した場合の例。
   numbering_text: ""
   accepted_text: ・数式のフォントサイズは10.5ptが基本であるが、サイズを変えたいときは、数式を選択後、ホームタブのフォントサイズを変更する。下の数式は8ptに変更した場合の例。

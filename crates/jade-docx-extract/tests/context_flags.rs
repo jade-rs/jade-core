@@ -19,7 +19,8 @@ fn marks_table_paragraphs() {
         .map(|p| p.text.as_str())
         .collect();
 
-    assert_eq!(table_texts, vec!["Hello", "World"]);
+    // The two empty cells hold a `<w:p/>` each.
+    assert_eq!(table_texts, vec!["Hello", "", "", "World"]);
 }
 
 #[test]
@@ -63,6 +64,8 @@ fn records_the_row_and_cell_of_each_table_paragraph() {
         cells,
         vec![
             ("Hello", "t0r0c0".to_string()),
+            ("", "t0r0c1".to_string()),
+            ("", "t0r1c0".to_string()),
             ("World", "t0r1c1".to_string()),
         ]
     );

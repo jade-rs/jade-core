@@ -199,7 +199,11 @@ fn apply_settings(blocks: &mut [BlockChange], options: &CompareOptions) {
                 if change.kind != ChangeKind::Changed {
                     continue;
                 }
-                change.segments = resegment(&change.segments, options);
+                // An automatic number is not text of the paragraph: one that only
+                // moved to another number did not change.
+                change.segments = resegment(&change.body_segments(), options);
+                change.old_text.clone_from(&change.old_body_text);
+                change.new_text.clone_from(&change.new_body_text);
                 if change
                     .segments
                     .iter()

@@ -189,6 +189,11 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
     let mut buf = Vec::new();
     let mut paragraphs = Vec::new();
     let mut current_paragraph: Option<ParagraphData> = None;
+    // Paragraphs waiting for the text box inside them to end. A text box sits in
+    // a run of its host paragraph, whose own text goes on after it.
+    let mut host_paragraphs: Vec<Option<ParagraphData>> = Vec::new();
+    // Inside `w:tabs`, where `w:tab` defines a tab stop and is not a character.
+    let mut in_tab_stops = false;
 
     let mut change_stack: Vec<ChangeContext> = Vec::new();
     let mut table_stack: Vec<TableFrame> = Vec::new();
@@ -237,7 +242,11 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                         frame.nested = 0;
                     }
                 }
-                b"w:txbxContent" => textbox_stack.push(TextBoxContext::WordTextBox),
+                b"w:txbxContent" => {
+                    textbox_stack.push(TextBoxContext::WordTextBox);
+                    host_paragraphs.push(current_paragraph.take());
+                }
+                b"w:tabs" => in_tab_stops = true,
                 b"v:textbox" => textbox_stack.push(TextBoxContext::VmlTextBox),
                 b"w:shape" => shape_stack.push(ShapeContext::WordShape),
                 b"v:shape" => shape_stack.push(ShapeContext::VShape),
@@ -245,17 +254,12 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     shape_stack.push(ShapeContext::WordShape)
                 }
                 b"w:p" => {
-                    let mut para = ParagraphData::new(
-                        !table_stack.is_empty(),
-                        table_stack.iter().map(TableFrame::coord).collect(),
-                        !textbox_stack.is_empty(),
-                        !shape_stack.is_empty(),
-                    );
-                    let para_id = attr_value(e, b"w:paraId")
-                        .or_else(|| attr_value(e, b"w14:paraId"))
-                        .or_else(|| attr_value(e, b"w15:paraId"));
-                    para.para_id = para_id;
-                    current_paragraph = Some(para);
+                    current_paragraph = Some(open_paragraph(
+                        e,
+                        &table_stack,
+                        &textbox_stack,
+                        &shape_stack,
+                    ));
                 }
                 b"w:pStyle" => {
                     if let Some(para) = current_paragraph.as_mut()
@@ -298,7 +302,7 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     current_text_element = Some(TextElement::InstrText);
                     preserve_space = has_space_preserve(e);
                 }
-                b"w:tab" => {
+                b"w:tab" if !in_tab_stops => {
                     if let Some(para) = current_paragraph.as_mut() {
                         let kind = current_change(&change_stack);
                         para.add_text("\t", kind);
@@ -326,7 +330,21 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     // 段落を 1 つも含まない。以前は深さを足すだけで戻していなかった
                     // ため、これ以降の段落がすべて表の中と判定されていた。
                     b"w:tbl" => {}
-                    b"w:tab" => {
+                    // `<w:p/>` is an empty paragraph just as `<w:p></w:p>` is. The
+                    // end event below closes it.
+                    b"w:p" => {
+                        current_paragraph = Some(open_paragraph(
+                            e,
+                            &table_stack,
+                            &textbox_stack,
+                            &shape_stack,
+                        ));
+                    }
+                    // An empty mark in `w:rPr` or `w:trPr` says the paragraph mark or
+                    // the row was inserted or deleted. It encloses no text, so it
+                    // must not end the change around it.
+                    b"w:ins" | b"w:del" | b"w:moveFrom" => continue,
+                    b"w:tab" if !in_tab_stops => {
                         if let Some(para) = current_paragraph.as_mut() {
                             let kind = current_change(&change_stack);
                             para.add_text("\t", kind);
@@ -383,6 +401,13 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                 );
             }
             Event::End(ref e) => {
+                match e.name().as_ref() {
+                    b"w:tabs" => in_tab_stops = false,
+                    b"w:txbxContent" => {
+                        current_paragraph = host_paragraphs.pop().flatten();
+                    }
+                    _ => {}
+                }
                 handle_end_event(
                     e.name().as_ref(),
                     &mut current_paragraph,
@@ -422,6 +447,24 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
     }
 
     Ok(paragraphs)
+}
+
+fn open_paragraph(
+    e: &BytesStart,
+    table_stack: &[TableFrame],
+    textbox_stack: &[TextBoxContext],
+    shape_stack: &[ShapeContext],
+) -> ParagraphData {
+    let mut para = ParagraphData::new(
+        !table_stack.is_empty(),
+        table_stack.iter().map(TableFrame::coord).collect(),
+        !textbox_stack.is_empty(),
+        !shape_stack.is_empty(),
+    );
+    para.para_id = attr_value(e, b"w:paraId")
+        .or_else(|| attr_value(e, b"w14:paraId"))
+        .or_else(|| attr_value(e, b"w15:paraId"));
+    para
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,6 +619,44 @@ fn decode_cdata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texts(body: &str) -> Vec<String> {
+        parse_document(&format!("<w:document><w:body>{body}</w:body></w:document>"))
+            .unwrap()
+            .iter()
+            .map(|para| para.segments.iter().map(|s| s.content.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_paragraph_keeps_its_text_around_a_text_box() {
+        let body = concat!(
+            "<w:p><w:r><w:t>before</w:t></w:r>",
+            "<w:r><w:txbxContent><w:p><w:r><w:t>inside</w:t></w:r></w:p></w:txbxContent></w:r>",
+            "<w:r><w:t> after</w:t></w:r></w:p>",
+        );
+        assert_eq!(texts(body), ["inside", "before after"]);
+    }
+
+    #[test]
+    fn a_self_closed_paragraph_counts_as_an_empty_one() {
+        assert_eq!(texts("<w:p/><w:p></w:p>"), ["", ""]);
+    }
+
+    #[test]
+    fn a_tab_stop_is_not_a_tab_character() {
+        let body = r#"<w:p><w:pPr><w:tabs><w:tab w:pos="1"/></w:tabs></w:pPr><w:r><w:t>a</w:t><w:tab/></w:r></w:p>"#;
+        assert_eq!(texts(body), ["a\t"]);
+    }
+
+    #[test]
+    fn a_mark_without_content_does_not_end_the_change_around_it() {
+        let paragraphs = parse_document(
+            "<w:document><w:p><w:del><w:r><w:rPr><w:ins/></w:rPr><w:delText>a</w:delText></w:r></w:del></w:p></w:document>",
+        )
+        .unwrap();
+        assert_eq!(paragraphs[0].segments[0].kind, TextSegmentKind::Deleted);
+    }
 
     #[test]
     fn owned_text_reuses_the_input_buffer_for_a_new_segment() {

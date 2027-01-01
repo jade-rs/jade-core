@@ -7,9 +7,10 @@
 //! 削除した文字は `w:t` ではなく `w:delText` に入れる決まりになっている
 //! (ECMA-376 §17.3.3.7)。`w:t` のままだと本文として読まれてしまう。
 
-use anyhow::{anyhow, Result};
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, Writer};
+use std::collections::HashSet;
+use std::ops::Range;
+
+use crate::markup::{children, element_end, open_and_close, tags_from, TagKind};
 
 /// 変更履歴の作者。実在の人物ではないと分かる名前にする。
 pub const AUTHOR: &str = "ellisii";
@@ -46,6 +47,19 @@ impl RevisionIds {
         self.next
     }
 
+    /// 中身を包まない印。段落記号や行に付ける。
+    pub fn marker(&mut self, mode: Mode) -> String {
+        let id = self.next();
+        format!("<{}{}/>", mode.tag(), self.attrs(id))
+    }
+
+    /// `runs` を挿入 / 削除として包む。
+    pub fn wrap(&mut self, mode: Mode, runs: &str) -> String {
+        let id = self.next();
+        let tag = mode.tag();
+        format!("<{tag}{}>{runs}</{tag}>", self.attrs(id))
+    }
+
     /// `w:ins` / `w:del` に付ける属性。
     pub fn attrs(&self, id: usize) -> String {
         format!(
@@ -64,103 +78,270 @@ fn escape_attr(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// 段落の中の run を、まるごと挿入または削除として包む。
+/// 旧の文書から持ってくる XML が、新の文書でもそのまま使える参照。
 ///
-/// `w:pPr` の中の run プロパティ (`w:rPr`) は run ではないので触らない。
-pub fn mark_runs(xml: &str, mode: Mode, ids: &mut RevisionIds) -> Result<String> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::new());
-    // `w:pPr` の中に入っている間は包まない。
-    let mut in_para_props = 0usize;
-    let mut depth_in_run = 0usize;
+/// 画像やリンクは `r:id` で、脚注は番号で別のパーツを指す。新の側で同じものを
+/// 指していない参照を持ち込むと、別の画像が出たり、Word が開けない文書に
+/// なったりする。
+#[derive(Debug, Default)]
+pub struct Carried {
+    /// 新旧で同じものを指す `r:id`。
+    pub relationships: HashSet<String>,
+    /// 脚注と文末脚注のパーツが新旧で同じか。
+    pub notes: bool,
+}
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => {
-                let name = name_of(&e);
-                if name == "w:pPr" || name == "w:trPr" || name == "w:tcPr" {
-                    in_para_props += 1;
-                }
-                if name == "w:r" && in_para_props == 0 && depth_in_run == 0 {
-                    let id = ids.next();
-                    write_raw(&mut writer, &open_tag(mode, &ids.attrs(id)))?;
-                    depth_in_run = 1;
-                    writer.write_event(Event::Start(e))?;
-                    continue;
-                }
-                if depth_in_run > 0 {
-                    depth_in_run += 1;
-                }
-                if mode == Mode::Delete && name == "w:t" && depth_in_run > 0 {
-                    // 削除した文字は delText へ。属性 (xml:space) は残す。
-                    let mut renamed = BytesStart::new("w:delText");
-                    for attr in e.attributes().flatten() {
-                        renamed.push_attribute(attr);
-                    }
-                    writer.write_event(Event::Start(renamed))?;
-                    continue;
-                }
-                writer.write_event(Event::Start(e))?;
+impl Carried {
+    fn allows(&self, xml: &str) -> bool {
+        let mut rest = xml;
+        while let Some(at) = rest.find(" r:") {
+            rest = &rest[at + 3..];
+            let value = rest
+                .split_once('=')
+                .filter(|(name, _)| name.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                .and_then(|(_, value)| value.get(1..)?.split(['"', '\'']).next());
+            if value.is_some_and(|id| !id.is_empty() && !self.relationships.contains(id)) {
+                return false;
             }
-            Ok(Event::End(e)) => {
-                let name = name_of_end(&e);
-                if name == "w:pPr" || name == "w:trPr" || name == "w:tcPr" {
-                    in_para_props = in_para_props.saturating_sub(1);
+        }
+        true
+    }
+}
+
+/// 段落を含む XML (段落、セル、行) を、まるごと挿入または削除にする。
+///
+/// run だけでなく段落記号にも印を付ける。run だけだと、変更を承諾したときに
+/// 空の段落が残る。`carried` は旧の側から持ってくるもの (削除) に渡す。
+pub fn mark_block(xml: &str, mode: Mode, ids: &mut RevisionIds, carried: &Carried) -> String {
+    let deleting = mode == Mode::Delete;
+    let mut out = String::with_capacity(xml.len() + 256);
+    let mut at = 0usize;
+    // 新の側で既に挿入になっている範囲の終わり。二重には包まない。
+    let mut inserted_until = 0usize;
+    // 閉じタグも落とす要素の、閉じタグの開始位置。
+    let mut dropped_closes: Vec<usize> = Vec::new();
+
+    while let Some(tag) = tags_from(xml, at).next() {
+        out.push_str(&xml[at..tag.start]);
+        let raw = &xml[tag.start..tag.end];
+        at = tag.end;
+        if tag.kind == TagKind::Close {
+            match dropped_closes.last() {
+                Some(&start) if start == tag.start => {
+                    dropped_closes.pop();
                 }
-                if depth_in_run > 0 {
-                    depth_in_run -= 1;
-                    // 深さが 0 に戻ったところが、包み始めた run の終わり。
-                    if depth_in_run == 0 && name == "w:r" {
-                        writer.write_event(Event::End(e))?;
-                        write_raw(&mut writer, close_tag(mode))?;
-                        continue;
-                    }
-                }
-                if mode == Mode::Delete && name == "w:t" && depth_in_run > 0 {
-                    write_raw(&mut writer, "</w:delText>")?;
-                    continue;
-                }
-                writer.write_event(Event::End(e))?;
+                _ => out.push_str(raw),
             }
-            Ok(event) => writer.write_event(event)?,
-            Err(error) => return Err(anyhow!("段落の XML を読めません: {error}")),
+            continue;
+        }
+        let end = element_end(xml, &tag);
+        match tag.name {
+            "w:p" => {
+                let (open, close) = open_and_close(raw);
+                out.push_str(&open);
+                let props = tags_from(xml, at)
+                    .next()
+                    .filter(|next| tag.kind == TagKind::Open && next.name == "w:pPr");
+                let props = props.map_or("", |next| {
+                    at = element_end(xml, &next);
+                    &xml[next.start..at]
+                });
+                out.push_str(&mark_paragraph_props(props, mode, ids));
+                if tag.kind == TagKind::Empty {
+                    out.push_str(&close);
+                }
+            }
+            "w:r" => {
+                at = end;
+                let run = &xml[tag.start..end];
+                if !deleting {
+                    if tag.start < inserted_until {
+                        out.push_str(run);
+                    } else {
+                        out.push_str(&ids.wrap(mode, run));
+                    }
+                } else if let Some(run) = deleted_run(run, carried) {
+                    out.push_str(&ids.wrap(mode, &run));
+                }
+            }
+            // 既に消してある文字。旧の側のものは、比べた本文に入っていない。
+            "w:del" | "w:moveFrom" => {
+                at = end;
+                if !deleting {
+                    out.push_str(&xml[tag.start..end]);
+                }
+            }
+            "w:ins" | "w:moveTo" if tag.kind == TagKind::Open => {
+                if deleting {
+                    dropped_closes.push(close_start(xml, end));
+                } else {
+                    inserted_until = inserted_until.max(end);
+                    out.push_str(raw);
+                }
+            }
+            "w:hyperlink" if deleting && !carried.allows(raw) => {
+                if tag.kind == TagKind::Open {
+                    dropped_closes.push(close_start(xml, end));
+                }
+            }
+            // 番号や名前が新の側と重なるもの、対になる相手を失うもの。
+            "w:bookmarkStart"
+            | "w:bookmarkEnd"
+            | "w:commentRangeStart"
+            | "w:commentRangeEnd"
+            | "w:moveFromRangeStart"
+            | "w:moveFromRangeEnd"
+            | "w:moveToRangeStart"
+            | "w:moveToRangeEnd"
+            | "w:permStart"
+            | "w:permEnd"
+                if deleting =>
+            {
+                at = end;
+            }
+            "w:trPr" | "w:tcPr" | "w:sdtPr" => {
+                at = end;
+                out.push_str(&xml[tag.start..end]);
+            }
+            _ => out.push_str(raw),
         }
     }
+    out.push_str(&xml[at..]);
+    out
+}
 
-    Ok(String::from_utf8(writer.into_inner())?)
+/// `end` で終わる要素の閉じタグが始まる位置。
+fn close_start(xml: &str, end: usize) -> usize {
+    xml[..end].rfind("</").unwrap_or(end)
+}
+
+/// 削除した run の中身。文字は `w:delText` へ移し、新の側で使えない参照は
+/// 落とす。何も残らなければ `None`。
+fn deleted_run(run: &str, carried: &Carried) -> Option<String> {
+    let (mut out, close) = open_and_close(run);
+    let mut kept = false;
+    for (tag, xml) in children(run) {
+        match tag.name {
+            "w:rPr" => {
+                out.push_str(xml);
+                continue;
+            }
+            "w:commentReference" => continue,
+            "w:footnoteReference" | "w:endnoteReference" if !carried.notes => continue,
+            "w:t" => out.push_str(&renamed(xml, "w:t", "w:delText")),
+            "w:instrText" => out.push_str(&renamed(xml, "w:instrText", "w:delInstrText")),
+            _ if carried.allows(xml) => out.push_str(xml),
+            _ => continue,
+        }
+        kept = true;
+    }
+    out.push_str(&close);
+    kept.then_some(out)
+}
+
+fn renamed(xml: &str, from: &str, to: &str) -> String {
+    let xml = xml.replacen(&format!("<{from}"), &format!("<{to}"), 1);
+    match xml.strip_suffix(&format!("</{from}>")) {
+        Some(head) => format!("{head}</{to}>"),
+        None => xml,
+    }
+}
+
+/// 段落の設定に、段落記号の挿入 / 削除を加える。
+fn mark_paragraph_props(props: &str, mode: Mode, ids: &mut RevisionIds) -> String {
+    let marker = ids.marker(mode);
+    let mut before = String::new();
+    let mut mark = String::new();
+    let mut after = String::new();
+    for (tag, xml) in children(props) {
+        match tag.name {
+            "w:rPr" => {
+                for (tag, xml) in children(xml) {
+                    match (tag.name, mode) {
+                        // 新の側で既に挿入になっている段落は、その印のまま。
+                        ("w:ins", Mode::Insert) => return props.to_string(),
+                        ("w:ins" | "w:del" | "w:moveFrom" | "w:moveTo", Mode::Delete) => {}
+                        _ => mark.push_str(xml),
+                    }
+                }
+            }
+            // 節の設定は旧の側のヘッダーやフッターを指す。
+            "w:sectPr" if mode == Mode::Delete => {}
+            "w:sectPr" | "w:pPrChange" => after.push_str(xml),
+            _ => before.push_str(xml),
+        }
+    }
+    format!("<w:pPr>{before}<w:rPr>{marker}{mark}</w:rPr>{after}</w:pPr>")
+}
+
+/// 表のすべての行を挿入 / 削除にする。
+pub fn mark_table(xml: &str, mode: Mode, ids: &mut RevisionIds, carried: &Carried) -> String {
+    let mut out = String::with_capacity(xml.len() + 256);
+    let mut at = 0usize;
+    for row in rows_of(xml, 0..xml.len()) {
+        out.push_str(&xml[at..row.start]);
+        out.push_str(&mark_row(&xml[row.clone()], mode, ids, carried));
+        at = row.end;
+    }
+    out.push_str(&xml[at..]);
+    out
+}
+
+/// `table` の範囲にある表の行を順に返す。入れ子の表の行は、それを含む行の一部。
+pub fn rows_of(xml: &str, table: Range<usize>) -> Vec<Range<usize>> {
+    outermost(xml, table, "w:tr")
+}
+
+/// `row` の範囲にある行のセルを順に返す。
+pub fn cells_of(xml: &str, row: Range<usize>) -> Vec<Range<usize>> {
+    outermost(xml, row, "w:tc")
+}
+
+fn outermost(xml: &str, within: Range<usize>, name: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = within.start;
+    while let Some(tag) = tags_from(xml, at)
+        .next()
+        .filter(|tag| tag.start < within.end)
+    {
+        at = tag.end;
+        if tag.name == name && tag.kind != TagKind::Close {
+            at = element_end(xml, &tag);
+            found.push(tag.start..at);
+        }
+    }
+    found
 }
 
 /// 行そのものを挿入 / 削除として印を付ける (`w:trPr` の中に置く)。
 ///
 /// run 側の印だけだと、Word も描く側も「行が増えた / 減った」とは受け取れない。
-pub fn mark_row(xml: &str, mode: Mode, ids: &mut RevisionIds) -> Result<String> {
-    let marked = mark_runs(xml, mode, ids)?;
-    let marker = match mode {
-        Mode::Insert => {
-            let id = ids.next();
-            format!("<w:ins{}/>", ids.attrs(id))
+pub fn mark_row(xml: &str, mode: Mode, ids: &mut RevisionIds, carried: &Carried) -> String {
+    let marked = mark_block(xml, mode, ids, carried);
+    let marker = ids.marker(mode);
+    let (open, close) = open_and_close(&marked);
+    let mut exceptions = "";
+    let mut props = String::new();
+    let mut change = "";
+    let mut rest = String::new();
+    for (tag, xml) in children(&marked) {
+        match tag.name {
+            "w:tblPrEx" => exceptions = xml,
+            // `w:ins` / `w:del` は行の設定の後ろ、`w:trPrChange` の前
+            // (ECMA-376 CT_TrPr)。
+            "w:trPr" => {
+                for (tag, xml) in children(xml) {
+                    match tag.name {
+                        "w:trPrChange" => change = xml,
+                        "w:ins" | "w:del" => {}
+                        _ => props.push_str(xml),
+                    }
+                }
+            }
+            _ => rest.push_str(xml),
         }
-        Mode::Delete => {
-            let id = ids.next();
-            format!("<w:del{}/>", ids.attrs(id))
-        }
-    };
-    // `w:trPr` があればその先頭へ、無ければ `w:tr` の直後に作る。
-    if let Some(at) = marked.find("<w:trPr>") {
-        let at = at + "<w:trPr>".len();
-        return Ok(format!("{}{marker}{}", &marked[..at], &marked[at..]));
     }
-    let at = marked
-        .find('>')
-        .ok_or_else(|| anyhow!("w:tr の開始タグが見つかりません"))?
-        + 1;
-    Ok(format!(
-        "{}<w:trPr>{marker}</w:trPr>{}",
-        &marked[..at],
-        &marked[at..]
-    ))
+    format!("{open}{exceptions}<w:trPr>{props}{marker}{change}</w:trPr>{rest}{close}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,33 +350,13 @@ pub enum Mode {
     Delete,
 }
 
-fn open_tag(mode: Mode, attrs: &str) -> String {
-    match mode {
-        Mode::Insert => format!("<w:ins{attrs}>"),
-        Mode::Delete => format!("<w:del{attrs}>"),
+impl Mode {
+    fn tag(self) -> &'static str {
+        match self {
+            Mode::Insert => "w:ins",
+            Mode::Delete => "w:del",
+        }
     }
-}
-
-fn close_tag(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Insert => "</w:ins>",
-        Mode::Delete => "</w:del>",
-    }
-}
-
-fn name_of(e: &BytesStart<'_>) -> String {
-    String::from_utf8_lossy(e.name().as_ref()).to_string()
-}
-
-fn name_of_end(e: &quick_xml::events::BytesEnd<'_>) -> String {
-    String::from_utf8_lossy(e.name().as_ref()).to_string()
-}
-
-/// 組み立て済みの XML をそのまま流し込む。
-fn write_raw(writer: &mut Writer<Vec<u8>>, raw: &str) -> Result<()> {
-    use std::io::Write;
-    writer.get_mut().write_all(raw.as_bytes())?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -203,73 +364,126 @@ fn write_raw(writer: &mut Writer<Vec<u8>>, raw: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn 挿入は_run_を_w_ins_で包む() {
-        let mut ids = RevisionIds::default();
-        let out = mark_runs(
-            r#"<w:p><w:r><w:t>あ</w:t></w:r></w:p>"#,
-            Mode::Insert,
-            &mut ids,
-        )
-        .unwrap();
-        assert!(out.contains(r#"<w:ins w:id="1""#), "{out}");
-        assert!(out.contains("<w:t>あ</w:t>"), "{out}");
-        assert!(out.ends_with("</w:p>"), "{out}");
+    fn mark(xml: &str, mode: Mode) -> String {
+        mark_block(xml, mode, &mut RevisionIds::default(), &Carried::default())
+            .replace(r#" w:author="ellisii" w:date="1970-01-01T00:00:00Z""#, "")
+    }
+
+    fn row(xml: &str, mode: Mode) -> String {
+        mark_row(xml, mode, &mut RevisionIds::default(), &Carried::default())
+            .replace(r#" w:author="ellisii" w:date="1970-01-01T00:00:00Z""#, "")
     }
 
     #[test]
-    fn 削除は文字を_delText_にする() {
-        let mut ids = RevisionIds::default();
-        let out = mark_runs(
-            r#"<w:p><w:r><w:t xml:space="preserve">あ </w:t></w:r></w:p>"#,
-            Mode::Delete,
-            &mut ids,
-        )
-        .unwrap();
-        assert!(out.contains("<w:del "), "{out}");
-        assert!(
-            out.contains(r#"<w:delText xml:space="preserve">あ </w:delText>"#),
-            "{out}"
+    fn 挿入は_run_と段落記号に付く() {
+        assert_eq!(
+            mark("<w:p><w:r><w:t>あ</w:t></w:r></w:p>", Mode::Insert),
+            r#"<w:p><w:pPr><w:rPr><w:ins w:id="1"/></w:rPr></w:pPr><w:ins w:id="2"><w:r><w:t>あ</w:t></w:r></w:ins></w:p>"#
         );
-        assert!(!out.contains("<w:t "), "w:t が残っている: {out}");
     }
 
     #[test]
-    fn 段落プロパティの中は包まない() {
-        let mut ids = RevisionIds::default();
-        let out = mark_runs(
-            r#"<w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:t>あ</w:t></w:r></w:p>"#,
-            Mode::Insert,
-            &mut ids,
-        )
-        .unwrap();
-        // 包むのは本文の run だけ。1 個だけ。
-        assert_eq!(out.matches("<w:ins ").count(), 1, "{out}");
+    fn 削除した文字は_delText_へ移り_空白の指定は残る() {
+        assert_eq!(
+            mark(
+                r#"<w:p><w:r><w:t xml:space="preserve"> あ</w:t><w:instrText>PAGE</w:instrText></w:r></w:p>"#,
+                Mode::Delete
+            ),
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="1"/></w:rPr></w:pPr><w:del w:id="2"><w:r><w:delText xml:space="preserve"> あ</w:delText><w:delInstrText>PAGE</w:delInstrText></w:r></w:del></w:p>"#
+        );
     }
 
     #[test]
-    fn 行の印は_trPr_に入る() {
-        let mut ids = RevisionIds::default();
-        let out = mark_row(
-            r#"<w:tr><w:tc><w:p><w:r><w:t>あ</w:t></w:r></w:p></w:tc></w:tr>"#,
-            Mode::Insert,
-            &mut ids,
-        )
-        .unwrap();
-        assert!(out.contains("<w:trPr><w:ins "), "{out}");
+    fn 段落記号の印は書式の先頭_節の設定の前に入る() {
+        assert_eq!(
+            mark(
+                r#"<w:p><w:pPr><w:jc/><w:rPr><w:b/></w:rPr><w:sectPr/></w:pPr></w:p>"#,
+                Mode::Insert
+            ),
+            r#"<w:p><w:pPr><w:jc/><w:rPr><w:ins w:id="1"/><w:b/></w:rPr><w:sectPr/></w:pPr></w:p>"#
+        );
+        // 中身の無い段落にも付く。節の設定は旧の側から持ち込まない。
+        assert_eq!(
+            mark(
+                r#"<w:p w:x="1"/><w:p><w:pPr><w:sectPr/></w:pPr></w:p>"#,
+                Mode::Delete
+            ),
+            concat!(
+                r#"<w:p w:x="1"><w:pPr><w:rPr><w:del w:id="1"/></w:rPr></w:pPr></w:p>"#,
+                r#"<w:p><w:pPr><w:rPr><w:del w:id="2"/></w:rPr></w:pPr></w:p>"#
+            )
+        );
     }
 
     #[test]
-    fn 既にある_trPr_の先頭へ入れる() {
-        let mut ids = RevisionIds::default();
-        let out = mark_row(
-            r#"<w:tr><w:trPr><w:trHeight w:val="100"/></w:trPr><w:tc><w:p/></w:tc></w:tr>"#,
-            Mode::Delete,
-            &mut ids,
-        )
-        .unwrap();
-        assert!(out.contains("<w:trPr><w:del "), "{out}");
-        assert!(out.contains("<w:trHeight"), "{out}");
-        assert_eq!(out.matches("<w:trPr>").count(), 1, "{out}");
+    fn 元からある変更履歴を二重に包まない() {
+        let tracked = "<w:p><w:ins><w:r><w:t>a</w:t></w:r></w:ins><w:del><w:r><w:delText>b</w:delText></w:r></w:del></w:p>";
+        assert_eq!(
+            mark(tracked, Mode::Insert),
+            r#"<w:p><w:pPr><w:rPr><w:ins w:id="1"/></w:rPr></w:pPr><w:ins><w:r><w:t>a</w:t></w:r></w:ins><w:del><w:r><w:delText>b</w:delText></w:r></w:del></w:p>"#
+        );
+        // 旧の側は、変更履歴を反映した後の本文が消える。
+        assert_eq!(
+            mark(tracked, Mode::Delete),
+            r#"<w:p><w:pPr><w:rPr><w:del w:id="1"/></w:rPr></w:pPr><w:del w:id="2"><w:r><w:delText>a</w:delText></w:r></w:del></w:p>"#
+        );
+    }
+
+    #[test]
+    fn 新の側に無い参照は持ち込まない() {
+        let xml = concat!(
+            r#"<w:p><w:bookmarkStart w:id="0"/><w:hyperlink r:id="rId1"><w:r><w:t>a</w:t></w:r></w:hyperlink>"#,
+            r#"<w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r>"#,
+            r#"<w:r><w:footnoteReference w:id="2"/></w:r></w:p>"#
+        );
+        let out = mark(xml, Mode::Delete);
+        for gone in ["bookmark", "hyperlink", "drawing", "footnote"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        assert!(out.contains("<w:delText>a</w:delText>"), "{out}");
+
+        let carried = Carried {
+            relationships: ["rId1", "rId2"].map(String::from).into(),
+            notes: true,
+        };
+        let out = mark_block(xml, Mode::Delete, &mut RevisionIds::default(), &carried);
+        for kept in ["</w:hyperlink>", "rId2", "footnoteReference"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+    }
+
+    #[test]
+    fn 行の印は_trPr_の設定の後ろに入る() {
+        assert_eq!(
+            row(
+                r#"<w:tr w:x="1"><w:tc><w:tcPr/></w:tc></w:tr>"#,
+                Mode::Insert
+            ),
+            r#"<w:tr w:x="1"><w:trPr><w:ins w:id="1"/></w:trPr><w:tc><w:tcPr/></w:tc></w:tr>"#
+        );
+        assert_eq!(
+            row(
+                "<w:tr><w:tblPrEx/><w:trPr><w:trHeight/><w:trPrChange/></w:trPr><w:tc/></w:tr>",
+                Mode::Delete
+            ),
+            r#"<w:tr><w:tblPrEx/><w:trPr><w:trHeight/><w:del w:id="1"/><w:trPrChange/></w:trPr><w:tc/></w:tr>"#
+        );
+    }
+
+    #[test]
+    fn 表の直下の行だけを切り出す() {
+        let xml =
+            "<w:tbl><w:tblPr/><w:tr><w:tc><w:tbl><w:tr/></w:tbl></w:tc></w:tr><w:tr/></w:tbl>";
+        let rows: Vec<_> = rows_of(xml, 0..xml.len())
+            .into_iter()
+            .map(|row| &xml[row])
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "<w:tr><w:tc><w:tbl><w:tr/></w:tbl></w:tc></w:tr>",
+                "<w:tr/>"
+            ]
+        );
     }
 }

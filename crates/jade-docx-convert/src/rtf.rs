@@ -1451,11 +1451,11 @@ pub fn write_rtf(document: &FlowDocument) -> String {
         let size = [32u32, 28, 26, 24, 22, 22, 21, 21, 21][level as usize - 1];
         let _ = write!(
             out,
-            "{{\\s{level}\\ql\\keepn\\sb240\\sa60\\outlinelevel{}\\b\\fs{size}\\sbasedon0\\snext0 heading {level};}}",
+            "{{\\s{level}\\ql\\keepn\\sb240\\sa60\\outlinelevel{}\\fs{size}\\sbasedon0\\snext0 heading {level};}}",
             level - 1
         );
     }
-    out.push_str("{\\s20\\qc\\sb240\\sa120\\b\\fs40\\sbasedon0\\snext0 Title;}{\\s21\\li864\\ri864\\i\\sbasedon0\\snext0 Quote;}{\\s22\\f0\\fs20\\sbasedon0\\snext22 HTML Preformatted;}}\n");
+    out.push_str("{\\s20\\sb240\\sa120\\fs40\\sbasedon0\\snext0 Title;}{\\s21\\li864\\ri864\\sbasedon0\\snext0 Quote;}{\\s22\\f0\\fs20\\sbasedon0\\snext22 HTML Preformatted;}}\n");
     // A bullet list and one numbered list per list in the document.
     out.push_str("{\\*\\listtable");
     out.push_str(&list_definition(1, false));
@@ -1655,12 +1655,12 @@ impl RtfWriter {
                 let size = [32u32, 28, 26, 24, 22, 22, 21, 21, 21][level as usize - 1];
                 let _ = write!(
                     out,
-                    "\\s{level}\\keepn\\outlinelevel{}\\b\\fs{size}",
+                    "\\s{level}\\keepn\\outlinelevel{}\\fs{size}",
                     level - 1
                 );
             }
-            ParagraphKind::Title => out.push_str("\\s20\\qc\\b\\fs40"),
-            ParagraphKind::Quote => out.push_str("\\s21\\li864\\ri864\\i"),
+            ParagraphKind::Title => out.push_str("\\s20\\fs40"),
+            ParagraphKind::Quote => out.push_str("\\s21\\li864\\ri864"),
             ParagraphKind::Preformatted => out.push_str("\\s22\\fs20"),
         }
         if in_table {

@@ -34,7 +34,8 @@ pub async fn transform_docx_annotations(
     // 承諾の前に本文側（本文・ヘッダー・フッター・脚注など）にあった参照（コメント・脚注・文末脚注）。承諾の後と比べて、
     // 参照ごと消えたコメント・脚注を外すのに使う。
     let tracks_lost_comments = include_comments && !include_tracked_changes;
-    let mut references_before: HashMap<&'static str, HashSet<String>> = HashMap::new();
+    let mut references_before = References::new();
+    let mut references_after = References::new();
     if !include_comments {
         for (path, bytes) in package.files.iter() {
             if !path.ends_with(".rels") {
@@ -92,14 +93,7 @@ pub async fn transform_docx_annotations(
         let mut namespace = HashMap::new();
         namespace.insert(String::new(), String::new());
         if !include_tracked_changes && !is_comment_part(doc.root()) {
-            for reference in REFERENCE_NAMES {
-                collect_references(
-                    doc.root(),
-                    &namespace,
-                    reference,
-                    references_before.entry(reference).or_default(),
-                );
-            }
+            collect_references(doc.root(), &namespace, &mut references_before);
         }
         let root_id = doc.root().id;
         let root = doc.element_mut(root_id).expect("root is indexed");
@@ -112,6 +106,9 @@ pub async fn transform_docx_annotations(
         )?;
         if has_annotation(root, &namespace, include_comments, include_tracked_changes) {
             return Err(format!("unsupported review markup remains in {path}"));
+        }
+        if !include_tracked_changes && !is_comment_part(root) {
+            collect_references(root, &namespace, &mut references_after);
         }
         if changed {
             overrides.insert(
@@ -126,36 +123,23 @@ pub async fn transform_docx_annotations(
     if !include_tracked_changes {
         // 承諾で参照ごと消えた脚注・文末脚注を外す（Word の「すべて承諾」も消す）。脚注の中のコメントの参照も一緒に
         // 消えるので、コメントはその後で比べる。
-        let after = references_in(
-            &package.files,
-            &removed,
-            &overrides,
-            &["footnoteReference", "endnoteReference"],
-        );
+        let mut notes_removed = false;
         for (reference, part, note) in [
             ("footnoteReference", "footnotes", "footnote"),
             ("endnoteReference", "endnotes", "endnote"),
         ] {
-            let lost: HashSet<String> = references_before
-                .get(reference)
-                .map(|before| before.difference(&after[reference]).cloned().collect())
-                .unwrap_or_default();
+            let lost = lost_references(&references_before, &references_after, reference);
             if !lost.is_empty() {
+                notes_removed = true;
                 remove_lost_notes(&package.files, &removed, &mut overrides, part, note, &lost)?;
             }
         }
+        if tracks_lost_comments && notes_removed {
+            references_after = references_in(&package.files, &removed, &overrides);
+        }
     }
     if tracks_lost_comments {
-        let after = references_in(&package.files, &removed, &overrides, &["commentReference"]);
-        let lost: HashSet<String> = references_before
-            .get("commentReference")
-            .map(|before| {
-                before
-                    .difference(&after["commentReference"])
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let lost = lost_references(&references_before, &references_after, "commentReference");
         if !lost.is_empty() {
             remove_lost_comments(&package.files, &removed, &mut overrides, &lost)?;
         }
@@ -215,30 +199,46 @@ pub async fn transform_docx_annotations(
             }
         }
     }
-    jade_docx_writer::write_docx_with_removed(&package.files, &overrides, &removed)
+    jade_docx_writer::write_docx_preserving_archive(data, &overrides, &removed)
         .map_err(|error| format!("cannot write DOCX: {error}"))
 }
 
 /// 承諾の前後で比べる参照。
 const REFERENCE_NAMES: [&str; 3] = ["commentReference", "footnoteReference", "endnoteReference"];
 
-/// 要素の中の参照（`reference`、例: `w:commentReference`）の ID を集める。
+/// 参照の種類（`REFERENCE_NAMES`）ごとの ID。
+type References = HashMap<&'static str, HashSet<String>>;
+
+/// 要素の中の参照（`REFERENCE_NAMES`、例: `w:commentReference`）の ID を集める。
 fn collect_references(
     element: &XmlElement,
     inherited: &HashMap<String, String>,
-    reference: &str,
-    out: &mut HashSet<String>,
+    out: &mut References,
 ) {
     let namespace = namespace_for(element, inherited);
-    if local_name(&element.name) == reference && is_word(element, &namespace) {
-        if let Some(id) = attribute(element, "id") {
-            out.insert(id.to_string());
+    let local = local_name(&element.name);
+    if let Some(reference) = REFERENCE_NAMES.into_iter().find(|name| *name == local) {
+        if is_word(element, &namespace) {
+            if let Some(id) = attribute(element, "id") {
+                out.entry(reference).or_default().insert(id.to_string());
+            }
         }
     }
     for child in &element.children {
         if let XmlNode::Element(child) = child {
-            collect_references(child, &namespace, reference, out);
+            collect_references(child, &namespace, out);
         }
+    }
+}
+
+/// `before` にあって `after` に無い `reference` の ID。
+fn lost_references(before: &References, after: &References, reference: &str) -> HashSet<String> {
+    let Some(before) = before.get(reference) else {
+        return HashSet::new();
+    };
+    match after.get(reference) {
+        Some(after) => before.difference(after).cloned().collect(),
+        None => before.clone(),
     }
 }
 
@@ -247,10 +247,8 @@ fn references_in(
     files: &HashMap<String, Vec<u8>>,
     removed: &HashSet<String>,
     overrides: &HashMap<String, Vec<u8>>,
-    references: &[&'static str],
-) -> HashMap<&'static str, HashSet<String>> {
-    let mut found: HashMap<&'static str, HashSet<String>> =
-        references.iter().map(|r| (*r, HashSet::new())).collect();
+) -> References {
+    let mut found = References::new();
     for path in files.keys() {
         if removed.contains(path) || !path.ends_with(".xml") || path == "[Content_Types].xml" {
             continue;
@@ -265,16 +263,8 @@ fn references_in(
         if is_comment_part(doc.root()) {
             continue;
         }
-        let mut namespace = HashMap::new();
-        namespace.insert(String::new(), String::new());
-        for reference in references {
-            collect_references(
-                doc.root(),
-                &namespace,
-                reference,
-                found.get_mut(reference).expect("listed"),
-            );
-        }
+        let namespace = HashMap::from([(String::new(), String::new())]);
+        collect_references(doc.root(), &namespace, &mut found);
     }
     found
 }

@@ -544,6 +544,27 @@ impl HtmlReader<'_> {
         }
     }
 
+    /// `<p>&nbsp;</p>` and `<p><br></p>` are how HTML writes an empty line.
+    fn end_blank_line(&mut self) {
+        let blank = self.paragraph.as_ref().is_some_and(|paragraph| {
+            let mut content = paragraph
+                .inlines
+                .iter()
+                .filter(|inline| !matches!(inline, Inline::Text(text, _) if text.trim_matches(' ').is_empty()));
+            match (content.next(), content.next()) {
+                (Some(Inline::LineBreak), None) => true,
+                (Some(Inline::Text(text, _)), None) => text.trim_matches(' ') == "\u{a0}",
+                _ => false,
+            }
+        });
+        if blank {
+            if let Some(mut paragraph) = self.paragraph.take() {
+                paragraph.inlines.clear();
+                self.blocks.push(Block::Paragraph(paragraph));
+            }
+        }
+    }
+
     fn children(&mut self, element: &HtmlElement, context: &Context) {
         for child in &element.children {
             match child {
@@ -581,12 +602,13 @@ impl HtmlReader<'_> {
             .as_ref()
             .map(|paragraph| match paragraph.inlines.last() {
                 Some(Inline::Text(text, _)) => text.ends_with(' '),
-                Some(Inline::LineBreak) | None => true,
+                Some(Inline::LineBreak | Inline::PageBreak) | None => true,
                 _ => false,
             })
             .unwrap_or(true);
         for ch in text.chars() {
-            if ch.is_whitespace() && ch != '\u{a0}' && ch != '\u{3000}' {
+            // Not U+3000, U+2002 and the like, which have a width of their own.
+            if ch.is_ascii_whitespace() {
                 if !last_space {
                     collapsed.push(' ');
                 }
@@ -643,6 +665,11 @@ impl HtmlReader<'_> {
             "head" | "script" | "style" | "title" | "noscript" | "template" | "select"
             | "button" | "iframe" | "object" => return,
             "b" | "strong" => context.format.bold = true,
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                if !style.iter().any(|(name, _)| name == "font-weight") =>
+            {
+                context.format.bold = true
+            }
             "i" | "em" | "cite" | "var" | "dfn" => context.format.italic = true,
             "u" | "ins" => context.format.underline = true,
             "s" | "strike" | "del" => context.format.strike = true,
@@ -690,7 +717,13 @@ impl HtmlReader<'_> {
         }
         match tag {
             "br" => {
-                self.paragraph(&context).inlines.push(Inline::LineBreak);
+                self.paragraph(&context)
+                    .inlines
+                    .push(if breaks_page(&style) {
+                        Inline::PageBreak
+                    } else {
+                        Inline::LineBreak
+                    });
             }
             "img" => {
                 if context.hidden {
@@ -708,7 +741,13 @@ impl HtmlReader<'_> {
             | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "figure"
             | "form" | "fieldset" | "details" => {
                 self.end_paragraph();
+                let title = element.attr("class").is_some_and(|class| {
+                    class
+                        .split_ascii_whitespace()
+                        .any(|class| matches!(class, "title" | "MsoTitle"))
+                });
                 let kind = match tag {
+                    "h1" | "p" if title => ParagraphKind::Title,
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         ParagraphKind::Heading(tag[1..].parse().unwrap_or(1))
                     }
@@ -730,6 +769,9 @@ impl HtmlReader<'_> {
                     return;
                 }
                 self.children(element, &context);
+                if tag == "p" {
+                    self.end_blank_line();
+                }
                 self.end_paragraph();
             }
             "ul" | "ol" => {
@@ -963,6 +1005,13 @@ fn trim_inlines(paragraph: &mut Paragraph) {
     paragraph
         .inlines
         .retain(|inline| !matches!(inline, Inline::Text(text, _) if text.is_empty()));
+}
+
+fn breaks_page(style: &[(String, String)]) -> bool {
+    style.iter().any(|(name, value)| {
+        matches!(name.as_str(), "break-before" | "page-break-before")
+            && matches!(value.as_str(), "page" | "always")
+    })
 }
 
 fn alignment_of(value: &str) -> Option<Alignment> {
@@ -1306,7 +1355,22 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
     if let Some(shading) = &paragraph.shading {
         let _ = write!(style, "background-color: #{shading}; ");
     }
+    // Browsers show headings in bold.
+    if matches!(
+        paragraph.kind,
+        ParagraphKind::Heading(_) | ParagraphKind::Title
+    ) && paragraph.list.is_none()
+        && paragraph
+            .inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Text(_, format) if !format.bold))
+    {
+        style.push_str("font-weight: normal; ");
+    }
     let _ = write!(out, "<{tag}");
+    if tag == "h1" && paragraph.kind == ParagraphKind::Title {
+        out.push_str(" class=\"title\"");
+    }
     if !style.is_empty() {
         let _ = write!(out, " style=\"{}\"", style.trim_end());
     }
@@ -1738,5 +1802,44 @@ mod tests {
             VerticalMerge::Continue
         );
         assert_eq!(table.rows[1].cells[1].blocks.len(), 1);
+    }
+
+    #[test]
+    fn titles_blank_lines_and_page_breaks_come_back() {
+        let mut broken = Paragraph::with_text("\u{3000}第一条\u{3000}\u{3000}\u{2002}目的");
+        broken.inlines.push(Inline::PageBreak);
+        broken.push_text("次の頁", &CharFormat::default());
+        let mut title = Paragraph::with_text("契約書");
+        title.kind = ParagraphKind::Title;
+        let document = FlowDocument {
+            sections: vec![FlowSection {
+                blocks: [
+                    title,
+                    broken,
+                    Paragraph::default(),
+                    Paragraph::with_text("末尾"),
+                ]
+                .into_iter()
+                .map(Block::Paragraph)
+                .collect(),
+                ..FlowSection::default()
+            }],
+            ..FlowDocument::default()
+        };
+        let read = read_html(write_html(&document).as_bytes(), &|_| None);
+        assert_eq!(read.paragraphs(), document.paragraphs());
+    }
+
+    #[test]
+    fn word_and_browser_blank_lines_are_empty_paragraphs() {
+        let read = read_html(
+            b"<p class=MsoTitle>T</p><p> <span>&nbsp;</span> </p><p><br></p><p>a<br>b</p>",
+            &|_| None,
+        );
+        let paragraphs = read.paragraphs();
+        assert_eq!(paragraphs.len(), 4);
+        assert_eq!(paragraphs[0].kind, ParagraphKind::Title);
+        assert!(paragraphs[1].is_empty() && paragraphs[2].is_empty());
+        assert_eq!(paragraphs[3].inlines.len(), 3);
     }
 }
