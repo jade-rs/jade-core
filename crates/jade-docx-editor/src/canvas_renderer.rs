@@ -985,9 +985,11 @@ const WRAP_CACHE_BYTE_CAPACITY: usize = 64 * 1024 * 1024;
 /// The payload budget grows with the document up to this. A whole-document
 /// layout visits the paragraphs in the same order each time, so a budget one
 /// entry too small for the document evicts every entry before its next use.
-const WRAP_CACHE_MAX_BYTE_CAPACITY: usize = 192 * 1024 * 1024;
-/// Payload budget for each paragraph of the document.
-const WRAP_CACHE_BYTES_PER_PARAGRAPH: usize = 24 * 1024;
+const WRAP_CACHE_MAX_BYTE_CAPACITY: usize = 256 * 1024 * 1024;
+/// Payload budget for each paragraph of the document. About a third of it is
+/// room the lines' buffers never fill: trimming them costs a reallocation for
+/// each line of a layout.
+const WRAP_CACHE_BYTES_PER_PARAGRAPH: usize = 36 * 1024;
 const HF_EDIT_LINE_HEIGHT: f64 = 20.0;
 const SELECTION_FILL_STYLE: &str = "rgba(88, 79, 232, 0.20)";
 const SELECTION_EDGE_STYLE: &str = "rgba(88, 79, 232, 0.78)";
@@ -15402,7 +15404,7 @@ where
         }
 
         // Not in cache, compute and store
-        let mut lines = jade_docx_layout::line_wrap::wrap_text_into_lines(
+        let lines: Rc<[WrappedLine]> = jade_docx_layout::line_wrap::wrap_text_into_lines(
             self,
             text,
             run_styles,
@@ -15410,14 +15412,8 @@ where
             paragraph_style,
             base_offset,
             column_right_edge,
-        )?;
-        // The cached lines live as long as the document is open. Their
-        // buffers grew by doubling, a third of them never filled.
-        for line in &mut lines {
-            line.clusters.shrink_to_fit();
-            line.segments.shrink_to_fit();
-        }
-        let lines: Rc<[WrappedLine]> = lines.into();
+        )?
+        .into();
 
         {
             let mut cache = self.paragraph_wrap_cache.borrow_mut();
