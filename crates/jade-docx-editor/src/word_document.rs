@@ -8106,40 +8106,16 @@ impl WordDocument {
         None
     }
 
-    #[allow(clippy::ptr_arg)]
+    /// Model-only paragraphs have no XML node. Return the removed paragraph
+    /// so its missing node ID cannot hide a successful edit.
     fn remove_paragraph_by_path(
         elements: &mut Vec<BodyElement>,
         path: &[PathEntry],
-    ) -> Option<XmlNodeId> {
-        if path.is_empty() {
-            return None;
-        }
-
-        match path[0] {
-            PathEntry::Element(index) => {
-                if path.len() == 1 {
-                    if index >= elements.len() {
-                        return None;
-                    }
-                    match elements.remove(index) {
-                        BodyElement::Paragraph(paragraph) => paragraph.node_id,
-                        _ => None,
-                    }
-                } else {
-                    match elements.get_mut(index)? {
-                        BodyElement::Table(table) => {
-                            let PathEntry::TableCell { row, cell } = path.get(1)? else {
-                                return None;
-                            };
-                            let row_ref = table.rows.get_mut(*row)?;
-                            let cell_ref = row_ref.cells.get_mut(*cell)?;
-                            Self::remove_paragraph_by_path(&mut cell_ref.blocks, &path[2..])
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            PathEntry::TableCell { .. } => None,
+    ) -> Option<Box<Paragraph>> {
+        let (container, index) = Self::locate_paragraph_container_mut(elements, path)?;
+        match container.remove(index) {
+            BodyElement::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
         }
     }
 
@@ -41329,7 +41305,9 @@ impl WordDocument {
                     return false;
                 };
                 let previous_body_len = body.elements.len();
-                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, path);
+                let Some(removed) = Self::remove_paragraph_by_path(&mut body.elements, path) else {
+                    return false;
+                };
                 // An ordinary paragraph shifts the existing ranges. If a
                 // section break or the last block of a section went away,
                 // derive the new sections and their inherited properties.
@@ -41340,7 +41318,7 @@ impl WordDocument {
                 {
                     Self::rebuild_section_ranges(doc);
                 }
-                if let Some(node_id) = removed_id.filter(|_| update_body_xml) {
+                if let Some(node_id) = removed.node_id.filter(|_| update_body_xml) {
                     if let Some(raw) = self.raw_document.as_mut() {
                         if let Some(node_path) = raw.path(node_id) {
                             // `remove_node` already rebuilds the node index
@@ -41351,7 +41329,7 @@ impl WordDocument {
                         }
                     }
                 }
-                removed_id.is_some()
+                true
             }
             ParagraphSurface::TextBox {
                 host_path,
@@ -41368,10 +41346,10 @@ impl WordDocument {
                 let Some(text_box) = Self::locate_text_box_mut(doc, host_path, *run_index) else {
                     return false;
                 };
-                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, block_path);
-                if removed.is_some() {
-                    Self::refresh_text_box_text(text_box);
+                if Self::remove_paragraph_by_path(&mut text_box.blocks, block_path).is_none() {
+                    return false;
                 }
+                Self::refresh_text_box_text(text_box);
                 if let Some(raw) = self.raw_document.as_mut() {
                     for element_id in element_ids {
                         if let Some(node_path) = raw.path(element_id) {
@@ -41379,7 +41357,7 @@ impl WordDocument {
                         }
                     }
                 }
-                removed.is_some()
+                true
             }
             ParagraphSurface::Note {
                 kind,
@@ -41487,7 +41465,7 @@ impl WordDocument {
         let only_body = self.body_surface_indices.len() == self.paragraph_surfaces.len();
         self.paragraph_surfaces.remove(surface_index);
         for surface in &mut self.paragraph_surfaces[surface_index..] {
-            if let Some([PathEntry::Element(index), ..]) = Self::surface_body_path_mut(surface) {
+            if let Some(index) = Self::surface_root_index_mut(surface) {
                 if *index > body_index {
                     *index -= 1;
                 }
@@ -42843,8 +42821,7 @@ impl WordDocument {
         let rest = &mut self.paragraph_surfaces[suffix..];
         if prefix.is_empty() {
             for surface in rest {
-                if let Some([PathEntry::Element(index), ..]) = Self::surface_body_path_mut(surface)
-                {
+                if let Some(index) = Self::surface_root_index_mut(surface) {
                     debug_assert!(*index >= insert_index);
                     *index += 1;
                 }
@@ -42888,6 +42865,21 @@ impl WordDocument {
         self.body_surface_indices
             .insert(body_index + 1, tail_surface);
         true
+    }
+
+    // A top-level split or join visits the whole suffix. For an ordinary
+    // body paragraph we can update the inline index without forming a slice.
+    #[inline]
+    fn surface_root_index_mut(surface: &mut ParagraphSurface) -> Option<&mut usize> {
+        match surface {
+            ParagraphSurface::Body {
+                path: BodyPath::Single(PathEntry::Element(index)),
+            } => Some(index),
+            other => match Self::surface_body_path_mut(other)? {
+                [PathEntry::Element(index), ..] => Some(index),
+                _ => None,
+            },
+        }
     }
 
     fn surface_body_path_mut(surface: &mut ParagraphSurface) -> Option<&mut [PathEntry]> {
@@ -79401,6 +79393,33 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_text_box_paragraph_without_xml_updates_the_host() {
+        let mut doc = text_box_host_document();
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_count(), 2);
+        assert_eq!(doc.paragraph(1).unwrap().runs[0].text, "World");
+        let host = doc.paragraph(0).unwrap();
+        assert_eq!(host.runs[0].text_box.as_ref().unwrap().text, "World");
+    }
+
+    #[test]
+    fn removing_a_paragraph_range_without_xml_rebuilds_surfaces() {
+        let mut doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: ["First", "Second", "Last"]
+                    .into_iter()
+                    .map(|text| BodyElement::from_paragraph(make_paragraph(text)))
+                    .collect(),
+            }),
+            ..Default::default()
+        });
+        assert!(doc.remove_paragraph_range_at(0, 1));
+        assert_eq!(doc.paragraph_count(), 1);
+        assert_eq!(doc.body_surface_indices, [0]);
+        assert_eq!(doc.paragraph(0).unwrap().runs[0].text, "Last");
+    }
+
+    #[test]
     fn split_updates_equations_in_the_body_and_in_following_text_boxes() {
         let mut host = make_paragraph("box");
         host.runs[0].text_box = Some(crate::document::RunTextBox {
@@ -79418,12 +79437,16 @@ mod tests {
             ..Default::default()
         });
         assert!(doc.math_paragraph(1).is_some() && doc.math_paragraph(3).is_some());
+        let original = doc.paragraph_surfaces.clone();
         assert!(doc.split_paragraph_at(0, 2));
         assert_eq!(doc.body_surface_indices, [0, 1, 3]);
         assert!(doc.math_paragraph(2).is_some() && doc.math_paragraph(4).is_some());
         let updated = doc.paragraph_surfaces.clone();
         doc.rebuild_paragraph_surfaces();
         assert_eq!(updated, doc.paragraph_surfaces);
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_surfaces, original);
+        assert_eq!(doc.body_surface_indices, [0, 2]);
     }
 
     #[test]
