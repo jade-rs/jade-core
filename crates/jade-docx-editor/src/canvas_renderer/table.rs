@@ -23691,7 +23691,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                             let piece_starts = wrap_context
                                 .print_pieces
                                 .as_ref()
-                                .and_then(|(_, pieces)| {
+                                .and_then(|pieces| {
                                     pieces.get(&(
                                         std::ptr::from_ref(table),
                                         [row_index, cell_index, block_index],
