@@ -13,9 +13,9 @@ use crate::chart::{
 };
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
-    rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    split_runs_at_preserving_source_with, split_runs_at_preserving_source_with_binding, FieldChars,
-    ObjectsBeforeSplit, ZeroWidthRuns,
+    past_computed_field_result, rebase_comment_anchors_for_edit, run_carries_content,
+    split_runs_at_preserving_source, split_runs_at_preserving_source_with,
+    split_runs_at_preserving_source_with_binding, FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -17666,6 +17666,12 @@ impl WordDocument {
                 "offset {offset} is not a UTF-8 boundary in paragraph {paragraph_index}"
             ));
         }
+        // Anchored inside the result of a field that is worked out again
+        // (DATE, PAGE), the shape split the field in two, and both halves
+        // then showed the whole result.
+        let offset = self.paragraph(paragraph_index).map_or(offset, |paragraph| {
+            past_computed_field_result(&paragraph.runs, offset)
+        });
         // A line's box is as thin as the line across it: a perfectly straight
         // vertical or horizontal one is a pixel wide or tall.
         let min_extent = if matches!(
@@ -52586,7 +52592,15 @@ impl WordDocument {
             };
             run.node_id = Some(element.id);
             run.text_node_id = text_id;
-            run.revision_node_id = None;
+            // A tracked change in the base stays one.
+            let element = if run.revision.is_some() {
+                let wrapper = Self::wrap_run_element(doc, run, element);
+                run.revision_node_id = Some(wrapper.id);
+                wrapper
+            } else {
+                run.revision_node_id = None;
+                element
+            };
             base_children.push(XmlNode::Element(element));
         }
         let base = doc.create_element_preserving_child_ids("w:rubyBase", Vec::new(), base_children);

@@ -13771,6 +13771,12 @@ impl OffscreenDocumentView {
             )
         });
 
+        // The first table of a document brings its style, under an id nothing
+        // in the document names, so no text on the page changes with it.
+        let only_inserts_tables = commands
+            .iter()
+            .all(|command| matches!(command, HeadlessCommand::InsertTable { .. }));
+
         // Release the renderer's document Rc before the command mutates the
         // model, as the typing and history paths do: while the renderer holds
         // it, the first `paragraph_mut` deep-clones the whole `Document`.
@@ -13808,8 +13814,9 @@ impl OffscreenDocumentView {
                     Ok(selection_after) => {
                         command_executor.end_group();
                         // New definitions can restyle any paragraph.
-                        resumes_in_window &=
-                            !refresh_styles && style_count(&word_doc) == style_count_before;
+                        resumes_in_window &= !refresh_styles
+                            && (only_inserts_tables
+                                || style_count(&word_doc) == style_count_before);
                         if resumes_in_window {
                             command_executor
                                 .limit_latest_render_footprint(history_before, dirty_from);
@@ -13888,7 +13895,9 @@ impl OffscreenDocumentView {
         let mut renderer = self.renderer.borrow_mut();
         if refresh_styles {
             if let Some(word_doc) = self.state.borrow().word_doc.as_ref() {
-                renderer.refresh_style_context(word_doc);
+                if !(resumes_in_window && renderer.take_unused_styles(word_doc)) {
+                    renderer.refresh_style_context(word_doc);
+                }
             }
         }
         let lazy_mode = self.state.borrow().lazy_mode;

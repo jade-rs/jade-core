@@ -580,6 +580,8 @@ where
 }
 
 #[cfg(test)]
+mod added_styles_tests;
+#[cfg(test)]
 mod advance_field_tests;
 mod art_borders;
 mod border_styles;
@@ -58800,15 +58802,10 @@ where
         }
     }
 
-    /// Installs styles that only gained or lost whole definitions since the
-    /// last sync: the first footnote, header or table of a document brings
-    /// its style along, and undo takes it out again. Every style the text
-    /// already used still resolves to the same properties, so the measured
-    /// text and the wrapped lines, which are keyed by resolved properties,
-    /// stay. Returns whether the change was one of those.
-    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
-        let only_added = self
-            .synced_layout_inputs
+    /// Whether `document` differs from what was last synced only by whole
+    /// style definitions added or removed.
+    fn only_adds_styles(&self, document: &WordDocument) -> bool {
+        self.synced_layout_inputs
             .as_ref()
             .is_some_and(|inputs| inputs.matches(document))
             && self.theme_part.as_deref() == document.loaded_theme_part().as_ref()
@@ -58817,8 +58814,29 @@ where
                     new.only_adds_styles_to(old) || old.only_adds_styles_to(new)
                 }
                 _ => false,
-            };
-        if !only_added {
+            }
+    }
+
+    /// Installs added styles that nothing in the document used before the
+    /// edit that added them: what is laid out and painted stays. Returns
+    /// whether only such definitions changed.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn take_unused_styles(&mut self, document: &WordDocument) -> bool {
+        let only_added = self.only_adds_styles(document);
+        if only_added {
+            self.styles_part = document.styles_part.clone().map(Rc::new);
+        }
+        only_added
+    }
+
+    /// Installs styles that only gained or lost whole definitions since the
+    /// last sync: the first footnote, header or table of a document brings
+    /// its style along, and undo takes it out again. Every style the text
+    /// already used still resolves to the same properties, so the measured
+    /// text and the wrapped lines, which are keyed by resolved properties,
+    /// stay. Returns whether the change was one of those.
+    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
+        if !self.only_adds_styles(document) {
             return false;
         }
         self.styles_part = document.styles_part.clone().map(Rc::new);
