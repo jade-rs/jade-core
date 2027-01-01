@@ -660,3 +660,53 @@ fn the_caret_is_behind_a_replacement_around_a_note() {
     session.apply_command(typed, false).unwrap();
     assert_eq!(session.text(0), "第<甲乙>x条");
 }
+
+/// The text of the body's paragraphs, with deleted text in brackets.
+fn body_text(document: &WordDocument) -> String {
+    let text: Vec<String> = (0..document.paragraph_count())
+        .filter(|&index| document.is_body_paragraph_surface(index))
+        .filter_map(|index| document.paragraph(index))
+        .map(|paragraph| {
+            let runs = paragraph.runs.iter().map(|run| {
+                if (run.revision.as_ref()).is_some_and(|mark| mark.is_deletion()) {
+                    format!("[{}]", run.text)
+                } else {
+                    run.text.to_string()
+                }
+            });
+            runs.collect()
+        })
+        .collect();
+    text.join("/")
+}
+
+/// Text that the view hides stays in the match, and what replaces the match
+/// keeps its order around it.
+#[test]
+fn a_replacement_with_paragraph_marks_keeps_its_order_around_deleted_text() {
+    let body = r#"<w:p><w:r><w:t>第氏名</w:t></w:r><w:del w:id="1" w:author="A"><w:r><w:delText>カナ</w:delText></w:r></w:del><w:r><w:t>住所 以下</w:t></w:r></w:p><w:p><w:r><w:t>末</w:t></w:r></w:p><w:sectPr/>"#;
+    let bold = SearchOptions {
+        replace_format: FormatFilter {
+            bold: Some(true),
+            ..Default::default()
+        },
+        ..SearchOptions::default()
+    };
+    for (query, template, expected) in [
+        ("氏名住所", "氏名^p住所", "第[カナ]氏名/住所 以下/末"),
+        ("氏名住所", "氏名住所^p", "第[カナ]氏名住所/ 以下/末"),
+        ("氏名住所", "^p^p", "第[カナ]// 以下/末"),
+        ("氏名住所", "甲^p乙^p丙", "第[カナ]甲/乙/丙 以下/末"),
+        ("以下^p", "以下^p", "第氏名[カナ]住所 以下/末"),
+        ("以下^p", "以^p下^p", "第氏名[カナ]住所 以/下/末"),
+        ("下^p末", "甲^p乙", "第氏名[カナ]住所 以甲/乙"),
+    ] {
+        for options in [&SearchOptions::default(), &bold] {
+            let mut session = Session::with(&[]);
+            session.document = common::load(&common::package(body, &[]));
+            session.hidden = std::iter::once("第氏名".len().."第氏名カナ".len()).collect();
+            assert_eq!(session.replace_every(query, template, options), Ok(1));
+            assert_eq!(body_text(&session.document), expected, "{query} {template}");
+        }
+    }
+}

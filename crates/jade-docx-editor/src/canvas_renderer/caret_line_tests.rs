@@ -23,13 +23,15 @@ struct Line {
     right: f64,
     text_left: f64,
     text_right: f64,
+    /// The offsets its text and tabs are at.
+    offsets: Vec<usize>,
 }
 
 impl Editor {
     /// The lines of the story `paragraph` is of, in its order.
     fn story_lines(&self, paragraph: usize) -> Vec<Line> {
-        let paragraphs = self.renderer.selection_manager().paragraphs();
-        (paragraphs.iter().enumerate())
+        let manager = self.renderer.selection_manager();
+        (manager.paragraphs().iter().enumerate())
             .filter(|&(index, _)| self.document.caret_moves_between(paragraph, index))
             .flat_map(|(index, paragraph)| paragraph.lines.iter().map(move |line| (index, line)))
             .map(|(paragraph, line)| {
@@ -39,8 +41,15 @@ impl Editor {
                     .collect();
                 edges.sort_by(f64::total_cmp);
                 let text_left = edges.first().copied().unwrap_or(line.start_x);
+                let paragraph_layout = manager.laid_out(paragraph).expect("laid out");
+                let offsets = (line.fragments.iter().map(|it| (it.start, it.end)))
+                    .chain((line.tab_stops.iter()).map(|it| (it.start_offset, it.end_offset)))
+                    .map(|(start, end)| paragraph_layout.document_span(start, end))
+                    .flat_map(|span| [span.start, span.end])
+                    .collect();
                 Line {
                     paragraph,
+                    offsets,
                     top: line.absolute_content_top,
                     left: line.start_x,
                     right: line.cursor_end_x.max(edges.last().copied().unwrap_or(0.0)),
@@ -62,7 +71,7 @@ impl Editor {
     fn line(&self, lines: &[Line]) -> usize {
         let at = self.caret();
         let caret = self.renderer.caret_metrics_at(at).expect("a drawn caret");
-        let on: Vec<_> = (lines.iter().enumerate())
+        let mut on: Vec<_> = (lines.iter().enumerate())
             .filter(|(_, line)| {
                 line.paragraph == at.paragraph
                     && (line.top - caret.absolute_top).abs() < 0.01
@@ -70,6 +79,15 @@ impl Editor {
             })
             .map(|(index, _)| index)
             .collect();
+        // Tabs can go on into the next column, over the lines there.
+        if on.len() > 1 {
+            on.retain(|&index| {
+                let offsets = &lines[index].offsets;
+                offsets.is_empty()
+                    || offsets.iter().any(|&offset| offset <= at.offset)
+                        && offsets.iter().any(|&offset| offset >= at.offset)
+            });
+        }
         assert_eq!(on.len(), 1, "the caret at {at:?} is on one line: {on:?}");
         on[0]
     }

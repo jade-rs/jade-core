@@ -97,13 +97,17 @@ impl Command for SetRubyCommand {
             ctx.document.restore_snapshot(snapshot);
             return Err(CommandError::Custom("ruby can be set on text only".into()));
         }
-        // It would be put in again with the base.
+        // Deleted text stays in a base around it, but has no ruby of its own.
         let is_deleted = |run: &Run| {
             run.revision.as_ref().is_some_and(|mark| {
                 matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
             })
         };
-        if self.ruby.is_some() && middle.iter().any(is_deleted) {
+        if self.ruby.is_some()
+            && (middle.iter())
+                .filter(|run| !run.text.is_empty())
+                .all(is_deleted)
+        {
             ctx.document.restore_snapshot(snapshot);
             return Err(CommandError::Custom(
                 "ruby cannot be set on deleted text".into(),

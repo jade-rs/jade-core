@@ -1019,7 +1019,17 @@ fn a_deleted_ruby_takes_its_guide_with_it() {
 /// as theirs.
 #[test]
 fn a_replaced_ruby_over_inserted_text_is_taken_out_whole() {
-    let body = r#"<w:p><w:r><w:t>one</w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>こう</w:t></w:r></w:rt><w:rubyBase><w:ins w:id="7" w:author="Alice" w:date="2026-01-02T03:04:05Z"><w:r><w:t>甲</w:t></w:r></w:ins><w:r><w:t>乙</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>two</w:t></w:r></w:p>"#;
+    let inserted = r#"<w:ins w:id="7" w:author="Alice" w:date="2026-01-02T03:04:05Z"><w:r><w:t>甲</w:t></w:r></w:ins>"#;
+    let twice = format!(r#"<w:ins w:id="8" w:author="Bob">{inserted}</w:ins>"#);
+    for inserted in [inserted, &twice] {
+        replace_the_ruby_over(inserted);
+    }
+}
+
+fn replace_the_ruby_over(inserted: &str) {
+    let body = &format!(
+        r#"<w:p><w:r><w:t>one</w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>こう</w:t></w:r></w:rt><w:rubyBase>{inserted}<w:r><w:t>乙</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>two</w:t></w:r></w:p>"#
+    );
     let text = |document: &WordDocument| {
         let runs = &document.paragraph(0).unwrap().runs;
         runs.iter().map(|run| run.text.as_str()).collect::<String>()

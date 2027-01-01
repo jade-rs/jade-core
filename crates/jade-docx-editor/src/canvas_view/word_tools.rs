@@ -14,7 +14,9 @@ use crate::word::design::{
     style_sets, WordDesign, COLOR_SCHEMES, EFFECT_SCHEMES, FONT_SCHEMES, PARAGRAPH_SPACINGS, THEMES,
 };
 use crate::word::references::navigation::{GoTo, GoToTarget, WordNavigation};
-use crate::word::search::{Direction, FormatFilter, Scope, SearchOptions, WordSearch};
+use crate::word::search::{
+    formats_replacement, Direction, FormatFilter, Scope, SearchOptions, WordSearch,
+};
 use crate::word::WordSession;
 use serde_json::{json, Value};
 
@@ -210,8 +212,12 @@ impl OffscreenDocumentView {
     ) -> Result<JsValue, JsValue> {
         let options = search_options(options)?;
         // The header or footer being edited has text of its own, and a recorded
-        // edit marks it by comparing the stories.
-        if self.edits_header_footer() || self.is_recording_changes() {
+        // edit marks it by comparing the stories. Formatting is put on what
+        // went in.
+        if self.edits_header_footer()
+            || self.is_recording_changes()
+            || formats_replacement(&replacement, &options)
+        {
             return self.run_word_session("word_replace_all", move |session| {
                 session.replace_every(&query, &replacement, &options)
             });
@@ -225,7 +231,7 @@ impl OffscreenDocumentView {
             })?
             .map_err(|error: String| JsValue::from_str(&error))?;
         self.run_word_session_with("word_replace_all", None, changes, move |session| {
-            if count > 0 {
+            if !commands.is_empty() {
                 session.apply_final_commands(commands.clone())?;
             }
             Ok(count)

@@ -2753,19 +2753,35 @@ impl Recorder {
     /// A run is what the innermost change around it says, and accepting the
     /// deletion would leave it in.
     fn delete_insertions_in(&mut self, ruby: &mut XmlElement) {
-        let bases = ruby.children.iter_mut().filter_map(|node| match node {
-            XmlNode::Element(base) if base.name == "w:rubyBase" => Some(base),
-            _ => None,
-        });
-        for node in bases.flat_map(|base| &mut base.children) {
-            if let XmlNode::Element(change) = node {
-                if is_revision(change) && !takes_out(change) {
-                    let runs = std::mem::take(&mut change.children);
-                    let deletion = self.run_mark(Change::Deleted, runs);
-                    change.children.push(XmlNode::Element(deletion));
+        for node in &mut ruby.children {
+            if let XmlNode::Element(base) = node {
+                if base.name == "w:rubyBase" {
+                    self.delete_inserted(base, false);
                 }
             }
         }
+    }
+
+    fn delete_inserted(&mut self, holder: &mut XmlElement, is_inserted: bool) {
+        let mut runs = Vec::new();
+        for mut node in std::mem::take(&mut holder.children) {
+            let change = match &mut node {
+                XmlNode::Element(element) if is_revision(element) => Some(element),
+                _ => None,
+            };
+            match change {
+                Some(change) => {
+                    if !takes_out(change) {
+                        self.delete_inserted(change, true);
+                    }
+                    self.close_runs(Change::Deleted, &mut runs, &mut holder.children);
+                    holder.children.push(node);
+                }
+                None if is_inserted => runs.push(node),
+                None => holder.children.push(node),
+            }
+        }
+        self.close_runs(Change::Deleted, &mut runs, &mut holder.children);
     }
 
     /// The child `node` of a run once the run is deleted.
