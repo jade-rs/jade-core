@@ -814,7 +814,7 @@ pub(super) mod tests {
         zip.finish().unwrap().into_inner()
     }
 
-    pub(in crate::word_document) fn docx_with_body(body: &str) -> Vec<u8> {
+    pub(crate) fn docx_with_body(body: &str) -> Vec<u8> {
         let document = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr/></w:body></w:document>"#
         );

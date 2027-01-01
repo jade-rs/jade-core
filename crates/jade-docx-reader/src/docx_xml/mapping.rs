@@ -340,6 +340,16 @@ pub fn attach_paragraph_xml_ids(
 /// `xml_run`, as an edit that formats part of it leaves them: like the
 /// pieces between soft breaks, they have no `w:r` of their own.
 fn split_pieces_after(xml_run: &XmlElement, runs: &[Run]) -> usize {
+    // Nearly every run is as long as its `w:r`, which needs no comparison.
+    let length: usize = (element_children(xml_run).flat_map(|child| &child.children))
+        .map(|node| match node {
+            XmlNode::Text(piece) => piece.len(),
+            _ => 0,
+        })
+        .sum();
+    if runs.len() < 2 || length <= runs[0].text.len() {
+        return 0;
+    }
     let mut text = String::new();
     for child in element_children(xml_run) {
         match child.name.as_str() {

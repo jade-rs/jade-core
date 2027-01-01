@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::canvas_renderer::HyperlinkRegion;
-use crate::commands::snapshot_edit::RunOnceEditCommand;
+use crate::commands::snapshot_edit::{RunOnceEditCommand, SnapshotEditCommand};
 use crate::word::{CellLayout, WordSession};
 use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
 use std::cell::RefCell;
@@ -609,7 +609,17 @@ impl OffscreenDocumentView {
         &self,
         read: impl FnOnce(&DetachedSession<'_>) -> T,
     ) -> Result<T, JsValue> {
-        let facts = Rc::new(self.layout_facts());
+        self.read_word_session_knowing(self.layout_facts(), read)
+    }
+
+    /// [`Self::read_word_session`] with `facts` of the layout: the default
+    /// for a read that needs none, as they take a walk of the document.
+    pub(super) fn read_word_session_knowing<T>(
+        &self,
+        facts: LayoutFacts,
+        read: impl FnOnce(&DetachedSession<'_>) -> T,
+    ) -> Result<T, JsValue> {
+        let facts = Rc::new(facts);
         let selection = self.current_selection();
         let mut state = self.state.borrow_mut();
         let document = state
@@ -737,6 +747,23 @@ impl OffscreenDocumentView {
         anchor: Option<usize>,
         action: impl FnOnce(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
     ) -> Result<JsValue, JsValue> {
+        let mut action = Some(action);
+        self.run_word_session_with(name, anchor, None, move |session| match action.take() {
+            Some(action) => action(session),
+            None => Err(format!("{name} runs once")),
+        })
+    }
+
+    /// [`Self::run_word_session_at`] for an action that changes the text of no
+    /// body paragraph but `changes`; redo runs it again. See
+    /// [`SnapshotEditCommand::in_paragraphs`].
+    pub(super) fn run_word_session_with<T: serde::Serialize + 'static>(
+        &self,
+        name: &'static str,
+        anchor: Option<usize>,
+        changes: Option<Vec<usize>>,
+        mut action: impl FnMut(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
+    ) -> Result<JsValue, JsValue> {
         if HEADER_FOOTER_SESSIONS.contains(&name) && self.edits_header_footer() {
             return self.run_hf_session(name, action);
         }
@@ -753,14 +780,14 @@ impl OffscreenDocumentView {
         let outcome: Rc<RefCell<Option<Outcome<T>>>> = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
         let payload = self.apply_document_command_at(anchor, move |_| {
-            Box::new(RunOnceEditCommand::new(name, move |document| {
+            let edit = move |document: &mut WordDocument| {
                 let mut selection = Some(selection);
-                let run = |document: &mut WordDocument, selection: &mut Option<_>| {
+                let mut run = |document: &mut WordDocument, selection: &mut Option<_>| {
                     let mut session = DetachedSession {
                         document,
                         selection: *selection,
                         executor: CommandExecutor::new(),
-                        facts,
+                        facts: Rc::clone(&facts),
                         cells_selected: None,
                     };
                     let result = action(&mut session)?;
@@ -777,7 +804,11 @@ impl OffscreenDocumentView {
                 };
                 *sink.borrow_mut() = Some((selection, result));
                 Ok(())
-            }))
+            };
+            match changes {
+                Some(changes) => Box::new(SnapshotEditCommand::in_paragraphs(name, changes, edit)),
+                None => Box::new(RunOnceEditCommand::new(name, edit)),
+            }
         })?;
         let Some((selection, result)) = outcome.borrow_mut().take() else {
             return Ok(payload);
@@ -1093,8 +1124,9 @@ mod tests {
             replace(0, 0),
         ];
         // The document's text and XML after `commands`, then after undo and redo.
-        let run = |commands: Vec<HeadlessCommand>, last: bool| {
+        let run = |commands: Vec<HeadlessCommand>, last: bool, listed: bool| {
             let mut document = load();
+            let changes = listed.then(|| vec![0, 1]);
             let state = |document: &WordDocument| {
                 let text: Vec<String> = (0..document.paragraph_count())
                     .map(|index| {
@@ -1102,13 +1134,13 @@ mod tests {
                         paragraph.runs.iter().map(|run| run.text.as_str()).collect()
                     })
                     .collect();
-                let xml = document.raw_document.as_ref().unwrap().root().clone();
-                (text, format!("{xml:?}"))
+                let xml = document.raw_document.as_ref().unwrap();
+                (text, format!("{:?}", xml.root()), xml.to_string().unwrap())
             };
             let before = state(&document);
             let mut selection = None;
             let mut executor = CommandExecutor::new();
-            let edit = RunOnceEditCommand::new("word_replace_all", move |document| {
+            let edit = move |document: &mut WordDocument| {
                 let mut session = DetachedSession {
                     document,
                     selection: None,
@@ -1117,13 +1149,21 @@ mod tests {
                     cells_selected: None,
                 };
                 if last {
-                    session.apply_final_commands(commands)
+                    session.apply_final_commands(commands.clone())
                 } else {
-                    session.apply_commands(commands, false)
+                    session.apply_commands(commands.clone(), false)
                 }
-            });
+            };
+            let edit: Box<dyn Command> = match changes {
+                Some(changes) => Box::new(SnapshotEditCommand::in_paragraphs(
+                    "word_replace_all",
+                    changes,
+                    edit,
+                )),
+                None => Box::new(RunOnceEditCommand::new("word_replace_all", edit)),
+            };
             let result = executor.execute(
-                Box::new(edit),
+                edit,
                 &mut CommandContext::new(&mut document, &mut selection),
             );
             let after = state(&document);
@@ -1138,17 +1178,21 @@ mod tests {
             executor
                 .redo(&mut CommandContext::new(&mut document, &mut selection))
                 .unwrap();
-            assert_eq!(state(&document), after, "redo");
+            // An edit that runs again makes its nodes anew.
+            let redone = state(&document);
+            assert_eq!((redone.0, redone.2), (after.0.clone(), after.2.clone()));
             (after, true)
         };
 
-        let edited = run(hits.clone(), true);
+        let edited = run(hits.clone(), true, false);
         assert!(edited.1);
         assert_eq!(edited.0 .0, ["xyz-b-xyz", "xyz-c-xyz-xyz"]);
-        assert_eq!(edited, run(hits.clone(), false));
+        assert_eq!(edited, run(hits.clone(), false, false));
+        assert_eq!(edited, run(hits.clone(), true, true));
 
         let mut failing = hits;
         failing.push(replace(7, 0));
-        assert!(!run(failing, true).1);
+        assert!(!run(failing.clone(), true, false).1);
+        assert!(!run(failing, true, true).1);
     }
 }

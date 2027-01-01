@@ -329,7 +329,7 @@ impl CellSelectionTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SectionSeekGeometry {
     size_and_top: (f64, f64, f64),
     margin_left: f64,
@@ -337,6 +337,11 @@ struct SectionSeekGeometry {
     margin_bottom: f64,
     header_distance: f64,
     footer_distance: f64,
+    /// What a seek snapshot holds of its section beside the page: the section
+    /// break that sets it comes after the snapshot's paragraph.
+    columns: Option<SectionColumns>,
+    text_direction: Option<TextDirection>,
+    doc_grid: Option<DocGrid>,
 }
 
 /// See `CanvasRenderer::deferred_vertical_margins`. Lengths in px.
@@ -641,6 +646,8 @@ where
     }
 }
 
+#[cfg(test)]
+mod added_styles_tests;
 #[cfg(test)]
 mod advance_field_tests;
 mod art_borders;
@@ -5618,6 +5625,17 @@ struct ParagraphRenderCache {
     edit_passes: Vec<(usize, u64)>,
 }
 
+// Repeated edits often leave the last seek point at the dirty paragraph.
+// Avoid splitting the tree (and allocating its right spine) for an empty suffix.
+fn discard_after<T>(cache: &mut BTreeMap<usize, T>, anchor: usize) {
+    if cache
+        .last_key_value()
+        .is_some_and(|(&last, _)| last > anchor)
+    {
+        cache.split_off(&(anchor + 1));
+    }
+}
+
 impl ParagraphRenderCache {
     /// Starts a render pass; `dirty_from` is the first paragraph an edit
     /// invalidated, if the pass follows one. Only a pass showing formatting
@@ -5840,11 +5858,9 @@ impl ParagraphRenderCache {
     }
 
     fn invalidate_from(&mut self, paragraph_index: usize) {
-        if paragraph_index < self.entries.len() {
-            for slot in &mut self.entries[paragraph_index..] {
-                *slot = None;
-            }
-        }
+        // Insertion grows the vector on demand. Keeping empty trailing slots
+        // would make every subsequent invalidation walk the same suffix.
+        self.entries.truncate(paragraph_index);
     }
 
     /// Drops cached entries whose start page falls outside the inclusive
@@ -6402,6 +6418,9 @@ where
     current_paragraph_keep_next: bool,
     active_keep_next_group_end: Option<usize>,
     keep_next_group_surfaces: std::collections::BTreeMap<usize, usize>,
+    /// [`Self::keep_next_group_surfaces`] as an edit found them, until the
+    /// render that follows it.
+    keep_next_groups_before_edit: std::collections::BTreeMap<usize, usize>,
     #[cfg(feature = "opentype-math")]
     math_fonts: Rc<math::MathFonts>,
     /// Where every equation was drawn at the last render, for an equation
@@ -10513,9 +10532,9 @@ where
     }
 
     /// The first paragraph of the block laid out before the one that holds
-    /// `paragraph`; see [`Self::layout_group_owner`].
+    /// `paragraph`; see [`Self::layout_block_owner`].
     fn block_before(&self, paragraph: usize) -> usize {
-        self.layout_group_owner(self.layout_group_owner(paragraph).saturating_sub(1))
+        self.layout_block_owner(self.layout_block_owner(paragraph).saturating_sub(1))
     }
 
     /// Hints the renderer that the next render pass should treat this paragraph index
@@ -13861,6 +13880,7 @@ where
             current_paragraph_keep_next: false,
             active_keep_next_group_end: None,
             keep_next_group_surfaces: std::collections::BTreeMap::new(),
+            keep_next_groups_before_edit: std::collections::BTreeMap::new(),
             #[cfg(feature = "opentype-math")]
             math_fonts: Rc::default(),
             math_zones: Vec::new(),
@@ -18209,32 +18229,10 @@ where
     /// paragraphs are re-laid out.
     pub fn invalidate_layout_from(&mut self, paragraph_index: usize) {
         let paragraph_index = self.layout_group_owner(paragraph_index);
-        self.keep_next_group_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_join_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_layout_cache
-            .borrow_mut()
-            // Keep the pre-edit layout entry for the dirty paragraph itself as an anchor.
-            // (Hash mismatch will prevent reuse; but we can still use it to estimate its page.)
-            .invalidate_from(paragraph_index.saturating_add(1));
+        self.invalidate_layout_after_anchor(paragraph_index);
         self.paragraph_render_cache
             .borrow_mut()
             .invalidate_from(paragraph_index);
-        // Seek snapshots for later paragraphs depend on prefix state; keep the snapshot for the
-        // dirty paragraph itself (depends only on < paragraph_index), but invalidate everything
-        // after it.
-        // BTreeMap::split_off removes all entries with key > paragraph_index in O(log n).
-        self.page_start_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
-        self.invalidate_page_seek_checkpoints_after(paragraph_index);
-        self.page_column_seek_cache
-            .borrow_mut()
-            .retain(|_, snap| snap.paragraph_index <= paragraph_index);
-        self.paragraph_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
     }
 
     /// Same as `invalidate_layout_from`, but keeps the paragraph render cache intact.
@@ -18243,10 +18241,12 @@ where
     /// render cache separately to preserve downstream cache entries.
     pub fn invalidate_layout_from_keep_render_cache(&mut self, paragraph_index: usize) {
         let paragraph_index = self.layout_group_owner(paragraph_index);
-        self.keep_next_group_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_join_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
+        self.invalidate_layout_after_anchor(paragraph_index);
+    }
+
+    fn invalidate_layout_after_anchor(&mut self, paragraph_index: usize) {
+        discard_after(&mut self.keep_next_group_surfaces, paragraph_index);
+        discard_after(&mut self.paragraph_join_surfaces, paragraph_index);
         self.paragraph_layout_cache
             .borrow_mut()
             // Keep the pre-edit layout entry for the dirty paragraph itself as an anchor.
@@ -18255,16 +18255,15 @@ where
         // Seek snapshots for later paragraphs depend on prefix state; keep the snapshot for the
         // dirty paragraph itself (depends only on < paragraph_index), but invalidate everything
         // after it.
-        self.page_start_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
+        discard_after(
+            &mut self.page_start_seek_cache.borrow_mut(),
+            paragraph_index,
+        );
         self.invalidate_page_seek_checkpoints_after(paragraph_index);
         self.page_column_seek_cache
             .borrow_mut()
             .retain(|_, snap| snap.paragraph_index <= paragraph_index);
-        self.paragraph_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
+        discard_after(&mut self.paragraph_seek_cache.borrow_mut(), paragraph_index);
     }
 
     /// Inserts a gap (None) into the paragraph render cache at `insert_at`,
@@ -20439,7 +20438,10 @@ where
         self.auxiliary_story_base_cache = RefCell::new(AuxiliaryStoryBaseCache::default());
         self.unanchored_footnote_body_count = None;
         self.keep_next_measurer = None;
-        self.keep_next_group_surfaces.clear();
+        let groups = std::mem::take(&mut self.keep_next_group_surfaces);
+        if !groups.is_empty() {
+            self.keep_next_groups_before_edit = groups;
+        }
         // Joins stay: the edit that follows maps its paragraph to the first
         // member through them (`set_incremental_dirty_from`).
         self.table_autofit_cache.borrow_mut().forget_document();
@@ -22028,6 +22030,13 @@ where
             && self.horizontal_float_wrap_cache.get(document_rc)
             && !self.horizontal_float_wrap_cache.no_floating_tables
             && floating_table_wrap::document_may_wrap_before_floating_tables(document_rc);
+        if measure_floating_tables {
+            // An edit that keeps the paragraph's height stops the walk below
+            // it. The measuring pass has to reach the tables after it, or the
+            // text that wraps around them is laid out as if there were none.
+            self.clear_fast_replay();
+            self.preserve_completed_pagination_on_stable_edit = false;
+        }
         self.page_drawing_wrap.forget_other_documents(document_rc);
         self.floating_table_wrap =
             measure_floating_tables.then(floating_table_wrap::FloatingTableWrap::start_measurement);
@@ -24507,6 +24516,7 @@ where
         self.prefix_replay_until = None;
         self.forced_dirty_from = None;
         self.block_before_edit = None;
+        self.keep_next_groups_before_edit.clear();
         self.edit_render_pending = false;
         self.edit_render_this_pass = false;
         self.forced_seek_snapshot = None;
@@ -24651,7 +24661,8 @@ where
             BodyElement::Paragraph(paragraph) => {
                 let paragraph_index = self.paragraph_counter;
                 self.paragraph_counter += 1;
-                self.selection.ensure_paragraph(paragraph_index);
+                // Laying the paragraph out registers it in the selection. The
+                // ways out of here that do not lay it out register it too.
                 if (body_element_index == usize::MAX || section_index == usize::MAX)
                     && !self.rendering_note_story
                 {
@@ -24671,6 +24682,7 @@ where
                     && (self.paragraph_join_last.is_some()
                         || !self.paragraph_join_surfaces.is_empty())
                 {
+                    self.selection.ensure_paragraph(paragraph_index);
                     if let Some(result) = self.render_paragraph_join_member(
                         options,
                         numbering_part,
@@ -24691,6 +24703,7 @@ where
                     || in_body && paragraph.runs.iter().any(|run| run.text_box.is_some()))
                 .then(|| self.enter_text_box_host(paragraph, paragraph_index, in_body));
                 if let Some(frame) = self.body_paragraph_frame(paragraph, body_element_index) {
+                    self.selection.ensure_paragraph(paragraph_index);
                     let result = self.render_framed_paragraph(
                         paragraph,
                         frame,
@@ -24728,6 +24741,7 @@ where
                     section_index,
                     options,
                 ) {
+                    self.selection.ensure_paragraph(paragraph_index);
                     if let Some(outer) = outer_host {
                         self.leave_text_box_host(paragraph, outer);
                     }
@@ -25531,6 +25545,14 @@ where
                     footer_distance: points_to_px(
                         settings.and_then(|s| s.footer_distance).unwrap_or(36.0),
                     ),
+                    columns: Self::resolve_section_columns(section.properties.as_ref(), document)
+                        .cloned(),
+                    text_direction: Self::resolve_section_text_direction(
+                        section.properties.as_ref(),
+                        document,
+                    ),
+                    doc_grid: Self::resolve_section_doc_grid(section.properties.as_ref(), document)
+                        .cloned(),
                 };
                 if let Some(view) = self.view_geometry {
                     geometry.size_and_top = (view.page_width, view.page_height, view.margin_top);
@@ -26946,6 +26968,12 @@ where
                 .borrow_mut()
                 .forget(paragraph_index);
         }
+        // Everything the edited paragraph paints goes into the cleared band,
+        // also a floating object it paints after its lines and the space
+        // below them, when `current_y` is already past the band.
+        let saved_band_in_edited = self.band_redraw_in_edited_paragraph;
+        self.band_redraw_in_edited_paragraph |= self.band_redraw_plan.is_some()
+            && self.band_redraw_edited_paragraph == Some(paragraph_index);
         let result = self.render_paragraph_with_numbering_inner(
             paragraph,
             options,
@@ -26956,6 +26984,7 @@ where
             body_element_index,
             section_index,
         );
+        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
         if std::mem::take(&mut self.paragraph_replayed) {
             // The replay set its own fonts and colours on the painter. Without
             // this, the next painted paragraph trusts the ones set before it,
@@ -56650,7 +56679,7 @@ where
             .bookmarks
             .iter()
             .filter_map(|bookmark| {
-                let paragraph = document.bookmark_surface_index(bookmark.start_paragraph)?;
+                let paragraph = document.bookmark_start_surface(bookmark)?;
                 let caret = self.selection.caret_metrics_at_position(TextPosition {
                     paragraph,
                     offset: bookmark.start_offset,
@@ -59521,15 +59550,10 @@ where
         }
     }
 
-    /// Installs styles that only gained or lost whole definitions since the
-    /// last sync: the first footnote, header or table of a document brings
-    /// its style along, and undo takes it out again. Every style the text
-    /// already used still resolves to the same properties, so the measured
-    /// text and the wrapped lines, which are keyed by resolved properties,
-    /// stay. Returns whether the change was one of those.
-    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
-        let only_added = self
-            .synced_layout_inputs
+    /// Whether `document` differs from what was last synced only by whole
+    /// style definitions added or removed.
+    fn only_adds_styles(&self, document: &WordDocument) -> bool {
+        self.synced_layout_inputs
             .as_ref()
             .is_some_and(|inputs| inputs.matches(document))
             && self.theme_part.as_deref() == document.loaded_theme_part().as_ref()
@@ -59538,8 +59562,29 @@ where
                     new.only_adds_styles_to(old) || old.only_adds_styles_to(new)
                 }
                 _ => false,
-            };
-        if !only_added {
+            }
+    }
+
+    /// Installs added styles that nothing in the document used before the
+    /// edit that added them: what is laid out and painted stays. Returns
+    /// whether only such definitions changed.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn take_unused_styles(&mut self, document: &WordDocument) -> bool {
+        let only_added = self.only_adds_styles(document);
+        if only_added {
+            self.styles_part = document.styles_part.clone().map(Rc::new);
+        }
+        only_added
+    }
+
+    /// Installs styles that only gained or lost whole definitions since the
+    /// last sync: the first footnote, header or table of a document brings
+    /// its style along, and undo takes it out again. Every style the text
+    /// already used still resolves to the same properties, so the measured
+    /// text and the wrapped lines, which are keyed by resolved properties,
+    /// stay. Returns whether the change was one of those.
+    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
+        if !self.only_adds_styles(document) {
             return false;
         }
         self.styles_part = document.styles_part.clone().map(Rc::new);
@@ -65442,6 +65487,22 @@ mod tests {
         let mut run: Run = serde_json::from_str(r#"{"text":""}"#).unwrap();
         run.field = Some(field.clone());
         run
+    }
+
+    #[test]
+    fn repeated_layout_invalidation_preserves_the_anchor_and_prefix() {
+        let mut cache = BTreeMap::from([(0, 1), (3, 2), (9, 3), (usize::MAX, 4)]);
+        discard_after(&mut cache, usize::MAX);
+        assert_eq!(cache.len(), 4);
+        for anchor in [8, 3, 3] {
+            discard_after(&mut cache, anchor);
+            assert_eq!(cache, BTreeMap::from([(0, 1), (3, 2)]));
+        }
+        discard_after(&mut cache, 0);
+        assert_eq!(cache, BTreeMap::from([(0, 1)]));
+        cache.clear();
+        discard_after(&mut cache, 0);
+        assert!(cache.is_empty());
     }
 
     #[test]
@@ -71499,6 +71560,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             origins,
         );
+    }
+
+    #[test]
+    fn paragraphs_whose_borders_are_all_nil_stay_in_the_paint_cache() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let nil = || {
+            Some(jade_docx_reader::document::BorderEdge {
+                val: Some("nil".into()),
+                ..Default::default()
+            })
+        };
+        let mut document = doc_with_paragraph_texts(&["Hello", "World"]);
+        for element in &mut document.body.as_mut().unwrap().elements {
+            let BodyElement::Paragraph(paragraph) = element else {
+                panic!("expected a paragraph");
+            };
+            paragraph
+                .properties
+                .get_or_insert_with(Default::default)
+                .borders = Some(jade_docx_reader::document::ParagraphBorders {
+                top: nil(),
+                bottom: nil(),
+                left: nil(),
+                right: nil(),
+                between: nil(),
+                bar: nil(),
+            });
+        }
+        let before = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let cached = renderer.paragraph_render_cache_stats().cached_entries;
+        set_word_layout_platform(before);
+        assert_eq!(cached, 2);
     }
 
     #[test]

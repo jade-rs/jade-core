@@ -5,6 +5,7 @@ use super::paragraph_property_sync::{
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::ParagraphProperties;
 use crate::docx_xml::XmlElement;
+use crate::word_document::WordDocument;
 use jade_docx_layout::selection::SelectionRange;
 
 /// Applies paragraph indentation values to a contiguous paragraph range.
@@ -206,6 +207,7 @@ impl Command for SetParagraphIndentCommand {
                 .ok_or(CommandError::ParagraphUnavailable)?;
             self.previous_properties.push((paragraph_index, previous));
 
+            let inherited = ctx.document.inherited_style_indent(paragraph_index);
             let (applied_indent, bidi) = {
                 let paragraph = ctx
                     .document
@@ -308,6 +310,21 @@ impl Command for SetParagraphIndentCommand {
                     indent.hanging = None;
                     indent.hanging_chars = None;
                 }
+                let in_list = props
+                    .numbering
+                    .as_ref()
+                    .is_some_and(|numbering| numbering.list_id().is_some());
+                WordDocument::hold_indent_over_inherited(
+                    &mut indent,
+                    inherited.as_ref(),
+                    in_list,
+                    self.left.is_some() || self.left_chars.is_some(),
+                    self.first_line.is_some()
+                        || self.hanging.is_some()
+                        || self.first_line_chars.is_some()
+                        || self.hanging_chars.is_some()
+                        || self.clear_special,
+                );
                 props.indent = Some(indent.clone());
                 (indent, bidi)
             };

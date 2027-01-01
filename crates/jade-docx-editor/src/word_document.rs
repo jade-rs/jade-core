@@ -13,9 +13,10 @@ use crate::chart::{
 };
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_field_without_text, normalize_break_runs,
-    rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    split_runs_at_preserving_source_with, split_runs_at_preserving_source_with_binding, FieldChars,
-    HiddenText, KeptBeforeSplit, ZeroWidthRuns,
+    past_computed_field_result, rebase_comment_anchors_for_edit, run_carries_content,
+    split_runs_at_preserving_source, split_runs_at_preserving_source_with,
+    split_runs_at_preserving_source_with_binding, FieldChars, HiddenText, KeptBeforeSplit,
+    ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -1134,6 +1135,8 @@ mod review_tools;
 pub use protection::{
     hash_password, EditableRange, EditingKind, EditingRestriction, PasswordHash, WriteProtection,
 };
+#[cfg(test)]
+pub(crate) use review_tools::tests::docx_with_body;
 #[path = "word_document/move_revisions.rs"]
 mod move_revisions;
 #[path = "word_document/ole_objects.rs"]
@@ -5239,8 +5242,10 @@ impl WordDocument {
         for element in elements {
             match element {
                 BodyElement::Paragraph(paragraph) => {
+                    let mut has_field = false;
                     for run in &mut paragraph.runs {
                         if let Some(field) = run.field.as_mut() {
+                            has_field = true;
                             if let RunFieldKind::DocumentProperty { name, case_format } =
                                 &field.kind
                             {
@@ -5299,7 +5304,9 @@ impl WordDocument {
                             );
                         });
                     }
-                    crate::document::keep_split_results_that_agree(&mut paragraph.runs);
+                    if has_field {
+                        crate::document::keep_split_results_that_agree(&mut paragraph.runs);
+                    }
                 }
                 BodyElement::Table(table) => {
                     for row in &mut table.rows {
@@ -6483,6 +6490,73 @@ impl WordDocument {
                 .is_none_or(|styles| styles.numbering_sets_indent(numbering))
     }
 
+    /// The indent the paragraph takes from its style and the document
+    /// defaults when it has none of its own.
+    pub(crate) fn inherited_style_indent(&self, paragraph_index: usize) -> Option<Indent> {
+        let styles = self.styles_part.as_ref()?;
+        let style_id = self
+            .paragraph(paragraph_index)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|props| props.style.clone())
+            .or_else(|| styles.default_paragraph_style_id().map(Rc::<str>::from));
+        let mut merged = style_id
+            .and_then(|style_id| styles.resolve_paragraph_properties(&style_id))
+            .and_then(|props| props.indent);
+        if let Some(defaults) = styles
+            .doc_default_paragraph_properties()
+            .and_then(|props| props.indent.as_ref())
+        {
+            match merged.as_mut() {
+                Some(indent) => Self::fill_missing_indent_groups(indent, defaults),
+                None => merged = Some(defaults.clone()),
+            }
+        }
+        merged
+    }
+
+    /// Makes an edited `indent` hold against what the paragraph inherits, as
+    /// Word writes it: `w:ind` inherits attribute by attribute, and an
+    /// inherited character value wins over a point value, so a point value
+    /// needs an explicit zero beside it, and a removed first-line or hanging
+    /// indent an explicit zero in its place. `left` and `special` say which
+    /// parts the edit set.
+    pub(crate) fn hold_indent_over_inherited(
+        indent: &mut Indent,
+        inherited: Option<&Indent>,
+        in_list: bool,
+        left: bool,
+        special: bool,
+    ) {
+        let chars = |value: Option<i32>| value.is_some_and(|value| value != 0);
+        let points = |value: Option<f32>| value.is_some_and(|value| value != 0.0);
+        if left
+            && (indent.left.is_some() || indent.start.is_some())
+            && indent.left_chars.is_none()
+            && indent.start_chars.is_none()
+            && inherited.is_some_and(|from| chars(from.left_chars) || chars(from.start_chars))
+        {
+            indent.left_chars = Some(0);
+        }
+        if !special || indent.first_line_chars.is_some() || indent.hanging_chars.is_some() {
+            return;
+        }
+        let inherits_chars =
+            inherited.is_some_and(|from| chars(from.first_line_chars) || chars(from.hanging_chars));
+        let inherits = inherits_chars
+            || in_list
+            || inherited.is_some_and(|from| points(from.first_line) || points(from.hanging));
+        if indent.first_line.is_none() && indent.hanging.is_none() && inherits {
+            indent.first_line = Some(0.0);
+        }
+        if inherits_chars {
+            if indent.hanging.is_some() {
+                indent.hanging_chars = Some(0);
+            } else if indent.first_line.is_some() {
+                indent.first_line_chars = Some(0);
+            }
+        }
+    }
+
     /// Re-applies Word's indent precedence after a paragraph gains or loses
     /// numbering at edit time, as a load resolves it. `direct_indent` is the
     /// paragraph's own `w:ind`. A numbered paragraph takes the level's
@@ -6498,29 +6572,10 @@ impl WordDocument {
         has_numbering_override: bool,
         direct_indent: Option<Indent>,
     ) {
-        let style_indent = {
-            let Some(styles) = self.styles_part.as_ref() else {
-                return;
-            };
-            let style_id = self
-                .paragraph(paragraph_index)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .and_then(|props| props.style.clone())
-                .or_else(|| styles.default_paragraph_style_id().map(Rc::<str>::from));
-            let mut merged = style_id
-                .and_then(|style_id| styles.resolve_paragraph_properties(&style_id))
-                .and_then(|props| props.indent);
-            if let Some(defaults) = styles
-                .doc_default_paragraph_properties()
-                .and_then(|props| props.indent.as_ref())
-            {
-                match merged.as_mut() {
-                    Some(indent) => Self::fill_missing_indent_groups(indent, defaults),
-                    None => merged = Some(defaults.clone()),
-                }
-            }
-            merged
-        };
+        if self.styles_part.is_none() {
+            return;
+        }
+        let style_indent = self.inherited_style_indent(paragraph_index);
         let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
             return;
         };
@@ -7960,6 +8015,7 @@ impl WordDocument {
     }
 
     pub fn table_mut_by_order(&mut self, target: usize) -> Option<&mut Table> {
+        self.note_step_table_change(target);
         let mut counter = 0usize;
         let document = self.document_mut()?;
         let body = document.body.as_mut()?;
@@ -18308,9 +18364,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // Inside a ruby's base the mark is part of the base, as the file
+            // has it: without that the ruby covered only the text before it.
+            let mut mark_properties = reference_run_properties.clone();
+            if let Some(ruby) = tail
+                .first()
+                .and_then(|run| run.properties.as_ref()?.ruby.as_ref())
+                .filter(|ruby| ruby.continuation)
+            {
+                mark_properties.get_or_insert_with(Default::default).ruby = Some(ruby.clone());
+            }
             paragraph.runs.push(Run {
                 text: custom_mark.unwrap_or_default().to_string(),
-                properties: reference_run_properties.clone(),
+                properties: mark_properties,
                 image: None,
                 text_box: None,
                 math: None,
@@ -18603,6 +18669,12 @@ impl WordDocument {
                 "offset {offset} is not a UTF-8 boundary in paragraph {paragraph_index}"
             ));
         }
+        // Anchored inside the result of a field that is worked out again
+        // (DATE, PAGE), the shape split the field in two, and both halves
+        // then showed the whole result.
+        let offset = self.paragraph(paragraph_index).map_or(offset, |paragraph| {
+            past_computed_field_result(&paragraph.runs, offset)
+        });
         // A line's box is as thin as the line across it: a perfectly straight
         // vertical or horizontal one is a pixel wide or tall.
         let min_extent = if matches!(
@@ -21036,6 +21108,8 @@ impl WordDocument {
                 end_paragraph: bookmark_paragraph,
                 end_offset,
                 end_run,
+                start_nested: 0,
+                end_nested: 0,
             });
         Ok(())
     }
@@ -21145,7 +21219,7 @@ impl WordDocument {
         if live.is_some_and(|live| !live.holds(bookmark)) {
             return None;
         }
-        let paragraph = self.bookmark_surface_index(bookmark.start_paragraph)?;
+        let paragraph = self.bookmark_start_surface(bookmark)?;
         let offset = if marker_between_paragraphs(bookmark.start_run, bookmark.start_offset) {
             0
         } else {
@@ -21177,7 +21251,7 @@ impl WordDocument {
                 self.paragraph_text_len_at(paragraph).unwrap_or(0),
             )
         } else {
-            let paragraph = self.bookmark_surface_index(bookmark.end_paragraph)?;
+            let paragraph = self.bookmark_end_surface(bookmark)?;
             let length = self.paragraph_text_len_at(paragraph).unwrap_or(0);
             TextPosition::new(paragraph, bookmark.end_offset.min(length))
         };
@@ -21267,6 +21341,34 @@ impl WordDocument {
         raw.rebuild_index_for_subtree(parent);
     }
 
+    /// [`Self::bookmark_surface_index`] of a bookmark's start, in the cell
+    /// that has it when the body element is a table.
+    pub(crate) fn bookmark_start_surface(&self, bookmark: &Bookmark) -> Option<usize> {
+        self.nested_surface_index(bookmark.start_paragraph, bookmark.start_nested)
+    }
+
+    /// [`Self::bookmark_start_surface`] of its end.
+    pub(crate) fn bookmark_end_surface(&self, bookmark: &Bookmark) -> Option<usize> {
+        self.nested_surface_index(bookmark.end_paragraph, bookmark.end_nested)
+    }
+
+    fn nested_surface_index(&self, body_element: usize, nested: usize) -> Option<usize> {
+        let first = self.bookmark_surface_index(body_element)?;
+        let inside = |surface: &ParagraphSurface| {
+            matches!(surface, ParagraphSurface::Body { path }
+                if path.first() == Some(&PathEntry::Element(body_element)))
+        };
+        // A note's own paragraphs come between those of the table.
+        self.paragraph_surfaces
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(_, surface)| inside(surface))
+            .nth(nested)
+            .map(|(index, _)| index)
+            .or(Some(first))
+    }
+
     /// The last paragraph surface of a top-level body element (the last cell
     /// paragraph of a table).
     fn bookmark_last_surface_index(&self, body_element: usize) -> Option<usize> {
@@ -21289,9 +21391,7 @@ impl WordDocument {
     /// A marker between paragraphs (a child of `w:body`) starts the paragraph
     /// after it or ends the one before it, as [`Self::bookmark_start`] reads
     /// a stored one. A marker inside a paragraph is placed after the runs
-    /// before it; it is left out when a run with text in its paragraph is not
-    /// bound to the XML. [`Self::bookmark_start`] then shows the stored
-    /// position, which no edit may rely on.
+    /// before it.
     pub(crate) fn live_bookmark_markers(&self) -> Option<LiveBookmarkMarkers> {
         #[derive(Default)]
         struct Walk {
@@ -21347,25 +21447,40 @@ impl WordDocument {
         {
             return Some(LiveBookmarkMarkers::default());
         }
-        let surfaces: HashMap<XmlNodeId, usize> = (0..self.paragraph_count())
-            .filter(|index| self.is_body_paragraph_surface(*index))
-            .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
-            .collect();
+        let surfaces = self.body_paragraph_nodes(raw.root());
         let mut walk = Walk::default();
         walk.visit(raw.root(), None);
 
         // Text before a marker: the runs of its paragraph that come before it
-        // in the XML. None when a run with text is not bound to the XML: one
-        // that an edit emptied can be left in the model without its element.
-        let offset_before = |surface: usize, marker: usize| -> Option<usize> {
-            let mut offset = 0;
-            let runs = &self.paragraph(surface)?.runs;
-            for run in runs.iter().filter(|run| !run.text.is_empty()) {
-                if *walk.order.get(&run.node_id?)? < marker {
-                    offset += run.text.len();
+        // in the XML. A run that is not bound to the XML (an equation, text
+        // just converted) right at the marker may be on either side of it, so
+        // this is a range: without and with such runs.
+        let offset_before = |surface: usize, marker: usize| -> Option<(usize, usize)> {
+            let (mut offset, mut least, mut most) = (0, 0, 0);
+            let mut passed = false;
+            for run in &self.paragraph(surface)?.runs {
+                offset += run.text.len();
+                match run.node_id.and_then(|id| walk.order.get(&id)) {
+                    Some(order) if *order < marker => {
+                        (least, most, passed) = (offset, offset, false);
+                    }
+                    Some(_) => passed = true,
+                    None if !passed => most = offset,
+                    None => {}
                 }
             }
-            Some(offset)
+            Some((least, most))
+        };
+        // Which side it is on, where the stored position still says.
+        let stored = |id: &str, start: bool, surface: usize| -> Option<usize> {
+            let bookmarks = &self.document.as_ref()?.bookmarks;
+            let bookmark = bookmarks.iter().find(|bookmark| bookmark.id == id)?;
+            let (at, offset) = if start {
+                (self.bookmark_start_surface(bookmark), bookmark.start_offset)
+            } else {
+                (self.bookmark_end_surface(bookmark), bookmark.end_offset)
+            };
+            (at == Some(surface)).then_some(offset)
         };
         let mut live = LiveBookmarkMarkers::default();
         live.written
@@ -21415,8 +21530,15 @@ impl WordDocument {
                     let Some(&surface) = surfaces.get(paragraph) else {
                         continue;
                     };
-                    let Some(offset) = offset_before(surface, walk.order[node]) else {
+                    let Some((least, most)) = offset_before(surface, walk.order[node]) else {
                         continue;
+                    };
+                    let offset = if least == most {
+                        least
+                    } else {
+                        stored(id, *start, surface)
+                            .unwrap_or(if *start { least } else { most })
+                            .clamp(least, most)
                     };
                     let positions = if *start {
                         &mut live.starts
@@ -21430,6 +21552,70 @@ impl WordDocument {
         Some(live)
     }
 
+    /// The body paragraphs by the XML node that holds them. An edit that
+    /// writes new paragraphs (a table made from text) can leave them unbound
+    /// until the next load; those are matched by their place between bound
+    /// ones.
+    fn body_paragraph_nodes(&self, root: &XmlElement) -> HashMap<XmlNodeId, usize> {
+        fn paragraphs(element: &XmlElement, found: &mut Vec<XmlNodeId>) {
+            if element.name == "w:p" {
+                found.push(element.id);
+                return;
+            }
+            for child in &element.children {
+                if let XmlNode::Element(child) = child {
+                    paragraphs(child, found);
+                }
+            }
+        }
+        let mut nodes = HashMap::new();
+        let mut unbound = Vec::new();
+        for index in 0..self.paragraph_count() {
+            if !self.is_body_paragraph_surface(index) {
+                continue;
+            }
+            match self
+                .paragraph(index)
+                .and_then(|paragraph| paragraph.node_id)
+            {
+                Some(id) => {
+                    nodes.insert(id, index);
+                }
+                None => unbound.push(index),
+            }
+        }
+        if unbound.is_empty() {
+            return nodes;
+        }
+        let mut written = Vec::new();
+        paragraphs(root, &mut written);
+        let mut matched = Vec::new();
+        let mut unbound = unbound.into_iter().peekable();
+        let mut gap = Vec::new();
+        for id in written.into_iter().map(Some).chain([None]) {
+            let next = match id {
+                Some(id) => match nodes.get(&id) {
+                    Some(&index) => index,
+                    None => {
+                        gap.push(id);
+                        continue;
+                    }
+                },
+                None => usize::MAX,
+            };
+            let mut waiting = Vec::new();
+            while let Some(index) = unbound.next_if(|index| *index < next) {
+                waiting.push(index);
+            }
+            if waiting.len() == gap.len() {
+                matched.extend(gap.iter().copied().zip(waiting));
+            }
+            gap.clear();
+        }
+        nodes.extend(matched);
+        nodes
+    }
+
     pub(crate) fn bookmark_render_map(&self) -> HashMap<String, usize> {
         let mut targets: HashMap<String, usize> = self
             .document
@@ -21439,7 +21625,7 @@ impl WordDocument {
                     .bookmarks
                     .iter()
                     .filter_map(|bookmark| {
-                        self.bookmark_surface_index(bookmark.start_paragraph)
+                        self.bookmark_start_surface(bookmark)
                             .map(|index| (bookmark.name.clone(), index))
                     })
                     .collect()
@@ -21455,10 +21641,10 @@ impl WordDocument {
         {
             return targets;
         }
-        let surfaces: HashMap<_, _> = (0..self.paragraph_count())
-            .filter(|index| self.is_body_paragraph_surface(*index))
-            .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
-            .collect();
+        let Some(raw) = self.raw_document.as_ref() else {
+            return targets;
+        };
+        let surfaces = self.body_paragraph_nodes(raw.root());
         // Physical anchors disambiguate paragraphs inside nested tables.
         struct Walk<'a> {
             surfaces: &'a HashMap<XmlNodeId, usize>,
@@ -21504,17 +21690,15 @@ impl WordDocument {
                 }
             }
         }
-        if let Some(raw) = self.raw_document.as_ref() {
-            let mut walk = Walk {
-                surfaces: &surfaces,
-                targets: &mut targets,
-                present: HashSet::new(),
-                pending: Vec::new(),
-            };
-            walk.visit(raw.root(), None);
-            let present = walk.present;
-            targets.retain(|name, _| present.contains(name));
-        }
+        let mut walk = Walk {
+            surfaces: &surfaces,
+            targets: &mut targets,
+            present: HashSet::new(),
+            pending: Vec::new(),
+        };
+        walk.visit(raw.root(), None);
+        let present = walk.present;
+        targets.retain(|name, _| present.contains(name));
         targets
     }
 
@@ -21547,7 +21731,7 @@ impl WordDocument {
                     .as_ref()
                     .and_then(|live| live.starts.get(&bookmark.id).copied())
                     .or_else(|| {
-                        let index = self.bookmark_surface_index(bookmark.start_paragraph)?;
+                        let index = self.bookmark_start_surface(bookmark)?;
                         Some(TextPosition::new(index, bookmark.start_offset))
                     })?;
                 let mut left = start.offset;
@@ -25231,6 +25415,37 @@ impl WordDocument {
         if !gone.is_empty() {
             self.remove_comment_anchors(&gone);
         }
+    }
+
+    /// Whether deleting the text of `range` can take a comment with it. A
+    /// comment has a range in every paragraph it is on, so the paragraphs the
+    /// deletion reaches tell, without a walk over the whole document.
+    pub(crate) fn deletion_may_take_comments(&self, range: SelectionRange) -> bool {
+        let (start, end) = range.normalized();
+        if start.paragraph != end.paragraph {
+            return true;
+        }
+        let at = start.paragraph;
+        // A caret at either end of its paragraph joins it with the next one.
+        let joined = [false, true]
+            .into_iter()
+            .filter(|_| start == end)
+            .filter_map(|forward| self.story_neighbor(at, forward));
+        std::iter::once(at).chain(joined).any(|index| {
+            self.paragraph(index).is_none_or(|paragraph| {
+                !paragraph.comment_ranges.is_empty()
+                    || !paragraph.comment_markers.is_empty()
+                    || paragraph.runs.iter().any(|run| {
+                        // Comments can also be in what these hold.
+                        !run.comment_reference_ids.is_empty()
+                            || !run.footnote_reference_ids.is_empty()
+                            || !run.endnote_reference_ids.is_empty()
+                            || run.image.is_some()
+                            || run.text_box.is_some()
+                            || run.math.is_some()
+                    })
+            })
+        })
     }
 
     /// Where the comments are, before an edit that may take their text out.
@@ -29522,6 +29737,8 @@ impl WordDocument {
                 end_paragraph: paragraph,
                 end_offset: text_len,
                 end_run: run_len,
+                start_nested: 0,
+                end_nested: 0,
             });
         }
 
@@ -40484,6 +40701,7 @@ impl WordDocument {
         let Some(body_index) = self.top_level_body_index(index) else {
             return false;
         };
+        self.note_step_change(body_index);
         let Some(document) = self.document_mut() else {
             return false;
         };
@@ -42959,6 +43177,7 @@ impl WordDocument {
     }
 
     pub fn paragraph_mut(&mut self, index: usize) -> Option<&mut Paragraph> {
+        self.note_step_paragraph_change(index);
         let surface = self.paragraph_surfaces.get(index)?;
         match surface {
             ParagraphSurface::Math(_) => None,
@@ -55095,7 +55314,15 @@ impl WordDocument {
             };
             run.node_id = Some(element.id);
             run.text_node_id = text_id;
-            run.revision_node_id = None;
+            // A tracked change in the base stays one.
+            let element = if run.revision.is_some() {
+                let wrapper = Self::wrap_run_element(doc, run, element);
+                run.revision_node_id = Some(wrapper.id);
+                wrapper
+            } else {
+                run.revision_node_id = None;
+                element
+            };
             base_children.push(XmlNode::Element(element));
         }
         let base = doc.create_element_preserving_child_ids("w:rubyBase", Vec::new(), base_children);
@@ -80705,7 +80932,7 @@ mod tests {
             "an attributed break must stay mapped to its original raw run",
         );
         assert_eq!(paragraph.runs[0].text, "Above\nBelow");
-        paragraph.runs[0].text = "Changed\nBelow".to_string();
+        paragraph.runs[0].replace_text_range(0..5, "Changed");
         word_doc.sync_paragraph_text(0);
 
         let raw = word_doc
@@ -80723,7 +80950,7 @@ mod tests {
 
         // Removing the logical line break must remove its attributed OOXML
         // element as well; otherwise the deleted break returns after reload.
-        word_doc.paragraph_mut(0).expect("paragraph").runs[0].text = "ChangedBelow".to_string();
+        word_doc.paragraph_mut(0).expect("paragraph").runs[0].replace_text_range(7..8, "");
         word_doc.sync_paragraph_text(0);
         let removed = word_doc
             .raw_document

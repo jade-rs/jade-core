@@ -118,6 +118,9 @@ impl ParagraphRangeUndo {
     ) -> Self {
         let mut raw_xml = RawXmlUndo::default();
         raw_xml.begin(ctx);
+        if !paragraphs.is_empty() {
+            ctx.document.note_step_paragraph_change(start);
+        }
         Self {
             start,
             paragraphs,

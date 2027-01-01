@@ -172,6 +172,37 @@ fn holds_computed_result(run: &Run) -> bool {
         .is_some_and(|field| !field.kind.keeps_result_in_run_text())
 }
 
+/// `offset`, or the end of the computed result (PAGE, DATE...) it is inside.
+pub(crate) fn past_computed_field_result(runs: &[Run], offset: usize) -> usize {
+    let computed = |run: &Run| {
+        run.field
+            .as_ref()
+            .filter(|field| !field.kind.keeps_result_in_run_text())
+            .cloned()
+    };
+    let mut end = 0;
+    let mut runs = runs.iter().peekable();
+    while let Some(run) = runs.next() {
+        let start = end;
+        end += run.text.len();
+        let Some(field) = computed(run) else {
+            continue;
+        };
+        // The pieces of one result.
+        while let Some(piece) = runs.next_if(|next| {
+            computed(next).is_some_and(|next| {
+                next.source_field_id.is_some() && next.source_field_id == field.source_field_id
+            })
+        }) {
+            end += piece.text.len();
+        }
+        if start < offset && offset < end {
+            return end;
+        }
+    }
+    offset
+}
+
 fn run_can_seed_text_style(run: &Run) -> bool {
     !run.text.is_empty() || run.properties.is_some()
 }

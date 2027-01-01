@@ -10399,6 +10399,9 @@ impl OffscreenDocumentView {
         };
         let _document_cache = self.drop_renderer_document_cache();
         let mut failure = None;
+        // The first paragraph a structural step can have laid out anew, as far
+        // as its command says.
+        let mut stepped_from = None;
         let maybe_context = {
             let mut state_mut = self.state.borrow_mut();
             let mut word_doc = state_mut
@@ -10455,7 +10458,12 @@ impl OffscreenDocumentView {
                         // A cell's row and a note's page can change above it.
                         if !state_mut.lazy_mode || !word_doc.is_body_paragraph_surface(index) {
                             footprint = HistoryRenderFootprint::Structural;
+                            stepped_from = Some(index);
                         }
+                    }
+                    if footprint == HistoryRenderFootprint::Structural {
+                        let changed = state_mut.command_executor.step_changed_paragraph(&word_doc);
+                        stepped_from = stepped_from.into_iter().chain(changed).min();
                     }
                     if let Some(selection) = restore_selection {
                         state_mut.selection = Some(selection);
@@ -10517,8 +10525,15 @@ impl OffscreenDocumentView {
                 let (after_start, _) = range.normalized();
                 dirty = dirty.min(after_start.paragraph);
             }
-            if let HistoryRenderFootprint::FromParagraph { index } = footprint {
+            if let HistoryRenderFootprint::FromParagraph { index }
+            | HistoryRenderFootprint::SingleParagraph { index } = footprint
+            {
                 dirty = dirty.min(index);
+            }
+            // The caret can be far from what the step changed: what moves a
+            // heading leaves it where it was.
+            if let Some(from) = stepped_from {
+                dirty = dirty.min(from);
             }
             if matches!(footprint, HistoryRenderFootprint::Structural) {
                 // With the caret in the text beside a drop cap, the letter's
@@ -14627,6 +14642,12 @@ impl OffscreenDocumentView {
             )
         });
 
+        // The first table of a document brings its style, under an id nothing
+        // in the document names, so no text on the page changes with it.
+        let only_inserts_tables = commands
+            .iter()
+            .all(|command| matches!(command, HeadlessCommand::InsertTable { .. }));
+
         // Release the renderer's document Rc before the command mutates the
         // model, as the typing and history paths do: while the renderer holds
         // it, the first `paragraph_mut` deep-clones the whole `Document`.
@@ -14672,8 +14693,9 @@ impl OffscreenDocumentView {
                     Ok(selection_after) => {
                         command_executor.end_group();
                         // New definitions can restyle any paragraph.
-                        resumes_in_window &=
-                            !refresh_styles && style_count(&word_doc) == style_count_before;
+                        resumes_in_window &= !refresh_styles
+                            && (only_inserts_tables
+                                || style_count(&word_doc) == style_count_before);
                         if resumes_in_window {
                             command_executor
                                 .limit_latest_render_footprint(history_before, dirty_from);
@@ -14752,7 +14774,9 @@ impl OffscreenDocumentView {
         let mut renderer = self.renderer.borrow_mut();
         if refresh_styles {
             if let Some(word_doc) = self.state.borrow().word_doc.as_ref() {
-                renderer.refresh_style_context(word_doc);
+                if !(resumes_in_window && renderer.take_unused_styles(word_doc)) {
+                    renderer.refresh_style_context(word_doc);
+                }
             }
         }
         let lazy_mode = self.state.borrow().lazy_mode;
@@ -20369,7 +20393,7 @@ impl OffscreenDocumentView {
                 let end = word_doc.bookmark_end(bookmark, live.as_ref());
                 let preview = start
                     .map(|position| position.paragraph)
-                    .or_else(|| word_doc.bookmark_surface_index(bookmark.start_paragraph))
+                    .or_else(|| word_doc.bookmark_start_surface(bookmark))
                     .and_then(|index| word_doc.paragraph(index))
                     .map(|paragraph| {
                         paragraph
@@ -20388,7 +20412,7 @@ impl OffscreenDocumentView {
                     start_paragraph: start.map_or_else(
                         || {
                             word_doc
-                                .bookmark_surface_index(bookmark.start_paragraph)
+                                .bookmark_start_surface(bookmark)
                                 .unwrap_or(bookmark.start_paragraph)
                         },
                         |position| position.paragraph,
@@ -20397,7 +20421,7 @@ impl OffscreenDocumentView {
                     end_paragraph: end.map_or_else(
                         || {
                             word_doc
-                                .bookmark_surface_index(bookmark.end_paragraph)
+                                .bookmark_end_surface(bookmark)
                                 .unwrap_or(bookmark.end_paragraph)
                         },
                         |position| position.paragraph,

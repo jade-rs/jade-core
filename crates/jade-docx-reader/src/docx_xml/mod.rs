@@ -638,6 +638,18 @@ impl DocxXmlDocument {
             })
     }
 
+    /// [`Self::roll_back`] that returns the journal of the roll-back, which
+    /// makes the edit again when it is rolled back itself.
+    pub fn exchange_journal(
+        &mut self,
+        journal: XmlEditJournal,
+    ) -> Result<XmlEditJournal, DocxXmlError> {
+        self.begin_edit_journal();
+        let result = self.roll_back(journal);
+        let inverse = self.finish_edit_journal().unwrap_or_default();
+        result.map(|()| inverse)
+    }
+
     /// Keeps the contents of the element at `path` in the journals being
     /// recorded, unless it or an ancestor was kept already: restoring an
     /// ancestor restores everything below it.
@@ -3648,12 +3660,75 @@ pub(crate) mod tests {
                 }
             }
             let journal = document.finish_edit_journal().expect("journal");
-            document.roll_back(journal).expect("roll back");
+            let edited_xml = document.to_string().expect("serialize");
+            let mut edited_ids = Vec::new();
+            element_ids(document.root(), &mut edited_ids);
+            let inverse = document.exchange_journal(journal).expect("roll back");
 
+            prop_assert_eq!(&document.to_string().expect("serialize"), &original_xml);
+            let mut ids = Vec::new();
+            element_ids(document.root(), &mut ids);
+            prop_assert_eq!(&ids, &original_ids);
+            assert_index_matches_tree(&document);
+
+            // Rolling the roll-back back makes the edit again, and so on.
+            let edit = document.exchange_journal(inverse).expect("edit again");
+            prop_assert_eq!(document.to_string().expect("serialize"), edited_xml);
+            ids.clear();
+            element_ids(document.root(), &mut ids);
+            prop_assert_eq!(&ids, &edited_ids);
+            assert_index_matches_tree(&document);
+            document.roll_back(edit).expect("roll back again");
+            prop_assert_eq!(&document.to_string().expect("serialize"), &original_xml);
+            ids.clear();
+            element_ids(document.root(), &mut ids);
+            prop_assert_eq!(&ids, &original_ids);
+            assert_index_matches_tree(&document);
+        }
+
+        /// Edits in a batch keep journals of their own, and may be rolled back
+        /// with them: the batch still goes back as a whole.
+        #[test]
+        fn rolling_back_a_batch_covers_edits_with_their_own_journals(
+            edits in proptest::collection::vec(
+                (proptest::collection::vec(index_op(), 1..5), any::<bool>()),
+                1..6,
+            ),
+        ) {
+            let xml = r#"<w:document xmlns:w="w"><w:body>text<w:p w:a="1"><w:r><w:t>A</w:t></w:r>tail<w:r/></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+            let mut document = DocxXmlDocument::parse(xml).expect("parse");
+            let original_xml = document.to_string().expect("serialize");
+            let mut original_ids = Vec::new();
+            element_ids(document.root(), &mut original_ids);
+
+            document.begin_edit_journal();
+            for (ops, rolled_back) in edits {
+                let before = document.to_string().expect("serialize");
+                document.begin_edit_journal();
+                for op in ops {
+                    apply_index_op(&mut document, op);
+                }
+                let root = document.root().id;
+                document.element_mut(root).expect("root").attributes.push(XmlAttribute {
+                    name: "w:edited".into(),
+                    value: "1".into(),
+                });
+                let edit = document.finish_edit_journal().expect("the edit's journal");
+                if rolled_back {
+                    document.roll_back(edit).expect("roll the edit back");
+                    prop_assert_eq!(document.to_string().expect("serialize"), before);
+                }
+            }
+            let batch = document.finish_edit_journal().expect("the batch's journal");
+            let edited_xml = document.to_string().expect("serialize");
+            let inverse = document.exchange_journal(batch).expect("roll back");
             prop_assert_eq!(document.to_string().expect("serialize"), original_xml);
             let mut ids = Vec::new();
             element_ids(document.root(), &mut ids);
             prop_assert_eq!(ids, original_ids);
+            assert_index_matches_tree(&document);
+            document.roll_back(inverse).expect("edit again");
+            prop_assert_eq!(document.to_string().expect("serialize"), edited_xml);
             assert_index_matches_tree(&document);
         }
     }

@@ -403,7 +403,7 @@ fn apply_papx(grpprl: &[u8], pap: &mut Pap) {
             0x2407 => pap.page_break_before = byte != 0,
             0x2640 => pap.outline = (byte < 9).then_some(byte),
             0xC64D => {
-                pap.shading = colorref(slice(operand, 5, 4)).filter(|color| color != "FFFFFF");
+                pap.shading = colorref(slice(operand, 4, 4)).filter(|color| color != "FFFFFF");
             }
             0xD608 => pap.table_definition = Some(operand.to_vec()),
             0x3404 => pap.table_header = byte != 0,
@@ -762,7 +762,6 @@ impl DocReader {
         let font = self.font_name(chp.font);
         let default_font = self.font_name(default.font);
         let east_asian = self.font_name(chp.east_asian_font);
-        let default_east_asian = self.font_name(default.east_asian_font);
         CharFormat {
             bold: chp.bold,
             italic: chp.italic,
@@ -775,7 +774,8 @@ impl DocReader {
             hidden: chp.hidden,
             size: (chp.size != 0).then_some(chp.size as u32),
             font: font.filter(|font| Some(font) != default_font.as_ref()),
-            east_asian_font: east_asian.filter(|font| Some(font) != default_east_asian.as_ref()),
+            // What is written has one default font, for every script.
+            east_asian_font: east_asian.filter(|font| Some(font) != default_font.as_ref()),
             color: chp.color.clone(),
             highlight: chp
                 .highlight
@@ -804,9 +804,6 @@ impl DocReader {
             .any(|(ch, _)| matches!(*ch as u32, 0x3040..=0x30ff | 0x4e00..=0x9fff))
         {
             document.language = Some("ja-JP".into());
-            document.default_font = self
-                .font_name(Some(self.default_fonts[1]))
-                .or(document.default_font);
         }
         let boundaries: Vec<u32> = sections.iter().map(|(start, _, _)| *start).collect();
         let sections_info = if sections.is_empty() {
@@ -1052,6 +1049,7 @@ impl DocReader {
         paragraph.keep_with_next = pap.keep_with_next;
         paragraph.page_break_before = pap.page_break_before;
         paragraph.shading = pap.shading.clone();
+        paragraph.spell_out_defaults(20);
         if pap.list_format > 0 {
             let lsid = self.overrides.get(pap.list_format as usize - 1).copied();
             let format = lsid
@@ -1063,8 +1061,7 @@ impl DocReader {
                     ordered: format != Some(23),
                     level: pap.list_level,
                 });
-                paragraph.indent_left = 0;
-                paragraph.indent_first_line = 0;
+                paragraph.drop_list_indents((360 + 360 * pap.list_level as i32, -360));
             }
         }
     }

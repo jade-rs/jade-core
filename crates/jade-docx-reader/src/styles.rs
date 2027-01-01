@@ -2252,6 +2252,12 @@ impl StylesPart {
                 state.in_doc_defaults = false;
                 state.in_doc_default_run_properties = false;
                 state.in_doc_default_paragraph_properties = false;
+                // Nothing lies below the defaults for an edge turned off here
+                // to hide, and a paragraph that carries borders cannot be
+                // painted again from its cache.
+                if let Some(props) = self.doc_default_paragraph_properties.as_mut() {
+                    props.borders.take_if(|borders| !borders.has_visible_edge());
+                }
             }
             _ => {}
         }
@@ -4953,6 +4959,26 @@ mod tests {
             .unwrap();
         assert_eq!(own.left.as_ref().unwrap().val.as_deref(), Some("double"));
         assert!(own.right.is_none());
+    }
+
+    #[test]
+    fn default_paragraph_borders_that_are_all_off_count_as_none() {
+        let styles = StylesPart::from_xml(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:docDefaults><w:pPrDefault><w:pPr><w:pBdr>
+              <w:top w:val="nil"/><w:left w:val="none"/><w:bar w:val="nil"/>
+            </w:pBdr></w:pPr></w:pPrDefault></w:docDefaults>
+            <w:style w:type="paragraph" w:styleId="Off"><w:pPr>
+              <w:pBdr><w:top w:val="nil"/></w:pBdr>
+            </w:pPr></w:style></w:styles>"#,
+        )
+        .unwrap();
+        let defaults = styles.doc_default_paragraph_properties().unwrap();
+        assert!(defaults.borders.is_none());
+        // A style's edge still hides the one it is based on.
+        let own = styles.get_style("Off").unwrap();
+        let own = own.paragraph_properties.as_ref().unwrap();
+        assert!(own.borders.as_ref().unwrap().top.is_some());
     }
 
     #[test]

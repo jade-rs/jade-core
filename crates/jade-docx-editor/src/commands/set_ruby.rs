@@ -159,23 +159,39 @@ impl Command for SetRubyCommand {
             }
         }
         if let Some(ruby) = &self.ruby {
-            let fonts = ruby.font.as_deref().map(|font| RunFonts {
-                ascii: Some(Rc::from(font)),
-                h_ansi: Some(Rc::from(font)),
-                east_asia: Some(Rc::from(font)),
+            // What the writer gives the ruby, so that the line is as tall now
+            // as it is when the document opens again.
+            let base_half = (base_size.unwrap_or(10.5) * 2.0).round().max(2.0) as u32;
+            let font = ruby.font.as_deref().map(Rc::from).or_else(|| {
+                paragraph.runs[first_middle..after_middle]
+                    .iter()
+                    .find(|run| !run.text.is_empty())
+                    .and_then(|run| run.properties.as_ref()?.fonts.as_ref()?.east_asia.clone())
+            });
+            let fonts = font.map(|font: Rc<str>| RunFonts {
+                ascii: Some(font.clone()),
+                h_ansi: Some(font.clone()),
+                east_asia: Some(font),
                 ..RunFonts::default()
             });
             let annotation = RubyAnnotation {
                 text: ruby.text.clone(),
-                size_pt: ruby
-                    .size
-                    .or(base_size.map(|size| size / 2.0))
-                    .filter(|size| size.is_finite() && *size > 0.0),
+                size_pt: Some(
+                    ruby.size
+                        .filter(|size| size.is_finite() && *size > 0.0)
+                        .map_or((base_half / 2).max(1) as f32, |size| {
+                            (size * 2.0).round().max(1.0)
+                        })
+                        / 2.0,
+                ),
                 align: Some(align_token(ruby.align.as_deref())),
-                raise_half_points: ruby
-                    .raise
-                    .filter(|raise| raise.is_finite() && *raise >= 0.0)
-                    .map(|raise| (raise * 2.0).round() as u32),
+                raise_half_points: Some(
+                    ruby.raise
+                        .filter(|raise| raise.is_finite() && *raise >= 0.0)
+                        .map_or(base_half.saturating_sub(3), |raise| {
+                            (raise * 2.0).round() as u32
+                        }),
+                ),
                 fonts,
                 guide_runs: Vec::new(),
                 continuation: false,

@@ -117,6 +117,7 @@ impl BodyElementUndo {
             raw_xml: RawXmlUndo::default(),
         };
         undo.raw_xml.begin(ctx);
+        ctx.document.note_step_change(index);
         Ok(undo)
     }
 
@@ -136,6 +137,7 @@ impl BodyElementUndo {
     }
 
     fn restore_model(self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        ctx.document.note_step_change(self.index);
         let document = ctx
             .document
             .document_mut()

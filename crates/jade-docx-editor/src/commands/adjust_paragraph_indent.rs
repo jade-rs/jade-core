@@ -20,6 +20,7 @@ use super::paragraph_property_sync::{
 };
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{Indent, ParagraphProperties};
+use crate::word_document::WordDocument;
 use jade_docx_layout::selection::SelectionRange;
 use jade_docx_reader::docx_xml::XmlElement;
 
@@ -374,6 +375,7 @@ impl Command for AdjustParagraphIndentCommand {
                 continue;
             }
 
+            let inherited = ctx.document.inherited_style_indent(paragraph_index);
             let (applied_indent, bidi, indent_changed) = {
                 let paragraph = ctx
                     .document
@@ -397,9 +399,16 @@ impl Command for AdjustParagraphIndentCommand {
                 };
                 // A clamped hanging step moves nothing: skip the sync so the
                 // paragraph keeps its exact previous properties.
-                let Some(adjusted) = adjusted else {
+                let Some(mut adjusted) = adjusted else {
                     continue;
                 };
+                WordDocument::hold_indent_over_inherited(
+                    &mut adjusted,
+                    inherited.as_ref(),
+                    false,
+                    !bidi,
+                    self.target == IndentTarget::Hanging,
+                );
                 let indent_changed = props.indent.as_ref() != Some(&adjusted);
                 props.indent = Some(adjusted.clone());
                 (adjusted, bidi, indent_changed)
@@ -447,7 +456,7 @@ mod tests {
     use super::*;
     use crate::commands::{CommandContext, CommandExecutor};
     use crate::document::{Body, BodyElement, Document, Paragraph, Run};
-    use crate::word_document::WordDocument;
+
     use proptest::prelude::*;
 
     fn run(text: &str) -> Run {

@@ -4,6 +4,19 @@ use std::collections::VecDeque;
 #[cfg(test)]
 mod topology_tests;
 
+/// The first surface of the group that holds `paragraph`, which leads itself
+/// when none does. `groups` maps the first surface of each to its last.
+pub(super) fn first_of_group(
+    groups: &std::collections::BTreeMap<usize, usize>,
+    paragraph: usize,
+) -> usize {
+    groups
+        .range(..=paragraph)
+        .next_back()
+        .filter(|(_, last)| paragraph <= **last)
+        .map_or(paragraph, |(first, _)| *first)
+}
+
 /// What [`CanvasRenderer::measure_elements_height`] measures.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Measure {
@@ -207,11 +220,7 @@ where
     }
 
     pub(super) fn keep_next_group_owner(&self, paragraph: usize) -> usize {
-        self.keep_next_group_surfaces
-            .range(..=paragraph)
-            .next_back()
-            .filter(|(_, last)| paragraph <= **last)
-            .map_or(paragraph, |(first, _)| *first)
+        first_of_group(&self.keep_next_group_surfaces, paragraph)
     }
 
     /// The paragraph a table's kept last row stays with: the next one in the

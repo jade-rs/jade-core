@@ -7,15 +7,15 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 
 const EXPECTED: &[(&str, u64)] = &[
-    ("char-effects", 0x4dbac79eb3cba12a),
-    ("contract", 0xab40c4de29b45716),
+    ("char-effects", 0xaea9b9e433a82ba2),
+    ("contract", 0xcb41e34739e3e85f),
     ("header-footer-sections", 0xa7ca90d5217fae9f),
-    ("hyperlink", 0xfc64db73743bb9b1),
+    ("hyperlink", 0x1b3acdda6cb6831d),
     // The flow image includes its default DrawingML transform and crop.
     ("image-inline", 0x725b7c3969fc28bb),
     ("numbering-restart", 0x0844b3d215f7b590),
-    ("table3x2merged", 0x5a04c1e76677cd7f),
-    ("yokohama_table", 0x1b5f0423f86bf565),
+    ("table3x2merged", 0x6cd7bf3e118af1a9),
+    ("yokohama_table", 0x5097a89529d077cd),
 ];
 
 fn hash_of(name: &str) -> u64 {

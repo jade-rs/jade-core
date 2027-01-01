@@ -1,5 +1,120 @@
 ---
-source: crates/docx-extract/tests/snapshot_all.rs
+source: crates/jade-docx-extract/tests/snapshot_all.rs
 expression: paragraphs
 ---
-[]
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 205925EB
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 17107C25
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 0
+    - table: 0
+      row: 0
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 287825A9
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 0
+    - table: 0
+      row: 0
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: "24498609"
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 0
+    - table: 0
+      row: 1
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 45607B4D
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 0
+    - table: 0
+      row: 1
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: "21670148"
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 71EF2620
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 7E96963A
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
+  para_id: "67656236"

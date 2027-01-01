@@ -19,7 +19,8 @@ fn marks_table_paragraphs() {
         .map(|p| p.text.as_str())
         .collect();
 
-    assert_eq!(table_texts, vec!["Hello", "World"]);
+    // The two empty cells hold a `<w:p/>` each.
+    assert_eq!(table_texts, vec!["Hello", "", "", "World"]);
 }
 
 #[test]
@@ -28,13 +29,14 @@ fn marks_textbox_and_shape_paragraphs() {
         jade_docx_extract::extract_from_path(fixture("textbox.docx")).expect("extract");
 
     let textbox_count = paragraphs.iter().filter(|p| p.in_textbox).count();
-    assert!(textbox_count >= 2);
+    // Its `mc:Fallback` copy is not a second text box.
+    assert_eq!(textbox_count, 1);
 
     assert!(
         paragraphs
             .iter()
-            .any(|p| p.in_textbox && p.in_shape && p.text.contains("Hello")),
-        "expected a shape-backed textbox paragraph"
+            .any(|p| p.in_textbox && p.text.contains("Hello")),
+        "expected the text box's paragraph"
     );
 }
 
@@ -63,6 +65,8 @@ fn records_the_row_and_cell_of_each_table_paragraph() {
         cells,
         vec![
             ("Hello", "t0r0c0".to_string()),
+            ("", "t0r0c1".to_string()),
+            ("", "t0r1c0".to_string()),
             ("World", "t0r1c1".to_string()),
         ]
     );

@@ -544,6 +544,41 @@ impl HtmlReader<'_> {
         }
     }
 
+    /// Whether a list item has just opened, with nothing shown in it yet.
+    fn at_item_start(&mut self) -> bool {
+        let Some(item) = self.paragraph.as_mut().filter(|p| p.list.is_some()) else {
+            return false;
+        };
+        let blank = item.inlines.iter().all(
+            |inline| matches!(inline, Inline::Text(text, _) if text.trim_matches(' ').is_empty()),
+        );
+        if blank {
+            item.inlines.clear();
+        }
+        blank
+    }
+
+    /// `<p>&nbsp;</p>` and `<p><br></p>` are how HTML writes an empty line.
+    fn end_blank_line(&mut self) {
+        let blank = self.paragraph.as_ref().is_some_and(|paragraph| {
+            let mut content = paragraph
+                .inlines
+                .iter()
+                .filter(|inline| !matches!(inline, Inline::Text(text, _) if text.trim_matches(' ').is_empty()));
+            match (content.next(), content.next()) {
+                (Some(Inline::LineBreak), None) => true,
+                (Some(Inline::Text(text, _)), None) => text.trim_matches(' ') == "\u{a0}",
+                _ => false,
+            }
+        });
+        if blank {
+            if let Some(mut paragraph) = self.paragraph.take() {
+                paragraph.inlines.clear();
+                self.blocks.push(Block::Paragraph(paragraph));
+            }
+        }
+    }
+
     fn children(&mut self, element: &HtmlElement, context: &Context) {
         for child in &element.children {
             match child {
@@ -581,12 +616,13 @@ impl HtmlReader<'_> {
             .as_ref()
             .map(|paragraph| match paragraph.inlines.last() {
                 Some(Inline::Text(text, _)) => text.ends_with(' '),
-                Some(Inline::LineBreak) | None => true,
+                Some(Inline::LineBreak | Inline::PageBreak) | None => true,
                 _ => false,
             })
             .unwrap_or(true);
         for ch in text.chars() {
-            if ch.is_whitespace() && ch != '\u{a0}' && ch != '\u{3000}' {
+            // Not U+3000, U+2002 and the like, which have a width of their own.
+            if ch.is_ascii_whitespace() {
                 if !last_space {
                     collapsed.push(' ');
                 }
@@ -606,7 +642,11 @@ impl HtmlReader<'_> {
     fn element(&mut self, element: &HtmlElement, parent: &Context) {
         let mut context = parent.clone();
         let style = element.attr("style").map(parse_css).unwrap_or_default();
-        apply_character_css(&style, &mut context.format);
+        if is_inline(&element.tag) {
+            apply_character_css(&style, &mut context.format);
+        } else {
+            apply_character_css(&without_background(&style), &mut context.format);
+        }
         if style
             .iter()
             .any(|(name, value)| name == "display" && value == "none")
@@ -643,6 +683,11 @@ impl HtmlReader<'_> {
             "head" | "script" | "style" | "title" | "noscript" | "template" | "select"
             | "button" | "iframe" | "object" => return,
             "b" | "strong" => context.format.bold = true,
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                if !style.iter().any(|(name, _)| name == "font-weight") =>
+            {
+                context.format.bold = true
+            }
             "i" | "em" | "cite" | "var" | "dfn" => context.format.italic = true,
             "u" | "ins" => context.format.underline = true,
             "s" | "strike" | "del" => context.format.strike = true,
@@ -690,7 +735,13 @@ impl HtmlReader<'_> {
         }
         match tag {
             "br" => {
-                self.paragraph(&context).inlines.push(Inline::LineBreak);
+                self.paragraph(&context)
+                    .inlines
+                    .push(if breaks_page(&style) {
+                        Inline::PageBreak
+                    } else {
+                        Inline::LineBreak
+                    });
             }
             "img" => {
                 if context.hidden {
@@ -707,8 +758,17 @@ impl HtmlReader<'_> {
             | "address" | "center" | "dt" | "dd" | "figcaption" | "caption" | "summary"
             | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "figure"
             | "form" | "fieldset" | "details" => {
-                self.end_paragraph();
+                // `<li><p>` is one paragraph, the item's.
+                if !self.at_item_start() {
+                    self.end_paragraph();
+                }
+                let title = element.attr("class").is_some_and(|class| {
+                    class
+                        .split_ascii_whitespace()
+                        .any(|class| matches!(class, "title" | "MsoTitle"))
+                });
                 let kind = match tag {
+                    "h1" | "p" if title => ParagraphKind::Title,
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         ParagraphKind::Heading(tag[1..].parse().unwrap_or(1))
                     }
@@ -720,7 +780,9 @@ impl HtmlReader<'_> {
                     context.preformatted = true;
                 }
                 let paragraph = self.paragraph(&context);
+                paragraph.keep_with_next |= matches!(kind, ParagraphKind::Heading(_));
                 paragraph.kind = kind;
+                paragraph.alignment = context.alignment;
                 apply_paragraph_css(&style, paragraph);
                 if tag == "dd" {
                     paragraph.indent_left = paragraph.indent_left.max(720);
@@ -730,6 +792,9 @@ impl HtmlReader<'_> {
                     return;
                 }
                 self.children(element, &context);
+                if tag == "p" {
+                    self.end_blank_line();
+                }
                 self.end_paragraph();
             }
             "ul" | "ol" => {
@@ -903,6 +968,7 @@ impl HtmlReader<'_> {
                 if cell.tag == "th" {
                     cell_context.format.bold = true;
                 }
+                apply_character_css(&without_background(&cell_style), &mut cell_context.format);
                 if let Some(align) = cell.attr("align") {
                     cell_context.alignment = alignment_of(align);
                 }
@@ -965,6 +1031,13 @@ fn trim_inlines(paragraph: &mut Paragraph) {
         .retain(|inline| !matches!(inline, Inline::Text(text, _) if text.is_empty()));
 }
 
+fn breaks_page(style: &[(String, String)]) -> bool {
+    style.iter().any(|(name, value)| {
+        matches!(name.as_str(), "break-before" | "page-break-before")
+            && matches!(value.as_str(), "page" | "always")
+    })
+}
+
 fn alignment_of(value: &str) -> Option<Alignment> {
     match value.trim().to_ascii_lowercase().as_str() {
         "center" => Some(Alignment::Center),
@@ -992,7 +1065,49 @@ fn parse_css(style: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether a tag marks text within a paragraph, not a box of its own.
+fn is_inline(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "abbr"
+            | "b"
+            | "big"
+            | "cite"
+            | "code"
+            | "del"
+            | "em"
+            | "font"
+            | "i"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "mark"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "tt"
+            | "u"
+            | "var"
+    )
+}
+
+/// A box's style as its text takes it: the background is the box's.
+fn without_background(style: &[(String, String)]) -> Vec<(String, String)> {
+    style
+        .iter()
+        .filter(|(name, _)| !name.starts_with("background"))
+        .cloned()
+        .collect()
+}
+
 fn apply_character_css(style: &[(String, String)], format: &mut CharFormat) {
+    let mut east_asian_font = None;
     for (name, value) in style {
         let lower = value.to_ascii_lowercase();
         match name.as_str() {
@@ -1026,15 +1141,11 @@ fn apply_character_css(style: &[(String, String)], format: &mut CharFormat) {
                 }
             }
             "font-family" => {
-                format.font = value
-                    .split(',')
-                    .next()
-                    .map(|face| face.trim().trim_matches(['"', '\'']).to_string())
-                    .filter(|face| {
-                        !face.is_empty()
-                            && !matches!(face.as_str(), "serif" | "sans-serif" | "monospace")
-                    });
+                // The face applies to every script.
+                format.font = first_face(value);
+                format.east_asian_font = None;
             }
+            "mso-fareast-font-family" => east_asian_font = first_face(value),
             "vertical-align" => match lower.as_str() {
                 "super" => format.superscript = true,
                 "sub" => format.subscript = true,
@@ -1045,6 +1156,16 @@ fn apply_character_css(style: &[(String, String)], format: &mut CharFormat) {
             _ => {}
         }
     }
+    if east_asian_font.is_some() {
+        format.east_asian_font = east_asian_font;
+    }
+}
+
+/// The first face a CSS `font-family` names, unless it is a generic one.
+fn first_face(value: &str) -> Option<String> {
+    let face = value.split(',').next()?.trim().trim_matches(['"', '\'']);
+    let generic = matches!(face, "" | "serif" | "sans-serif" | "monospace");
+    (!generic).then(|| face.to_string())
 }
 
 fn apply_paragraph_css(style: &[(String, String)], paragraph: &mut Paragraph) {
@@ -1085,9 +1206,18 @@ fn apply_paragraph_css(style: &[(String, String)], paragraph: &mut Paragraph) {
             "page-break-before" | "break-before" => {
                 paragraph.page_break_before = matches!(value.as_str(), "always" | "page")
             }
+            "page-break-after" | "break-after" => {
+                paragraph.keep_with_next = matches!(value.as_str(), "avoid" | "avoid-page")
+            }
             "background-color" | "background" => paragraph.shading = css_color(value),
             _ => {}
         }
+    }
+    let at_least = style
+        .iter()
+        .any(|(name, value)| name == "mso-line-height-rule" && value == "at-least");
+    if let (true, Some(LineSpacing::Exact(line))) = (at_least, paragraph.line_spacing) {
+        paragraph.line_spacing = Some(LineSpacing::AtLeast(line));
     }
 }
 
@@ -1247,7 +1377,7 @@ fn write_blocks(blocks: &[Block], out: &mut String) {
 
 fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
     let tag = match paragraph.kind {
-        _ if paragraph.list.is_some() => "li".to_string(),
+        ParagraphKind::Normal if paragraph.list.is_some() => "li".to_string(),
         ParagraphKind::Heading(level) => format!("h{}", level.clamp(1, 6)),
         ParagraphKind::Title => "h1".to_string(),
         ParagraphKind::Preformatted => "pre".to_string(),
@@ -1293,20 +1423,55 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
     }
     match paragraph.line_spacing {
         Some(LineSpacing::Multiple(line)) => {
-            let _ = write!(style, "line-height: {}%; ", line * 100 / 240);
+            let _ = write!(style, "line-height: {}%; ", line_percent(line));
         }
-        Some(LineSpacing::Exact(line)) | Some(LineSpacing::AtLeast(line)) => {
-            let _ = write!(style, "line-height: {}pt; ", line as f64 / 20.0);
+        // As Word writes them: CSS has no minimum.
+        Some(LineSpacing::Exact(line)) => {
+            let _ = write!(
+                style,
+                "line-height: {}pt; mso-line-height-rule: exactly; ",
+                line as f64 / 20.0
+            );
+        }
+        Some(LineSpacing::AtLeast(line)) => {
+            let _ = write!(
+                style,
+                "line-height: {}pt; mso-line-height-rule: at-least; ",
+                line as f64 / 20.0
+            );
         }
         None => {}
     }
     if paragraph.page_break_before {
         style.push_str("break-before: page; page-break-before: always; ");
     }
+    if paragraph.keep_with_next {
+        style.push_str("break-after: avoid; page-break-after: avoid; ");
+    } else if paragraph.heading_lets_go() {
+        style.push_str("break-after: auto; page-break-after: auto; ");
+    }
     if let Some(shading) = &paragraph.shading {
         let _ = write!(style, "background-color: #{shading}; ");
     }
+    // Browsers show headings in bold.
+    if matches!(
+        paragraph.kind,
+        ParagraphKind::Heading(_) | ParagraphKind::Title
+    ) && paragraph
+        .inlines
+        .iter()
+        .any(|inline| matches!(inline, Inline::Text(_, format) if !format.bold))
+    {
+        style.push_str("font-weight: normal; ");
+    }
+    let in_item = paragraph.list.is_some() && tag != "li";
+    if in_item {
+        out.push_str("<li>");
+    }
     let _ = write!(out, "<{tag}");
+    if tag == "h1" && paragraph.kind == ParagraphKind::Title {
+        out.push_str(" class=\"title\"");
+    }
     if !style.is_empty() {
         let _ = write!(out, " style=\"{}\"", style.trim_end());
     }
@@ -1331,7 +1496,7 @@ fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
     if paragraph.inlines.is_empty() && tag == "p" {
         out.push_str("&nbsp;");
     }
-    let _ = writeln!(out, "</{tag}>");
+    let _ = writeln!(out, "</{tag}>{}", if in_item { "</li>" } else { "" });
 }
 
 fn write_inline(inline: &Inline, preformatted: bool, out: &mut String) {
@@ -1370,7 +1535,14 @@ fn write_inline(inline: &Inline, preformatted: bool, out: &mut String) {
 fn write_run(text: &str, format: &CharFormat, preformatted: bool, out: &mut String) {
     let mut style = String::new();
     if let Some(font) = &format.font {
-        let _ = write!(style, "font-family: '{}'; ", escape_html(font));
+        let _ = write!(style, "font-family: '{}'", escape_html(font));
+        if let Some(font) = &format.east_asian_font {
+            let _ = write!(style, ", '{}'", escape_html(font));
+        }
+        style.push_str("; ");
+    }
+    if let Some(font) = &format.east_asian_font {
+        let _ = write!(style, "mso-fareast-font-family: '{}'; ", escape_html(font));
     }
     if let Some(size) = format.size {
         let _ = write!(style, "font-size: {}pt; ", size as f64 / 2.0);
@@ -1405,7 +1577,7 @@ fn write_run(text: &str, format: &CharFormat, preformatted: bool, out: &mut Stri
     for (on, tag) in [
         (format.bold, "b"),
         (format.italic, "i"),
-        (format.underline && format.link.is_none(), "u"),
+        (format.underline, "u"),
         (format.strike, "s"),
         (format.superscript, "sup"),
         (format.subscript, "sub"),
@@ -1488,8 +1660,16 @@ fn write_table(table: &Table, out: &mut String) {
                     let _ = write!(out, " rowspan=\"{rows}\"");
                 }
             }
+            let mut style = String::new();
+            if row.header {
+                // The runs say which of them are bold.
+                style.push_str("font-weight: normal; ");
+            }
             if let Some(shading) = &cell.shading {
-                let _ = write!(out, " style=\"background-color: #{shading}\"");
+                let _ = write!(style, "background-color: #{shading}; ");
+            }
+            if !style.is_empty() {
+                let _ = write!(out, " style=\"{}\"", style.trim_end());
             }
             out.push('>');
             let mut inner = String::new();
@@ -1738,5 +1918,44 @@ mod tests {
             VerticalMerge::Continue
         );
         assert_eq!(table.rows[1].cells[1].blocks.len(), 1);
+    }
+
+    #[test]
+    fn titles_blank_lines_and_page_breaks_come_back() {
+        let mut broken = Paragraph::with_text("\u{3000}第一条\u{3000}\u{3000}\u{2002}目的");
+        broken.inlines.push(Inline::PageBreak);
+        broken.push_text("次の頁", &CharFormat::default());
+        let mut title = Paragraph::with_text("契約書");
+        title.kind = ParagraphKind::Title;
+        let document = FlowDocument {
+            sections: vec![FlowSection {
+                blocks: [
+                    title,
+                    broken,
+                    Paragraph::default(),
+                    Paragraph::with_text("末尾"),
+                ]
+                .into_iter()
+                .map(Block::Paragraph)
+                .collect(),
+                ..FlowSection::default()
+            }],
+            ..FlowDocument::default()
+        };
+        let read = read_html(write_html(&document).as_bytes(), &|_| None);
+        assert_eq!(read.paragraphs(), document.paragraphs());
+    }
+
+    #[test]
+    fn word_and_browser_blank_lines_are_empty_paragraphs() {
+        let read = read_html(
+            b"<p class=MsoTitle>T</p><p> <span>&nbsp;</span> </p><p><br></p><p>a<br>b</p>",
+            &|_| None,
+        );
+        let paragraphs = read.paragraphs();
+        assert_eq!(paragraphs.len(), 4);
+        assert_eq!(paragraphs[0].kind, ParagraphKind::Title);
+        assert!(paragraphs[1].is_empty() && paragraphs[2].is_empty());
+        assert_eq!(paragraphs[3].inlines.len(), 3);
     }
 }

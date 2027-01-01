@@ -4,9 +4,11 @@
 mod common;
 
 use common::{load, Session};
+use jade_docx_editor::commands::delete_text::{DeleteDirection, DeleteTextCommand};
 use jade_docx_editor::headless_api::apply_headless_commands_with_executor_to_document;
 use jade_docx_editor::word_document::RevisionSession;
 use jade_docx_headless_api::HeadlessEditRequest;
+use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use serde_json::{json, Value};
 
 /// "Hello comment", with comment 0 and its reply on all of it.
@@ -188,4 +190,58 @@ fn a_comment_stays_when_its_text_is_replaced() {
             assert_eq!(marks(&session), [3, 1], "accepted");
         }
     }
+}
+
+/// A deletion looks for comments in the paragraphs it reaches only.
+#[test]
+fn deleting_the_last_text_of_a_comment_over_several_paragraphs_takes_it() {
+    let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let body = ["one", "two", "three", "four", "five"]
+        .map(paragraph)
+        .concat();
+    let mut session = Session::open(&body, &[]);
+    run(
+        &mut session,
+        json!({ "type": "add_comment", "start_paragraph": 1, "start_offset": 0,
+                "end_paragraph": 3, "end_offset": 4, "text": "note" }),
+    );
+    let delete = |session: &mut Session, at: usize, from: usize, to: usize| {
+        run(
+            session,
+            json!({ "type": "replace_range", "start_paragraph": at, "start_offset": from,
+                    "end_paragraph": at, "end_offset": to, "text": "" }),
+        );
+    };
+    let is_there = |session: &Session| part(session, "word/comments.xml").contains("note");
+    delete(&mut session, 0, 0, 3);
+    delete(&mut session, 1, 0, 3);
+    delete(&mut session, 3, 0, 4);
+    delete(&mut session, 2, 1, 5);
+    assert!(is_there(&session), "its last letter is left");
+    // Neither end of the comment is in this paragraph.
+    delete(&mut session, 2, 0, 1);
+    assert!(!is_there(&session));
+    assert!(!session.xml().contains("w:comment"));
+    session.undo();
+    assert!(is_there(&session));
+    assert_eq!(session.xml().matches("<w:comment").count(), 3);
+}
+
+#[test]
+fn backspace_over_the_last_letter_of_a_comment_takes_it() {
+    let body = "<w:p><w:r><w:t>abc</w:t></w:r></w:p>";
+    let mut session = Session::open(body, &[]);
+    run(
+        &mut session,
+        json!({ "type": "add_comment", "start_paragraph": 0, "start_offset": 1,
+                "end_paragraph": 0, "end_offset": 2, "text": "note" }),
+    );
+    let caret = SelectionRange::collapsed(TextPosition::new(0, 2));
+    session.run(Box::new(DeleteTextCommand::new(
+        caret,
+        DeleteDirection::Backward,
+    )));
+    assert!(!session.xml().contains("w:comment"));
+    session.undo();
+    assert_eq!(session.xml().matches("<w:comment").count(), 3);
 }

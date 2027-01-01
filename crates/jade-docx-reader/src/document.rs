@@ -420,6 +420,18 @@ pub struct Bookmark {
     /// Run boundary at which the bookmark ends; see [`Bookmark::start_run`].
     #[serde(default)]
     pub end_run: usize,
+    /// Which paragraph of the body element `start_paragraph` it starts in,
+    /// in document order: a table has one for each paragraph in its cells.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start_nested: usize,
+    /// Which paragraph of `end_paragraph` it ends in; see
+    /// [`Bookmark::start_nested`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub end_nested: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Document {
@@ -1065,6 +1077,7 @@ fn apply_sequence_bookmark_results(
     for element in elements {
         match element {
             BodyElement::Paragraph(paragraph) => {
+                let mut worked_out = false;
                 for run in &mut paragraph.runs {
                     let language = run
                         .properties
@@ -1096,9 +1109,12 @@ fn apply_sequence_bookmark_results(
                         };
                         let value = apply_field_text_case(&display, *case_format);
                         field.work_out(Some(value));
+                        worked_out = true;
                     }
                 }
-                keep_split_results_that_agree(&mut paragraph.runs);
+                if worked_out {
+                    keep_split_results_that_agree(&mut paragraph.runs);
+                }
             }
             BodyElement::Table(table) => {
                 for row in &mut table.rows {
@@ -1966,6 +1982,9 @@ fn resolve_fields_in_paragraph(
     sequence_values: &mut Vec<ResolvedSequenceValue>,
     record_run_positions: bool,
 ) {
+    if paragraph.runs.iter().all(|run| run.field.is_none()) {
+        return;
+    }
     leave_empty_result_runs_out(&mut paragraph.runs);
     let mut auto_number = None;
     let mut numbered = false;
@@ -6221,6 +6240,22 @@ pub struct ParagraphBorders {
 }
 
 impl ParagraphBorders {
+    /// Whether no edge draws a line or keeps space for one: an explicit `nil`
+    /// or `none` only blocks inheritance.
+    pub fn leave_no_mark(&self) -> bool {
+        [
+            &self.top,
+            &self.bottom,
+            &self.left,
+            &self.right,
+            &self.between,
+            &self.bar,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|edge| !edge.is_visible() && edge.space.unwrap_or(0) == 0)
+    }
+
     /// Each omitted paragraph border inherits independently. An explicit `nil`
     /// or `none` edge is present and therefore blocks inheritance.
     pub fn inherit_missing_from(&mut self, fallback: &Self) {
@@ -6236,6 +6271,21 @@ impl ParagraphBorders {
                 *edge = inherited.clone();
             }
         }
+    }
+
+    /// Whether any edge draws a line.
+    pub fn has_visible_edge(&self) -> bool {
+        [
+            &self.top,
+            &self.bottom,
+            &self.left,
+            &self.right,
+            &self.between,
+            &self.bar,
+        ]
+        .into_iter()
+        .flatten()
+        .any(BorderEdge::is_visible)
     }
 
     /// Returns true when no edge carries any information, so callers may treat

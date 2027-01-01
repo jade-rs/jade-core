@@ -3002,10 +3002,14 @@ fn apply_each_headless_command(
         let command = &*outside_units(word_doc, command);
         // Outside a group each replacement is an undo step of its own.
         if !protected && command_executor.is_grouping() {
+            // Without a history to keep, one replacement takes this way too.
+            let discards_history = command_executor.discards_history();
+            let at_least = if discards_history { 1 } else { 2 };
+            let commands = &request.commands[index..];
             if let Some((joint, count)) =
-                ReplaceInParagraphCommand::from_leading(word_doc, &request.commands[index..])
+                ReplaceInParagraphCommand::from_leading(word_doc, commands, at_least)
             {
-                let joint = if command_executor.discards_history() {
+                let joint = if discards_history {
                     joint.without_undo()
                 } else {
                     joint

@@ -524,6 +524,8 @@ impl WordDocument {
                 end_paragraph: end_element,
                 end_offset: end.offset,
                 end_run,
+                start_nested: 0,
+                end_nested: 0,
             });
         Ok(())
     }
@@ -796,6 +798,15 @@ impl WordDocument {
             matches!(surface, ParagraphSurface::Body { path }
                 if path.first() == Some(&PathEntry::Element(element)))
         })
+    }
+
+    /// [`Self::body_element_surface`], or that of the nearest element before it
+    /// that has one: a block equation has none.
+    pub(crate) fn surface_at_or_before_element(&self, element: usize) -> usize {
+        (0..=element)
+            .rev()
+            .find_map(|element| self.body_element_surface(element))
+            .unwrap_or(0)
     }
 
     /// How many top-level body elements the document has.

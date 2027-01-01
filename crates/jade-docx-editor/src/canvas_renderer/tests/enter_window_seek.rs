@@ -667,6 +667,7 @@ fn check_joins(document: &Document, visible: usize, paint: Option<Paint>, histor
                 .cached_paragraph_start_page(edited)
                 .unwrap_or(start);
             let end = *editor.window.end();
+            editor.renderer.drop_document_cache();
             editor.renderer.prepare_lazy_structural_edit(edited, end);
             let label = format!("{what} {step} of {history:?}");
             editor.render_and_compare(edited, anchor.saturating_sub(1).max(start), &label);
@@ -704,6 +705,50 @@ fn a_join_its_undo_and_redo_match_a_full_layout() {
     }
 }
 
+/// A chain of short paragraphs kept with the next one starts the first visible
+/// page because it does not fit on the page above. Joining two of them takes a
+/// line away, and then it fits.
+#[test]
+fn a_join_in_a_chain_that_then_fits_above_matches_a_full_layout() {
+    const LENGTH: usize = 6;
+    let chains = |before: usize| {
+        let texts: Vec<_> = (0..400).map(|index| format!("line {index}")).collect();
+        let mut document =
+            doc_with_paragraph_texts(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        for index in before..before + LENGTH - 1 {
+            paragraph(&mut document, index).properties = Some(ParagraphProperties {
+                keep_next: Some(true),
+                ..Default::default()
+            });
+        }
+        document
+    };
+    let page_of = |editor: &Editor, index| editor.renderer.cached_paragraph_start_page(index);
+    let plain = Editor::with_document(chains(300), 2, None);
+    let page_end = (0..300)
+        .find(|&index| page_of(&plain, index) == Some(2))
+        .expect("a second page");
+    let mut moved = 0;
+    for first in page_end - LENGTH..page_end {
+        for joined in 0..LENGTH - 1 {
+            for paint in PAINTS {
+                let document = chains(first);
+                let editor = Editor::with_document(document.clone(), 2, paint);
+                if page_of(&editor, first) != Some(2) {
+                    continue;
+                }
+                moved += usize::from(first + LENGTH - 1 == page_end);
+                let join = Join {
+                    paragraph: joined,
+                    then: After::UndoAndRedo,
+                };
+                check_joins(&document, 2, paint, &[join]);
+            }
+        }
+    }
+    assert!(moved > 0, "no chain fits once it is a line shorter");
+}
+
 /// The layout of a join, its undo and its redo starts on the page above the
 /// visible ones at the earliest, and ends where they do.
 #[test]
@@ -728,6 +773,7 @@ fn a_join_its_undo_and_redo_lay_out_the_pages_in_view_alone() {
                 paragraphs(&mut editor.document).remove(edited + 1);
             }
             let end = *editor.window.end();
+            editor.renderer.drop_document_cache();
             editor.renderer.prepare_lazy_structural_edit(edited, end);
             editor.render_and_compare(edited, VISIBLE, what);
             let walked = editor.renderer.last_render_body_element_count() as usize;

@@ -47,6 +47,7 @@
 //! paragraph that shows text, or none unless both it and the last have one.
 //! Behind a style separator it is always that one's, with its indents.
 
+use super::keep_next::first_of_group;
 use super::*;
 use crate::commands::text_edit::hides_as_styled;
 
@@ -950,11 +951,7 @@ where
     /// The first surface of the join holding `paragraph`, from the last
     /// render: an edit of any member lays the group out again from there.
     pub(super) fn paragraph_join_owner(&self, paragraph: usize) -> usize {
-        self.paragraph_join_surfaces
-            .range(..=paragraph)
-            .next_back()
-            .filter(|(_, last)| paragraph <= **last)
-            .map_or(paragraph, |(first, _)| *first)
+        first_of_group(&self.paragraph_join_surfaces, paragraph)
     }
 
     /// The surfaces drawn together with `paragraph`.
@@ -974,6 +971,15 @@ where
         let owner = self.keep_next_group_owner(self.paragraph_join_owner(paragraph));
         self.paragraph_join_owner(owner)
     }
+
+    /// The first surface that an edit can move to another page together with
+    /// `paragraph`: [`Self::layout_group_owner`] in the layout before the edit,
+    /// also once the edit has started.
+    pub(super) fn layout_block_owner(&self, paragraph: usize) -> usize {
+        let owner = self.layout_group_owner(paragraph);
+        let first = first_of_group(&self.keep_next_groups_before_edit, owner);
+        self.paragraph_join_owner(first)
+    }
 }
 
 #[cfg(test)]
@@ -981,8 +987,11 @@ mod tests {
     use super::super::recording_host::recording_renderer;
     use super::super::section_tests::build_docx_with_body;
     use super::*;
-    use crate::word_document::WordDocument;
-    use jade_docx_layout::selection::TextPosition;
+    use crate::commands::document_edit::DocumentEditCommand;
+    use crate::commands::snapshot_edit::{RunOnceEditCommand, SnapshotEditCommand};
+    use crate::commands::{Command, CommandContext, CommandExecutor, HistoryRenderFootprint};
+    use crate::word_document::{RevisionSession, WordDocument};
+    use jade_docx_layout::selection::{SelectionRange, TextPosition};
     use jade_painter::recording::RecordingPainter;
 
     const DELETED_MARK: &str = r#"<w:pPr><w:rPr><w:del w:id="1" w:author="A"/></w:rPr></w:pPr>"#;
@@ -1055,6 +1064,142 @@ mod tests {
                 (paragraph.text.to_string(), lines)
             })
             .collect()
+    }
+
+    /// The paragraphs that take the caret.
+    fn caret_stops(renderer: &CanvasRenderer<RecordingPainter>, count: usize) -> Vec<bool> {
+        (0..count)
+            .map(|index| {
+                let position = TextPosition::new(index, 0);
+                renderer.selection.clamp_position(position) == position
+            })
+            .collect()
+    }
+
+    /// Moving a paragraph with recording on deletes it where it was. Undo and
+    /// redo have to lay it out again there, wherever the caret is.
+    #[test]
+    fn history_of_a_recorded_move_leaves_the_caret_stops_of_a_fresh_layout() {
+        const PARAGRAPHS: usize = 8;
+        let body: String = (0..PARAGRAPHS)
+            .map(|index| format!("<w:p><w:r><w:t>line {index}</w:t></w:r></w:p>"))
+            .collect();
+        let moves = [(1, 1, 3), (1, 2, 5), (0, 0, 2), (4, 4, 1), (3, 4, 2)];
+        for (first, last, before) in moves {
+            for (caret, redo_edits_again) in
+                [(0, false), (PARAGRAPHS - 1, false), (PARAGRAPHS - 1, true)]
+            {
+                let mut doc = load(&body);
+                doc.ensure_roundtrip_xml().expect("XML");
+                doc.set_revision_session(Some(RevisionSession {
+                    author: Some("A".into()),
+                    date: Some("2026-01-01T00:00:00Z".into()),
+                    date_utc: None,
+                }));
+                let mut renderer = recording_renderer();
+                let mut executor = CommandExecutor::new();
+                render(&mut renderer, &doc, true);
+                let mut selection = Some(SelectionRange {
+                    anchor: TextPosition::new(caret, 0),
+                    focus: TextPosition::new(caret, 0),
+                });
+                let step = |doc: &mut WordDocument, from: usize, renderer: &mut _, label: &str| {
+                    let renderer: &mut CanvasRenderer<RecordingPainter> = renderer;
+                    renderer.set_incremental_dirty_from(from);
+                    renderer.invalidate_layout_from(from);
+                    render(renderer, doc, true);
+                    let mut fresh = recording_renderer();
+                    render(&mut fresh, doc, true);
+                    let count = doc.paragraph_count();
+                    let moved = format!("{first}..={last} before {before}");
+                    let label = format!("{moved}, caret {caret}, {redo_edits_again}: {label}");
+                    assert_eq!(
+                        caret_stops(renderer, count),
+                        caret_stops(&fresh, count),
+                        "{label}"
+                    );
+                    assert_eq!(registrations(renderer), registrations(&fresh), "{label}");
+                };
+                for _ in 0..2 {
+                    renderer.drop_document_cache();
+                    let edit = move |document: &mut WordDocument| {
+                        document.recording_by_comparison(&mut None, |document, _| {
+                            document.move_body_elements(first, last, before)
+                        })
+                    };
+                    let edit: Box<dyn Command> = if redo_edits_again {
+                        let edit = Box::new(move |document: &mut _, _: &mut _| edit(document));
+                        Box::new(DocumentEditCommand::new("move", edit))
+                    } else {
+                        Box::new(RunOnceEditCommand::new("move", move |document| {
+                            edit(document)
+                        }))
+                    };
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    executor.execute(edit, &mut ctx).expect("move");
+                    step(&mut doc, 0, &mut renderer, "move");
+                }
+                for undo in [true, true, false, true, false, false, true, true] {
+                    renderer.drop_document_cache();
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    let footprint = if undo {
+                        executor.undo_with_footprint(&mut ctx)
+                    } else {
+                        executor.redo_with_footprint(&mut ctx)
+                    };
+                    assert_eq!(
+                        footprint.expect("history"),
+                        Some(HistoryRenderFootprint::Structural)
+                    );
+                    let changed = executor.step_changed_paragraph(&doc).unwrap_or(caret);
+                    let label = if undo { "undo" } else { "redo" };
+                    step(&mut doc, changed.min(caret), &mut renderer, label);
+                }
+            }
+        }
+    }
+
+    /// What a pass resumes from holds the columns, which the section break
+    /// after it sets: they go when that changes.
+    #[test]
+    fn undoing_a_sections_columns_lays_its_text_out_over_the_page_again() {
+        let text = "one two three four five six seven eight nine ten ".repeat(6);
+        let text = format!("<w:r><w:t>{text}</w:t></w:r>");
+        for break_before_last in [false, true] {
+            let section = if break_before_last { "<w:sectPr/>" } else { "" };
+            let mut doc = load(&format!(
+                "<w:p>{text}</w:p><w:p><w:pPr>{section}</w:pPr>{text}</w:p><w:p>{text}</w:p>"
+            ));
+            doc.ensure_roundtrip_xml().expect("XML");
+            let mut renderer = recording_renderer();
+            let mut executor = CommandExecutor::new();
+            render(&mut renderer, &doc, false);
+            let before = registrations(&renderer);
+            let mut selection = None;
+            let edit = SnapshotEditCommand::new("columns", move |document| {
+                document.set_page_columns_in_section(break_before_last.then_some(0), 2, 20.0, false)
+            });
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            executor.execute(Box::new(edit), &mut ctx).expect("columns");
+            for undone in [false, true, false, true] {
+                renderer.drop_document_cache();
+                renderer.set_incremental_dirty_from(0);
+                renderer.invalidate_layout_from(0);
+                render(&mut renderer, &doc, false);
+                let laid_out = registrations(&renderer);
+                assert_eq!(
+                    laid_out == before,
+                    undone,
+                    "{break_before_last}: {laid_out:?}"
+                );
+                let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                if undone {
+                    executor.redo(&mut ctx).expect("redo");
+                } else {
+                    executor.undo(&mut ctx).expect("undo");
+                }
+            }
+        }
     }
 
     #[test]

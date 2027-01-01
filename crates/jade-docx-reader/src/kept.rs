@@ -272,9 +272,54 @@ impl KeptDocument {
         });
     }
 
+    /// The first block that `document` lays out otherwise than the kept one,
+    /// `None` when there is none.
+    pub fn first_change(&self, document: &Document) -> Option<usize> {
+        let current = document
+            .body
+            .as_ref()
+            .map_or(&[][..], |body| body.elements.as_slice());
+        let kept = self.blocks.as_deref().unwrap_or(&[]);
+        let same = kept
+            .iter()
+            .zip(current)
+            .take_while(|(kept, current)| kept.is(current, &Fresh::default()))
+            .count();
+        let blocks = (same < kept.len().max(current.len())).then_some(same);
+        let rest = first_block_laid_out_anew((*self.rest).clone(), &document.clone_without_body());
+        blocks.into_iter().chain(rest).min()
+    }
+
     pub fn document(&self) -> Document {
         let mut document = Document::default();
         self.put_back(&mut document, &Fresh::default());
         document
     }
+}
+
+/// The first block that `new` lays out otherwise than `old` although the block
+/// itself is the same. Both come without a body.
+fn first_block_laid_out_anew(mut old: Document, new: &Document) -> Option<usize> {
+    let same_section = |index: usize| {
+        let (old, new) = (old.sections.get(index), new.sections.get(index));
+        // Where the last one ends follows from the blocks.
+        old.zip(new)
+            .is_some_and(|(old, new)| old.start == new.start && old.properties == new.properties)
+    };
+    let changed = (0..old.sections.len().max(new.sections.len()))
+        .find(|&index| !same_section(index))
+        .map(|index| {
+            let start = |document: &Document| document.sections.get(index).map(|at| at.start);
+            start(&old).into_iter().chain(start(new)).min().unwrap_or(0)
+        });
+    let last_section = (old.default_section != new.default_section)
+        .then(|| new.sections.last().map_or(0, |section| section.start));
+    old.sections.clone_from(&new.sections);
+    old.default_section.clone_from(&new.default_section);
+    // These say where something stands in the blocks.
+    old.bookmarks.clone_from(&new.bookmarks);
+    old.toc_fields.clone_from(&new.toc_fields);
+    old.toc_entry_fields.clone_from(&new.toc_entry_fields);
+    let whole = (old != *new).then_some(0);
+    changed.into_iter().chain(last_section).chain(whole).min()
 }

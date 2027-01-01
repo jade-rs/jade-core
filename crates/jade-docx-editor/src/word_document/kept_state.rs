@@ -155,6 +155,8 @@ impl WordDocument {
         };
         kept.bytes += fresh.bytes;
         kept.story = Some(story.clone());
+        drop(kept);
+        self.keep_before_step(&story);
         story
     }
 

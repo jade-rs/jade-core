@@ -200,6 +200,7 @@ impl Command for SetDropCapCommand {
             }
         }
         raw_xml.finish(ctx, true);
+        ctx.document.note_drop_cap_edits(&edits);
         self.undo = Some(DropCapUndo {
             edits,
             raw_xml,

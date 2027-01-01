@@ -64,6 +64,7 @@ pub mod insert_table;
 pub mod insert_text;
 pub mod insert_text_box;
 pub mod insert_toc;
+mod listed_paragraphs_undo;
 pub mod merge_table_cells;
 pub mod paragraph_format;
 pub(crate) mod paragraph_property_sync;
@@ -255,6 +256,12 @@ pub trait Command {
     /// Whether it can take text or objects out of the document.
     fn takes_out_content(&self) -> bool {
         true
+    }
+
+    /// The selection it takes the text out of, when it takes out nothing else.
+    /// A caret stands for the text beside it.
+    fn deleted_text(&self) -> Option<SelectionRange> {
+        None
     }
 
     /// Whether it only takes out, and puts nothing in its place.
@@ -572,12 +579,13 @@ pub fn undo_preview(
 }
 
 /// Runs an undo or a redo as a whole: one that fails part-way leaves the
-/// document and the selection as they were.
+/// document and the selection as they were. Returns the first top-level body
+/// element the step says it changed.
 fn whole_step(
     ctx: &mut CommandContext<'_>,
     footprint: HistoryRenderFootprint,
     step: impl FnOnce(&mut CommandContext<'_>) -> CommandResult<()>,
-) -> CommandResult<()> {
+) -> CommandResult<Option<usize>> {
     ensure_roundtrip_xml(ctx)?;
     let selection = *ctx.selection;
     // A header or footer edit swaps its parts only once it knows it can.
@@ -589,8 +597,11 @@ fn whole_step(
         ctx.document.begin_step();
     }
     let result = step(ctx);
+    // Nothing tells what such a step changes.
+    let mut changed_from = copy.as_ref().map(|_| 0);
     if journaled {
-        ctx.document
+        changed_from = ctx
+            .document
             .end_step(result.is_ok())
             .map_err(CommandError::Custom)?;
     } else if let Some(copy) = copy.filter(|_| result.is_err()) {
@@ -599,7 +610,7 @@ fn whole_step(
     if result.is_err() {
         *ctx.selection = selection;
     }
-    result
+    result.map(|()| changed_from)
 }
 
 /// Applies `command`, its formatting edits recorded as tracked changes
@@ -715,6 +726,9 @@ pub struct CommandExecutor {
     caret_in_result: Option<TextPosition>,
     /// See [`CommandExecutor::discard_history`].
     discards_history: bool,
+    /// The first top-level body element that the last undo or redo says it
+    /// changed.
+    step_changed_from: Option<usize>,
 }
 
 impl CommandExecutor {
@@ -742,7 +756,12 @@ impl CommandExecutor {
             self.first_revision_id = Some(ctx.document.revision_id_counter());
             self.kept_before = ctx.document.kept_bytes();
         }
-        let comments = (command.takes_out_content() && !ctx.document.is_story_part)
+        let may_take_comments = command.takes_out_content()
+            && !ctx.document.is_story_part
+            && command
+                .deleted_text()
+                .is_none_or(|range| ctx.document.deletion_may_take_comments(range));
+        let comments = may_take_comments
             .then(|| ctx.document.comments_anchored())
             .flatten();
         let moved = takes_ranges_with_text(command.as_ref())
@@ -1354,15 +1373,32 @@ impl CommandExecutor {
         let undone = whole_step(ctx, footprint, |ctx| {
             keeping_recording(ctx, switches, |ctx| command.undo(ctx))
         });
-        if let Err(error) = undone {
-            self.undo_stack.push(entry);
-            return Err(error);
+        match undone {
+            Ok(changed_from) => self.step_changed_from = changed_from,
+            Err(error) => {
+                self.undo_stack.push(entry);
+                return Err(error);
+            }
         }
         entry.typing = None;
         self.redo_stack.push(entry);
         // What is typed after an undo is a step of its own.
         self.end_typing();
         Ok(Some(footprint))
+    }
+
+    /// The first paragraph that the last undo or redo can have laid out anew,
+    /// as far as its command says. A [`HistoryRenderFootprint::Structural`]
+    /// one can change text anywhere, so the selection does not tell where.
+    #[allow(
+        dead_code,
+        reason = "document-core compiles without the canvas selection path"
+    )]
+    pub(crate) fn step_changed_paragraph(&self, document: &WordDocument) -> Option<usize> {
+        // The element before the changed one can be drawn with it, as a border
+        // or a deleted mark asks.
+        let element = self.step_changed_from?.saturating_sub(1);
+        Some(document.surface_at_or_before_element(element))
     }
 
     /// Like [`redo`], but also returns the paragraph-level render footprint of
@@ -1391,9 +1427,12 @@ impl CommandExecutor {
                 tracking_formatting(ctx, |ctx| command.redo(ctx))
             })
         });
-        if let Err(error) = redone {
-            self.redo_stack.push(entry);
-            return Err(error);
+        match redone {
+            Ok(changed_from) => self.step_changed_from = changed_from,
+            Err(error) => {
+                self.redo_stack.push(entry);
+                return Err(error);
+            }
         }
         if command.should_record_history() {
             self.undo_stack.push(entry);

@@ -5705,6 +5705,11 @@ pub fn word_paragraphs_share_border_box(
     else {
         return false;
     };
+    // Defaults that turn every border off reach every paragraph. They make no
+    // box, and taking one for granted would tie the paragraphs to each other.
+    if borders.leave_no_mark() && lower_borders.leave_no_mark() {
+        return false;
+    }
     let matching_borders = borders == lower_borders
         || (word_layout_platform() == WordLayoutPlatform::Windows
             && [
@@ -8770,6 +8775,29 @@ mod tests {
             Some(&plain)
         ));
         assert!(!word_paragraphs_share_border_box(Some(&boxed), None));
+    }
+
+    #[test]
+    fn borders_that_leave_no_mark_make_no_box() {
+        use jade_docx_reader::document::ParagraphBorders;
+        let with_top = |val: &str, space| ParagraphProperties {
+            borders: Some(ParagraphBorders {
+                top: Some(BorderEdge {
+                    val: Some(val.to_string()),
+                    space,
+                    ..BorderEdge::default()
+                }),
+                ..ParagraphBorders::default()
+            }),
+            ..ParagraphProperties::default()
+        };
+        let share = |properties: &ParagraphProperties| {
+            word_paragraphs_share_border_box(Some(properties), Some(properties))
+        };
+        assert!(!share(&with_top("nil", None)));
+        assert!(!share(&with_top("none", Some(0))));
+        assert!(share(&with_top("none", Some(4))));
+        assert!(share(&with_top("single", None)));
     }
 
     fn doc_grid(grid_type: &str, line_pitch: Option<f32>, char_space: Option<f32>) -> DocGrid {

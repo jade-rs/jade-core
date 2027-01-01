@@ -667,8 +667,12 @@ impl DocumentParser {
         // at event time, so bookmarks nested inside tables / text boxes record
         // the enclosing top-level paragraph index (approximate). Consumers
         // that need precise nested coordinates should treat them as hints —
-        // the same trade-off we use for comment / footnote references.
-        let mut open_bookmarks: HashMap<String, (String, usize, usize, usize)> = HashMap::new();
+        // the same trade-off we use for comment / footnote references. The
+        // paragraph inside that element is counted in `nested_paragraphs`.
+        let mut open_bookmarks: HashMap<String, (String, usize, usize, usize, usize)> =
+            HashMap::new();
+        // The body element being read and how many paragraphs it has begun.
+        let mut nested_paragraphs = (0usize, 0usize);
         let mut paragraph_comment_ranges: Vec<CommentRange> = Vec::new();
         let mut paragraph_comment_markers: Vec<CommentMarker> = Vec::new();
         let mut revision_stack: Vec<RevisionMark> = Vec::new();
@@ -688,6 +692,12 @@ impl DocumentParser {
                             });
                         }
                         b"w:p" => {
+                            let element =
+                                document.body.as_ref().map_or(0, |body| body.elements.len());
+                            if nested_paragraphs.0 != element {
+                                nested_paragraphs = (element, 0);
+                            }
+                            nested_paragraphs.1 += 1;
                             current_paragraph_is_math_wrapper = false;
                             current_paragraph = Some(Paragraph {
                                 runs: Vec::new(),
@@ -1474,28 +1484,24 @@ impl DocumentParser {
                             current_run_text_box = None;
                             current_run_object_offsets.clear();
                             current_run_has_floating_object = false;
-                            let current_field = active_fields
-                                .iter()
-                                .rev()
-                                .find_map(|ctx| ctx.kind.clone().map(|kind| (kind, ctx)));
-                            current_run_field =
-                                current_field.as_ref().map(|(kind, _)| kind.clone());
-                            current_simple_wrapper_id = current_field
-                                .as_ref()
-                                .and_then(|(_, ctx)| ctx.simple_wrapper_id);
-                            current_run_sequence_result = current_field
-                                .as_ref()
-                                .and_then(|(_, ctx)| ctx.sequence_result_run);
-                            current_run_field_has_result =
-                                current_field.as_ref().is_some_and(|(_, ctx)| {
-                                    ctx.has_result_run
-                                        || ctx.has_result && ctx.works_out_its_result()
-                                });
-                            current_counter_code_units = current_field
-                                .as_ref()
-                                .map_or(0, |(_, ctx)| ctx.counter_code_units);
+                            // Outside a field, as nearly every run is, nothing
+                            // as large as a field's kind is copied.
+                            let current_field =
+                                active_fields.iter().rev().find(|ctx| ctx.kind.is_some());
+                            if current_field.is_some() || current_run_field.is_some() {
+                                current_run_field = current_field.and_then(|ctx| ctx.kind.clone());
+                            }
+                            current_simple_wrapper_id =
+                                current_field.and_then(|ctx| ctx.simple_wrapper_id);
+                            current_run_sequence_result =
+                                current_field.and_then(|ctx| ctx.sequence_result_run);
+                            current_run_field_has_result = current_field.is_some_and(|ctx| {
+                                ctx.has_result_run || ctx.has_result && ctx.works_out_its_result()
+                            });
+                            current_counter_code_units =
+                                current_field.map_or(0, |ctx| ctx.counter_code_units);
                             current_run_is_instruction_operand =
-                                current_field.is_some_and(|(_, ctx)| ctx.is_instruction_operand);
+                                current_field.is_some_and(|ctx| ctx.is_instruction_operand);
                             current_run_field_text.clear();
                             current_run_has_field_end = false;
                             current_run_has_carriage_return = false;
@@ -2436,6 +2442,11 @@ impl DocumentParser {
                         Self::parse_page_background_fill(e, &mut document);
                     }
                     b"w:p" => {
+                        let element = document.body.as_ref().map_or(0, |body| body.elements.len());
+                        if nested_paragraphs.0 != element {
+                            nested_paragraphs = (element, 0);
+                        }
+                        nested_paragraphs.1 += 1;
                         let props = Self::parse_para_id(e).map(|para_id| ParagraphProperties {
                             para_id: Some(para_id.into()),
                             ..ParagraphProperties::default()
@@ -2630,6 +2641,14 @@ impl DocumentParser {
                                 .as_ref()
                                 .map(|body| body.elements.len())
                                 .unwrap_or(0);
+                            let begun = if nested_paragraphs.0 == paragraph_index {
+                                nested_paragraphs.1
+                            } else {
+                                0
+                            };
+                            // Between paragraphs it starts the next one.
+                            let nested =
+                                begun.saturating_sub(usize::from(current_paragraph.is_some()));
                             open_bookmarks.insert(
                                 id,
                                 (
@@ -2639,6 +2658,7 @@ impl DocumentParser {
                                     current_paragraph
                                         .as_ref()
                                         .map_or(0, |paragraph| paragraph.runs.len()),
+                                    nested,
                                 ),
                             );
                         }
@@ -2647,8 +2667,13 @@ impl DocumentParser {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"w:id" {
                                 let id = String::from_utf8_lossy(&attr.value).to_string();
-                                if let Some((name, start_paragraph, start_offset, start_run)) =
-                                    open_bookmarks.remove(&id)
+                                if let Some((
+                                    name,
+                                    start_paragraph,
+                                    start_offset,
+                                    start_run,
+                                    start_nested,
+                                )) = open_bookmarks.remove(&id)
                                 {
                                     let end_paragraph = document
                                         .body
@@ -2687,6 +2712,12 @@ impl DocumentParser {
                                         end_paragraph,
                                         end_offset,
                                         end_run,
+                                        start_nested,
+                                        end_nested: if nested_paragraphs.0 == end_paragraph {
+                                            nested_paragraphs.1.saturating_sub(1)
+                                        } else {
+                                            0
+                                        },
                                     });
                                     if let Some(text) = inline_text {
                                         resolved_bookmark_text.entry(name).or_insert(text);

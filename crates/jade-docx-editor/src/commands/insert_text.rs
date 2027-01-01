@@ -1760,6 +1760,10 @@ impl Command for InsertTextCommand {
         "insert_text"
     }
 
+    fn deleted_text(&self) -> Option<SelectionRange> {
+        Some(self.range)
+    }
+
     fn is_deletion(&self) -> bool {
         self.text.is_empty()
     }
