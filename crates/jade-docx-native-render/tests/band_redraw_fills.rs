@@ -615,3 +615,22 @@ fn typing_directly_under_an_inline_table_repaints_its_bottom_border() {
         assert_eq!(taken > 0, compact, "row height {height}");
     }
 }
+
+#[test]
+fn typing_on_a_wrapped_line_with_right_margin_erasure_keeps_the_band() {
+    let body = format!(
+        "{}{}{}",
+        text_paragraph("", "0 Body text before, gypsy"),
+        table("D9E2F3", 2, 360, 0),
+        text_paragraph("", &"a".repeat(95))
+    );
+    let bytes = package(&body, "");
+    let edits = [
+        Edit::Insert("a"),
+        Edit::Insert("a"),
+        Edit::Delete(1),
+        Edit::Delete(1),
+    ];
+    let taken = check_edits("right margin", &bytes, 5, &edits);
+    assert_eq!(taken, edits.len() as u64);
+}

@@ -3253,6 +3253,21 @@ where
             .map_err(PainterError::into_js_value)
     }
 
+    fn measure_turned_font_box(
+        &self,
+        font_descriptor: &str,
+    ) -> Result<Option<(f64, f64)>, Self::Error> {
+        self.set_font(font_descriptor);
+        let metrics = self
+            .context
+            .measure_text_metrics(super::VERTICAL_METRICS_SAMPLE)
+            .map_err(PainterError::into_js_value)?;
+        Ok(Some((
+            metrics.font_bounding_box_ascent,
+            metrics.font_bounding_box_descent,
+        )))
+    }
+
     fn measure_text(&self, text: &str, font_descriptor: &str) -> Result<f64, Self::Error> {
         let mut cache = self.cache.borrow_mut();
         cache.measure_with(self, text, font_descriptor)
@@ -3840,6 +3855,16 @@ where
         result
     }
 
+    /// Tables do not carry [`Options`] to the functions that paint them, so
+    /// what those need is kept here. A render takes it before its first table,
+    /// which may be one in a text box that no options reach.
+    pub(super) fn take_table_view_options(&self, options: &Options) {
+        self.table_render_changes.set(options.render_changes);
+        ROW_REVISION_VIEW.with(|view| view.set((options.render_changes, options.render_original)));
+        self.table_show_formatting_marks
+            .set(options.shown_formatting_marks().paragraph_marks);
+    }
+
     fn render_table_with_numbering_untagged(
         &mut self,
         table: &Table,
@@ -3849,12 +3874,7 @@ where
         body_element_index: usize,
     ) -> Result<(), JsValue> {
         let measure_keep_next_prefix = std::mem::take(&mut self.keep_next_table_prefix);
-        // 表の描画は本文と経路が分かれていて Options を持ち回っていない。
-        // 描く関数から見えるように、ここで置いておく。
-        self.table_render_changes.set(options.render_changes);
-        ROW_REVISION_VIEW.with(|view| view.set((options.render_changes, options.render_original)));
-        self.table_show_formatting_marks
-            .set(options.shown_formatting_marks().paragraph_marks);
+        self.take_table_view_options(options);
         if table.rows.is_empty() {
             return Ok(());
         }
@@ -22687,7 +22707,9 @@ fn prepare_row_layout<P: Painter<Error: PainterError>>(
         .map(|(cell, _)| cell.height)
         .reduce(f64::max);
     let height = resolve_row_height(
-        horizontal_height.unwrap_or(windows_turned_cell_pitch(config.line_height)),
+        horizontal_height.unwrap_or(jade_docx_layout::line_metrics::windows_turned_cell_pitch(
+            config.line_height,
+        )),
         config.line_height,
         row,
         &cells,
@@ -26176,7 +26198,7 @@ fn layout_paragraph_with_table_context<P: Painter<Error: PainterError>>(
             let upright =
                 matches!(dir, TextDirection::TbRlV | TextDirection::TbLrV) && !windows_turn;
             let column_pitch = if windows_turn {
-                windows_turned_cell_pitch(line_height)
+                jade_docx_layout::line_metrics::windows_turned_cell_pitch(line_height)
             } else {
                 line_height
             };
@@ -27237,12 +27259,6 @@ fn windows_upright_table_glyph(direction: TextDirection, text: &str) -> bool {
     direction == TextDirection::TbRlV
         && jade_docx_layout::line_wrap::classify_script(text)
             == jade_docx_layout::line_wrap::ScriptCategory::EastAsia
-}
-
-fn windows_turned_cell_pitch(line_height: f64) -> f64 {
-    // The Windows Word vertical track has extra leading compared with its
-    // horizontal single-spaced line, across the measured Arial sizes.
-    line_height * 1.0275
 }
 
 fn direction_uses_rotated_columns(direction: TextDirection, section: bool) -> bool {

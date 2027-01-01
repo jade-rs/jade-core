@@ -982,6 +982,14 @@ const WRAP_CACHE_MAX_CAPACITY: usize = 32768;
 /// owned cluster buffers, so keeping thousands of edited versions can consume
 /// gigabytes even when the document itself contains only one paragraph.
 const WRAP_CACHE_BYTE_CAPACITY: usize = 64 * 1024 * 1024;
+/// The payload budget grows with the document up to this. A whole-document
+/// layout visits the paragraphs in the same order each time, so a budget one
+/// entry too small for the document evicts every entry before its next use.
+const WRAP_CACHE_MAX_BYTE_CAPACITY: usize = 256 * 1024 * 1024;
+/// Payload budget for each paragraph of the document. About a third of it is
+/// room the lines' buffers never fill: trimming them costs a reallocation for
+/// each line of a layout.
+const WRAP_CACHE_BYTES_PER_PARAGRAPH: usize = 36 * 1024;
 const HF_EDIT_LINE_HEIGHT: f64 = 20.0;
 const SELECTION_FILL_STYLE: &str = "rgba(88, 79, 232, 0.20)";
 const SELECTION_EDGE_STYLE: &str = "rgba(88, 79, 232, 0.78)";
@@ -3391,6 +3399,16 @@ impl ParagraphWrapCache {
                 .reserve(capacity - self.entries.len().min(capacity));
             self.capacity = capacity;
         }
+    }
+
+    /// Grows the payload budget for a document of `paragraphs`; never
+    /// shrinks it.
+    fn ensure_byte_capacity_for(&mut self, paragraphs: usize) {
+        self.byte_capacity = self.byte_capacity.max(
+            paragraphs
+                .saturating_mul(WRAP_CACHE_BYTES_PER_PARAGRAPH)
+                .min(WRAP_CACHE_MAX_BYTE_CAPACITY),
+        );
     }
 
     /// Attempts to retrieve cached wrap results.
@@ -14828,7 +14846,7 @@ where
             return Ok(sample);
         }
 
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         let metrics = self.host.measure_text_metrics(VERTICAL_METRICS_SAMPLE)?;
         let ascent = metrics.font_bounding_box_ascent;
         let descent = metrics.font_bounding_box_descent;
@@ -14899,16 +14917,17 @@ where
         changed
     }
 
-    /// [`Self::set_font_if_changed`] against the host rather than a painter.
+    /// Applies the font a measurement needs to the host.
     ///
     /// Measurement runs before anything is painted and must work on a host
     /// with no canvas, so it cannot go through [`CanvasRenderHost::painter`].
-    fn set_host_font_if_changed(&self, font_descriptor: &str) -> bool {
-        let changed = self.record_font_if_changed(font_descriptor);
-        if changed {
-            self.host.set_font(font_descriptor);
-        }
-        changed
+    /// It sets the font even when the record says it is active already: a font
+    /// set between a painter's `save` and `restore` is recorded but gone, and a
+    /// width taken in the font left behind would stay in the measure cache.
+    /// Only a text missing from that cache gets here.
+    fn set_host_font(&self, font_descriptor: &str) {
+        self.record_font_if_changed(font_descriptor);
+        self.host.set_font(font_descriptor);
     }
 
     #[inline]
@@ -16493,6 +16512,9 @@ where
             || self.rendering_header_footer_story
             || self.rendering_note_story
             || self.rendering_page_footnotes
+            // A page walked only for its layout keeps the pixels it has:
+            // another rule would go over the objects in front of the text.
+            || !(self.current_page_cleared_whole || self.band_redraw_clip_active)
         {
             return;
         }
@@ -18969,6 +18991,16 @@ where
             return None;
         };
 
+        // An overflowing line clears the right margin under its device-aligned
+        // line clip. Include those rows before checking neighbours and objects,
+        // or a one-pixel overhang forces a page repaint on every subsequent key.
+        // A join has its own retained/removed line bounds; keep its old guard.
+        let overflow_erasure = layout.overflow_erasure.map(|(top, bottom)| {
+            (
+                layout.start_y + top - layout.start_page_offset_y,
+                layout.start_y + bottom - layout.start_page_offset_y,
+            )
+        });
         let (local_top, local_bottom) = match trailing_join {
             Some(candidate) if retains_edited_line && candidate.page == page => {
                 (candidate.local_top, candidate.local_bottom)
@@ -18978,7 +19010,12 @@ where
                 local_bottom.max(removed.local_bottom),
             ),
             Some(_) => return None,
-            None => (local_top, local_bottom),
+            None => match overflow_erasure {
+                Some((top, bottom)) if top >= 0.0 && bottom <= self.page_height => {
+                    (local_top.min(top), local_bottom.max(bottom))
+                }
+                _ => (local_top, local_bottom),
+            },
         };
 
         // An empty paragraph has a placeholder line, not measured text ink.
@@ -19126,11 +19163,7 @@ where
         }
         // The erasure behind a line of it that overflowed the right edge
         // follows that line's clip; the part past the band would stay.
-        if layout.overflow_erasure.is_some_and(|(top, bottom)| {
-            let top = layout.start_y + top - layout.start_page_offset_y;
-            let bottom = layout.start_y + bottom - layout.start_page_offset_y;
-            top < clip_top || bottom > clip_bottom
-        }) {
+        if overflow_erasure.is_some_and(|(top, bottom)| top < clip_top || bottom > clip_bottom) {
             self.band_redraw_fallback_ink_overflow
                 .set(self.band_redraw_fallback_ink_overflow.get() + 1);
             return None;
@@ -21402,9 +21435,9 @@ where
         let desired = paragraph_count
             .saturating_add(paragraph_count / 8 + 64) // headroom for headers/footers/notes
             .clamp(WRAP_CACHE_FLOOR_CAPACITY, WRAP_CACHE_MAX_CAPACITY);
-        self.paragraph_wrap_cache
-            .borrow_mut()
-            .ensure_capacity(desired);
+        let mut cache = self.paragraph_wrap_cache.borrow_mut();
+        cache.ensure_capacity(desired);
+        cache.ensure_byte_capacity_for(paragraph_count);
     }
 
     /// Renders a document while taking the optional numbering part into
@@ -22350,6 +22383,7 @@ where
         }
         self.document_east_asian_rules = new_east_asian_rules;
         self.record_page_section(self.current_page_number);
+        self.take_table_view_options(options);
         // Reset the margin line-number run at the start of each full render pass.
         self.line_number_counter = 0;
         self.line_number_page = 0;
@@ -41491,6 +41525,21 @@ where
             // Asked per line, on the page the line landed on: a paragraph
             // that starts on a page this render skips and breaks onto one it
             // draws has its lines drawn, clip and marks with the text.
+            // The conservative band cull keeps nearby lines for marks and
+            // borders. Only the glyphs below are inside this exact line clip.
+            // Still record their commands for a later full-page replay.
+            let glyphs_clipped_out = self.band_redraw_clip_active
+                && !self.band_redraw_escalate
+                && !self.band_redraw_in_edited_paragraph
+                && !self.rendering_header_footer_story
+                && self.band_redraw_plan.is_some_and(|plan| {
+                    let (band_top, _) = Self::device_aligned_vertical_clip_rect_for_dpr(
+                        plan.local_top,
+                        plan.local_bottom,
+                        self.host.device_pixel_ratio(),
+                    );
+                    self.current_page_number == plan.page && clip_top + clip_height < band_top
+                });
             let draw_enabled = self.should_draw_current_page_for_render();
             if draw_enabled {
                 context.save();
@@ -41975,19 +42024,21 @@ where
                         glyph_steps,
                     );
                 }
-                self.draw_planned_text(
-                    &context,
-                    *start_x,
-                    text_y,
-                    &text_style,
-                    (
-                        &prepared.segment.text,
-                        style.resolved.as_ref(),
-                        prepared.has_soft_hyphen,
-                    ),
-                    glyph_steps,
-                )
-                .map_err(PainterError::into_js_value)?;
+                if !glyphs_clipped_out {
+                    self.draw_planned_text(
+                        &context,
+                        *start_x,
+                        text_y,
+                        &text_style,
+                        (
+                            &prepared.segment.text,
+                            style.resolved.as_ref(),
+                            prepared.has_soft_hyphen,
+                        ),
+                        glyph_steps,
+                    )
+                    .map_err(PainterError::into_js_value)?;
+                }
                 // Paint the line-end hyphen in the final cluster's run style.
                 if let (Some(hyphen), Some(last_step), true) = (
                     wrapped_line.hyphen,
@@ -58709,7 +58760,9 @@ where
             && self.styles_part.as_deref() == document.styles_part.as_ref()
             && self.theme_part.as_deref() == document.loaded_theme_part().as_ref();
         if !unchanged {
-            self.install_style_context(document);
+            if !self.take_added_styles(document) {
+                self.install_style_context(document);
+            }
         } else {
             // Only the caches keyed on what was compared above survive. The
             // paragraph layout and paint caches replay on a content hash
@@ -58721,6 +58774,40 @@ where
             self.clear_painted_paragraphs();
             self.skip_change_detection_once();
         }
+    }
+
+    /// Installs styles that only gained or lost whole definitions since the
+    /// last sync: the first footnote, header or table of a document brings
+    /// its style along, and undo takes it out again. Every style the text
+    /// already used still resolves to the same properties, so the measured
+    /// text and the wrapped lines, which are keyed by resolved properties,
+    /// stay. Returns whether the change was one of those.
+    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
+        let only_added = self
+            .synced_layout_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.matches(document))
+            && self.theme_part.as_deref() == document.loaded_theme_part().as_ref()
+            && match (self.styles_part.as_deref(), &document.styles_part) {
+                (Some(old), Some(new)) => {
+                    new.only_adds_styles_to(old) || old.only_adds_styles_to(new)
+                }
+                _ => false,
+            };
+        if !only_added {
+            return false;
+        }
+        self.styles_part = document.styles_part.clone().map(Rc::new);
+        // A paragraph, run or table could name the style before it existed.
+        self.effective_run_properties_cache.borrow_mut().clear();
+        self.paragraph_font_cache.borrow_mut().clear();
+        self.line_height_plan_cache.borrow_mut().clear();
+        self.table_autofit_cache.borrow_mut().clear();
+        self.line_number_run_properties = None;
+        self.clear_paragraph_layout_cache();
+        self.clear_paragraph_render_cache();
+        self.skip_change_detection_once();
+        true
     }
 
     /// Installs what a render takes from a loaded document besides the body
@@ -61989,7 +62076,7 @@ where
                 return Ok(width);
             }
         }
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         self.host.measure_text_width(text)
     }
 }
@@ -62101,7 +62188,7 @@ where
             return Ok(overhang);
         }
 
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         let metrics = self.host.measure_text_metrics(text)?;
         let advance = self.measure_text_cached(text, font_descriptor)?;
         let overhang = metrics.actual_bounding_box_right - advance;
@@ -62117,7 +62204,7 @@ where
     }
 
     fn measure_line_box_height(&self, font_descriptor: &str) -> Result<Option<f64>, Self::Error> {
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         self.font_line_box_height_cached(font_descriptor)
     }
 
@@ -62125,7 +62212,7 @@ where
         &self,
         font_descriptor: &str,
     ) -> Result<Option<(f64, f64)>, Self::Error> {
-        self.set_host_font_if_changed(font_descriptor);
+        self.set_host_font(font_descriptor);
         self.font_vertical_metrics_cached(font_descriptor, 0.0, 0.0)
             .map(Some)
     }
@@ -66608,6 +66695,42 @@ mod tests {
     }
 
     #[test]
+    fn band_includes_previous_right_margin_erasure_within_page() {
+        let model = WordDocument::from_document(doc_with_paragraph_texts(&["long word"]));
+        let document = model.document.as_ref().unwrap();
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(document),
+                &Options::default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        renderer.set_incremental_dirty_from(0);
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
+        let plan = || renderer.compute_band_redraw_plan(document, Some(&model), None);
+        let original =
+            plan().unwrap_or_else(|| panic!("plain line: {:?}", renderer.band_redraw_stats()));
+        let record_erasure = |bottom: f64| {
+            let mut cache = renderer.paragraph_layout_cache.borrow_mut();
+            let mut layout = cache.get_entry(0).unwrap().clone();
+            let origin = layout.start_y - layout.start_page_offset_y;
+            layout.overflow_erasure = Some((original.local_top - origin, bottom - origin));
+            cache.insert(0, layout);
+        };
+        let bottom = original.local_bottom.ceil() + 2.0;
+        record_erasure(bottom);
+        assert!(plan().expect("include erasure").local_bottom >= bottom);
+        record_erasure(renderer.page_height + 1.0);
+        assert!(plan().is_none());
+    }
+
+    #[test]
     fn band_ink_guard_preserves_late_page_roundoff() {
         // Page 300 of the IME reproduction: cached absolute coordinates lose
         // 3.8e-11 px when translated back to page-local coordinates. The ink is
@@ -67568,6 +67691,72 @@ mod tests {
         );
         assert!(after.hits > before.hits);
         assert_eq!(layout_extent(&renderer), lines);
+    }
+
+    #[test]
+    fn a_measurement_sets_its_font_again_after_a_painter_restore() {
+        use jade_docx_layout::layout_cache::TextMeasurer;
+        let (renderer, painter) = recording_renderer();
+        TextMeasurer::measure_text(&renderer, "a", "bold 10pt serif").unwrap();
+        renderer.host.painter().save();
+        TextMeasurer::measure_text(&renderer, "a", "10pt serif").unwrap();
+        // The painter is back in the bold font, whatever was recorded.
+        renderer.host.painter().restore();
+        let before = painter.ops().len();
+        TextMeasurer::measure_text(&renderer, "b", "10pt serif").unwrap();
+        assert!(painter.ops()[before..].iter().any(|op| matches!(
+            op,
+            jade_painter::recording::Op::SetFont(font) if font == "10pt serif"
+        )));
+    }
+
+    #[test]
+    fn a_style_added_or_removed_keeps_the_wrapped_lines_of_other_text() {
+        let model = styled_word_document(24);
+        let mut with_note_style = model.clone();
+        with_note_style.styles_part = Some(
+            StylesPart::from_xml(
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="24"/></w:rPr></w:style>
+                  <w:style w:type="paragraph" w:styleId="Big"><w:name w:val="Big"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="48"/></w:rPr></w:style>
+                </w:styles>"#,
+            )
+            .unwrap(),
+        );
+        let (mut renderer, _) = recording_renderer();
+        render_synced(&mut renderer, &model);
+        let lines = layout_extent(&renderer);
+        for next in [&with_note_style, &model] {
+            let before = renderer.paragraph_wrap_cache_stats().misses;
+            render_synced(&mut renderer, next);
+            assert_eq!(renderer.paragraph_wrap_cache_stats().misses, before);
+            assert_eq!(layout_extent(&renderer), lines);
+        }
+
+        // Text that named the style before it existed takes it up.
+        let name_style = |model: &WordDocument| {
+            let mut model = model.clone();
+            let document = Rc::make_mut(model.document.as_mut().unwrap());
+            let BodyElement::Paragraph(paragraph) =
+                &mut document.body.as_mut().unwrap().elements[3]
+            else {
+                panic!("paragraph");
+            };
+            paragraph
+                .properties
+                .get_or_insert_with(Default::default)
+                .style = Some("Big".into());
+            model
+        };
+        let (named, styled) = (name_style(&model), name_style(&with_note_style));
+        for next in [&named, &styled, &named] {
+            render_synced(&mut renderer, next);
+            let mut fresh = recording_renderer().0;
+            render_synced(&mut fresh, next);
+            assert_eq!(layout_extent(&renderer), layout_extent(&fresh));
+        }
+        render_synced(&mut renderer, &styled);
+        assert_ne!(layout_extent(&renderer), lines);
     }
 
     #[test]
@@ -75972,6 +76161,45 @@ mod tests {
         assert!(first.top < second.top, "{lines:?}");
         assert!(other_cell.start_x > first.start_x, "{lines:?}");
         assert_eq!(renderer.table_layouts.len(), 1);
+    }
+
+    #[test]
+    fn a_text_box_table_shows_its_marks_from_the_first_render() {
+        use jade_docx_reader::document::{TableCell, TableRow};
+        let mut text_box = page_anchored_text_box(None, Vec::new());
+        text_box.height_px = Some(180.0);
+        text_box.blocks = vec![BodyElement::Table(Box::new(Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell {
+                    blocks: vec![BodyElement::from_paragraph(band_test_paragraph(vec![
+                        text_box_run("甲", None),
+                    ]))],
+                    ..Default::default()
+                }],
+                ..TableRow::default()
+            }],
+            ..Table::default()
+        }))];
+        let mut host = build_run(None);
+        host.text_box = Some(text_box);
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(band_test_paragraph(vec![host]))],
+            }),
+            ..Document::default()
+        };
+        let marks = |show| {
+            let (mut renderer, painter) = recording_renderer();
+            let options = Options {
+                show_formatting_marks: show,
+                ..Options::default()
+            };
+            renderer.render(&document, &options).unwrap();
+            painted_at(&painter.ops(), &["\u{21b5}", "\u{21b2}", "\u{00b6}"]).len()
+        };
+        assert_eq!(marks(false), 0);
+        // The cell's mark and the paragraph's that holds the box.
+        assert_eq!(marks(true), 2);
     }
 
     #[test]

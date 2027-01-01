@@ -1081,24 +1081,55 @@ impl DocumentParser {
     /// `w:type="nil"` forces a zero margin regardless of `w:w`. Percentage
     /// margins are uncommon and currently ignored (treated as absent).
     fn cell_margin_value(attributes: Attributes<'_>) -> Option<f32> {
-        let mut width: Option<f32> = None;
-        let mut width_type: Option<String> = None;
+        let mut width = None;
+        let mut width_type = None;
         for attr in attributes.flatten() {
+            let value = || Some(String::from_utf8_lossy(&attr.value).into_owned());
             match attr.key.as_ref() {
-                b"w:w" => {
-                    width = Self::table_twips(String::from_utf8_lossy(&attr.value).trim());
-                }
-                b"w:type" => {
-                    width_type = Some(String::from_utf8_lossy(&attr.value).trim().to_string());
-                }
+                b"w:w" => width = value(),
+                b"w:type" => width_type = value(),
                 _ => {}
             }
         }
-        match width_type.as_deref() {
+        Self::cell_margin_points(width.as_deref(), width_type.as_deref())
+    }
+
+    fn cell_margin_points(width: Option<&str>, width_type: Option<&str>) -> Option<f32> {
+        match width_type.map(str::trim) {
             Some("nil") => Some(0.0),
             Some("pct") => None,
-            _ => width.map(|value| value / 20.0),
+            _ => Self::table_twips(width?.trim()).map(|value| value / 20.0),
         }
+    }
+
+    /// The edges a `w:tblCellMar` or `w:tcMar` element of an edited document
+    /// sets, read as a load reads them; `None` when it sets none.
+    pub fn cell_margins_of_element(
+        element: &crate::docx_xml::XmlElement,
+    ) -> Option<crate::document::TableCellMargins> {
+        let mut margins = crate::document::TableCellMargins::default();
+        for node in &element.children {
+            let crate::docx_xml::XmlNode::Element(edge) = node else {
+                continue;
+            };
+            let attribute = |name: &str| {
+                edge.attributes
+                    .iter()
+                    .find(|attribute| attribute.name == name)
+                    .map(|attribute| attribute.value.as_str())
+            };
+            let value = Self::cell_margin_points(attribute("w:w"), attribute("w:type"));
+            match edge.name.as_str() {
+                "w:top" => margins.top = value,
+                "w:bottom" => margins.bottom = value,
+                "w:left" => margins.left = value,
+                "w:right" => margins.right = value,
+                "w:start" => margins.start = value,
+                "w:end" => margins.end = value,
+                _ => {}
+            }
+        }
+        (!margins.is_empty()).then_some(margins)
     }
 
     /// Converts `w:tblCellSpacing` to points. The element shares the common

@@ -159,7 +159,42 @@ impl PartialEq for StylesPart {
     }
 }
 
+/// Adds `id` at the end of document order. Reading a part again, as an edit
+/// that adds a style does, lists each id once.
+fn push_last(order: &mut Vec<String>, id: &str) {
+    order.retain(|other| other != id);
+    order.push(id.to_owned());
+}
+
 impl StylesPart {
+    /// Whether this part is `base` with zero or more styles added: every
+    /// style of `base` is defined as it was there, and the document defaults
+    /// and the default paragraph style are the same.
+    pub fn only_adds_styles_to(&self, base: &Self) -> bool {
+        fn holds<V: PartialEq>(all: &HashMap<String, V>, some: &HashMap<String, V>) -> bool {
+            some.iter().all(|(id, style)| all.get(id) == Some(style))
+        }
+        fn in_order(all: &[String], some: &[String]) -> bool {
+            let mut all = all.iter();
+            some.iter().all(|id| all.any(|other| other == id))
+        }
+        holds(&self.paragraph_styles, &base.paragraph_styles)
+            && holds(&self.character_styles, &base.character_styles)
+            && holds(&self.table_paragraph_styles, &base.table_paragraph_styles)
+            && holds(
+                &self.table_cell_margin_styles,
+                &base.table_cell_margin_styles,
+            )
+            && holds(&self.table_styles, &base.table_styles)
+            && in_order(&self.paragraph_style_order, &base.paragraph_style_order)
+            && in_order(&self.table_style_order, &base.table_style_order)
+            && self.doc_default_run_properties == base.doc_default_run_properties
+            && self.doc_default_paragraph_properties == base.doc_default_paragraph_properties
+            && self.levels_without_indent == base.levels_without_indent
+            && self.normal_named_paragraph_styles == base.normal_named_paragraph_styles
+            && self.default_paragraph_style_id() == base.default_paragraph_style_id()
+    }
+
     /// Creates an empty `StylesPart`. Useful when the package omits
     /// `word/styles.xml` but we still want a neutral default to avoid
     /// conditional logic downstream.
@@ -462,6 +497,24 @@ impl StylesPart {
                         == Some(requested_key.as_str())
             })
             .map(|style| style.style_id.as_str())
+    }
+
+    /// The id of the style a table whose `w:tblStyle` is `named` shows: the
+    /// style with exactly that id, or the package's default table style. Word
+    /// does not look a `w:tblStyle` up by the style's name.
+    pub fn table_style_id_in_use(&self, named: Option<&str>) -> Option<&str> {
+        named
+            .and_then(|id| self.table_styles.get(id.trim()))
+            .map(|style| style.style_id.as_str())
+            .or_else(|| self.default_table_style_id())
+    }
+
+    /// What [`Self::table_style_id_in_use`] shows.
+    pub fn table_style_in_use(&self, named: Option<&str>) -> Option<TableStyleDisplay> {
+        named
+            .filter(|id| self.table_styles.contains_key(id.trim()))
+            .and_then(|id| self.resolve_table_style(id))
+            .or_else(|| self.default_table_style())
     }
 
     /// Returns the id of the table style marked `w:default="1"` ("Normal
@@ -2116,10 +2169,9 @@ impl StylesPart {
                                     .as_deref()
                                     .is_some_and(|name| name.eq_ignore_ascii_case("Normal"))
                             {
-                                self.normal_named_paragraph_styles
-                                    .push(style.style_id.clone());
+                                push_last(&mut self.normal_named_paragraph_styles, &style.style_id);
                             }
-                            self.paragraph_style_order.push(style.style_id.clone());
+                            push_last(&mut self.paragraph_style_order, &style.style_id);
                             self.paragraph_styles.insert(style.style_id.clone(), style);
                         } else if state.in_character_style {
                             self.character_styles.insert(style.style_id.clone(), style);

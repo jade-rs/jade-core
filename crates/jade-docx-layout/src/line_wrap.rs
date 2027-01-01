@@ -9921,6 +9921,7 @@ pub fn project_cell_text_turned<C: LineWrapContext>(
     let mut column_widths = Vec::new();
     let mut glyph_style: Option<Rc<ResolvedRunStyle>> = None;
     let mut glyph_properties: Option<Rc<RunProperties>> = None;
+    let mut turned_font_box: Option<(String, Option<(f64, f64)>)> = None;
     for (column_index, column) in wrapped.iter_mut().enumerate() {
         let mut column_pitch = None;
         let offset = start_indent + style.line_indent(column_index);
@@ -9950,17 +9951,43 @@ pub fn project_cell_text_turned<C: LineWrapContext>(
                 let resolved = glyph_style.as_ref().expect("resolved turned run");
                 let (descriptor, _, _) = resolved
                     .descriptor_key_for_grapheme(&cluster.text, classify_script(&cluster.text));
-                if windows {
-                    let pitch = crate::line_metrics::windows_word_turned_cell_pitch_px(descriptor)
-                        .unwrap_or(line_height);
-                    column_pitch = Some(column_pitch.map_or(pitch, |prior: f64| prior.max(pitch)));
-                }
-                if let (Some(layout), Some((ascent, descent))) = (
-                    cluster.layout.as_mut(),
-                    crate::line_metrics::word_vertical_glyph_metrics_px(descriptor),
-                ) {
+                let known = crate::line_metrics::word_vertical_glyph_metrics_px(descriptor);
+                let measured = if windows && known.is_none() {
+                    if turned_font_box
+                        .as_ref()
+                        .is_none_or(|(font, _)| font != descriptor)
+                    {
+                        let font_box = ctx.measure_turned_font_box(descriptor)?.filter(|(a, d)| {
+                            a.is_finite() && d.is_finite() && *a > 0.0 && *d >= 0.0
+                        });
+                        turned_font_box = Some((descriptor.to_string(), font_box));
+                    }
+                    turned_font_box.as_ref().and_then(|(_, font_box)| *font_box)
+                } else {
+                    None
+                };
+                if let (Some(layout), Some((ascent, descent))) =
+                    (cluster.layout.as_mut(), known.or(measured))
+                {
                     layout.font_ascent = Some(ascent);
                     layout.font_descent = Some(descent);
+                }
+                if windows {
+                    let pitch = crate::line_metrics::windows_word_turned_cell_pitch_px(descriptor)
+                        .unwrap_or_else(|| {
+                            // `line_height` does not come from this face, so the
+                            // column has to hold the box the baseline is placed
+                            // by, or the text leaves the column.
+                            measured.filter(|_| !style.exact_line_spacing).map_or(
+                                line_height,
+                                |(ascent, descent)| {
+                                    line_height.max(crate::line_metrics::windows_turned_cell_pitch(
+                                        ascent + descent,
+                                    ))
+                                },
+                            )
+                        });
+                    column_pitch = Some(column_pitch.map_or(pitch, |prior: f64| prior.max(pitch)));
                 }
                 let last = index + 1 == count;
                 lines.push(WrappedLine {
@@ -11438,6 +11465,14 @@ pub trait LineWrapContext {
         _text: &str,
         _font_descriptor: &str,
     ) -> Result<Option<f64>, Self::Error> {
+        Ok(None)
+    }
+    /// Optional font box, its ascent and descent, of a face Word's metrics
+    /// are not known for. Only turned Windows cell columns ask for it.
+    fn measure_turned_font_box(
+        &self,
+        _font_descriptor: &str,
+    ) -> Result<Option<(f64, f64)>, Self::Error> {
         Ok(None)
     }
     /// Measures a glyph cell used along the vertical stacking axis. Horizontal
@@ -24380,6 +24415,7 @@ mod tests {
         width_per_grapheme: f64,
         vertical_width_per_grapheme: Option<f64>,
         upright_advance: Option<f64>,
+        turned_font_box: Option<(f64, f64)>,
         measurements: Rc<RefCell<Vec<String>>>,
     }
 
@@ -24400,6 +24436,7 @@ mod tests {
                 width_per_grapheme,
                 vertical_width_per_grapheme: None,
                 upright_advance: None,
+                turned_font_box: None,
                 measurements: Rc::new(RefCell::new(Vec::new())),
             }
         }
@@ -24436,6 +24473,13 @@ mod tests {
             _font_descriptor: &str,
         ) -> Result<Option<f64>, Self::Error> {
             Ok(self.upright_advance)
+        }
+
+        fn measure_turned_font_box(
+            &self,
+            _font_descriptor: &str,
+        ) -> Result<Option<(f64, f64)>, Self::Error> {
+            Ok(self.turned_font_box)
         }
 
         fn measure_text_for_vertical_stack(
@@ -29036,6 +29080,57 @@ mod tests {
             .map(|c| (c.start, c.end, c.width))
             .collect::<Vec<_>>();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_turned_windows_column_holds_the_box_of_a_face_without_known_metrics() {
+        use crate::line_metrics::{windows_turned_cell_pitch, WordLayoutPlatform};
+        let text = "あいうえ";
+        let widths = |word_platform, exact_line_spacing, font_box| {
+            let mut ctx = TestContext::new(10.0);
+            ctx.turned_font_box = font_box;
+            let style = ParagraphStyle {
+                word_platform,
+                exact_line_spacing,
+                ..Default::default()
+            };
+            let result = layout_cell_text_turned(
+                &ctx,
+                text,
+                &[make_run(text)],
+                0,
+                Some(20.0),
+                20.0,
+                0.0,
+                &style,
+            )
+            .unwrap();
+            if let Some(&pitch) = result.layout.column_widths.first() {
+                if let (Some((ascent, descent)), false) = (font_box, exact_line_spacing) {
+                    // The box stays inside the column on both sides.
+                    for (clockwise, before, after) in
+                        [(true, descent, ascent), (false, ascent, descent)]
+                    {
+                        let baseline = wrapped_line_turned_baseline_offset(
+                            &result.layout.lines[0],
+                            pitch,
+                            clockwise,
+                        )
+                        .unwrap();
+                        assert!(baseline >= before && baseline + after <= pitch);
+                    }
+                }
+            }
+            result.layout.column_widths
+        };
+        let windows = WordLayoutPlatform::Windows;
+        let pitch = windows_turned_cell_pitch(23.0);
+        assert_eq!(widths(windows, false, Some((18.0, 5.0))), [pitch, pitch]);
+        // A smaller box, exact spacing or no box at all keeps the line height.
+        assert_eq!(widths(windows, false, Some((12.0, 4.0))), [20.0, 20.0]);
+        assert_eq!(widths(windows, true, Some((18.0, 5.0))), [20.0, 20.0]);
+        assert_eq!(widths(windows, false, None), [20.0, 20.0]);
+        assert!(widths(WordLayoutPlatform::Mac, false, Some((18.0, 5.0))).is_empty());
     }
 
     #[test]
