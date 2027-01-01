@@ -26033,7 +26033,7 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
         let baseline = line
             .clusters
             .iter()
-            .filter_map(|cluster| cluster.inline_object)
+            .filter_map(|cluster| cluster.inline_object.as_deref())
             .filter(|_| text_ascent > 0.0)
             .map(|object| object.ascent_beside_text(text_descent))
             .fold(object_ascent.max(text_ascent), f64::max);
