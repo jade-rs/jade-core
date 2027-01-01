@@ -14,7 +14,8 @@
 //! いると、新の側の定義で描かれる。旧にしかない画像・リンク・脚注は、参照先が
 //! 新の側に無いので落とす (`revision::Carried`)。
 //!
-//! テキストボックスの中の変更と、列の増減は印を付けない (新の側のまま出す)。
+//! テキストボックスの中の変更は印を付けない (新の側のまま出す)。動いただけの
+//! ものも印を付けない。印が要るなら先に `docx_diff::split_moves` で分ける。
 
 mod fragment;
 mod markup;
@@ -266,6 +267,15 @@ impl Merger<'_> {
                 Some(change) if change.kind == ChangeKind::Added => {
                     out.push_str(&mark_row(xml, Mode::Insert, &mut self.ids, &self.carried))
                 }
+                // Word の変更履歴にはセル 1 つの増減が無いので、行ごと入れ替える。
+                Some(change) if change.cells_differ() => {
+                    let old = row(change.old_index).and_then(|old| old_rows.get(old));
+                    if let Some(old) = old {
+                        let xml = &self.old.xml[old.clone()];
+                        out.push_str(&mark_row(xml, Mode::Delete, &mut self.ids, &self.carried));
+                    }
+                    out.push_str(&mark_row(xml, Mode::Insert, &mut self.ids, &self.carried))
+                }
                 Some(change) if change.kind == ChangeKind::Changed => {
                     let old = row(change.old_index).and_then(|old| old_rows.get(old).cloned());
                     self.row(range, old.unwrap_or_default(), change, out);
@@ -445,7 +455,8 @@ mod tests {
         let (old, new) = (docx(old), docx(new));
         let load = |bytes: &[u8]| load_document_bytes(bytes, &Limits::default()).unwrap();
         let options = DiffOptions::default();
-        let diff = diff_documents("old", "new", &load(&old), &load(&new), &options);
+        let mut diff = diff_documents("old", "new", &load(&old), &load(&new), &options);
+        docx_diff::split_moves(&mut diff.blocks);
         let merged = merge(&old, &new, &diff).unwrap();
         load(&merged);
         let xml = read_part(
@@ -654,6 +665,29 @@ mod tests {
     }
 
     #[test]
+    fn 動いた段落と行と表は_元の位置で消えて移った先に入る() {
+        let (a, b, c) = (p("第一条の文"), p("第二条の文"), p("第三条の文"));
+        let merged = assert_both_sides(&(a.clone() + &b + &c), &(b.clone() + &c + &a));
+        assert_eq!(merged.matches("第一条の文").count(), 2, "{merged}");
+
+        let rows: [&[&str]; 3] = [&[&p("甲の行")], &[&p("乙の行")], &[&p("丙の行")]];
+        assert_both_sides(&table(&rows), &table(&[rows[2], rows[0], rows[1]]));
+
+        let moved = table(&rows);
+        assert_both_sides(&(moved.clone() + &a + &b), &(a.clone() + &b + &moved));
+    }
+
+    #[test]
+    fn セルの数が変わった行は_行ごと入れ替える() {
+        let (a, b, c) = (p("品目"), p("数量"), p("単価"));
+        let (two, three): ([&str; 2], [&str; 3]) = ([&a, &b], [&a, &b, &c]);
+        let same: [&str; 2] = [&p("合計の欄"), &p("十の値")];
+        let (old, new) = (table(&[&two, &same]), table(&[&three, &same]));
+        assert_both_sides(&old, &new);
+        assert_both_sides(&new, &old);
+    }
+
+    #[test]
     fn テキストボックスを抱えた段落の後ろもずれない() {
         let boxed = |text: &str| {
             format!(
@@ -722,15 +756,9 @@ mod tests {
                 texts(&new),
                 "承諾: {merged}"
             );
-            // 移動したものには印を付けないので、却下した側の順は問わない。
-            let sorted = |body: &str| {
-                let mut texts = texts(body);
-                texts.sort();
-                texts
-            };
             assert_eq!(
-                sorted(&decide(&merged, "w:del")),
-                sorted(&old),
+                texts(&decide(&merged, "w:del")),
+                texts(&old),
                 "却下: {merged}"
             );
         }

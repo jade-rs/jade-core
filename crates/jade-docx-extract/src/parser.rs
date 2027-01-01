@@ -21,6 +21,8 @@ struct TableFrame {
     cell: usize,
     /// このセルの中で開いた表の数。入れ子の表に通し番号を振るのに使う。
     nested: usize,
+    /// The changes open where the row began; a deleted row adds its own.
+    changes: usize,
 }
 
 impl TableFrame {
@@ -177,7 +179,6 @@ enum TextBoxContext {
 
 #[derive(Clone, Copy)]
 enum ChangeContext {
-    Normal,
     Inserted,
     Deleted,
 }
@@ -194,6 +195,8 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
     let mut host_paragraphs: Vec<Option<ParagraphData>> = Vec::new();
     // Inside `w:tabs`, where `w:tab` defines a tab stop and is not a character.
     let mut in_tab_stops = false;
+    // Inside `w:trPr`, where `w:del` says the whole row was deleted.
+    let mut in_row_properties = false;
 
     let mut change_stack: Vec<ChangeContext> = Vec::new();
     let mut table_stack: Vec<TableFrame> = Vec::new();
@@ -229,13 +232,16 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                         row: 0,
                         cell: 0,
                         nested: 0,
+                        changes: change_stack.len(),
                     });
                 }
                 b"w:tr" => {
                     if let Some(frame) = table_stack.last_mut() {
                         frame.cell = 0;
+                        frame.changes = change_stack.len();
                     }
                 }
+                b"w:trPr" => in_row_properties = true,
                 b"w:tc" => {
                     // セルに入るたび、その中で開く表の数え直し。
                     if let Some(frame) = table_stack.last_mut() {
@@ -289,7 +295,13 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                     }
                 }
                 b"w:ins" => change_stack.push(ChangeContext::Inserted),
-                b"w:del" | b"w:moveFrom" => change_stack.push(ChangeContext::Deleted),
+                b"w:del" | b"w:moveFrom" => {
+                    change_stack.push(ChangeContext::Deleted);
+                    if in_row_properties {
+                        // Once for the element, once for the rest of the row.
+                        change_stack.push(ChangeContext::Deleted);
+                    }
+                }
                 b"w:t" => {
                     current_text_element = Some(TextElement::Text);
                     preserve_space = has_space_preserve(e);
@@ -339,6 +351,11 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
                             &textbox_stack,
                             &shape_stack,
                         ));
+                    }
+                    // The row's text is deleted whether its runs say so or not.
+                    b"w:del" if in_row_properties => {
+                        change_stack.push(ChangeContext::Deleted);
+                        continue;
                     }
                     // An empty mark in `w:rPr` or `w:trPr` says the paragraph mark or
                     // the row was inserted or deleted. It encloses no text, so it
@@ -403,6 +420,7 @@ pub fn parse_document(xml: &str) -> Result<Vec<ParagraphData>, String> {
             Event::End(ref e) => {
                 match e.name().as_ref() {
                     b"w:tabs" => in_tab_stops = false,
+                    b"w:trPr" => in_row_properties = false,
                     b"w:txbxContent" => {
                         current_paragraph = host_paragraphs.pop().flatten();
                     }
@@ -495,6 +513,7 @@ fn handle_end_event(
         b"w:tr" => {
             if let Some(frame) = table_stack.last_mut() {
                 frame.row += 1;
+                change_stack.truncate(frame.changes);
             }
         }
         b"w:tc" => {
@@ -571,10 +590,16 @@ fn handle_cdata_event(
 }
 
 fn current_change(stack: &[ChangeContext]) -> TextSegmentKind {
-    match stack.last().copied().unwrap_or(ChangeContext::Normal) {
-        ChangeContext::Normal => TextSegmentKind::Normal,
-        ChangeContext::Inserted => TextSegmentKind::Inserted,
-        ChangeContext::Deleted => TextSegmentKind::Deleted,
+    // What is inserted in something deleted goes with it.
+    if stack
+        .iter()
+        .any(|change| matches!(change, ChangeContext::Deleted))
+    {
+        return TextSegmentKind::Deleted;
+    }
+    match stack.last() {
+        Some(ChangeContext::Inserted) => TextSegmentKind::Inserted,
+        _ => TextSegmentKind::Normal,
     }
 }
 
@@ -636,6 +661,25 @@ mod tests {
             "<w:r><w:t> after</w:t></w:r></w:p>",
         );
         assert_eq!(texts(body), ["inside", "before after"]);
+    }
+
+    #[test]
+    fn the_text_of_a_deleted_row_is_deleted() {
+        for mark in ["<w:del/>", "<w:del></w:del>"] {
+            let body = format!(
+                "<w:tbl><w:tr><w:trPr>{mark}</w:trPr><w:tc><w:p><w:r><w:t>gone</w:t></w:r>\
+                 <w:ins><w:r><w:t>too</w:t></w:r></w:ins></w:p></w:tc></w:tr>\
+                 <w:tr><w:tc><w:p><w:r><w:t>kept</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+                 <w:p><w:r><w:t>after</w:t></w:r></w:p>"
+            );
+            let xml = format!("<w:document><w:body>{body}</w:body></w:document>");
+            let removed: Vec<bool> = parse_document(&xml)
+                .unwrap()
+                .iter()
+                .map(ParagraphData::is_removed_after_accept)
+                .collect();
+            assert_eq!(removed, [true, false, false], "{mark}");
+        }
     }
 
     #[test]

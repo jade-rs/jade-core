@@ -177,6 +177,17 @@ pub struct RowChange {
     pub cells: Vec<CellChange>,
 }
 
+impl RowChange {
+    /// 両側にある行で、セルの数が違うか。
+    pub fn cells_differ(&self) -> bool {
+        self.kind == ChangeKind::Changed
+            && self
+                .cells
+                .iter()
+                .any(|cell| matches!(cell.kind, ChangeKind::Added | ChangeKind::Removed))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CellChange {
     pub kind: ChangeKind,
@@ -732,6 +743,90 @@ fn diff_cell(
         new_index: Some(new.index),
         blocks,
     }
+}
+
+/// 動いたものを「元の位置で消えた」と「移った先で入った」に分ける。
+///
+/// 変更履歴には位置だけの変更が無い。分けずに組み立てると、動いた段落は
+/// 印の無いまま新の位置に出て、すべて却下しても旧の並びに戻らない。
+pub fn split_moves(blocks: &mut Vec<BlockChange>) {
+    for block in std::mem::take(blocks) {
+        match block {
+            BlockChange::Paragraph(change) if change.moved => {
+                let side = |removed: bool| {
+                    let text = |text: &Option<String>, on: bool| text.clone().filter(|_| on);
+                    BlockChange::Paragraph(ParagraphChange {
+                        kind: one_sided_kind(removed),
+                        old_index: change.old_index.filter(|_| removed),
+                        new_index: change.new_index.filter(|_| !removed),
+                        old_text: text(&change.old_text, removed),
+                        new_text: text(&change.new_text, !removed),
+                        old_body_text: text(&change.old_body_text, removed),
+                        new_body_text: text(&change.new_body_text, !removed),
+                        moved: false,
+                        segments: Vec::new(),
+                        ..change.clone()
+                    })
+                };
+                blocks.extend([side(true), side(false)]);
+            }
+            BlockChange::Table(change) if change.moved => {
+                blocks.extend([true, false].map(|removed| {
+                    let rows = change.rows.iter();
+                    BlockChange::Table(TableChange {
+                        kind: one_sided_kind(removed),
+                        old_index: change.old_index.filter(|_| removed),
+                        new_index: change.new_index.filter(|_| !removed),
+                        moved: false,
+                        rows: rows.filter_map(|row| side_of_row(row, removed)).collect(),
+                    })
+                }));
+            }
+            BlockChange::Table(mut change) => {
+                for mut row in std::mem::take(&mut change.rows) {
+                    if row.moved {
+                        let sides = [true, false].map(|removed| side_of_row(&row, removed));
+                        change.rows.extend(sides.into_iter().flatten());
+                        // 入れ替わっただけの行しか無くても、表は変わっている。
+                        if change.kind == ChangeKind::Unchanged {
+                            change.kind = ChangeKind::Changed;
+                        }
+                        continue;
+                    }
+                    for cell in &mut row.cells {
+                        split_moves(&mut cell.blocks);
+                    }
+                    change.rows.push(row);
+                }
+                blocks.push(BlockChange::Table(change));
+            }
+            block => blocks.push(block),
+        }
+    }
+}
+
+fn one_sided_kind(removed: bool) -> ChangeKind {
+    if removed {
+        ChangeKind::Removed
+    } else {
+        ChangeKind::Added
+    }
+}
+
+/// 行の、旧または新の側だけ。中身の内訳は行ごと印を付けるので要らない。
+fn side_of_row(row: &RowChange, removed: bool) -> Option<RowChange> {
+    let index = if removed {
+        row.old_index
+    } else {
+        row.new_index
+    };
+    index.map(|_| RowChange {
+        kind: one_sided_kind(removed),
+        old_index: row.old_index.filter(|_| removed),
+        new_index: row.new_index.filter(|_| !removed),
+        moved: false,
+        cells: Vec::new(),
+    })
 }
 
 fn one_sided_block(block: &BlockIr, removed: bool) -> BlockChange {

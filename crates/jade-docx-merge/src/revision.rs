@@ -322,6 +322,8 @@ pub fn mark_row(xml: &str, mode: Mode, ids: &mut RevisionIds, carried: &Carried)
     let (open, close) = open_and_close(&marked);
     let mut exceptions = "";
     let mut props = String::new();
+    // 新の側で既に消してある行は、挿入してもその印を残す。
+    let mut deleted = "";
     let mut change = "";
     let mut rest = String::new();
     for (tag, xml) in children(&marked) {
@@ -333,6 +335,7 @@ pub fn mark_row(xml: &str, mode: Mode, ids: &mut RevisionIds, carried: &Carried)
                 for (tag, xml) in children(xml) {
                     match tag.name {
                         "w:trPrChange" => change = xml,
+                        "w:del" if mode == Mode::Insert => deleted = xml,
                         "w:ins" | "w:del" => {}
                         _ => props.push_str(xml),
                     }
@@ -341,7 +344,7 @@ pub fn mark_row(xml: &str, mode: Mode, ids: &mut RevisionIds, carried: &Carried)
             _ => rest.push_str(xml),
         }
     }
-    format!("{open}{exceptions}<w:trPr>{props}{marker}{change}</w:trPr>{rest}{close}")
+    format!("{open}{exceptions}<w:trPr>{props}{marker}{deleted}{change}</w:trPr>{rest}{close}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +453,19 @@ mod tests {
         for kept in ["</w:hyperlink>", "rId2", "footnoteReference"] {
             assert!(out.contains(kept), "{kept}: {out}");
         }
+    }
+
+    #[test]
+    fn 消してある行を挿入しても_消した印は残る() {
+        let xml = r#"<w:tr><w:trPr><w:del w:id="9"/></w:trPr><w:tc/></w:tr>"#;
+        assert_eq!(
+            row(xml, Mode::Insert),
+            r#"<w:tr><w:trPr><w:ins w:id="1"/><w:del w:id="9"/></w:trPr><w:tc/></w:tr>"#
+        );
+        assert_eq!(
+            row(xml, Mode::Delete),
+            r#"<w:tr><w:trPr><w:del w:id="1"/></w:trPr><w:tc/></w:tr>"#
+        );
     }
 
     #[test]

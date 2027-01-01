@@ -29,6 +29,7 @@ mod parse;
 pub use diff::{
     BlockChange, ChangeKind, DIFF_SCHEMA_VERSION, DiffOptions, DiffSummary, DocumentDiff,
     RowChange, Segment, SegmentKind, Status, TableChange, diff_documents, diff_documents_with_ruri,
+    split_moves,
 };
 pub use ir::{BlockIr, CellIr, DocumentIr, ParagraphIr, RowIr, TableIr, normalize};
 pub use parse::{Limits, load_document, load_document_bytes};

@@ -246,6 +246,10 @@ fn count(blocks: &[BlockChange], summary: &mut CompareSummary) {
                     match row.kind {
                         ChangeKind::Added => summary.insertions += 1,
                         ChangeKind::Removed => summary.deletions += 1,
+                        _ if row.cells_differ() => {
+                            summary.insertions += 1;
+                            summary.deletions += 1;
+                        }
                         _ => {
                             for cell in &row.cells {
                                 count(&cell.blocks, summary);
@@ -352,6 +356,7 @@ pub fn compare_documents(
         jade_docx_diff::load_document_bytes(revised, &limits).map_err(|error| error.to_string())?;
     let mut diff =
         jade_docx_diff::diff_documents("original", "revised", &old, &new, &DiffOptions::default());
+    jade_docx_diff::split_moves(&mut diff.blocks);
     apply_settings(&mut diff.blocks, options);
     let mut summary = CompareSummary::default();
     count(&diff.blocks, &mut summary);
@@ -514,6 +519,48 @@ mod tests {
     #[test]
     fn japanese_is_compared_a_character_at_a_time() {
         assert_eq!(tokens("契約 is fine"), ["契", "約", " ", "is", " ", "fine"]);
+    }
+
+    /// Word marks a paragraph that only moved: gone from one place, new in
+    /// the other.
+    #[test]
+    fn a_moved_paragraph_is_marked_and_counted() {
+        use std::io::{Cursor, Read, Write};
+        let docx = |texts: &[&str]| {
+            let body: String = texts
+                .iter()
+                .map(|text| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
+                .collect();
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, xml) in [
+                ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_string()),
+                ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_string()),
+                ("word/document.xml", format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#)),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(xml.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let old = docx(&["first clause", "second clause", "third clause"]);
+        let new = docx(&["second clause", "third clause", "first clause"]);
+        let (merged, summary) = compare_documents(
+            &old,
+            &new,
+            &CompareOptions::new("A"),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!((summary.insertions, summary.deletions), (1, 1));
+        let mut xml = String::new();
+        zip::ZipArchive::new(Cursor::new(merged))
+            .unwrap()
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("<w:delText>first clause"), "{xml}");
+        assert!(xml.contains("<w:t>first clause"), "{xml}");
     }
 
     #[test]
