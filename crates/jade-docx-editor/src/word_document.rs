@@ -41433,6 +41433,14 @@ impl WordDocument {
     /// where it is drawn, and an object character for each inline picture,
     /// text box and equation, and each field's shown value.
     pub fn rendered_paragraph_text(&self, index: usize) -> String {
+        let plain = self.plain_body_text_len(index);
+        if let Some((len, paragraph)) = plain.zip(self.paragraph(index)) {
+            let mut text = String::with_capacity(len);
+            for run in &paragraph.runs {
+                text.push_str(&run.text);
+            }
+            return text;
+        }
         self.rendered_text_and_marks(index).0
     }
 
@@ -78823,6 +78831,7 @@ mod tests {
             ..Document::default()
         });
         assert_eq!(doc.rendered_paragraph_len(0), 9);
+        assert_eq!(doc.rendered_paragraph_text(0), "aあ🦀z");
         for offset in [0, 1, 4, 8, 9, 12] {
             let point = TextPosition::new(0, offset);
             assert_eq!(doc.rendered_to_model_text_position(point), point);
