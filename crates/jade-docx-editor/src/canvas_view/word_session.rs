@@ -548,7 +548,17 @@ impl OffscreenDocumentView {
         &self,
         read: impl FnOnce(&DetachedSession<'_>) -> T,
     ) -> Result<T, JsValue> {
-        let facts = Rc::new(self.layout_facts());
+        self.read_word_session_knowing(self.layout_facts(), read)
+    }
+
+    /// [`Self::read_word_session`] with `facts` of the layout: the default
+    /// for a read that needs none, as they take a walk of the document.
+    pub(super) fn read_word_session_knowing<T>(
+        &self,
+        facts: LayoutFacts,
+        read: impl FnOnce(&DetachedSession<'_>) -> T,
+    ) -> Result<T, JsValue> {
+        let facts = Rc::new(facts);
         let selection = self.current_selection();
         let mut state = self.state.borrow_mut();
         let document = state
@@ -633,6 +643,18 @@ impl OffscreenDocumentView {
         anchor: Option<usize>,
         action: impl FnOnce(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
     ) -> Result<JsValue, JsValue> {
+        self.run_word_session_with(name, anchor, None, action)
+    }
+
+    /// [`Self::run_word_session_at`] for an action that changes the text of no
+    /// body paragraph but `changes`; see [`RunOnceEditCommand::changing_only`].
+    pub(super) fn run_word_session_with<T: serde::Serialize + 'static>(
+        &self,
+        name: &'static str,
+        anchor: Option<usize>,
+        changes: Option<Vec<usize>>,
+        action: impl FnOnce(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
+    ) -> Result<JsValue, JsValue> {
         let facts = Rc::new(self.layout_facts());
         let selection = self.current_selection();
         // Models that edit the package (themes, styles, the glossary) need
@@ -646,7 +668,7 @@ impl OffscreenDocumentView {
         let outcome: Rc<RefCell<Option<Outcome<T>>>> = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
         let payload = self.apply_document_command_at(anchor, move |_| {
-            Box::new(RunOnceEditCommand::new(name, move |document| {
+            let edit = RunOnceEditCommand::new(name, move |document| {
                 let mut session = DetachedSession {
                     document,
                     selection: Some(selection),
@@ -657,7 +679,8 @@ impl OffscreenDocumentView {
                 let result = action(&mut session)?;
                 *sink.borrow_mut() = Some((session.selection, result));
                 Ok(())
-            }))
+            });
+            Box::new(edit.changing_only(changes))
         })?;
         let Some((selection, result)) = outcome.borrow_mut().take() else {
             return Ok(payload);
@@ -785,8 +808,9 @@ mod tests {
             replace(0, 0),
         ];
         // The document's text and XML after `commands`, then after undo and redo.
-        let run = |commands: Vec<HeadlessCommand>, last: bool| {
+        let run = |commands: Vec<HeadlessCommand>, last: bool, listed: bool| {
             let mut document = load();
+            let changes = listed.then(|| vec![0, 1]);
             let state = |document: &WordDocument| {
                 let text: Vec<String> = (0..document.paragraph_count())
                     .map(|index| {
@@ -813,7 +837,8 @@ mod tests {
                 } else {
                     session.apply_commands(commands, false)
                 }
-            });
+            })
+            .changing_only(changes);
             let result = executor.execute(
                 Box::new(edit),
                 &mut CommandContext::new(&mut document, &mut selection),
@@ -834,13 +859,15 @@ mod tests {
             (after, true)
         };
 
-        let edited = run(hits.clone(), true);
+        let edited = run(hits.clone(), true, false);
         assert!(edited.1);
         assert_eq!(edited.0 .0, ["xyz-b-xyz", "xyz-c-xyz-xyz"]);
-        assert_eq!(edited, run(hits.clone(), false));
+        assert_eq!(edited, run(hits.clone(), false, false));
+        assert_eq!(edited, run(hits.clone(), true, true));
 
         let mut failing = hits;
         failing.push(replace(7, 0));
-        assert!(!run(failing, true).1);
+        assert!(!run(failing.clone(), true, false).1);
+        assert!(!run(failing, true, true).1);
     }
 }

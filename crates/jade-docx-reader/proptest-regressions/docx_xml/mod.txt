@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 69258ef9e1d1ea4dab6242b3c76716f075f034653b2a82309e723a12a0fb9ada # shrinks to bytes = [12]
+cc c47ec619668156449bb05da24c53fa6088b41ad964a52152d4549aa6dbb5c60e # shrinks to edits = [([Remove { element: 2442088730355773143 }], false), ([Insert { parent: 3989175204020120776, index: 11545163817655314878, depth: 0 }, Replace { element: 11516443640549716847 }, InsertPreserving { parent: 11859404510914191556, index: 0, count: 1 }], true), ([Insert { parent: 7263851387934047161, index: 3199593248753830180, depth: 0 }], true)]

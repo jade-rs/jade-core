@@ -2133,7 +2133,10 @@ impl TableCellRectangle {
 pub struct DocumentPart {
     pub path: String,
     pub relationships: Vec<Relationship>,
-    pub content: String,
+    /// Shared, so that copying the part for an undo or from `document_part`
+    /// into `parts` does not copy the text, which for `document.xml` is as
+    /// large as the document. Change it in place with [`Rc::make_mut`].
+    pub content: Rc<String>,
     /// Parsed, relationship-resolved story model for header/footer parts.
     ///
     /// Raw XML remains the export source of truth. This cache exists so the
@@ -3430,7 +3433,7 @@ impl WordDocument {
                     document.load_part(&target_path)?;
 
                     if let Some(part) = document.parts.get(&target_path) {
-                        comments_extended_xml = Some(part.content.clone());
+                        comments_extended_xml = Some(part.content.to_string());
                     }
                 } else if rel_type == RelationshipTypes::Footnotes.as_str()
                     && options.render_footnotes
@@ -8670,7 +8673,7 @@ impl WordDocument {
                 let part = DocumentPart {
                     path: path.to_string(),
                     relationships,
-                    content,
+                    content: Rc::new(content),
                     parsed_document: None,
                 };
 
@@ -14019,7 +14022,7 @@ impl WordDocument {
                 DocumentPart {
                     path: SETTINGS_PATH.to_string(),
                     relationships: Vec::new(),
-                    content: new_xml,
+                    content: Rc::new(new_xml),
                     parsed_document: None,
                 },
             );
@@ -14313,7 +14316,7 @@ impl WordDocument {
 
     /// [`Self::package_state`] moved out instead of copied. Call
     /// [`Self::restore_package_state`] next: it replaces every field.
-    fn take_package_state(&mut self) -> PackageStateSnapshot {
+    pub(crate) fn take_package_state(&mut self) -> PackageStateSnapshot {
         PackageStateSnapshot {
             comments: std::mem::take(&mut self.comments),
             parts: std::mem::take(&mut self.parts),
@@ -33452,7 +33455,7 @@ impl WordDocument {
 
     fn read_xml_part_content(&self, path: &str) -> Option<String> {
         if let Some(part) = self.parts.get(path) {
-            return Some(part.content.clone());
+            return Some(part.content.to_string());
         }
         self.package
             .as_ref()
@@ -33471,7 +33474,7 @@ impl WordDocument {
             DocumentPart {
                 path: path.to_string(),
                 relationships,
-                content,
+                content: Rc::new(content),
                 parsed_document: None,
             },
         );
@@ -55272,7 +55275,7 @@ mod tests {
         match expected {
             Ok(expected) => {
                 result.expect("load normalized part bytes");
-                assert_eq!(doc.parts[path].content, expected);
+                assert_eq!(doc.parts[path].content.as_str(), expected);
             }
             Err(expected) => assert_eq!(result.unwrap_err().to_string(), expected.to_string()),
         }
@@ -60599,7 +60602,7 @@ mod tests {
                 target: "media/image1.png".to_string(),
                 target_mode: None,
             }],
-            content: String::new(),
+            content: Rc::default(),
             parsed_document: None,
         };
 
@@ -60687,7 +60690,7 @@ mod tests {
                 target: "media/image1.wmf".to_string(),
                 target_mode: None,
             }],
-            content: String::new(),
+            content: Rc::default(),
             parsed_document: None,
         };
 
@@ -61267,7 +61270,7 @@ mod tests {
                 target: "media/image1.emf".to_string(),
                 target_mode: None,
             }],
-            content: String::new(),
+            content: Rc::default(),
             parsed_document: None,
         };
 
@@ -61398,7 +61401,7 @@ mod tests {
                 target: "mailto:test@example.com".to_string(),
                 target_mode: Some("External".to_string()),
             }],
-            content: String::new(),
+            content: Rc::default(),
             parsed_document: None,
         };
 
@@ -61465,7 +61468,7 @@ mod tests {
                 target: "bookmarks/section1.xml".to_string(),
                 target_mode: None,
             }],
-            content: String::new(),
+            content: Rc::default(),
             parsed_document: None,
         };
 

@@ -522,7 +522,8 @@ impl Fold {
         if !self.kana {
             ch = to_hiragana(ch);
         }
-        if !self.case {
+        // Nothing from the CJK radicals to Yi has a case; the lookup is slow.
+        if !self.case && !matches!(ch, '\u{2E80}'..='\u{A63F}') {
             ch = ch.to_lowercase().next().unwrap_or(ch);
         }
         ch
@@ -698,6 +699,21 @@ impl Pattern {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    /// The character every match starts with, as the query has it.
+    fn first_char(&self) -> Option<char> {
+        match self.nodes.first() {
+            Some(Node::Char(first)) => Some(*first),
+            _ => None,
+        }
+    }
+
+    /// Whether every match lies in one paragraph: characters alone, none of
+    /// them a paragraph mark.
+    fn stays_in_a_paragraph(&self) -> bool {
+        let text = |node: &Node| matches!(node, Node::Char(ch) if *ch != '\r');
+        self.nodes.iter().all(text)
+    }
 }
 
 /// Whether 句読点を無視する or 空白文字を無視する leaves `ch` out of both
@@ -750,9 +766,15 @@ pub fn find_in(text: &[char], pattern: &Pattern, options: &SearchOptions) -> Vec
         text,
         fold: Fold::of(options),
     };
+    let first = pattern.first_char().map(|ch| (ch, matcher.fold.normal(ch)));
     let mut found = Vec::new();
     let mut pos = 0;
     while pos < text.len() {
+        let here = text[pos];
+        if first.is_some_and(|(ch, normal)| here != ch && matcher.fold.normal(here) != normal) {
+            pos += 1;
+            continue;
+        }
         let mut caps: Captures = vec![None; pattern.groups + 1];
         let mut end = None;
         let mut groups = Vec::new();
@@ -983,7 +1005,7 @@ pub trait WordSearch: WordSession {
             }),
             _ => None,
         };
-        let paragraphs = scope_paragraphs(document, options.scope);
+        let mut paragraphs = scope_paragraphs(document, options.scope);
         // 書式 alone: the runs that have it.
         if query.is_empty() {
             if options.format.is_empty() {
@@ -992,6 +1014,21 @@ pub trait WordSearch: WordSession {
             return Ok(format_runs(document, &paragraphs, &options.format, within));
         }
         let pattern = Pattern::compile(query, options)?;
+        if let Some(first) = pattern
+            .first_char()
+            .filter(|_| pattern.stays_in_a_paragraph())
+        {
+            let fold = Fold::of(options);
+            let normal = fold.normal(first);
+            paragraphs.retain(|&index| {
+                document.paragraph(index).is_some_and(|paragraph| {
+                    paragraph.runs.iter().any(|run| {
+                        run.text.contains(first)
+                            || run.text.chars().any(|ch| fold.normal(ch) == normal)
+                    })
+                })
+            });
+        }
         let flat = FlatText::build(
             &paragraphs,
             |index| paragraph_text(document, index),
@@ -1090,16 +1127,28 @@ pub trait WordSearch: WordSession {
         template: &str,
         options: &SearchOptions,
     ) -> Result<usize, String> {
+        let (count, commands) = self.replace_every_commands(query, template, options)?;
+        if count > 0 {
+            self.apply_final_commands(commands)?;
+        }
+        Ok(count)
+    }
+
+    /// How many matches [`Self::replace_every`] replaces, and the commands it
+    /// does it with.
+    fn replace_every_commands(
+        &self,
+        query: &str,
+        template: &str,
+        options: &SearchOptions,
+    ) -> Result<(usize, Vec<HeadlessCommand>), String> {
         let hits = self.search(query, options).map_err(|error| error.0)?;
-        if hits.is_empty() {
-            return Ok(0);
-        }
-        let mut commands = Vec::new();
-        for hit in hits.iter().rev() {
-            commands.extend(replace_commands(hit, template, options).0);
-        }
-        self.apply_final_commands(commands)?;
-        Ok(hits.len())
+        let commands = hits
+            .iter()
+            .rev()
+            .flat_map(|hit| replace_commands(hit, template, options).0)
+            .collect();
+        Ok((hits.len(), commands))
     }
 }
 
@@ -1295,6 +1344,13 @@ mod tests {
         assert_eq!(find("a  \t b", "a^wb", &plain), ["a  \t b"]);
         assert_eq!(find("x^y", "^^", &plain), ["^"]);
         assert_eq!(find("x\u{000C}y", "^m", &plain), ["\u{000C}"]);
+    }
+
+    #[test]
+    fn characters_taken_as_caseless_are() {
+        for ch in '\u{2E80}'..='\u{A63F}' {
+            assert!(ch.to_lowercase().eq([ch]), "{ch:?}");
+        }
     }
 
     #[test]

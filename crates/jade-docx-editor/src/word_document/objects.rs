@@ -1581,7 +1581,7 @@ impl WordDocument {
                     .or_else(|| {
                         self.parts
                             .get(&path)
-                            .map(|part| part.content.clone().into_bytes())
+                            .map(|part| part.content.as_bytes().to_vec())
                     })
                     .or_else(|| {
                         self.package
@@ -1693,7 +1693,7 @@ impl WordDocument {
             .or_else(|| {
                 self.parts
                     .get(&path)
-                    .map(|part| part.content.clone().into_bytes())
+                    .map(|part| part.content.as_bytes().to_vec())
             })
             .or_else(|| {
                 self.package
