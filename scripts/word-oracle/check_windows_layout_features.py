@@ -16384,6 +16384,20 @@ CAPTURES = {
             'print-list-suffix-d071',
         },
     ),
+    'feature-print-tab-successor': (
+        'feature-print-tab-successor',
+        '29efc2f97668d8542ce4392d0a3a8d669779fd332cfe3b5ab9904af782dcc084',
+        {
+            'print-tab-successor-d000',
+            'print-tab-successor-d001',
+            'print-tab-successor-d002',
+            'print-tab-successor-d003',
+            'print-tab-successor-d004',
+            'print-tab-successor-d005',
+            'print-tab-successor-d006',
+            'print-tab-successor-d007',
+        },
+    ),
 }
 
 
@@ -16416,6 +16430,7 @@ REVISION_VIEWS = {
 
 
 EXACT_PDF_COHORTS = {
+    'feature-print-tab-successor',
     'feature-print-list-suffix',
     'feature-print-eq-enclosure',
     'feature-print-link-gaps',
@@ -16655,6 +16670,7 @@ def check_print_origins(word_pdf, native_pdf, name):
 # subsets lack the shaping tables used by the kern and kana controls. The
 # charset controls predate the PDF captures and have only a print EMF.
 PDF_FONT_GROUPS = {
+    'feature-print-tab-successor',
     'feature-print-list-suffix',
     'feature-print-eq-enclosure',
     'feature-number-label-space',

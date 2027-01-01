@@ -6818,6 +6818,40 @@ def print_list_suffix_cases():
         yield f'd{i:03}', parts
 
 
+def print_tab_successor_cases():
+    """Right and center stops followed by a close, explicit or default tab."""
+    from itertools import product
+    import re
+
+    face = ('<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝" w:hint="eastAsia"/>'
+            '<w:sz w:val="21"/><w:szCs w:val="21"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    defaults = ('<w:rFonts w:ascii="Calibri" w:eastAsia="Calibri" w:hAnsi="Calibri"/>'
+                '<w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+    page = section(size='<w:pgSz w:w="11906" w:h="20800"/>',
+                   margins=('<w:pgMar w:top="1701" w:right="737" w:bottom="577" w:left="737" '
+                            'w:header="350" w:footer="259"/>'))
+    tab = '<w:r><w:tab/></w:r>'
+    kinds = ('center', 'right')
+    for i, (mode, first, second) in enumerate(product((14, 15), kinds, kinds)):
+        settings = ('<w:defaultTabStop w:val="709"/><w:compat><w:useFELayout/>'
+                    '<w:compatSetting w:name="compatibilityMode" '
+                    f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+        body = ''
+        for distance, count in product((30, 300, 882, 2600), (2, 3, 8)):
+            props = (f'<w:tabs><w:tab w:val="{first}" w:pos="6116"/>'
+                     f'<w:tab w:val="{second}" w:pos="{6116 + distance}"/></w:tabs>'
+                     '<w:spacing w:before="0" w:after="0" w:line="330" w:lineRule="exact"/>')
+            label = run('春' + '夏' * (count - 1), face)
+            for blank in ('', '　', '　　', ' '):
+                gap = run(blank, face) if blank else ''
+                body += para(tab + label + gap + tab + run('秋', face), props)
+        parts = package(body, page, settings=settings)
+        styles = re.sub(r'<w:rPr>.*?</w:rPr>', f'<w:rPr>{defaults}</w:rPr>', parts['word/styles.xml'])
+        parts['word/styles.xml'] = styles.replace(
+            '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>', '')
+        yield f'd{i:03}', parts
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -7063,6 +7097,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-tab-successor': ('print-tab-successor-', print_tab_successor_cases),
     'feature-print-list-suffix': ('print-list-suffix-', print_list_suffix_cases),
     'feature-print-eq-enclosure': ('print-eq-enclosure-', print_eq_enclosure_cases),
     'feature-print-link-gaps': ('print-link-gaps-', print_link_gaps_cases),

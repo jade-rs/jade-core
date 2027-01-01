@@ -141594,6 +141594,38 @@
     {
       "fixture": "word-windows-feature-print-list-suffix-d071",
       "docx_sha256": "0a23ee5a487b56513c5ab8b35dff71e204f8d3d45ef08ecfb4ee64fdc4abd70b"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d000",
+      "docx_sha256": "cba89c44b9c30d9a9e987ac36894274e731bcc79a63eca2170dd4dbe94c54e9c"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d001",
+      "docx_sha256": "2e9c938ec100daf59c96b0a4b2e9d81b1baa4bc31f03f264200549e2987694eb"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d002",
+      "docx_sha256": "3681414633331cf56e2d00677d3e58b9404a31a7f9bb85fd9f09919c01ab0ab0"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d003",
+      "docx_sha256": "ca9d85bb7f8eb9c25216c300e7580294c6324fb5ec8a4ad04cdcdea44e95813c"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d004",
+      "docx_sha256": "21af331a9ee1e77ca1e4e41cfc2d87f24cd11550b94764f227dd05acd18c4ccc"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d005",
+      "docx_sha256": "28be4ccdb4be8c9d33f06b44744e85f60627b24c5fe8dc1d42789087d5264685"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d006",
+      "docx_sha256": "a64eaca38ece180dff8a95d6c5d5a0391c162348b5a3c00c41f0f513c8dc64aa"
+    },
+    {
+      "fixture": "word-windows-feature-print-tab-successor-d007",
+      "docx_sha256": "d4fac39a15691eeba33a0d320b5444871ddeafd1f8b8779c85e2a3338b563d83"
     }
   ]
 }
