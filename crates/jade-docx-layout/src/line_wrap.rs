@@ -13134,6 +13134,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             revision: &run_style.revision,
             hyperlink: &run_style.hyperlink,
         };
+        let uses_font_hyphen = !mac
+            && run_properties
+                .as_ref()
+                .is_some_and(|p| p.literal_soft_hyphen);
         let mut active_script = ScriptCategory::Latin;
         let shape_arabic_wrap =
             SHAPE_ARABIC && can_shape_arabic_wrap(paragraph_style, run_properties.as_deref());
@@ -14504,17 +14508,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 continue;
             }
 
-            // Break rules use the nonbreaking hyphen, measurement the run
-            // font's own hyphen that Word draws for it; source text and all
-            // logical UTF-8 ranges remain untouched. The length settles ASCII,
-            // nearly all text, without comparing strings.
-            let font_hyphen = grapheme.len() > 1
-                && matches!(grapheme, "\u{ad}" | "\u{2011}")
-                && paragraph_style.word_platform
-                    == crate::line_metrics::WordLayoutPlatform::Windows
-                && run_properties
-                    .as_ref()
-                    .is_some_and(|p| p.literal_soft_hyphen);
+            // Break the line using the nonbreaking hyphen and measure the
+            // hyphen Word draws in the run's own font.
+            let font_hyphen = uses_font_hyphen && matches!(grapheme, "\u{ad}" | "\u{2011}");
             let (metric_grapheme, measured_grapheme) = if font_hyphen {
                 ("\u{2011}", "-")
             } else {
@@ -14531,7 +14527,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             } else {
                 next_grapheme
             };
-            let script = classify_script(metric_grapheme);
+            let (script, plain) = classify_for_wrap(metric_grapheme);
             if script != active_script {
                 active_script = script;
             }
@@ -14546,7 +14542,13 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             )?;
             let glyph_total_width;
             let fit_total_width;
-            let is_whitespace = is_whitespace_text(grapheme);
+            let is_whitespace = !plain && is_whitespace_text(grapheme);
+            let mark_width = if plain || mark_language == PunctuationLanguage::Japanese {
+                WidthNote::None
+            } else {
+                mark_language.windows_mark_width(grapheme)
+            };
+            let fixed_marks = mark_width == WidthNote::FixedMark;
             let auto_space;
             let cluster_layout = loop {
                 let (font_slot, font_desc, font_desc_hash, font_desc_id) =
@@ -14957,9 +14959,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     }
                 }
                 // The word's last mark may hang instead of taking room.
-                let mark_width = mark_language.windows_mark_width(grapheme);
-                let fixed_marks = mark_width == WidthNote::FixedMark;
                 let hanging_mark = if candidate_overflow > WRAP_FIT_TOLERANCE_PX
+                    && !plain
                     && (hangs_windows_marks
                         || hangs_fixed_marks
                         || hangs_mark_of_narrowed_line(paragraph_style, &current_line_clusters))
@@ -15026,7 +15027,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 let proportional_mark = (compresses_mac_punctuation
                     || compresses_windows_punctuation)
                     && script == ScriptCategory::EastAsia
-                    && (is_compressible_mark(grapheme)
+                    && (!plain && is_compressible_mark(grapheme)
                         || compresses_windows_kana && is_compressible_kana(grapheme))
                     && (style.is_proportional_japanese_face(font_desc)
                         || compresses_mac_punctuation
@@ -15371,14 +15372,15 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     crate::line_metrics::word_mac_emoji_vertical_metrics_px(grapheme, font_desc)
                 {
                     Some(metrics)
-                } else if let Some(metrics) = ((mac
-                    || matches!(
-                        grapheme.chars().next(),
-                        Some('\u{3200}'..='\u{321e}' | '\u{3260}'..='\u{327e}')
-                    ))
-                    && paragraph_style.word_east_asian_font_line_box
+                } else if let Some(metrics) = (paragraph_style.word_east_asian_font_line_box
                     && script == ScriptCategory::EastAsia
-                    && script_line_size.is_none())
+                    && script_line_size.is_none()
+                    && (mac
+                        || !plain
+                            && matches!(
+                                grapheme.chars().next(),
+                                Some('\u{3200}'..='\u{321e}' | '\u{3260}'..='\u{327e}')
+                            )))
                 .then(|| {
                     *substitute_box_cache
                         .entry((font_desc_hash, grapheme.chars().next()?))
@@ -15635,20 +15637,20 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                                 '\u{203b}' | '\u{25a0}'..='\u{25ff}' | '\u{2605}' | '\u{2606}'
                             )
                     });
-            cluster.ends_word = matches!(metric_grapheme, "-" | "\u{2013}" | "\u{2014}")
-                && if mac {
-                    script != ScriptCategory::EastAsia
-                } else {
-                    windows_latin_words
-                        || !paragraph_style.bidi
-                            && paragraph_style.east_asian_rules.use_east_asian_layout
-                }
-                || windows_latin_words && metric_grapheme == "\u{200b}";
-            cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
-                !grapheme.as_bytes()[0].is_ascii_alphanumeric()
-                    && single_char(grapheme)
-                        .is_some_and(|character| char_set_contains(set, character))
-            });
+            if !plain {
+                cluster.ends_word = matches!(metric_grapheme, "-" | "\u{2013}" | "\u{2014}")
+                    && if mac {
+                        script != ScriptCategory::EastAsia
+                    } else {
+                        windows_latin_words
+                            || !paragraph_style.bidi
+                                && paragraph_style.east_asian_rules.use_east_asian_layout
+                    }
+                    || windows_latin_words && metric_grapheme == "\u{200b}";
+                cluster.can_hang_line_end = overflow_punctuation_set.is_some_and(|set| {
+                    single_char(grapheme).is_some_and(|character| char_set_contains(set, character))
+                });
+            }
             current_line_clusters.push(cluster);
             current_width += fit_total_width;
         }
@@ -22488,12 +22490,20 @@ fn append_cluster_to_line_end(
 /// the Japanese Common-script regression guard this behavior.
 #[inline]
 pub fn classify_script(grapheme: &str) -> ScriptCategory {
-    // The first bytes settle ASCII, the kana blocks (U+3040 to U+30FF) and
-    // U+5000 to U+9FFF, nearly all text.
+    classify_for_wrap(grapheme).0
+}
+
+// Reuse the script lookup in the wrap loop. A true flag rules out
+// whitespace, word-ending dashes and all of Word's overflow punctuation.
+// Kana can still have line-edge restrictions or compressible advances.
+#[inline]
+fn classify_for_wrap(grapheme: &str) -> (ScriptCategory, bool) {
     match grapheme.as_bytes() {
-        [0..=0x7f, ..] => ScriptCategory::Latin,
-        [0xe5..=0xe9, ..] | [0xe3, 0x81..=0x83, ..] => ScriptCategory::EastAsia,
-        _ => classify_other_script(grapheme),
+        [b @ 0..=0x7f, ..] => (ScriptCategory::Latin, b.is_ascii_alphanumeric()),
+        // U+5000..U+9FFF and the kana blocks, except the U+30FB middle dot.
+        [0xe5..=0xe9, ..] | [0xe3, 0x81..=0x82, ..] => (ScriptCategory::EastAsia, true),
+        [0xe3, 0x83, last, ..] => (ScriptCategory::EastAsia, *last != 0xbb),
+        _ => (classify_other_script(grapheme), false),
     }
 }
 
@@ -24013,6 +24023,22 @@ mod tests {
         for ch in '\0'..=char::MAX {
             let text = &*ch.encode_utf8(&mut buffer);
             assert_eq!(is_whitespace_text(text), ch.is_whitespace(), "{ch:?}");
+            if classify_for_wrap(text).1 {
+                assert!(!ch.is_whitespace());
+                assert!(
+                    !matches!(ch, '-' | '\u{2013}' | '\u{2014}' | '\u{200b}' | '\u{3200}'..='\u{321e}' | '\u{3260}'..='\u{327e}')
+                );
+                assert!(!is_compressible_mark(text));
+                for marks in [
+                    WORD_OVERFLOW_PUNCT_JAPANESE,
+                    ALT_OVERFLOW_PUNCT_JAPANESE,
+                    WORD_OVERFLOW_PUNCT_KOREAN,
+                    WORD_OVERFLOW_PUNCT_CHINESE_SIMPLIFIED,
+                    WORD_OVERFLOW_PUNCT_CHINESE_TRADITIONAL,
+                ] {
+                    assert!(!marks.contains(ch), "{ch:?}");
+                }
+            }
             if ch.is_ascii() {
                 assert!(!is_auto_space_east_asian_text(text), "{ch:?}");
             }
