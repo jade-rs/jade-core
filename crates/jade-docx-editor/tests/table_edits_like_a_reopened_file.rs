@@ -581,3 +581,24 @@ fn a_changed_table_style_brings_its_cell_margins() {
         assert_eq!((live.top, live.left), (Some(5.0), left));
     }
 }
+
+#[test]
+fn a_new_table_does_not_style_one_that_names_an_undefined_style() {
+    let body = r#"<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+    let styles = r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#;
+    let mut session = Session::new(common::load(&common::styled_package(body, styles)));
+    for after in [1, 1] {
+        apply(
+            &mut session,
+            json!({"type": "insert_table", "after_paragraph": after, "rows": 1, "columns": 1}),
+        );
+    }
+    for document in [&session.document, &session.reopened()] {
+        let table = |order: usize| document.table_by_order(order).unwrap();
+        assert_eq!(table(0).resolved_style, None);
+        assert!(table(0).cell_margins.is_none());
+        // Both new ones share the added Table Grid.
+        assert!(table(1).resolved_style.is_some());
+        assert_eq!(table(1).style_name, table(2).style_name);
+    }
+}

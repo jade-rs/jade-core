@@ -499,6 +499,24 @@ impl StylesPart {
             .map(|style| style.style_id.as_str())
     }
 
+    /// The id of the style a table whose `w:tblStyle` is `named` shows: the
+    /// style with exactly that id, or the package's default table style. Word
+    /// does not look a `w:tblStyle` up by the style's name.
+    pub fn table_style_id_in_use(&self, named: Option<&str>) -> Option<&str> {
+        named
+            .and_then(|id| self.table_styles.get(id.trim()))
+            .map(|style| style.style_id.as_str())
+            .or_else(|| self.default_table_style_id())
+    }
+
+    /// What [`Self::table_style_id_in_use`] shows.
+    pub fn table_style_in_use(&self, named: Option<&str>) -> Option<TableStyleDisplay> {
+        named
+            .filter(|id| self.table_styles.contains_key(id.trim()))
+            .and_then(|id| self.resolve_table_style(id))
+            .or_else(|| self.default_table_style())
+    }
+
     /// Returns the id of the table style marked `w:default="1"` ("Normal
     /// Table" in Word's own packages). Word applies it to every table that
     /// carries no `w:tblStyle`; its `w:tblCellMar` (0 / 108 / 0 / 108 dxa) is

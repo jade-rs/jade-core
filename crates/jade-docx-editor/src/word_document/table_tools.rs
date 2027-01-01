@@ -391,10 +391,18 @@ impl WordDocument {
         }
         let styles_path = self.styles_part_path()?;
         let content = self.read_xml_part_content(&styles_path)?;
+        // A table may name a style the package never defined, and so shows
+        // without one. Defining it under that id would restyle the table.
+        let mut named = HashSet::new();
+        if let Some(raw) = self.raw_document.as_ref() {
+            collect_named_table_styles(raw.root(), &mut named);
+        }
         let taken = |id: &str| {
-            self.styles_part
-                .as_ref()
-                .is_some_and(|styles| styles.get_style(id).is_some())
+            named.contains(id)
+                || self
+                    .styles_part
+                    .as_ref()
+                    .is_some_and(|styles| styles.get_style(id).is_some())
         };
         let style_id = if taken(builtin.id) {
             (1u32..)
@@ -2509,6 +2517,24 @@ impl BuiltinTableStyle {
             }
         }
         out
+    }
+}
+
+/// The ids in the `w:tblStyle` of every table under `element`.
+fn collect_named_table_styles(element: &XmlElement, ids: &mut HashSet<String>) {
+    if element.name == "w:tblStyle" {
+        ids.extend(
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == "w:val")
+                .map(|attribute| attribute.value.clone()),
+        );
+    }
+    for child in &element.children {
+        if let XmlNode::Element(child) = child {
+            collect_named_table_styles(child, ids);
+        }
     }
 }
 

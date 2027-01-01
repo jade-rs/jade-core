@@ -934,6 +934,8 @@ mod kept_ranges;
 mod move_revisions;
 #[path = "word_document/ole_objects.rs"]
 pub mod ole_objects;
+
+pub(crate) mod position_tabs;
 #[cfg(test)]
 #[path = "word_document/revision_dates.rs"]
 mod revision_dates;
@@ -4861,11 +4863,7 @@ impl WordDocument {
                     // A table without `w:tblStyle` (or with an unknown one)
                     // takes the package's default table style, exactly as
                     // Word applies "Normal Table" and its cell margins.
-                    table.resolved_style = table
-                        .style_name
-                        .as_deref()
-                        .and_then(|style_id| styles.resolve_table_style(style_id))
-                        .or_else(|| styles.default_table_style());
+                    table.resolved_style = styles.table_style_in_use(table.style_name.as_deref());
                     for row in &mut table.rows {
                         for cell in &mut row.cells {
                             Self::apply_table_styles_to_elements(&mut cell.blocks, styles);
@@ -4916,16 +4914,9 @@ impl WordDocument {
                     );
                 }
                 BodyElement::Table(table) => {
-                    table.resolved_style = table
-                        .style_name
-                        .as_deref()
-                        .and_then(|id| styles.resolve_table_style(id))
-                        .or_else(|| styles.default_table_style());
-                    let table_style = table
-                        .style_name
-                        .as_deref()
-                        .and_then(|style_id| styles.resolve_table_style_id(style_id))
-                        .or_else(|| styles.default_table_style_id())
+                    table.resolved_style = styles.table_style_in_use(table.style_name.as_deref());
+                    let table_style = styles
+                        .table_style_id_in_use(table.style_name.as_deref())
                         .and_then(|style_id| styles.resolve_table_paragraph_properties(style_id));
                     for row in 0..table.rows.len() {
                         for cell in 0..table.rows[row].cells.len() {
@@ -4955,11 +4946,8 @@ impl WordDocument {
         table: &Table,
         styles: &StylesPart,
     ) -> Option<ParagraphProperties> {
-        table
-            .style_name
-            .as_deref()
-            .and_then(|style_id| styles.resolve_table_style_id(style_id))
-            .or_else(|| styles.default_table_style_id())
+        styles
+            .table_style_id_in_use(table.style_name.as_deref())
             .and_then(|style_id| styles.resolve_table_paragraph_properties(style_id))
     }
 
@@ -7095,6 +7083,11 @@ impl WordDocument {
             &mut paragraph.runs,
             drawings,
             &[],
+        );
+        position_tabs::follow_written_tabs(
+            &mut paragraph.properties,
+            &paragraph.runs,
+            &new_children,
         );
         unsafe {
             (*paragraph_ptr).children = new_children;
@@ -45344,11 +45337,8 @@ impl WordDocument {
         let styles = self.styles_part.as_ref()?;
         let (table, row, cell) =
             self.innermost_table(self.paragraph_surfaces.get(paragraph_index)?)?;
-        let properties = table
-            .style_name
-            .as_deref()
-            .and_then(|style_id| styles.resolve_table_style_id(style_id))
-            .or_else(|| styles.default_table_style_id())
+        let properties = styles
+            .table_style_id_in_use(table.style_name.as_deref())
             .and_then(|style_id| styles.resolve_table_paragraph_properties(style_id));
         Self::table_cell_paragraph_properties(table, row, cell, properties)
     }
@@ -45745,6 +45735,11 @@ impl WordDocument {
                         &mut paragraph.comment_ranges,
                     );
 
+                    position_tabs::follow_written_tabs(
+                        &mut paragraph.properties,
+                        &paragraph.runs,
+                        &new_children,
+                    );
                     if let Some(paragraph_element) = doc.element_mut(paragraph_id) {
                         paragraph_element.children = new_children;
                     }
@@ -46174,6 +46169,13 @@ impl WordDocument {
         preserve_drawings: bool,
         in_field_instruction: bool,
     ) -> Option<(XmlElement, Option<XmlNodeId>)> {
+        let position_tab_text = run_element
+            .children
+            .iter()
+            .any(|child| matches!(child, XmlNode::Element(child) if child.name == "w:ptab"))
+            .then(|| SplitRunControls::read(&run_element))
+            .flatten()
+            .map(|(text, _)| text);
         let mut run_properties_element = None;
         let mut preserved_inline_children = Vec::new();
         // A text box's previous `w:drawing`, and the `mc:AlternateContent`
@@ -46653,6 +46655,17 @@ impl WordDocument {
             run_element.children.push(XmlNode::Element(rpr));
         }
         run_element.children.extend(reference_nodes);
+        // A tab typed or deleted before a position tab moves its place.
+        if let Some(old) = position_tab_text.filter(|_| !run.text.is_empty()) {
+            tab_templates = position_tabs::matching_tabs(&old, &run.text)
+                .into_iter()
+                .map(|source| {
+                    source
+                        .and_then(|index| tab_templates.get(index).cloned())
+                        .unwrap_or(TabTemplate::Regular)
+                })
+                .collect();
+        }
         let text_id = Self::append_run_text_nodes(
             doc,
             run,
@@ -50276,6 +50289,22 @@ impl WordDocument {
     /// the results of the complex fields `open_at_start`, which an earlier
     /// paragraph began (see [`Self::fields_open_before`]).
     fn build_paragraph_children_in(
+        doc: &mut DocxXmlDocument,
+        old_children: Vec<XmlNode>,
+        runs: &mut [Run],
+        drawings: DrawingsToUpdate,
+        open_at_start: &[String],
+    ) -> Vec<XmlNode> {
+        let tabs = position_tabs::TabsBefore::read(&old_children);
+        let mut children =
+            Self::write_paragraph_children(doc, old_children, runs, drawings, open_at_start);
+        if let Some(tabs) = tabs {
+            tabs.restore(&mut children);
+        }
+        children
+    }
+
+    fn write_paragraph_children(
         doc: &mut DocxXmlDocument,
         mut old_children: Vec<XmlNode>,
         runs: &mut [Run],
