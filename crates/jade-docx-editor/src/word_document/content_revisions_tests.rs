@@ -1015,6 +1015,33 @@ fn a_deleted_ruby_takes_its_guide_with_it() {
     }
 }
 
+/// Text that somebody else inserted goes with the ruby on it, and comes back
+/// as theirs.
+#[test]
+fn a_replaced_ruby_over_inserted_text_is_taken_out_whole() {
+    let body = r#"<w:p><w:r><w:t>one</w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>こう</w:t></w:r></w:rt><w:rubyBase><w:ins w:id="7" w:author="Alice" w:date="2026-01-02T03:04:05Z"><w:r><w:t>甲</w:t></w:r></w:ins><w:r><w:t>乙</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>two</w:t></w:r></w:p>"#;
+    let text = |document: &WordDocument| {
+        let runs = &document.paragraph(0).unwrap().runs;
+        runs.iter().map(|run| run.text.as_str()).collect::<String>()
+    };
+    for ruby in [json!({ "text": "カナ" }), Value::Null] {
+        let edit = json!({ "type": "set_ruby", "paragraph": 0, "start_offset": 3,
+            "end_offset": 9, "ruby": ruby });
+        for (decision, expected) in [
+            ("accept_revisions", "one甲乙two"),
+            ("reject_revisions", "one乙two"),
+        ] {
+            let mut document = open_body(body, true);
+            apply(&mut document, &edit).unwrap();
+            apply(&mut document, &json!({ "type": decision })).unwrap();
+            assert_eq!(text(&document), expected, "{decision}");
+            let xml = document.raw_document.as_ref().unwrap().to_string().unwrap();
+            let rubies = usize::from(decision == "reject_revisions" || !ruby.is_null());
+            assert_eq!(xml.matches("<w:ruby>").count(), rubies, "{xml}");
+        }
+    }
+}
+
 #[test]
 fn a_content_control_split_in_two_keeps_its_id_once() {
     let body = r#"<w:p><w:r><w:t>one</w:t></w:r><w:sdt><w:sdtPr><w:id w:val="120"/></w:sdtPr><w:sdtContent><w:r><w:t>held</w:t></w:r></w:sdtContent></w:sdt></w:p>"#;

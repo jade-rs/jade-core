@@ -42258,10 +42258,32 @@ impl WordDocument {
                 RenderedPiece::Object(_) | RenderedPiece::Field(..) => {
                     shown.push_unit(OBJECT, start..end)
                 }
+                // A header is edited with its page numbers worked out per page.
+                RenderedPiece::Text(text, run) if self.is_field_placeholder(index, run, text) => {
+                    shown.push_unit(OBJECT, start..end)
+                }
                 RenderedPiece::Text(text, _) => shown.push_text(text, start),
             }
         });
         shown
+    }
+
+    /// Whether `text` only stands for the value of the field it is in.
+    fn is_field_placeholder(&self, index: usize, run: usize, text: &str) -> bool {
+        use crate::document::{
+            PAGE_COUNT_FIELD_PLACEHOLDER, PAGE_FIELD_PLACEHOLDER, SECTION_NUMBER_FIELD_PLACEHOLDER,
+            SECTION_PAGE_COUNT_FIELD_PLACEHOLDER,
+        };
+        [
+            PAGE_FIELD_PLACEHOLDER,
+            PAGE_COUNT_FIELD_PLACEHOLDER,
+            SECTION_PAGE_COUNT_FIELD_PLACEHOLDER,
+            SECTION_NUMBER_FIELD_PLACEHOLDER,
+        ]
+        .contains(&text)
+            && (self.paragraph(index))
+                .and_then(|paragraph| paragraph.runs.get(run))
+                .is_some_and(|run| run.field.is_some())
     }
 
     /// Paragraph `index` as document offsets count it, piece by piece.

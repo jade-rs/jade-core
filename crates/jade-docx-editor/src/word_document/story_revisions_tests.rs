@@ -446,6 +446,28 @@ fn a_picture_goes_into_the_story_as_an_insertion() {
     assert_eq!(accepted_and_rejected(&xml).0, "Header|");
 }
 
+/// A story is edited with the worked out fields as names in braces. They are
+/// no text: a search finds an object there, which a replacement leaves.
+#[test]
+fn the_page_number_of_a_story_reads_as_an_object() {
+    let mut document = document_with_header(
+        r#"<w:p><w:r><w:t>第</w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t>頁{PAGE}</w:t></w:r></w:p>"#,
+    );
+    let mut shown = String::new();
+    document
+        .edit_hf_story(
+            HEADER,
+            DEFAULT,
+            SelectionRange::collapsed(at(0, 0)),
+            |story, _| {
+                shown = story.shown_paragraph_text(0, &[]).as_str().to_string();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(shown, "第\u{fffc}頁{PAGE}");
+}
+
 /// The edits that write into the part themselves are marked from what they
 /// changed, beside what the same step has marked already.
 #[test]

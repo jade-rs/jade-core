@@ -587,3 +587,76 @@ fn a_replacement_leaves_the_notes_and_objects_of_the_match() {
         assert_eq!(xml.matches("<w:drawing>").count(), 1, "{query}");
     }
 }
+
+#[test]
+fn a_replacement_that_would_move_a_note_changes_nothing() {
+    for (body, query, template) in [
+        ("甲{}乙{}丙", "(甲*)(乙*)丙", "\\2\\1"),
+        ("甲{}乙{}丙", "甲(?)乙(?)", "\\2、\\1"),
+    ] {
+        let mut session = Session::with(&[&body.replace("{}", "")]);
+        for offset in ["甲乙".len(), "甲".len()] {
+            let note = HeadlessCommand::InsertFootnote {
+                paragraph: 0,
+                offset,
+                text: "注記".to_string(),
+            };
+            session.apply_command(note, false).unwrap();
+        }
+        let before = session.document.export_docx().unwrap();
+        let replaced = session.replace_every(query, template, &wildcards());
+        assert!(replaced.unwrap_err().contains("another order"), "{query}");
+        assert_eq!(session.document.export_docx().unwrap(), before);
+        // One that is there twice stays once.
+        assert_eq!(
+            session
+                .replace_every("甲*乙", "^&^&", &wildcards())
+                .unwrap(),
+            1
+        );
+    }
+}
+
+/// The document's last paragraph mark stays, also when a group holds it.
+#[test]
+fn a_group_with_the_last_paragraph_mark_is_put_back() {
+    for (query, template, last) in [
+        ("(末尾^13)", "【\\1】", "【末尾】"),
+        ("(尾)(^13)", "\\2\\1", "末尾"),
+        ("末(尾^13)", "\\1\\1", "尾尾"),
+    ] {
+        let mut session = Session::with(&["頭", "末尾"]);
+        assert_eq!(
+            session
+                .replace_every(query, template, &wildcards())
+                .unwrap(),
+            1
+        );
+        assert_eq!(session.document.paragraph_count(), 2, "{query}");
+        assert_eq!(session.text(1), last, "{query}");
+    }
+}
+
+#[test]
+fn the_caret_is_behind_a_replacement_around_a_note() {
+    let mut session = Session::with(&["第甲乙条"]);
+    let note = HeadlessCommand::InsertFootnote {
+        paragraph: 0,
+        offset: "第甲".len(),
+        text: "注記".to_string(),
+    };
+    session.apply_command(note, false).unwrap();
+    let hit = session.search("甲*乙", &wildcards()).unwrap().remove(0);
+    let end = session.replace_hit(&hit, "<^&>", &wildcards()).unwrap();
+    let typed = HeadlessCommand::InsertText {
+        paragraph: end.0,
+        offset: end.1,
+        text: "x".to_string(),
+    };
+    assert_eq!(
+        session.selection.unwrap().focus,
+        TextPosition::new(end.0, end.1)
+    );
+    session.apply_command(typed, false).unwrap();
+    assert_eq!(session.text(0), "第<甲乙>x条");
+}

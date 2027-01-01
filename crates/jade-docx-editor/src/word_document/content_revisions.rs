@@ -2749,6 +2749,25 @@ impl Recorder {
         unbound(&with_children(run, children))
     }
 
+    /// Deletes what was inserted in the base of the deleted `ruby` there too.
+    /// A run is what the innermost change around it says, and accepting the
+    /// deletion would leave it in.
+    fn delete_insertions_in(&mut self, ruby: &mut XmlElement) {
+        let bases = ruby.children.iter_mut().filter_map(|node| match node {
+            XmlNode::Element(base) if base.name == "w:rubyBase" => Some(base),
+            _ => None,
+        });
+        for node in bases.flat_map(|base| &mut base.children) {
+            if let XmlNode::Element(change) = node {
+                if is_revision(change) && !takes_out(change) {
+                    let runs = std::mem::take(&mut change.children);
+                    let deletion = self.run_mark(Change::Deleted, runs);
+                    change.children.push(XmlNode::Element(deletion));
+                }
+            }
+        }
+    }
+
     /// The child `node` of a run once the run is deleted.
     fn deleted_child(&mut self, node: &XmlNode) -> XmlNode {
         let XmlNode::Element(element) = node else {
@@ -2757,7 +2776,10 @@ impl Recorder {
         let mut element = unbound(element);
         match element.name.as_str() {
             "w:t" | "w:instrText" => delete_text(&mut element),
-            "w:ruby" => delete_texts(&mut element),
+            "w:ruby" => {
+                delete_texts(&mut element);
+                self.delete_insertions_in(&mut element);
+            }
             _ => {
                 let copied = note_reference(&element)
                     .map(|(kind, id)| (kind, id.to_string()))

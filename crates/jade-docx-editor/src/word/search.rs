@@ -22,6 +22,7 @@ use std::ops::Range;
 use crate::document::RunProperties;
 use crate::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessCommand;
+use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 use super::{Position, ShownText, WordSession, NOTE_MARK, OBJECT};
 
@@ -1094,6 +1095,11 @@ pub trait WordSearch: WordSession {
                     hit.end = (last, document.rendered_paragraph_len(last));
                     if hit.found.ends_with('\r') {
                         hit.found.pop();
+                        let length = hit.found.chars().count();
+                        for (from, to) in hit.groups.iter_mut().flatten() {
+                            *from = (*from).min(length);
+                            *to = (*to).min(length);
+                        }
                     }
                 }
                 (hit.start < hit.end).then_some(hit)
@@ -1152,8 +1158,15 @@ pub trait WordSearch: WordSession {
         template: &str,
         options: &SearchOptions,
     ) -> Result<Position, String> {
-        let (commands, end) = replace_commands(hit, template, options);
+        let (commands, end) = replace_commands(hit, template, options)?;
         self.apply_commands(commands, false)?;
+        // The pieces around what stays go in last first. Recorded, the old
+        // text is still in front of the end.
+        if !hit.objects.is_empty() && self.word_document().revision_session().is_none() {
+            self.set_selection_range(Some(SelectionRange::collapsed(TextPosition::new(
+                end.0, end.1,
+            ))));
+        }
         Ok(end)
     }
 
@@ -1181,11 +1194,10 @@ pub trait WordSearch: WordSession {
         options: &SearchOptions,
     ) -> Result<(usize, Vec<HeadlessCommand>), String> {
         let hits = self.search(query, options).map_err(|error| error.0)?;
-        let commands = hits
-            .iter()
-            .rev()
-            .flat_map(|hit| replace_commands(hit, template, options).0)
-            .collect();
+        let mut commands = Vec::new();
+        for hit in hits.iter().rev() {
+            commands.extend(replace_commands(hit, template, options)?.0);
+        }
         Ok((hits.len(), commands))
     }
 }
@@ -1280,12 +1292,12 @@ fn replace_commands(
     hit: &SearchHit,
     template: &str,
     options: &SearchOptions,
-) -> (Vec<HeadlessCommand>, Position) {
+) -> Result<(Vec<HeadlessCommand>, Position), String> {
     // 書式 alone: the text stays as it is.
     if template.is_empty() && !options.replace_format.is_empty() {
         let commands =
             (options.replace_format).commands(hit.start, hit.end, hit.found.contains('\r'));
-        return (commands, hit.end);
+        return Ok((commands, hit.end));
     }
     let mut objects = 0;
     let found: Vec<char> = hit
@@ -1303,19 +1315,23 @@ fn replace_commands(
     let replacement = expand_replacement(template, &found, &hit.groups, &found, options.wildcards);
     // The text between the objects that stay. Each stays once and in its
     // place; one the replacement leaves out goes with the text around it.
+    // One that it has behind a later one would have to move.
     let mut pieces = vec![(hit.start, hit.end, String::new())];
-    let mut next = 0;
+    let mut kept: Vec<usize> = Vec::new();
     for ch in replacement.chars() {
         match (0..hit.objects.len()).find(|&n| ch == object_char(n)) {
-            Some(n) if n >= next => {
+            Some(n) if kept.last().is_none_or(|&last| n > last) => {
                 let (start, end) = hit.objects[n];
                 if let Some(before) = pieces.last_mut() {
                     before.1 = start;
                 }
                 pieces.push((end, hit.end, String::new()));
-                next = n + 1;
+                kept.push(n);
             }
-            Some(_) => {}
+            Some(n) if kept.contains(&n) => {}
+            Some(_) => {
+                return Err("the replacement puts notes or objects in another order".into());
+            }
             // What XML cannot hold would make the document impossible to save.
             None if ch < ' ' && !['\t', '\n', '\r', '\u{c}', '\u{e}'].contains(&ch) => {}
             None => {
@@ -1382,7 +1398,7 @@ fn replace_commands(
                 .commands(hit.start, at, paragraph_style),
         );
     }
-    (commands, at)
+    Ok((commands, at))
 }
 
 #[cfg(test)]
@@ -1542,7 +1558,7 @@ mod tests {
             groups: vec![None],
             objects: Vec::new(),
         };
-        let (commands, end) = replace_commands(&hit, "1^p2", &SearchOptions::default());
+        let (commands, end) = replace_commands(&hit, "1^p2", &SearchOptions::default()).unwrap();
         assert_eq!(end, (3, 1));
         assert_eq!(commands.len(), 3);
     }
