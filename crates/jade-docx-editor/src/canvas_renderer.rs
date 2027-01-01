@@ -5486,6 +5486,17 @@ struct ParagraphRenderCache {
     edit_passes: Vec<(usize, u64)>,
 }
 
+// Repeated edits often leave the last seek point at the dirty paragraph.
+// Avoid splitting the tree (and allocating its right spine) for an empty suffix.
+fn discard_after<T>(cache: &mut BTreeMap<usize, T>, anchor: usize) {
+    if cache
+        .last_key_value()
+        .is_some_and(|(&last, _)| last > anchor)
+    {
+        cache.split_off(&(anchor + 1));
+    }
+}
+
 impl ParagraphRenderCache {
     /// Starts a render pass; `dirty_from` is the first paragraph an edit
     /// invalidated, if the pass follows one. Only a pass showing formatting
@@ -5708,11 +5719,9 @@ impl ParagraphRenderCache {
     }
 
     fn invalidate_from(&mut self, paragraph_index: usize) {
-        if paragraph_index < self.entries.len() {
-            for slot in &mut self.entries[paragraph_index..] {
-                *slot = None;
-            }
-        }
+        // Insertion grows the vector on demand. Keeping empty trailing slots
+        // would make every subsequent invalidation walk the same suffix.
+        self.entries.truncate(paragraph_index);
     }
 
     /// Drops cached entries whose start page falls outside the inclusive
@@ -17778,32 +17787,10 @@ where
     /// paragraphs are re-laid out.
     pub fn invalidate_layout_from(&mut self, paragraph_index: usize) {
         let paragraph_index = self.layout_group_owner(paragraph_index);
-        self.keep_next_group_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_join_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_layout_cache
-            .borrow_mut()
-            // Keep the pre-edit layout entry for the dirty paragraph itself as an anchor.
-            // (Hash mismatch will prevent reuse; but we can still use it to estimate its page.)
-            .invalidate_from(paragraph_index.saturating_add(1));
+        self.invalidate_layout_after_anchor(paragraph_index);
         self.paragraph_render_cache
             .borrow_mut()
             .invalidate_from(paragraph_index);
-        // Seek snapshots for later paragraphs depend on prefix state; keep the snapshot for the
-        // dirty paragraph itself (depends only on < paragraph_index), but invalidate everything
-        // after it.
-        // BTreeMap::split_off removes all entries with key > paragraph_index in O(log n).
-        self.page_start_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
-        self.invalidate_page_seek_checkpoints_after(paragraph_index);
-        self.page_column_seek_cache
-            .borrow_mut()
-            .retain(|_, snap| snap.paragraph_index <= paragraph_index);
-        self.paragraph_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
     }
 
     /// Same as `invalidate_layout_from`, but keeps the paragraph render cache intact.
@@ -17812,10 +17799,12 @@ where
     /// render cache separately to preserve downstream cache entries.
     pub fn invalidate_layout_from_keep_render_cache(&mut self, paragraph_index: usize) {
         let paragraph_index = self.layout_group_owner(paragraph_index);
-        self.keep_next_group_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_join_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
+        self.invalidate_layout_after_anchor(paragraph_index);
+    }
+
+    fn invalidate_layout_after_anchor(&mut self, paragraph_index: usize) {
+        discard_after(&mut self.keep_next_group_surfaces, paragraph_index);
+        discard_after(&mut self.paragraph_join_surfaces, paragraph_index);
         self.paragraph_layout_cache
             .borrow_mut()
             // Keep the pre-edit layout entry for the dirty paragraph itself as an anchor.
@@ -17824,16 +17813,15 @@ where
         // Seek snapshots for later paragraphs depend on prefix state; keep the snapshot for the
         // dirty paragraph itself (depends only on < paragraph_index), but invalidate everything
         // after it.
-        self.page_start_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
+        discard_after(
+            &mut self.page_start_seek_cache.borrow_mut(),
+            paragraph_index,
+        );
         self.invalidate_page_seek_checkpoints_after(paragraph_index);
         self.page_column_seek_cache
             .borrow_mut()
             .retain(|_, snap| snap.paragraph_index <= paragraph_index);
-        self.paragraph_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
+        discard_after(&mut self.paragraph_seek_cache.borrow_mut(), paragraph_index);
     }
 
     /// Inserts a gap (None) into the paragraph render cache at `insert_at`,
@@ -64517,6 +64505,22 @@ fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_layout_invalidation_preserves_the_anchor_and_prefix() {
+        let mut cache = BTreeMap::from([(0, 1), (3, 2), (9, 3), (usize::MAX, 4)]);
+        discard_after(&mut cache, usize::MAX);
+        assert_eq!(cache.len(), 4);
+        for anchor in [8, 3, 3] {
+            discard_after(&mut cache, anchor);
+            assert_eq!(cache, BTreeMap::from([(0, 1), (3, 2)]));
+        }
+        discard_after(&mut cache, 0);
+        assert_eq!(cache, BTreeMap::from([(0, 1)]));
+        cache.clear();
+        discard_after(&mut cache, 0);
+        assert!(cache.is_empty());
+    }
 
     #[test]
     fn style_reference_text_filters_controls_and_preserves_unicode() {
