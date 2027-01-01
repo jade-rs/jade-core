@@ -2870,6 +2870,25 @@ struct FacingParagraphIndent {
     right_indent_shift: f64,
 }
 
+// NumberingPart renders an explicit tab and an explicit space with the
+// same trailing character. Keep the source kind for both metrics and drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumberingSuffix {
+    None,
+    Space,
+    Tab,
+}
+
+impl NumberingSuffix {
+    fn from_level(suffix: Option<&str>) -> Self {
+        match suffix {
+            Some("space") => Self::Space,
+            Some("tab") => Self::Tab,
+            _ => Self::None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingNumberingRender {
     paragraph_index: usize,
@@ -2878,7 +2897,7 @@ struct PendingNumberingRender {
     display_props: Option<RunProperties>,
     deleted_text: Option<String>,
     display_deleted: bool,
-    suffix_space: bool,
+    suffix: NumberingSuffix,
     following_grapheme: Option<CompactString>,
     /// A picture bullet (`w:lvlPicBulletId`), drawn instead of the text.
     picture: Option<NumberingPicture>,
@@ -28833,9 +28852,12 @@ where
                                         })
                                         .is_none_or(|text| label > text)
                                 });
-                        let suffix_space = level_info
-                            .as_ref()
-                            .is_some_and(|info| info.suffix.as_deref() == Some("space"));
+                        let label_suffix = NumberingSuffix::from_level(
+                            level_info
+                                .as_ref()
+                                .and_then(|level| level.suffix.as_deref()),
+                        );
+                        let suffix_space = label_suffix == NumberingSuffix::Space;
                         let following_grapheme = paragraph
                             .runs
                             .iter()
@@ -28958,7 +28980,7 @@ where
                                     display_props: numbering_run_props.clone(),
                                     deleted_text: None,
                                     display_deleted: true,
-                                    suffix_space,
+                                    suffix: label_suffix,
                                     following_grapheme: following_grapheme.map(CompactString::new),
                                     picture: None,
                                 });
@@ -29086,7 +29108,7 @@ where
                                 display_props: numbering_run_props.clone(),
                                 deleted_text,
                                 display_deleted: false,
-                                suffix_space,
+                                suffix: label_suffix,
                                 following_grapheme: following_grapheme.map(CompactString::new),
                                 picture,
                             });
@@ -47038,7 +47060,8 @@ where
         let display_props =
             Self::numbering_label_run_props(Some(level_info), fallback_props.as_ref());
         let style = self.apply_run_style(display_props.as_ref())?;
-        let suffix_space = level_info.suffix.as_deref() == Some("space");
+        let label_suffix = NumberingSuffix::from_level(level_info.suffix.as_deref());
+        let suffix_space = label_suffix == NumberingSuffix::Space;
         let display_text =
             Self::numbering_label_with_suffix(display_text, suffix_space, paragraph_style);
         let following_grapheme = paragraph
@@ -47091,7 +47114,7 @@ where
             display_props,
             deleted_text: None,
             display_deleted: false,
-            suffix_space,
+            suffix: label_suffix,
             following_grapheme: following_grapheme.map(CompactString::new),
             picture: None,
         };
@@ -52775,9 +52798,9 @@ where
             // including an ideographic space. Thus (１) uses the Latin
             // closing parenthesis and (1)　uses the East Asian face.
             let text = if windows {
-                // Formatting a space suffix appends one separator after the
-                // label. Only a space written in the label is part of its face.
-                let text = if numbering.suffix_space {
+                // Exclude only the separator appended by the numbering
+                // formatter. A literal trailing blank still selects its font.
+                let text = if numbering.suffix != NumberingSuffix::None {
                     text.strip_suffix(' ').unwrap_or(text)
                 } else {
                     text
@@ -53713,7 +53736,7 @@ where
         let numbering_context = NumberingTextContext {
             margin_line_number: false,
             paragraph_style,
-            suffix_space: pending.suffix_space,
+            suffix_space: pending.suffix == NumberingSuffix::Space,
             following_grapheme: pending.following_grapheme.as_deref(),
         };
 
@@ -71781,7 +71804,7 @@ mod tests {
                 }),
                 deleted_text: None,
                 display_deleted: false,
-                suffix_space: false,
+                suffix: NumberingSuffix::None,
                 following_grapheme: None,
                 picture: None,
             };
@@ -72024,7 +72047,7 @@ mod tests {
             }),
             deleted_text: None,
             display_deleted: false,
-            suffix_space: false,
+            suffix: NumberingSuffix::None,
             following_grapheme: None,
             picture: None,
         };
@@ -72042,17 +72065,19 @@ mod tests {
         for label in ["1．", "第1条", "(1)　", "1）", "1１"] {
             assert_eq!(height(label), cjk, "{label:?}");
         }
-        pending.suffix_space = true;
-        for label in ["第1条 ", "(1)　 ", "第８号 "] {
-            pending.display_text = label.into();
-            assert_eq!(
-                renderer.numbering_first_line_ascent(&pending),
-                Some(cjk),
-                "{label:?}"
-            );
+        for suffix in [NumberingSuffix::Space, NumberingSuffix::Tab] {
+            pending.suffix = suffix;
+            for label in ["第1条 ", "(1)　 ", "第８号 "] {
+                pending.display_text = label.into();
+                assert_eq!(
+                    renderer.numbering_first_line_ascent(&pending),
+                    Some(cjk),
+                    "{suffix:?}: {label:?}"
+                );
+            }
+            pending.display_text = "(1)　  ".into();
+            assert_eq!(renderer.numbering_first_line_ascent(&pending), Some(latin));
         }
-        pending.display_text = "(1)　  ".into();
-        assert_eq!(renderer.numbering_first_line_ascent(&pending), Some(latin));
     }
 
     #[test]
@@ -72071,7 +72096,7 @@ mod tests {
             }),
             deleted_text: None,
             display_deleted: false,
-            suffix_space: false,
+            suffix: NumberingSuffix::None,
             following_grapheme: None,
             picture: None,
         };
@@ -72259,7 +72284,7 @@ mod tests {
                 display_props: props,
                 deleted_text: None,
                 display_deleted: false,
-                suffix_space: false,
+                suffix: NumberingSuffix::None,
                 following_grapheme: None,
                 picture: None,
             };
@@ -72560,7 +72585,7 @@ mod tests {
             }),
             deleted_text: None,
             display_deleted: false,
-            suffix_space: true,
+            suffix: NumberingSuffix::Space,
             following_grapheme: Some("A".into()),
             picture: None,
         };
@@ -72624,7 +72649,7 @@ mod tests {
                 }),
                 deleted_text: None,
                 display_deleted: deleted,
-                suffix_space: false,
+                suffix: NumberingSuffix::None,
                 following_grapheme: None,
                 picture: None,
             };
@@ -72665,7 +72690,11 @@ mod tests {
                 }),
                 deleted_text: None,
                 display_deleted: false,
-                suffix_space: label.ends_with(' '),
+                suffix: if label.ends_with(' ') {
+                    NumberingSuffix::Space
+                } else {
+                    NumberingSuffix::None
+                },
                 following_grapheme: Some("A".into()),
                 picture: None,
             };
@@ -72675,7 +72704,7 @@ mod tests {
             let context = NumberingTextContext {
                 margin_line_number: false,
                 paragraph_style: None,
-                suffix_space: pending.suffix_space,
+                suffix_space: pending.suffix == NumberingSuffix::Space,
                 following_grapheme: pending.following_grapheme.as_deref(),
             };
             let width = renderer
@@ -72749,7 +72778,7 @@ mod tests {
             }),
             deleted_text: None,
             display_deleted: false,
-            suffix_space: false,
+            suffix: NumberingSuffix::None,
             following_grapheme: None,
             picture: None,
         };
@@ -72798,7 +72827,7 @@ mod tests {
             }),
             deleted_text: Some("第４３条".into()),
             display_deleted: false,
-            suffix_space: false,
+            suffix: NumberingSuffix::None,
             following_grapheme: None,
             picture: None,
         };
@@ -73031,7 +73060,11 @@ mod tests {
                 }),
                 deleted_text: deleted.map(str::to_string),
                 display_deleted: false,
-                suffix_space,
+                suffix: if suffix_space {
+                    NumberingSuffix::Space
+                } else {
+                    NumberingSuffix::None
+                },
                 following_grapheme: Some("A".into()),
                 picture: None,
             };
