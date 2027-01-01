@@ -5311,7 +5311,7 @@ impl OffscreenDocumentView {
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let snapshot = replacement
-            .snapshot_for_replacement()
+            .into_replacement_snapshot()
             .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
         let (before_doc, after_doc, after_cursor) = {
             let mut state = self.state.borrow_mut();
@@ -13782,6 +13782,7 @@ impl OffscreenDocumentView {
                 .take()
                 .ok_or_else(|| JsValue::from_str("No document loaded"))?;
 
+            let paragraph_count_before = word_doc.paragraph_count();
             state.selection = Some(selection_before);
             let style_count = |word_doc: &WordDocument| {
                 word_doc
@@ -13851,7 +13852,7 @@ impl OffscreenDocumentView {
             let footer_lines = word_doc.footer_lines.clone();
             let new_selection = state.selection;
             let bookmark_map: Option<std::collections::HashMap<String, usize>> =
-                if rebuild_bookmarks {
+                if rebuild_bookmarks || word_doc.paragraph_count() != paragraph_count_before {
                     Some(word_doc.bookmark_render_map())
                 } else {
                     None
@@ -16824,20 +16825,24 @@ impl OffscreenDocumentView {
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let snapshot = replacement
-            .snapshot_for_replacement()
+            .into_replacement_snapshot()
             .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
+        // The one command built below takes these; neither is worth copying.
+        let expected = Cell::new(expected);
+        let snapshot = Cell::new(Some(snapshot));
         // Package edits may insert blocks before the caret, so invalidate from
         // the document start instead of reusing paragraph-local layout caches.
         self.renderer.borrow_mut().invalidate_layout_from(0);
         self.renderer.borrow_mut().clear_paragraph_render_cache();
+        let caret = caret_paragraph
+            .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0)));
         let payload = self.apply_inline_style_with_scope(
             |_| {},
             move |_| {
                 crate::commands::snapshot_edit::package_edit_command(
-                    expected.clone(),
-                    snapshot.clone(),
-                    caret_paragraph
-                        .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0))),
+                    expected.take(),
+                    snapshot.take().expect("one command replaces the document"),
+                    caret,
                 )
             },
             InlineEditScope::FullDocument,
@@ -19080,6 +19085,9 @@ impl OffscreenDocumentView {
         let bookmarks = document
             .bookmarks
             .iter()
+            // One whose text was deleted went with it; the model keeps it for
+            // undo.
+            .filter(|bookmark| live.as_ref().is_none_or(|live| live.holds(bookmark)))
             .map(|bookmark| {
                 // Markers between paragraphs are resolved to the paragraphs
                 // they bound, so a range never reaches into the next one; the
@@ -19176,18 +19184,12 @@ impl OffscreenDocumentView {
         let Some(word_doc) = state.word_doc.as_ref() else {
             return JsValue::NULL;
         };
-        let Some(document) = word_doc.document.as_ref() else {
+        // Read back from the document XML: the position stored when the file
+        // was opened stays behind when paragraphs are added or removed.
+        let Some(position) = word_doc.bookmark_position(name) else {
             return JsValue::NULL;
         };
-        // Linear scan — documents rarely carry more than a handful of
-        // bookmarks and this is only called on user-driven clicks. No index
-        // structure yet.
-        let Some(bookmark) = document.bookmarks.iter().find(|b| b.name == name) else {
-            return JsValue::NULL;
-        };
-        let Some(paragraph) = word_doc.bookmark_surface_index(bookmark.start_paragraph) else {
-            return JsValue::NULL;
-        };
+        let paragraph = position.paragraph;
         let page_index = self
             .renderer
             .borrow()
@@ -19204,7 +19206,7 @@ impl OffscreenDocumentView {
 
         to_value(&BookmarkPosition {
             paragraph,
-            offset: bookmark.start_offset,
+            offset: position.offset,
             page_index,
         })
         .unwrap_or(JsValue::NULL)

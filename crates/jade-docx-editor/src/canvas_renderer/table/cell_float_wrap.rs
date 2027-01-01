@@ -86,7 +86,7 @@ impl CellFloatWrap {
         line_height: f64,
         compatibility_mode: Option<u32>,
     ) {
-        if self.platform != Some(WordLayoutPlatform::Mac) {
+        if objects.is_empty() || self.platform.is_none() {
             return;
         }
         for object in objects {

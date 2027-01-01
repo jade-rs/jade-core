@@ -1,6 +1,6 @@
 """Compare DOCX page-break layout and vector PDF with Windows Word."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -692,6 +692,21 @@ def check_capture(capture_path, capture_hash, remaining, output_dir,
                 if not check_screen or require_pdf_reading_order:
                     assert_pending_pdf_text(word, painted, f'{name} vector PDF')
                 compare(word, painted, f'{name} vector PDF')
+                if capture_path.parent.name in (
+                    'manual-page-breaks', 'inline-page-breaks', 'styled-page-breaks',
+                    'table-page-breaks', 'nested-table-page-breaks', 'floating-table-breaks',
+                ):
+                    # The first baseline after a collapsed gap can move by a dot.
+                    # An inline cell break can move text by just 0.024 pt.
+                    # Floating tables can paint in a different order, so compare
+                    # every visible origin with its multiplicity.
+                    expected = Counter(map(tuple, word['glyphs']))
+                    actual = Counter(map(tuple, painted['glyphs']))
+                    if expected != actual:
+                        raise ValueError(
+                            f'{name}: exact page-break PDF origins differ, '
+                            f'Word {next(iter(expected - actual), None)}, '
+                            f'JADE {next(iter(actual - expected), None)}')
                 if compare_vector_shapes is not None:
                     compare_vector_shapes(word_pdf, native_pdf, name)
                 if name in FLOATING_RULE_CASES or check_spaced_borders:

@@ -168,6 +168,7 @@ impl Command for SetRubyCommand {
                 guide_runs: Vec::new(),
                 continuation: false,
                 overstrike: None,
+                enclosure_text_first: None,
             };
             for (index, run) in paragraph.runs[first_middle..after_middle]
                 .iter_mut()

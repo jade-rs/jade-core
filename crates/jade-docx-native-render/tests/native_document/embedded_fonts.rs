@@ -100,32 +100,37 @@ fn assert_draws_the_embedded_font(names: &[String], advance: f64) {
 }
 
 #[test]
-fn package_font_wins_over_installed_face_on_windows_and_keeps_missing_glyph_fallback() {
+fn package_font_keeps_missing_glyph_fallback_on_windows_when_its_family_is_unavailable() {
     let embedded = ttf_parser::Face::parse(PROBE_FONT, 0).unwrap();
     assert!(embedded.glyph_index('x').is_some());
     assert!(embedded.glyph_index('Z').is_none());
     let (names, advance) = draw(
         &font_probe_document(),
         WordLayoutPlatform::Windows,
-        &[host_face(FAMILY)],
+        &[host_face("Noto Sans JP")],
     );
     assert_draws_the_embedded_font(&names, advance);
 }
 
-#[test]
-fn installed_face_wins_over_the_package_font_on_mac() {
+fn assert_installed_face_wins(platform: WordLayoutPlatform) {
     let installed = host_face(&FAMILY.to_uppercase());
     let expected = x_advance(&std::fs::read(&installed.path).unwrap());
-    let (names, advance) = draw(
-        &font_probe_document(),
-        WordLayoutPlatform::Mac,
-        &[installed],
-    );
+    let (names, advance) = draw(&font_probe_document(), platform, &[installed]);
     assert!(
         !names.iter().any(|name| name.contains("JadeMathTest")),
         "embedded font used in {names:?}"
     );
     assert!((advance - expected).abs() < 0.1, "{advance} != {expected}");
+}
+
+#[test]
+fn installed_face_wins_over_the_package_font_on_mac() {
+    assert_installed_face_wins(WordLayoutPlatform::Mac);
+}
+
+#[test]
+fn installed_face_wins_over_the_package_font_on_windows() {
+    assert_installed_face_wins(WordLayoutPlatform::Windows);
 }
 
 #[test]

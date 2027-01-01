@@ -359,20 +359,34 @@ pub fn package_edit_command(
 ) -> Box<dyn Command> {
     Box::new(PackageEditCommand {
         expected,
-        replacement,
+        other: Some(Box::new(replacement)),
         caret,
-        previous: None,
         selection: None,
     })
 }
 
 struct PackageEditCommand {
     expected: Vec<u8>,
-    replacement: WordDocumentSnapshot,
+    /// The replacement, or the document it replaced while the edit is applied.
+    other: Option<Box<WordDocumentSnapshot>>,
     caret: Option<TextPosition>,
-    previous: Option<WordDocumentSnapshot>,
     selection: Option<SelectionRange>,
 }
+
+impl PackageEditCommand {
+    fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        if ctx.document.document.is_none() {
+            return Err(CommandError::DocumentUnavailable);
+        }
+        let other = self
+            .other
+            .take()
+            .ok_or_else(|| CommandError::Custom("replacement snapshot missing".into()))?;
+        self.other = ctx.document.exchange_snapshot(*other).map(Box::new);
+        Ok(())
+    }
+}
+
 impl Command for PackageEditCommand {
     fn name(&self) -> &'static str {
         "edit_document_package"
@@ -387,9 +401,8 @@ impl Command for PackageEditCommand {
                 "The document changed while preparing the edit; try again".into(),
             ));
         }
-        self.previous = ctx.document.snapshot_for_replacement();
+        self.exchange(ctx)?;
         self.selection = *ctx.selection;
-        ctx.document.restore_snapshot(self.replacement.clone());
         let caret = self
             .caret
             .and_then(|caret| clamp_caret(ctx.document, caret))
@@ -398,11 +411,7 @@ impl Command for PackageEditCommand {
         Ok(())
     }
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .previous
-            .take()
-            .ok_or_else(|| CommandError::Custom("replacement snapshot missing".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+        self.exchange(ctx)?;
         *ctx.selection = self.selection;
         Ok(())
     }
@@ -738,6 +747,93 @@ mod tests {
                 assert_eq!(state(&doc).0, after.0);
             }
         }
+    }
+
+    fn body_address(doc: &WordDocument) -> *const crate::document::BodyElement {
+        let body = doc.document.as_ref().unwrap().body.as_ref().unwrap();
+        body.elements.as_ptr()
+    }
+
+    #[test]
+    fn package_edits_move_the_document_through_undo_and_redo() {
+        let mut doc = load("contract.docx");
+        let replacement = load("header-footer-sections.docx");
+        let (before, after) = (state(&doc), state(&replacement));
+        assert_ne!(before.0, after.0);
+        let (old_body, new_body) = (body_address(&doc), body_address(&replacement));
+        let mut history = CommandExecutor::new();
+        let mut selection = Some(SelectionRange::collapsed(TextPosition::new(1, 0)));
+        let command = package_edit_command(
+            before.0.clone(),
+            replacement.into_replacement_snapshot().unwrap(),
+            Some(TextPosition::new(2, 0)),
+        );
+        history
+            .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(state(&doc), after);
+            assert_eq!(body_address(&doc), new_body, "the replacement was copied");
+            assert_eq!(selection.unwrap().focus, TextPosition::new(2, 0));
+            assert!(history
+                .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+            assert_eq!(state(&doc), before);
+            assert_eq!(body_address(&doc), old_body, "the document was copied");
+            assert_eq!(selection.unwrap().focus, TextPosition::new(1, 0));
+            assert!(history
+                .redo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+        }
+        // Undo past an edit of the replacement still puts the document back,
+        // and redo both.
+        let texts = |doc: &WordDocument| -> Vec<String> {
+            (0..doc.paragraph_count())
+                .map(|index| text(doc, index))
+                .collect()
+        };
+        let typed = text_paragraphs(&doc);
+        run(
+            &mut doc,
+            &mut history,
+            HeadlessCommand::InsertText {
+                paragraph: typed,
+                offset: 0,
+                text: "typed".into(),
+            },
+        );
+        let edited = texts(&doc);
+        for _ in 0..2 {
+            assert!(history
+                .undo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+        }
+        assert_eq!(state(&doc), before);
+        for _ in 0..2 {
+            assert!(history
+                .redo(&mut CommandContext::new(&mut doc, &mut selection))
+                .unwrap());
+        }
+        assert_eq!(texts(&doc), edited);
+    }
+
+    #[test]
+    fn a_package_edit_of_a_changed_document_is_refused() {
+        let mut doc = load("contract.docx");
+        let before = state(&doc);
+        let replacement = load("header-footer-sections.docx");
+        let mut history = CommandExecutor::new();
+        let mut selection = None;
+        let command = package_edit_command(
+            b"another document".to_vec(),
+            replacement.into_replacement_snapshot().unwrap(),
+            None,
+        );
+        assert!(history
+            .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
+            .is_err());
+        assert_eq!(state(&doc), before);
+        assert_eq!(history.undo_depth(), 0);
     }
 
     fn session() -> Option<RevisionSession> {

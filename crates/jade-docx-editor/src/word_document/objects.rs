@@ -119,24 +119,65 @@ fn is_vml_shape(element: &XmlElement) -> bool {
     )
 }
 
+/// The shape of a `w:pict` or `w:object` that frames its `v:imagedata`. A
+/// picture inside a `v:group` is sized in the group's own units and has none.
+pub(super) fn vml_picture_shape(element: &mut XmlElement) -> Option<&mut XmlElement> {
+    element.children.iter_mut().find_map(|node| match node {
+        XmlNode::Element(child) => (is_vml_shape(child)
+            && child.name != "v:group"
+            && crate::drawing_xml::child_mut(child, "v:imagedata").is_some())
+        .then_some(child),
+        _ => None,
+    })
+}
+
+/// Brings a VML picture's size and offset in line with the model.
+pub(super) fn patch_vml_picture_frame(shape: &mut XmlElement, image: &RunImage) {
+    let points = |px: f64| format!("{}pt", (px * 0.75 * 100.0).round() / 100.0);
+    for (name, size) in [("width", image.width_px), ("height", image.height_px)] {
+        if let Some(size) = size {
+            set_vml_style(shape, name, &points(size));
+        }
+    }
+    if image.layout.kind != RunImageKind::Floating {
+        return;
+    }
+    for (name, position) in [
+        ("margin-left", &image.layout.position_h),
+        ("margin-top", &image.layout.position_v),
+    ] {
+        if let Some(offset) = position.as_ref().and_then(|position| position.offset_px) {
+            set_vml_style(shape, name, &points(offset));
+        }
+    }
+}
+
 /// Sets a VML shape's `z-index` in its `style`, adding one if it has none.
 fn set_vml_z_index(shape: &mut XmlElement, z_index: i64) {
+    set_vml_style(shape, "z-index", &z_index.to_string());
+}
+
+fn set_vml_style(shape: &mut XmlElement, name: &str, value: &str) {
     let style = crate::drawing_xml::get_attr(shape, "style").unwrap_or_default();
     let mut found = false;
     let mut parts: Vec<String> = style
         .split(';')
         .filter(|part| !part.trim().is_empty())
         .map(|part| {
-            if part.trim_start().starts_with("z-index:") {
+            if part
+                .trim_start()
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(':'))
+            {
                 found = true;
-                format!("z-index:{z_index}")
+                format!("{name}:{value}")
             } else {
                 part.to_string()
             }
         })
         .collect();
     if !found {
-        parts.push(format!("z-index:{z_index}"));
+        parts.push(format!("{name}:{value}"));
     }
     crate::drawing_xml::set_attr(shape, "style", Some(parts.join(";")));
 }
