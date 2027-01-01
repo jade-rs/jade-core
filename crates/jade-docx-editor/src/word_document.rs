@@ -16202,6 +16202,9 @@ impl WordDocument {
             (start_paragraph.is_some() || end_paragraph.is_some()).then_some((start, end)),
             targets,
         );
+        // A text box that goes with its run takes its tables, and those behind
+        // it get other places.
+        let row_tables = self.table_nodes(rows.iter().map(|(table, ..)| *table));
         let join_paragraphs: Vec<_> = joins
             .iter()
             .filter_map(|(index, _)| self.paragraph(*index).and_then(|p| p.node_id))
@@ -16658,8 +16661,11 @@ impl WordDocument {
             // The text boxes and notes the decided runs held went with them.
             self.rebuild_paragraph_surfaces();
         }
+        let found = rows.len();
+        let rows = self.rows_at_nodes(rows, &row_tables);
+        let gone = found - rows.len();
         let decided_rows = match self.decide_rows(rows) {
-            Ok(count) => count,
+            Ok(count) => count + gone,
             Err(error) => {
                 if let Some(snapshot) = snapshot {
                     self.restore_snapshot(snapshot);

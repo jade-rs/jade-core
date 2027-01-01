@@ -1014,3 +1014,77 @@ fn a_table_in_a_text_box_stays_when_blank_lines_go() {
         );
     }
 }
+
+/// A recorded deletion takes the text boxes in it whole, one at the end of a
+/// paragraph in front of a table too, and accepting it takes the tables it
+/// went over and no other.
+#[test]
+fn a_recorded_deletion_takes_its_text_boxes_and_its_tables_only() {
+    let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let table = |text: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr></w:tbl>"#,
+            paragraph(text)
+        )
+    };
+    let boxed = format!("<w:p>{}</w:p>", box_with_a_table());
+    let behind = format!("<w:p><w:r><w:t>前</w:t></w:r>{}</w:p>", box_with_a_table());
+    for (body, first, last, expected) in [
+        (
+            format!(
+                "{boxed}{}{}{}{}{}",
+                paragraph("後"),
+                table("甲"),
+                paragraph("中"),
+                table("春"),
+                paragraph("末")
+            ),
+            (0, 0),
+            "中",
+            "中/春/末",
+        ),
+        (
+            format!("{behind}{}{}", table("甲"), paragraph("末")),
+            (0, 0),
+            "末",
+            "末",
+        ),
+        // The caret is behind the box.
+        (
+            format!("{behind}{}{}", table("甲"), paragraph("末")),
+            (0, usize::MAX),
+            "末",
+            "前末/B:箱/B:い/B:う/B:",
+        ),
+    ] {
+        let mut session = Session::with(&[]);
+        session.document = common::load(&common::package(&format!("{body}<w:sectPr/>"), &[]));
+        let author = jade_docx_editor::word_document::RevisionSession {
+            author: Some("M".into()),
+            ..Default::default()
+        };
+        session.document.set_revision_session(Some(author));
+        let text = |index| -> String {
+            let runs = &session.document.paragraph(index).unwrap().runs;
+            runs.iter().map(|run| run.text.as_str()).collect()
+        };
+        let last = (0..session.document.paragraph_count())
+            .rfind(|&index| text(index) == last)
+            .unwrap();
+        let from = (first.1).min(session.document.rendered_paragraph_len(first.0));
+        session
+            .apply_command(
+                HeadlessCommand::ReplaceRange {
+                    start_paragraph: first.0,
+                    start_offset: from,
+                    end_paragraph: last,
+                    end_offset: 0,
+                    text: String::new(),
+                },
+                false,
+            )
+            .unwrap();
+        (session.document.accept_revisions(None, None, None, None)).unwrap();
+        assert_eq!(all_text(&session.document), expected);
+    }
+}

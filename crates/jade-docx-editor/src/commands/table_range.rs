@@ -239,10 +239,12 @@ pub(super) enum TableDeletion {
     Cell(XmlNodeId),
 }
 
+/// The range is given in model offsets and in `rendered` ones, which say on
+/// which side of a picture, a text box or a note mark an end is.
 pub(super) fn delete_range_with_tables(
     ctx: &mut CommandContext<'_>,
-    start: TextPosition,
-    end: TextPosition,
+    (start, end): (TextPosition, TextPosition),
+    rendered: (TextPosition, TextPosition),
     scope: TableDeletion,
 ) -> CommandResult<Option<WordDocumentSnapshot>> {
     if matches!(scope, TableDeletion::Range) && start == end {
@@ -389,6 +391,7 @@ pub(super) fn delete_range_with_tables(
     // to the paragraph after it.
     let following = end_table_last.and_then(|last| ctx.document.paragraph(last + 1)?.node_id);
     let start_node = (ctx.document.paragraph(start.paragraph)).and_then(|p| p.node_id);
+    let end_node = (ctx.document.paragraph(end.paragraph)).and_then(|p| p.node_id);
     let tracking = ctx.document.revision_session().is_some();
     let selected_tables = tables.iter().copied().collect();
     let table_boundaries: HashMap<_, _> = outside
@@ -467,8 +470,19 @@ pub(super) fn delete_range_with_tables(
         for group in groups.into_iter().rev() {
             let first = group.first().unwrap();
             let last = group.last().unwrap();
-            let from = TextPosition::new(index_of(ctx.document, first.0).unwrap(), first.1);
-            let mut to = TextPosition::new(index_of(ctx.document, last.0).unwrap(), last.2);
+            let from = index_of(ctx.document, first.0).unwrap();
+            let from = if Some(first.0) == start_node {
+                TextPosition::new(from, rendered.0.offset)
+            } else {
+                (ctx.document).model_to_rendered_text_position(TextPosition::new(from, first.1))
+            };
+            let to = index_of(ctx.document, last.0).unwrap();
+            let mut to = if Some(last.0) == end_node {
+                TextPosition::new(to, rendered.1.offset)
+            } else {
+                // With what stands behind the last of its text.
+                TextPosition::new(to, ctx.document.rendered_paragraph_len(to))
+            };
             // After physical table removal the selected heading's paragraph
             // mark can join the following body paragraph in the normal path.
             if !tracking {
@@ -486,8 +500,8 @@ pub(super) fn delete_range_with_tables(
             // with it.
             let from_start = first.1 == 0 && Some(first.0) != start_node;
             let range = SelectionRange {
-                anchor: ctx.document.model_to_rendered_text_position(from),
-                focus: ctx.document.model_to_rendered_text_position(to),
+                anchor: from,
+                focus: to,
             };
             InsertTextCommand::new(range, String::new(), None)
                 .starting_at_paragraph_start(from_start)

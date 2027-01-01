@@ -288,7 +288,9 @@ impl InsertTextCommand {
             .cloned();
 
         if let Some(scope) = self.table_deletion.filter(|_| self.text.is_empty()) {
-            if let Some(snapshot) = delete_range_with_tables(ctx, start, end, scope)? {
+            if let Some(snapshot) =
+                delete_range_with_tables(ctx, (start, end), (rendered_start, rendered_end), scope)?
+            {
                 self.previous_snapshot = Some(Box::new(snapshot));
                 self.previous_selection = previous_selection;
                 self.in_place = None;

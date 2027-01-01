@@ -1280,6 +1280,58 @@ impl WordDocument {
             .collect()
     }
 
+    /// The XML ids of the tables at the places `orders`.
+    pub(super) fn table_nodes(
+        &self,
+        orders: impl Iterator<Item = usize>,
+    ) -> HashMap<usize, XmlNodeId> {
+        let orders: HashSet<usize> = orders.collect();
+        let mut nodes = HashMap::new();
+        if orders.is_empty() {
+            return nodes;
+        }
+        let mut order = 0;
+        let _ = self.visit_body_tables(|table| {
+            if let Some(id) = table.node_id.filter(|_| orders.contains(&order)) {
+                nodes.insert(order, id);
+            }
+            order += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        nodes
+    }
+
+    /// `rows` with the places their tables have now. `nodes` are the ids of
+    /// the tables at the places they had; the rows of a table that is gone are
+    /// left out.
+    pub(super) fn rows_at_nodes(
+        &self,
+        rows: Vec<(usize, usize, bool, bool)>,
+        nodes: &HashMap<usize, XmlNodeId>,
+    ) -> Vec<(usize, usize, bool, bool)> {
+        if rows.is_empty() {
+            return rows;
+        }
+        let mut places = HashMap::new();
+        let mut order = 0;
+        let _ = self.visit_body_tables(|table| {
+            if let Some(id) = table.node_id {
+                places.insert(id, order);
+            }
+            order += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        rows.into_iter()
+            .filter_map(|(table, row, removes, deletion)| {
+                let table = match nodes.get(&table) {
+                    Some(id) => *places.get(id)?,
+                    None => table,
+                };
+                Some((table, row, removes, deletion))
+            })
+            .collect()
+    }
+
     /// Decides the row revisions `rows_to_decide` found, last row first so
     /// the others keep their places.
     pub(crate) fn decide_rows(
