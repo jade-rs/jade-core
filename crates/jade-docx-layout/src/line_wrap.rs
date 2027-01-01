@@ -13455,8 +13455,18 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     && positional.is_some_and(|stop| stop.alignment == TabAlignment::Left);
                 let following_position =
                     positional.and_then(|stop| positional_tab_at(stop.ordinal + 1));
+                // A right-aligned field has consumed its stop. Its fit
+                // advances can end short of its printed edge by more than
+                // half a twip. Only advance the lookup, keeping the actual
+                // cursor for gap widths and any trailing spaces.
+                let lookup_x = match current_line_tab_stops.last().and_then(|tab| tab.print_stop) {
+                    Some((TabAlignment::Right, stop)) if windows_authored_tabs => {
+                        cursor_x.max(frame_base_x + paragraph_style.tab_origin_offset + stop)
+                    }
+                    _ => cursor_x,
+                };
                 let (mut target_x, mut alignment, mut leader_kind) =
-                    tab_target(cursor_x, line_origin, lines.len());
+                    tab_target(lookup_x, line_origin, lines.len());
                 // A right, center or decimal stop beyond the section's text
                 // margin aligns its text at the margin instead.
                 let reaches_margin = windows_authored_tabs
@@ -36275,6 +36285,65 @@ mod tests {
                 .unwrap();
         assert_eq!(width, 8.0);
         assert_eq!(*ctx.pair_measurements.borrow(), 1);
+    }
+
+    #[test]
+    fn windows_right_tab_consumes_its_stop_even_when_print_pitch_exceeds_fit_width() {
+        let face: Rc<str> = Rc::from("10.5pt 'MS Mincho', serif");
+        let mut ctx = TestContext::new(14.0);
+        ctx.style = ResolvedRunStyle::new(
+            face.clone(),
+            face.clone(),
+            face.clone(),
+            face,
+            0.0,
+            1.0,
+            false,
+            None,
+        );
+        // Eight 10.5 pt cells end over half a twip short of the stop
+        // when the print-only advance is removed for line fitting.
+        let text = "\t春夏夏夏夏夏夏夏\t秋";
+        for mode in [14, 15] {
+            for (kind, aligned) in [
+                ("center", TabAlignment::Center),
+                ("right", TabAlignment::Right),
+            ] {
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    east_asian_rules: EastAsianLineBreakingRules {
+                        compatibility_mode: Some(mode),
+                        ..Default::default()
+                    },
+                    tab_stops: resolve_tab_stops(&[
+                        TabStop {
+                            kind: Some("right".into()),
+                            position: Some(300.0),
+                            leader: None,
+                        },
+                        TabStop {
+                            kind: Some(kind.into()),
+                            position: Some(315.0),
+                            leader: None,
+                        },
+                    ]),
+                    ..Default::default()
+                };
+                let lines =
+                    wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &paragraph, 0, 650.0)
+                        .unwrap();
+                assert_eq!(lines.len(), 1);
+                let [first, second] = lines[0].tab_stops.as_slice() else {
+                    panic!("expected two tabs")
+                };
+                assert_eq!(first.print_stop, Some((TabAlignment::Right, 400.0)));
+                assert_eq!(
+                    second.print_stop,
+                    Some((aligned, 420.0)),
+                    "mode {mode}, {kind}"
+                );
+            }
+        }
     }
 
     #[test]
