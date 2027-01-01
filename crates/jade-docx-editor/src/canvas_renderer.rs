@@ -41837,7 +41837,9 @@ where
                                 .is_some_and(|next_ruby| next_ruby.continuation)
                         })
                         .last()
-                        .map_or(*start_x + width, |(next, next_x)| *next_x + next.width);
+                        .map_or(*start_x + prepared.width, |(next, next_x)| {
+                            *next_x + next.width
+                        });
                     let guide_top_offset = if ruby.raise_pt.is_none() {
                         let mut base_top = text_y
                             + renderer.ruby_base_top_offset(
