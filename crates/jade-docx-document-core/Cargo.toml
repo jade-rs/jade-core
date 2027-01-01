@@ -21,6 +21,7 @@ png = "0.17"
 quick-xml = "0.41"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rustc-hash = "2.1"
+memchr = "2.7"
 jade-docx-headless-api = { path = "../jade-docx-headless-api" }
 jade-selection = { path = "../jade-selection" }
 jade-docx-reader = { path = "../jade-docx-reader" }
