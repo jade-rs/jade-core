@@ -10433,6 +10433,12 @@ impl OffscreenDocumentView {
             _ => None,
         };
 
+        // The page an edit that resumes at the visible pages hands over.
+        let mut paint = LazyEditPaint::Nothing;
+        // As for Enter, such an edit lays out the visible pages, and the host
+        // the ones after them when it is idle.
+        let mut resumed_page_limit = None;
+
         {
             let mut renderer = self.renderer.borrow_mut();
             let retained_height = retained_paragraph.and_then(|index| {
@@ -10471,6 +10477,7 @@ impl OffscreenDocumentView {
                         end_page,
                         retained_height,
                     );
+                    paint = LazyEditPaint::Page(anchor_page);
                 } else {
                     if let Some((index, height)) = retained_height {
                         renderer.arm_fast_replay_for_complete_layout_edit(index, height);
@@ -10530,11 +10537,10 @@ impl OffscreenDocumentView {
                             lazy_mode,
                             anchor_page,
                         );
-                        renderer.invalidate_layout_from(dirty_from);
-                        renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
                         let end_page = Self::lazy_visible_end(&renderer, anchor_page);
-                        renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
-                        renderer.prefer_visible_window_seek_once();
+                        renderer.prepare_lazy_structural_edit(dirty_from, end_page);
+                        paint = LazyEditPaint::Page(anchor_page);
+                        resumed_page_limit = Some(end_page);
                     }
                     None => renderer.mark_paragraph_dirty(dirty_from),
                 }
@@ -10565,7 +10571,7 @@ impl OffscreenDocumentView {
                     }
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     if lazy_mode {
-                        renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
+                        renderer.paint_lazy_edit_once(paint);
                     }
                     let prior_layout_page_limit = renderer.layout_page_limit();
                     if trailing_join.is_some() {
@@ -10573,6 +10579,8 @@ impl OffscreenDocumentView {
                         // previous lazy limit. The walk ends at the document
                         // tail, and the visible range still limits painting.
                         renderer.set_layout_page_limit(None);
+                    } else if resumed_page_limit.is_some() {
+                        renderer.set_layout_page_limit(resumed_page_limit);
                     }
                     let result = renderer.render_with_numbering_rc(
                         Rc::clone(document),
@@ -10582,7 +10590,7 @@ impl OffscreenDocumentView {
                         footer_lines.as_deref(),
                         Some(&word_doc.comments),
                     );
-                    if trailing_join.is_some() {
+                    if trailing_join.is_some() || resumed_page_limit.is_some() {
                         renderer.set_layout_page_limit(prior_layout_page_limit);
                     }
                     result?;
@@ -18669,6 +18677,24 @@ impl OffscreenDocumentView {
                 })
                 .unwrap_or_default()
         };
+        // Whether everything before `dirty_from` stays as it is if the edit
+        // takes paragraphs away. One that ends a section does not count: the
+        // text before it takes the properties of the section it joins.
+        let joins_from_body = {
+            let last = if selection_before.is_collapsed() {
+                dirty_from + 1
+            } else {
+                selection_before.normalized().1.paragraph
+            };
+            selected_object.is_none()
+                && !joins_across_stories
+                && self
+                    .state
+                    .borrow()
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.body_paragraphs_end_no_section(dirty_from, last))
+        };
         // Deleting at the caret changes one body paragraph, or joins it with
         // the next; the recorded command and the paragraph count show which.
         let (edit_cache, history_revision_before) = {
@@ -18787,6 +18813,9 @@ impl OffscreenDocumentView {
                         after: 1,
                     },
                 );
+                if joins_from_body {
+                    command_executor.limit_latest_render_footprint(history_revision, dirty_from);
+                }
             }
             state.command_executor = command_executor;
             state.selection = match command_result {
@@ -18859,13 +18888,18 @@ impl OffscreenDocumentView {
         // Ensure the edited page stays visible even if the range is stale.
         let lazy_mode = self.state.borrow().lazy_mode;
         let trailing_join = lazy_mode && trailing_join && merged_paragraphs;
+        let resumes_join = lazy_mode && merged_paragraphs && joins_from_body && !trailing_join;
         Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
 
         if !trailing_join {
             renderer.set_selection_range(new_selection);
         }
         renderer.set_incremental_dirty_from(dirty_from);
-        if trailing_join {
+        if resumes_join {
+            // Nothing before the joined paragraph changed.
+            let end_page = Self::lazy_visible_end(&renderer, anchor_page);
+            renderer.prepare_lazy_structural_edit(dirty_from, end_page);
+        } else if trailing_join {
             Self::prepare_lazy_trailing_paragraph_edit(
                 &mut renderer,
                 dirty_from,
@@ -18876,22 +18910,8 @@ impl OffscreenDocumentView {
         } else if lazy_mode {
             // A delete that leaves the paragraph count unchanged is
             // layout-equivalent to typing, so it takes the same visible-window
-            // seek as insert-text. So does one across paragraphs from a
-            // top-level one: nothing before it changed. A band of that
-            // paragraph never holds, because the lines below it move up.
-            // Other joins can shift surviving indices.
-            let deletes_range_from_body = merged_paragraphs
-                && !selection_before.is_collapsed()
-                && self
-                    .state
-                    .borrow()
-                    .word_doc
-                    .as_ref()
-                    .is_some_and(|doc| doc.top_level_body_index(dirty_from).is_some());
-            if deletes_range_from_body {
-                renderer.set_band_redraw_suppressed_for_structural_edit(true);
-                renderer.prefer_visible_window_seek_once();
-            } else if merged_paragraphs {
+            // seek as insert-text. Other joins can shift surviving indices.
+            if merged_paragraphs {
                 renderer.disable_seek_replay_once();
             } else {
                 renderer.prefer_visible_window_seek_once();
@@ -18906,7 +18926,9 @@ impl OffscreenDocumentView {
                 renderer.invalidate_layout_from(dirty_from);
             }
         }
-        if !trailing_join {
+        // Both of these joins are prepared whole above.
+        let prepared = resumes_join || trailing_join;
+        if !prepared {
             renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
         }
 
@@ -18915,7 +18937,7 @@ impl OffscreenDocumentView {
         let merged_one_adjacent_paragraph =
             merged_paragraphs && selection_before.is_collapsed() && !joins_across_stories;
         // Apply cache optimizations based on operation type
-        if !trailing_join && (will_merge_with_previous || merged_one_adjacent_paragraph) {
+        if !prepared && (will_merge_with_previous || merged_one_adjacent_paragraph) {
             // Paragraph merge: use specialized optimization that handles
             // render cache gap removal and layout cache updates
             // Without lazy mode nothing extends the layout after this render,
@@ -18925,7 +18947,7 @@ impl OffscreenDocumentView {
                 dirty_from,
                 joined_old_height.filter(|_| lazy_mode),
             );
-        } else if !trailing_join {
+        } else if !prepared {
             renderer.mark_paragraph_dirty(dirty_from);
             if !merged_paragraphs {
                 if let Some(old_height) = old_height {
@@ -18940,7 +18962,7 @@ impl OffscreenDocumentView {
                 }
             }
         }
-        if lazy_mode && !trailing_join {
+        if lazy_mode && !prepared {
             let end_page_1idx = Self::lazy_visible_end(&renderer, anchor_page);
             renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page_1idx);
         } else if !lazy_mode && merged_paragraphs {
@@ -18960,7 +18982,10 @@ impl OffscreenDocumentView {
                     } else {
                         None
                     };
-                    if lazy_mode && (defer_snapshots || !merged_paragraphs || trailing_join) {
+                    if resumes_join && defer_snapshots {
+                        renderer.paint_lazy_edit_once(LazyEditPaint::Page(anchor_page));
+                    } else if lazy_mode && (defer_snapshots || !merged_paragraphs || trailing_join)
+                    {
                         renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
                     }
                     // Use _rc variant to avoid cloning the document.
@@ -19001,7 +19026,8 @@ impl OffscreenDocumentView {
         // A merge can pull content back from the next page. Keep the snapshot
         // capture plan for this case so a full repaint reports all painted
         // visible pages, including when the host fetches their pixels lazily.
-        let skip_snapshots = lazy_mode && (!merged_paragraphs || trailing_join);
+        let hands_over_join = resumes_join && defer_snapshots;
+        let skip_snapshots = lazy_mode && (!merged_paragraphs || trailing_join || hands_over_join);
         let defer_merge_snapshots = lazy_mode && defer_snapshots && !skip_snapshots;
         let (snapshots, dirty_regions) = if skip_snapshots {
             let dirty_regions_js =
@@ -19047,7 +19073,7 @@ impl OffscreenDocumentView {
         self.write_merge_state(&result)?;
         {
             let renderer_ref = self.renderer.borrow();
-            if trailing_join || (lazy_mode && !merged_paragraphs) {
+            if skip_snapshots {
                 Self::write_edit_render_metadata(
                     &result,
                     &renderer_ref,

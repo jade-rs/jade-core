@@ -7628,13 +7628,15 @@ where
                         }
                     };
 
-                    self.cell_picture_offsets.insert(
+                    self.cell_drawing_offsets.insert(
                         paragraph_index,
                         paragraph
                             .styled_runs
                             .iter()
                             .filter(|run| {
-                                matches!(run.inline_object, Some(CellInlineObject::Picture(_)))
+                                run.inline_object
+                                    .as_ref()
+                                    .is_some_and(CellInlineObject::is_drawing)
                             })
                             .map(|run| run.start)
                             .collect(),
@@ -20937,7 +20939,50 @@ fn apply_cell_run_styles(
         }
     }
     apply_paragraph_style_runs(styled_runs, paragraph, styles);
+    apply_mac_cell_ligatures(styled_runs, paragraph, styles);
     apply_table_style_conditional_runs(styled_runs, style_format);
+}
+
+/// Gives cell runs the `w14:ligatures` they inherit: the character style's,
+/// else the paragraph style's (the default one too), else the document's.
+/// Word for Mac shapes cell text with them as it does body text.
+fn apply_mac_cell_ligatures(
+    styled_runs: &mut [StyledRunRange],
+    paragraph: &Paragraph,
+    styles: Option<&StylesPart>,
+) {
+    let Some(styles) = styles else {
+        return;
+    };
+    let ligatures = |properties: &RunProperties| {
+        (properties.text_effects.as_ref()).and_then(|effects| effects.ligatures.clone())
+    };
+    let inherited = (paragraph.properties.as_ref())
+        .and_then(|props| props.style.as_deref())
+        .or_else(|| styles.default_paragraph_style_id())
+        .and_then(|id| styles.resolve_run_properties(id))
+        .as_ref()
+        .and_then(ligatures)
+        .or_else(|| styles.doc_default_run_properties().and_then(ligatures));
+    for run in styled_runs {
+        let properties = run.properties.as_ref();
+        if properties.and_then(ligatures).is_some() {
+            continue;
+        }
+        let value = properties
+            .and_then(|props| props.style.as_deref())
+            .and_then(|id| styles.resolve_character_run_properties(id))
+            .as_ref()
+            .and_then(ligatures)
+            .or_else(|| inherited.clone());
+        if value.is_some() {
+            run.properties
+                .get_or_insert_with(RunProperties::default)
+                .text_effects
+                .get_or_insert_with(Default::default)
+                .ligatures = value;
+        }
+    }
 }
 
 /// Windows Word's cascade in a table cell: document defaults, table style,

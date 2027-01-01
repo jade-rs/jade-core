@@ -176,3 +176,80 @@ fn numbering_taken_off_drops_the_indent_of_the_style_on_both_platforms() {
         (Some(18.0), None, Some(10.0))
     );
 }
+
+/// A cell's text takes the document's ligature setting as body text does. Word
+/// for Mac 16.114 puts the full stop of 12pt Yu Mincho "す。" 10.2pt on with
+/// ligatures, 1.8pt less than the whole cell it keeps without them, in a table
+/// as outside one.
+#[test]
+fn mac_cell_text_takes_the_ligatures_of_the_document() {
+    let styles = Rc::new(
+        StylesPart::from_xml(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:docDefaults><w:rPrDefault><w:rPr><w14:ligatures w14:val="standardContextual"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"/><w:style w:type="paragraph" w:styleId="Off"><w:rPr><w14:ligatures w14:val="none"/></w:rPr></w:style><w:style w:type="character" w:styleId="On"><w:rPr><w14:ligatures w14:val="standardContextual"/></w:rPr></w:style></w:styles>"#,
+        )
+        .expect("styles"),
+    );
+    let paragraph = |style: &str, character: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:rPr><w:rStyle w:val="{character}"/><w:rFonts w:ascii="Yu Mincho" w:hAnsi="Yu Mincho" w:eastAsia="Yu Mincho"/><w:kern w:val="2"/><w:sz w:val="24"/></w:rPr><w:t>す。本</w:t></w:r></w:p>"#
+        )
+    };
+    let cell = |content: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl><w:p/>"#
+        )
+    };
+    // How much closer than a whole cell the full stop is drawn, in points.
+    // Every character is 7.5pt wide here; the pair closes by the font size.
+    let closed_by = |platform, body: &str| {
+        let _restore = super::windows_layout_rule_tests::Platform;
+        set_word_layout_platform(platform);
+        let model = futures::executor::block_on(crate::word_document::WordDocument::load(
+            &super::windows_layout_rule_tests::package(body, "", "", Some(15)),
+            &Options::default(),
+        ))
+        .expect("load");
+        let painter = RecordingPainter::with_width_per_char(10.0);
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(RecordingHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("recording renderer");
+        renderer.set_style_context(Some(Rc::clone(&styles)), None);
+        renderer
+            .render(
+                model.document.as_ref().expect("document"),
+                &Options::default(),
+            )
+            .expect("render");
+        let mut drawn: Vec<(char, f64)> = Vec::new();
+        for op in painter.ops() {
+            match op {
+                Op::FillText(text, x, _) => drawn.extend(text.chars().next().map(|ch| (ch, x))),
+                Op::FillShapedText(text, clusters, _) => drawn.extend(
+                    (clusters.iter()).filter_map(|(at, x)| Some((text[*at..].chars().next()?, *x))),
+                ),
+                _ => {}
+            }
+        }
+        let x = |mark| {
+            (drawn.iter())
+                .find(|(ch, _)| *ch == mark)
+                .unwrap_or_else(|| panic!("{mark} in {drawn:?}"))
+                .1
+        };
+        7.5 - (x('。') - x('す')) * 0.75
+    };
+    for (style, character, word) in [("Normal", "", 1.8), ("Off", "", 0.0), ("Off", "On", 1.8)] {
+        let text = paragraph(style, character);
+        for (place, body) in [("body", text.clone()), ("cell", cell(&text))] {
+            let closed = closed_by(WordLayoutPlatform::Mac, &body);
+            assert!(
+                (closed - word).abs() < 0.01,
+                "{place} {style} {character}: closed by {closed}pt, Word by {word}pt"
+            );
+        }
+    }
+}

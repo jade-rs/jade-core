@@ -6530,6 +6530,10 @@ where
     /// This is supplied by the editing path (we already know which paragraph changed),
     /// avoiding O(n) paragraph hash scanning to detect the first changed paragraph.
     forced_dirty_from: Option<usize>,
+    /// The block before the edited one in the layout before the edit. A
+    /// structural edit can move the edited block to the page above, and this
+    /// one with it when they share a border or spacing.
+    block_before_edit: Option<usize>,
     /// When true, skip incremental change detection for the next render pass.
     /// Used by page-bitmap rerendering to avoid full-document hash scans.
     skip_change_detection: bool,
@@ -7237,11 +7241,11 @@ where
     word_oracle_text_advances: RefCell<FxHashMap<String, f64>>,
     word_oracle_paragraph_advances: RefCell<FxHashMap<usize, Rc<FxHashMap<usize, f64>>>>,
     word_oracle_report_x_offsets: RefCell<FxHashMap<usize, WordOracleLineXOffsets>>,
-    /// The offsets of the inline pictures' object characters in each
-    /// paragraph laid out in a table cell. Layout debug output leaves those
-    /// out but keeps the cell's equations; a body paragraph's debug text
-    /// holds object characters for its pictures alone.
-    cell_picture_offsets: FxHashMap<usize, Vec<usize>>,
+    /// The offsets of the object characters of the inline pictures, shapes and
+    /// text boxes in each paragraph laid out in a table cell. Layout debug
+    /// output leaves those out but keeps the cell's equations; a body
+    /// paragraph's debug text holds object characters for its drawings alone.
+    cell_drawing_offsets: FxHashMap<usize, Vec<usize>>,
     /// Body-element indices whose paragraph `w:spacing` before should be
     /// suppressed because of `w:contextualSpacing` against an identically
     /// styled preceding paragraph (ECMA-376 Part 1 §17.3.1.9). Rebuilt on each
@@ -7395,6 +7399,9 @@ where
     pub(crate) spelling_cache: RefCell<crate::plugins::spelling::SpellingCache>,
     spelling_export_mode: bool,
     page_export_mode: bool,
+    /// Whether a full capture laid out a field at the value Word prints, over
+    /// the saved result the screen shows.
+    captured_printed_field: Cell<bool>,
     word_pdf_close_dashes: Option<WordPdfCloseDashPass>,
     page_start_seek_cache: RefCell<BTreeMap<usize, PageStartSeekSnapshot>>,
     /// The page-start, page and column seek keys this layout pass recorded,
@@ -8983,7 +8990,7 @@ where
             let valid_retry = visible_retry.as_ref().or(retry).filter(|snapshot| {
                 self.forced_dirty_from
                     .is_some_and(|dirty| snapshot.paragraph_index <= dirty)
-                    && self.window_seek_float_state_is_current(snapshot)
+                    && self.edit_leaves_seek_start(snapshot)
                     && snapshot.page_number <= start_page
                     && if snapshot.spanning {
                         self.span_seek_enabled
@@ -9057,7 +9064,7 @@ where
             .filter(|s| !s.spanning)
             .cloned()
         {
-            if self.window_seek_float_state_is_current(&snapshot)
+            if self.edit_leaves_seek_start(&snapshot)
                 && self.window_seek_snapshot_is_valid(&snapshot, start_page, options)
             {
                 self.window_seek_exact_hits
@@ -9085,7 +9092,7 @@ where
                     !snapshot.spanning && page < start_page
                 })
                 .filter(|(_, snapshot)| {
-                    self.window_seek_float_state_is_current(snapshot)
+                    self.edit_leaves_seek_start(snapshot)
                         && self.window_seek_snapshot_is_valid(
                             snapshot,
                             snapshot.page_number,
@@ -9187,7 +9194,7 @@ where
             })
             // All existing geometry/anchor gates must pass.
             .filter(|snapshot| {
-                let ok = self.window_seek_float_state_is_current(snapshot)
+                let ok = self.edit_leaves_seek_start(snapshot)
                     && self.span_seek_snapshot_is_valid(snapshot, options);
                 if !ok {
                     self.span_seek_rejected_geometry
@@ -9213,6 +9220,18 @@ where
             || self
                 .forced_dirty_from
                 .is_none_or(|dirty| snapshot.paragraph_index < dirty)
+    }
+
+    /// Whether the edit leaves the place a lazy-edit snapshot resumes at. A
+    /// structural edit can move the block that starts a page to the page
+    /// above, where a walk from that page would not put it, so it resumes
+    /// before the blocks it can move.
+    fn edit_leaves_seek_start(&self, snapshot: &PageStartSeekSnapshot) -> bool {
+        self.window_seek_float_state_is_current(snapshot)
+            && !(self.band_redraw_suppressed_structural
+                && self
+                    .block_before_edit
+                    .is_some_and(|block| snapshot.paragraph_index >= block))
     }
 
     fn seek_snapshot_geometry_is_valid(&self, snapshot: &PageStartSeekSnapshot) -> bool {
@@ -10438,11 +10457,18 @@ where
         }
     }
 
+    /// The first paragraph of the block laid out before the one that holds
+    /// `paragraph`; see [`Self::layout_group_owner`].
+    fn block_before(&self, paragraph: usize) -> usize {
+        self.layout_group_owner(self.layout_group_owner(paragraph).saturating_sub(1))
+    }
+
     /// Hints the renderer that the next render pass should treat this paragraph index
     /// as the first changed paragraph (dirty from here). This is used by the editor
     /// command path to avoid computing hashes for all paragraphs.
     pub fn set_incremental_dirty_from(&mut self, paragraph_index: usize) {
         self.forced_dirty_from = Some(self.layout_group_owner(paragraph_index));
+        self.block_before_edit = Some(self.block_before(paragraph_index));
         self.edit_render_pending = true;
         // Skip change detection since we know exactly which paragraph changed.
         self.skip_change_detection = true;
@@ -10503,6 +10529,22 @@ where
         }
         self.invalidate_paragraph_wrap_cache_from(dirty_from);
         self.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
+    }
+
+    /// Prepares the lazy render of an edit that changed the document from
+    /// paragraph `dirty_from` on and nothing before it: a join, a split or
+    /// their undo. The walk resumes at the visible pages and repaints through
+    /// `end_page` (1-indexed).
+    pub(crate) fn prepare_lazy_structural_edit(&mut self, dirty_from: usize, end_page: usize) {
+        // The lines below the edit move, which a band would leave in place.
+        self.set_band_redraw_suppressed_for_structural_edit(true);
+        self.prefer_visible_window_seek_once();
+        self.set_incremental_dirty_from(dirty_from);
+        // The edited block can move to the page of the one before it.
+        let from = self.block_before(dirty_from);
+        self.invalidate_layout_from(dirty_from);
+        self.invalidate_paragraph_wrap_cache_from(dirty_from);
+        self.mark_dirty_from_paragraph_to_end_bounded(from, end_page);
     }
 
     pub(crate) fn prefer_dirty_page_seek_once(&mut self) {
@@ -13824,6 +13866,7 @@ where
             paragraph_break_pending: false,
             prefix_replay_until: None,
             forced_dirty_from: None,
+            block_before_edit: None,
             skip_change_detection: false,
             skip_layout_cache_update: false,
             preserve_pagination_for_pixel_rerender: false,
@@ -14113,7 +14156,7 @@ where
             word_oracle_text_advances: RefCell::new(FxHashMap::default()),
             word_oracle_paragraph_advances: RefCell::new(FxHashMap::default()),
             word_oracle_report_x_offsets: RefCell::new(FxHashMap::default()),
-            cell_picture_offsets: FxHashMap::default(),
+            cell_drawing_offsets: FxHashMap::default(),
             contextual_suppress_before: ElementIndexSet::default(),
             contextual_suppress_after: ElementIndexSet::default(),
             paragraph_border_box_continues: ElementIndexSet::default(),
@@ -14183,6 +14226,7 @@ where
             spelling_cache: RefCell::new(crate::plugins::spelling::SpellingCache::default()),
             spelling_export_mode: false,
             page_export_mode: false,
+            captured_printed_field: Cell::new(false),
             word_pdf_close_dashes: None,
             page_start_seek_cache: RefCell::new(BTreeMap::new()),
             seek_pass_record: RefCell::new(SeekPassRecord::default()),
@@ -24387,6 +24431,7 @@ where
         self.clear_shift_replay();
         self.prefix_replay_until = None;
         self.forced_dirty_from = None;
+        self.block_before_edit = None;
         self.edit_render_pending = false;
         self.edit_render_this_pass = false;
         self.forced_seek_snapshot = None;
@@ -55967,6 +56012,8 @@ where
     }
 
     /// Rebuilds diagnostics from page one with no lazy limit or seek replay.
+    /// The capture is compared with what Word prints, so fields are laid out
+    /// at the values Word prints; the screen's layout is put back after it.
     /// This is deliberately expensive and should only run for release captures.
     pub fn capture_full_layout_debug(&mut self) -> Result<FullLayoutDebugSnapshot, JsValue> {
         self.capture_full_layout_debug_with_table_projection(true, false)
@@ -56166,6 +56213,10 @@ where
         if !saved_capture.enabled() {
             self.auxiliary_story_debug_lines.clear();
         }
+        if self.captured_printed_field.take() {
+            self.mark_full_repaint();
+            self.rerender_with_cached_state()?;
+        }
         snapshot
     }
 
@@ -56191,22 +56242,22 @@ where
             let paragraph_len = paragraph.text.end();
             for (line_index, line) in paragraph.lines.iter().enumerate() {
                 let (start, end) = Self::line_text_range(line, paragraph_len);
-                // An inline picture's object character in a body paragraph is
-                // the caret's, not text the line shows.
-                let cell_pictures = self.cell_picture_offsets.get(&paragraph_index);
-                let is_picture = |offset: LayoutOffset| {
+                // An inline drawing's object character is the caret's, not
+                // text the line shows.
+                let cell_drawings = self.cell_drawing_offsets.get(&paragraph_index);
+                let is_drawing = |offset: LayoutOffset| {
                     paragraph
                         .text
                         .get(offset..paragraph_len)
                         .is_some_and(|rest| rest.starts_with('\u{fffc}'))
-                        && cell_pictures.is_none_or(|pictures| pictures.contains(&offset.get()))
+                        && cell_drawings.is_none_or(|drawings| drawings.contains(&offset.get()))
                 };
                 let text: String = paragraph
                     .text
                     .get(start..end)
                     .unwrap_or("")
                     .char_indices()
-                    .filter(|(offset, _)| !is_picture(start + *offset))
+                    .filter(|(offset, _)| !is_drawing(start + *offset))
                     .map(|(_, ch)| ch)
                     .collect();
                 let page = self.page_for_y(line.absolute_content_top);
@@ -56259,9 +56310,9 @@ where
                                 .map(|(glyph, range)| LayoutGlyphDebug {
                                     start: range.start,
                                     end: range.end,
-                                    // A picture's object character is no
+                                    // A drawing's object character is no
                                     // glyph of the line's text.
-                                    text: if is_picture(glyph.start) {
+                                    text: if is_drawing(glyph.start) {
                                         String::new()
                                     } else {
                                         paragraph
@@ -60978,8 +61029,11 @@ where
             let printed_as_saved = matches!(field.kind, RunFieldKind::PageRef { .. })
                 && jade_docx_layout::line_metrics::word_layout_platform()
                     == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
-            // A host with a reference printer lays out what Word prints.
+            // A host with a reference printer lays out what Word prints, and
+            // a full capture is compared with it.
+            let captures = self.auxiliary_story_capture_mode == AuxiliaryStoryCaptureMode::Full;
             let prints = self.spelling_export_mode
+                || captures
                 || self
                     .host
                     .windows_print_page(self.page_width, self.page_height)
@@ -60987,6 +61041,11 @@ where
             if !prints || printed_as_saved {
                 return None;
             }
+            let printed = self.resolve_run_field(run);
+            if captures && printed.as_ref().is_some_and(|value| *value != run.text) {
+                self.captured_printed_field.set(true);
+            }
+            return printed;
         }
         self.resolve_run_field(run)
     }
@@ -78735,6 +78794,36 @@ mod tests {
             "guide {guide_start} must be centred over {base_start}..{base_end}"
         );
         assert!((body.baseline - guide.baseline - points_to_px(10.0)).abs() < 1e-6);
+    }
+
+    /// Word prints no character for an inline shape, whether it is alone in
+    /// its table cell or beside text.
+    #[test]
+    fn a_shape_in_a_table_cell_is_no_glyph_of_the_capture() {
+        let shape = r#"<w:r><w:drawing><wp:inline><wp:extent cx="127000" cy="127000"/><wp:docPr id="1" name="Box"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="127000" cy="127000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+        for (cell, shown) in [
+            (shape.to_string(), ""),
+            (
+                format!("<w:r><w:t>ab</w:t></w:r>{shape}<w:r><w:t>cd</w:t></w:r>"),
+                "abcd",
+            ),
+        ] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:tbl><w:tblGrid><w:gridCol w:w="3600"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr><w:p>{cell}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let (mut renderer, _painter) = recording_renderer();
+            renderer.render(&document, &Options::default()).unwrap();
+            let snapshot = renderer.capture_full_layout_debug().unwrap();
+            let glyphs: String = (snapshot.body_lines.iter())
+                .flat_map(|line| &line.fragments)
+                .flat_map(|fragment| &fragment.glyphs)
+                .map(|glyph| glyph.text.as_str())
+                .collect();
+            assert_eq!(glyphs, shown);
+        }
     }
 
     #[test]

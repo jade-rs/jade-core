@@ -1813,3 +1813,35 @@ fn a_cross_reference_is_not_painted_as_a_link() {
         r#"<w:hyperlink w:anchor="target"><w:r><w:t>T</w:t></w:r></w:hyperlink>"#
     ));
 }
+
+/// A full capture is compared with what Word prints: a field out of date in
+/// the file is captured at the value Word prints, in the body and in a table,
+/// and the page goes on showing the saved result.
+#[test]
+fn a_full_capture_has_the_fields_word_prints() {
+    let fields = r#"<w:p><w:fldSimple w:instr=" IF 1 = 1 &quot;now&quot; &quot;no&quot; "><w:r><w:t>stale</w:t></w:r></w:fldSimple><w:r><w:t>,</w:t></w:r><w:fldSimple w:instr=" REF empty "><w:r><w:t>gone</w:t></w:r></w:fldSimple><w:r><w:t>.</w:t></w:r></w:p>"#;
+    let body = format!(
+        r#"<w:p><w:r><w:t>T</w:t></w:r><w:bookmarkStart w:id="0" w:name="empty"/><w:bookmarkEnd w:id="0"/></w:p>{fields}<w:tbl><w:tblGrid><w:gridCol w:w="3600"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>{fields}</w:tc></w:tr></w:tbl><w:p/>{}"#,
+        section_properties("nextPage", ""),
+    );
+    let data = package(&body, "");
+    let word_doc =
+        futures::executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+    let mut renderer = recording_renderer();
+    renderer.sync_word_document(&word_doc);
+    renderer
+        .render(word_doc.document.as_ref().unwrap(), &Options::default())
+        .expect("render");
+    let text = |lines: &[LayoutLineDebug]| -> String {
+        (lines.iter())
+            .flat_map(|line| &line.fragments)
+            .flat_map(|fragment| &fragment.glyphs)
+            .map(|glyph| glyph.text.as_str())
+            .collect()
+    };
+    let shown = "Tstale,gone.stale,gone.";
+    assert_eq!(text(&renderer.layout_debug_lines()), shown);
+    let captured = renderer.capture_full_layout_debug().expect("capture");
+    assert_eq!(text(&captured.body_lines), "Tnow,.now,.");
+    assert_eq!(text(&renderer.layout_debug_lines()), shown);
+}

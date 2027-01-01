@@ -40431,6 +40431,20 @@ impl WordDocument {
         }
     }
 
+    /// Whether `first` is a top-level body paragraph and no paragraph of
+    /// `first..=last` ends a section.
+    pub(crate) fn body_paragraphs_end_no_section(&self, first: usize, last: usize) -> bool {
+        self.top_level_body_index(first).is_some()
+            && (first..=last).all(|index| {
+                self.paragraph(index).is_some_and(|paragraph| {
+                    paragraph
+                        .properties
+                        .as_ref()
+                        .is_none_or(|properties| properties.section.is_none())
+                })
+            })
+    }
+
     /// [`Self::surface_body_element`] of paragraph surface `index`.
     pub(crate) fn containing_body_index(&self, index: usize) -> Option<usize> {
         self.paragraph_surfaces
@@ -75805,6 +75819,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A join that takes a section break away changes the text before it, so
+    /// its layout cannot start at the joined paragraph.
+    #[test]
+    fn body_paragraphs_end_no_section_stops_at_breaks_and_cells() {
+        let document = load_body_document(
+            "<w:p/><w:p/><w:p><w:pPr><w:sectPr/></w:pPr></w:p><w:p/>\
+             <w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/><w:p/>",
+        );
+        let joins = |first| document.body_paragraphs_end_no_section(first, first + 1);
+        assert_eq!(
+            (0..6).map(joins).collect::<Vec<_>>(),
+            // The break ends the third paragraph; the fifth is in a cell.
+            [true, false, false, true, false, true]
+        );
+        assert!(
+            !document.body_paragraphs_end_no_section(5, 7),
+            "past the end"
+        );
     }
 
     #[test]

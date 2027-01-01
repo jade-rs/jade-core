@@ -5344,6 +5344,26 @@ fn pair_has_fixed_cjk_advances(
             .is_some_and(|width| (width - cell(previous)).abs() <= tolerance)
 }
 
+/// What Word for Mac closes a pair of kana by. With `w:kern` alone they keep
+/// their full cells. `w14:ligatures` makes Word shape the run, and that admits
+/// the pairs of the face's GPOS table, as in Word for Windows.
+fn mac_shaped_kana_pair_kerning_px(
+    paragraph_style: &ParagraphStyle,
+    style: &ResolvedRunStyle,
+    font_descriptor: &str,
+    previous: &str,
+    current: &str,
+) -> Option<f64> {
+    if paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Mac
+        || !style.enable_pair_kerning
+        || !style.joins_characters
+        || paragraph_style.east_asian_rules.ignores_gpos_kerning
+    {
+        return None;
+    }
+    crate::line_metrics::word_mac_kana_pair_kerning_px(font_descriptor, previous, current)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fixed_punctuation_pair_adjustment(
     grapheme: &str,
@@ -5365,6 +5385,11 @@ fn fixed_punctuation_pair_adjustment(
         return None;
     }
     let previous = state.prev_grapheme.as_deref()?;
+    if let Some(kern) =
+        mac_shaped_kana_pair_kerning_px(paragraph_style, style, font_descriptor, previous, grapheme)
+    {
+        return Some(kern);
+    }
     // The pair shares the blank on its touching sides: a closing mark's
     // trailing half and an opening mark's leading half, so 。）, ）、, 、「 and （「
     // each lose half an em. An opening mark followed by a closing one has no
@@ -15461,11 +15486,8 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         }
     }
 
-    let reconciles_kerning =
-        paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows;
     let initial_soft_starts: Vec<usize> = lines
         .windows(2)
-        .filter(|_| reconciles_kerning)
         .filter(|pair| pair[0].break_kind == LineBreakKind::Soft)
         .filter_map(|pair| pair[1].clusters.first().map(|cluster| cluster.start))
         .collect();
@@ -15576,14 +15598,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             &line_starts,
         );
     }
-    if reconciles_kerning {
-        reconcile_windows_ascii_wrap_kerning(
-            ctx,
-            paragraph_style,
-            &initial_soft_starts,
-            &mut lines,
-        )?;
-    }
+    reconcile_wrap_kerning(ctx, paragraph_style, &initial_soft_starts, &mut lines)?;
     drop_line_end_auto_space(&mut lines);
     if text.as_bytes().contains(&0xc2) && text.contains('\u{ad}') {
         if paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
@@ -21334,18 +21349,18 @@ fn mac_line_end_auto_space(line: &WrappedLine, style: &ParagraphStyle) -> f64 {
 // A cluster moved to the next line no longer has its preceding pair kerning.
 // Restore it if that original line boundary is later joined, including ASCII
 // punctuation (Arial's y-period pair can be joined by the same width repair).
+// Windows pairs are ASCII, Mac pairs the kana of a shaped run.
 // Adjust the pair contribution alone: grid, ruby and ADVANCE offsets survive.
-fn reconcile_windows_ascii_wrap_kerning<C: LineWrapContext>(
+fn reconcile_wrap_kerning<C: LineWrapContext>(
     ctx: &C,
     paragraph_style: &ParagraphStyle,
     initial_soft_starts: &[usize],
     lines: &mut [WrappedLine],
 ) -> Result<(), C::Error> {
-    if initial_soft_starts.is_empty()
-        || paragraph_style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
-    {
+    if initial_soft_starts.is_empty() {
         return Ok(());
     }
+    let mac = paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Mac;
     let adjust = |previous_previous: Option<&str>,
                   previous: &InlineCluster,
                   current: &mut InlineCluster,
@@ -21355,15 +21370,20 @@ fn reconcile_windows_ascii_wrap_kerning<C: LineWrapContext>(
         let (Some(left), Some(right)) = (&previous.layout, &mut current.layout) else {
             return Ok(());
         };
-        if previous.end != current.start
-            || !previous
-                .text
-                .bytes()
-                .all(|ch| ch.is_ascii_graphic() || ch == b' ')
-            || !current.text.bytes().all(|ch| ch.is_ascii_graphic())
-            || previous.text.len() != 1
-            || current.text.len() != 1
-            || right.script != ScriptCategory::Latin
+        let can_pair = if mac {
+            right.script == ScriptCategory::EastAsia
+        } else {
+            right.script == ScriptCategory::Latin
+                && previous.text.len() == 1
+                && current.text.len() == 1
+                && previous
+                    .text
+                    .bytes()
+                    .all(|ch| ch.is_ascii_graphic() || ch == b' ')
+                && current.text.bytes().all(|ch| ch.is_ascii_graphic())
+        };
+        if !can_pair
+            || previous.end != current.start
             || left.font_descriptor_hash != right.font_descriptor_hash
             || paragraph_style
                 .oracle_advance_px_by_text_offset
@@ -21379,8 +21399,20 @@ fn reconcile_windows_ascii_wrap_kerning<C: LineWrapContext>(
             return Ok(());
         };
         let style = ctx.resolve_run_style(segment.properties.as_deref())?;
-        if style.enable_pair_kerning && style.measures_letter_pairs() {
-            let descriptor = style.descriptor_for_slot(right.font_slot);
+        let descriptor = style.descriptor_for_slot(right.font_slot);
+        if mac {
+            if let Some(kern) = mac_shaped_kana_pair_kerning_px(
+                paragraph_style,
+                &style,
+                descriptor,
+                &previous.text,
+                &current.text,
+            ) {
+                let delta = direction * kern * style.text_scale_x.max(0.01);
+                right.leading_advance += delta;
+                current.width += delta;
+            }
+        } else if style.enable_pair_kerning && style.measures_letter_pairs() {
             if windows_times_east_asia_space_pair(
                 Some(paragraph_style),
                 &style,
@@ -31963,6 +31995,101 @@ mod tests {
         crate::line_metrics::set_word_layout_platform(previous);
     }
 
+    /// The origins in points from the start of its line of each character of
+    /// `text`, line by line, in Yu Mincho with `w:kern` at `size_pt`.
+    fn mac_yu_mincho_origins(
+        text: &str,
+        size_pt: f64,
+        features: &str,
+        opentype_features_off: bool,
+        width_px: f64,
+    ) -> Vec<Vec<(String, f64)>> {
+        let previous = crate::line_metrics::word_layout_platform();
+        crate::line_metrics::set_word_layout_platform(crate::line_metrics::WordLayoutPlatform::Mac);
+        let descriptor = format!("{features}{size_pt:.2}pt 'Yu Mincho', serif");
+        let mut ctx = TestContext::new(size_pt * 4.0 / 3.0);
+        ctx.style = ResolvedRunStyle::new(
+            descriptor.as_str(),
+            descriptor.as_str(),
+            descriptor.as_str(),
+            descriptor.as_str(),
+            0.0,
+            1.0,
+            true,
+            None,
+        );
+        let style = ParagraphStyle {
+            enable_line_break_rules: true,
+            word_platform: crate::line_metrics::WordLayoutPlatform::Mac,
+            east_asian_rules: EastAsianLineBreakingRules {
+                kinsoku: Some(true),
+                overflow_punctuation: Some(false),
+                compatibility_mode: Some(15),
+                ignores_gpos_kerning: opentype_features_off,
+                ..EastAsianLineBreakingRules::default()
+            },
+            ..ParagraphStyle::default()
+        };
+        let lines =
+            wrap_text_into_lines(&ctx, text, &[make_run(text)], 0.0, &style, 0, width_px).unwrap();
+        crate::line_metrics::set_word_layout_platform(previous);
+        lines
+            .iter()
+            .map(|line| {
+                let mut x = 0.0;
+                line.clusters
+                    .iter()
+                    .map(|cluster| {
+                        let lead = cluster.layout.as_ref().map_or(0.0, |l| l.leading_advance);
+                        let origin = (x + lead) * 0.75;
+                        x += cluster.width;
+                        (cluster.text.to_string(), origin)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Word for Mac 16.114 sets a run with `w14:ligatures` through the
+    /// font's OpenType tables, whose kana pairs `w:kern` then closes. The
+    /// origins are those of its PDF of 12pt and 9.5pt Yu Mincho. Without
+    /// ligatures it keeps the 10.5pt cells of `す。`.
+    #[test]
+    fn mac_yu_mincho_kana_pairs_close_in_a_run_with_ligatures() {
+        const LIGATURES: &str = "ot:liga,clig,-calt ";
+        let assert_origins = |actual: &[(String, f64)], word: &[f64]| {
+            assert_eq!(actual.len(), word.len());
+            for ((text, x), word) in actual.iter().zip(word) {
+                assert!((x - word).abs() < 0.05, "{text} at {x}, Word has {word}");
+            }
+        };
+        for (text, size, word) in [
+            ("す。実在", 12.0, &[0.0, 10.2, 22.2, 34.2][..]),
+            ("せず、本", 12.0, &[0.0, 12.0, 22.2, 34.2]),
+            ("そして本", 12.0, &[0.0, 12.0, 23.4, 35.4]),
+            ("る。実", 12.0, &[0.0, 12.0, 24.0]),
+            ("す。実", 9.5, &[0.0, 8.08, 17.58]),
+        ] {
+            let lines = mac_yu_mincho_origins(text, size, LIGATURES, false, 400.0);
+            assert_origins(&lines[0], word);
+        }
+        let plain = mac_yu_mincho_origins("す。実", 10.5, "", false, 400.0);
+        assert_origins(&plain[0], &[0.0, 10.5, 21.0]);
+        let off = mac_yu_mincho_origins("す。実", 12.0, LIGATURES, true, 400.0);
+        assert_origins(&off[0], &[0.0, 12.0, 24.0]);
+    }
+
+    /// `。` may not start a line, so `す` comes down with it: the pair that the
+    /// wrap had split is closed like any other.
+    #[test]
+    fn mac_yu_mincho_kana_pair_closes_when_kinsoku_joins_it_again() {
+        let lines = mac_yu_mincho_origins("本書です。", 12.0, "ot:liga,clig,-calt ", false, 65.0);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1][0].0, "す", "{lines:?}");
+        assert_eq!(lines[1][1].0, "。", "{lines:?}");
+        assert!((lines[1][1].1 - 10.2).abs() < 0.05, "{lines:?}");
+    }
+
     #[test]
     fn word_auto_space_distinguishes_units_kana_marks_and_roman_numerals() {
         use crate::line_metrics::WordLayoutPlatform;
@@ -34818,16 +34945,9 @@ mod tests {
             word_platform: WordLayoutPlatform::Mac,
             ..paragraph.clone()
         };
-        reconcile_windows_ascii_wrap_kerning(
-            &ctx,
-            &mac_paragraph,
-            &[original.start],
-            &mut mac_lines,
-        )
-        .unwrap();
+        reconcile_wrap_kerning(&ctx, &mac_paragraph, &[original.start], &mut mac_lines).unwrap();
         assert_eq!(mac_lines[0].clusters[e].width, original.width + 5.0);
-        reconcile_windows_ascii_wrap_kerning(&ctx, &paragraph, &[original.start], &mut lines)
-            .unwrap();
+        reconcile_wrap_kerning(&ctx, &paragraph, &[original.start], &mut lines).unwrap();
         assert_eq!(lines[0].clusters[e].width, original.width + 2.0);
         assert_eq!(
             lines[0].clusters[e]
@@ -34880,7 +35000,7 @@ mod tests {
         cluster.layout.as_mut().unwrap().leading_advance += 3.0 - kern;
         cluster.width += 3.0 - kern;
         let old_start = cluster.start;
-        reconcile_windows_ascii_wrap_kerning(&ctx, &paragraph, &[old_start], &mut lines).unwrap();
+        reconcile_wrap_kerning(&ctx, &paragraph, &[old_start], &mut lines).unwrap();
         let restored = &lines[0].clusters[period];
         assert!((restored.width - original_width - 3.0).abs() < 1e-9);
         assert!(
