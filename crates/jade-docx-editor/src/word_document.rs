@@ -13,9 +13,9 @@ use crate::chart::{
 };
 use crate::commands::text_edit::{
     apply_text_edit, create_run_from_template, is_empty_field_result, normalize_break_runs,
-    rebase_comment_anchors_for_edit, run_carries_content, split_runs_at_preserving_source,
-    split_runs_at_preserving_source_with, split_runs_at_preserving_source_with_binding, FieldChars,
-    ObjectsBeforeSplit, ZeroWidthRuns,
+    past_computed_field_result, rebase_comment_anchors_for_edit, run_carries_content,
+    split_runs_at_preserving_source, split_runs_at_preserving_source_with,
+    split_runs_at_preserving_source_with_binding, FieldChars, ObjectsBeforeSplit, ZeroWidthRuns,
 };
 use crate::commands::{
     delete_text::{DeleteDirection, DeleteTextCommand},
@@ -6662,7 +6662,7 @@ impl WordDocument {
 
     fn enumerate_paragraph_text_boxes(
         paragraph: &Paragraph,
-        host_path: &Vec<PathEntry>,
+        host_path: &[PathEntry],
         out: &mut Vec<ParagraphSurface>,
     ) {
         for (run_index, run) in paragraph.runs.iter().enumerate() {
@@ -6681,7 +6681,7 @@ impl WordDocument {
 
     fn enumerate_text_box_surfaces(
         elements: &[BodyElement],
-        host_path: &Vec<PathEntry>,
+        host_path: &[PathEntry],
         run_index: usize,
         path: &mut Vec<PathEntry>,
         out: &mut Vec<ParagraphSurface>,
@@ -6691,7 +6691,7 @@ impl WordDocument {
                 BodyElement::Paragraph(_) => {
                     path.push(PathEntry::Element(idx));
                     out.push(ParagraphSurface::TextBox {
-                        host_path: host_path.clone(),
+                        host_path: host_path.to_vec(),
                         run_index,
                         block_path: path.clone(),
                     });
@@ -6721,7 +6721,7 @@ impl WordDocument {
                     path.push(PathEntry::Element(idx));
                     out.push(ParagraphSurface::Math(MathLocation::TextBox(
                         TextBoxMathLocation {
-                            host_path: host_path.clone(),
+                            host_path: host_path.to_vec(),
                             run_index,
                             block_path: path.clone(),
                         },
@@ -8113,40 +8113,16 @@ impl WordDocument {
         None
     }
 
-    #[allow(clippy::ptr_arg)]
+    /// Model-only paragraphs have no XML node. Return the removed paragraph
+    /// so its missing node ID cannot hide a successful edit.
     fn remove_paragraph_by_path(
         elements: &mut Vec<BodyElement>,
         path: &[PathEntry],
-    ) -> Option<XmlNodeId> {
-        if path.is_empty() {
-            return None;
-        }
-
-        match path[0] {
-            PathEntry::Element(index) => {
-                if path.len() == 1 {
-                    if index >= elements.len() {
-                        return None;
-                    }
-                    match elements.remove(index) {
-                        BodyElement::Paragraph(paragraph) => paragraph.node_id,
-                        _ => None,
-                    }
-                } else {
-                    match elements.get_mut(index)? {
-                        BodyElement::Table(table) => {
-                            let PathEntry::TableCell { row, cell } = path.get(1)? else {
-                                return None;
-                            };
-                            let row_ref = table.rows.get_mut(*row)?;
-                            let cell_ref = row_ref.cells.get_mut(*cell)?;
-                            Self::remove_paragraph_by_path(&mut cell_ref.blocks, &path[2..])
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            PathEntry::TableCell { .. } => None,
+    ) -> Option<Box<Paragraph>> {
+        let (container, index) = Self::locate_paragraph_container_mut(elements, path)?;
+        match container.remove(index) {
+            BodyElement::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
         }
     }
 
@@ -17364,9 +17340,19 @@ impl WordDocument {
                 .paragraph_mut(paragraph_index)
                 .ok_or_else(|| "target paragraph is missing".to_string())?;
             let tail = split_runs_at_preserving_source(&mut paragraph.runs, offset, &zero_width);
+            // Inside a ruby's base the mark is part of the base, as the file
+            // has it: without that the ruby covered only the text before it.
+            let mut mark_properties = reference_run_properties.clone();
+            if let Some(ruby) = tail
+                .first()
+                .and_then(|run| run.properties.as_ref()?.ruby.as_ref())
+                .filter(|ruby| ruby.continuation)
+            {
+                mark_properties.get_or_insert_with(Default::default).ruby = Some(ruby.clone());
+            }
             paragraph.runs.push(Run {
                 text: custom_mark.unwrap_or_default().to_string(),
-                properties: reference_run_properties.clone(),
+                properties: mark_properties,
                 image: None,
                 text_box: None,
                 math: None,
@@ -17659,6 +17645,12 @@ impl WordDocument {
                 "offset {offset} is not a UTF-8 boundary in paragraph {paragraph_index}"
             ));
         }
+        // Anchored inside the result of a field that is worked out again
+        // (DATE, PAGE), the shape split the field in two, and both halves
+        // then showed the whole result.
+        let offset = self.paragraph(paragraph_index).map_or(offset, |paragraph| {
+            past_computed_field_result(&paragraph.runs, offset)
+        });
         // A line's box is as thin as the line across it: a perfectly straight
         // vertical or horizontal one is a pixel wide or tall.
         let min_extent = if matches!(
@@ -20084,6 +20076,8 @@ impl WordDocument {
                 end_paragraph: bookmark_paragraph,
                 end_offset,
                 end_run,
+                start_nested: 0,
+                end_nested: 0,
             });
         Ok(())
     }
@@ -20193,7 +20187,7 @@ impl WordDocument {
         if live.is_some_and(|live| !live.holds(bookmark)) {
             return None;
         }
-        let paragraph = self.bookmark_surface_index(bookmark.start_paragraph)?;
+        let paragraph = self.bookmark_start_surface(bookmark)?;
         let offset = if marker_between_paragraphs(bookmark.start_run, bookmark.start_offset) {
             0
         } else {
@@ -20225,7 +20219,7 @@ impl WordDocument {
                 self.paragraph_text_len_at(paragraph).unwrap_or(0),
             )
         } else {
-            let paragraph = self.bookmark_surface_index(bookmark.end_paragraph)?;
+            let paragraph = self.bookmark_end_surface(bookmark)?;
             let length = self.paragraph_text_len_at(paragraph).unwrap_or(0);
             TextPosition::new(paragraph, bookmark.end_offset.min(length))
         };
@@ -20238,6 +20232,34 @@ impl WordDocument {
         self.paragraph_surfaces.iter().position(|surface| matches!(surface,
             ParagraphSurface::Body { path } if path.first() == Some(&PathEntry::Element(body_element))
         ))
+    }
+
+    /// [`Self::bookmark_surface_index`] of a bookmark's start, in the cell
+    /// that has it when the body element is a table.
+    pub(crate) fn bookmark_start_surface(&self, bookmark: &Bookmark) -> Option<usize> {
+        self.nested_surface_index(bookmark.start_paragraph, bookmark.start_nested)
+    }
+
+    /// [`Self::bookmark_start_surface`] of its end.
+    pub(crate) fn bookmark_end_surface(&self, bookmark: &Bookmark) -> Option<usize> {
+        self.nested_surface_index(bookmark.end_paragraph, bookmark.end_nested)
+    }
+
+    fn nested_surface_index(&self, body_element: usize, nested: usize) -> Option<usize> {
+        let first = self.bookmark_surface_index(body_element)?;
+        let inside = |surface: &ParagraphSurface| {
+            matches!(surface, ParagraphSurface::Body { path }
+                if path.first() == Some(&PathEntry::Element(body_element)))
+        };
+        // A note's own paragraphs come between those of the table.
+        self.paragraph_surfaces
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(_, surface)| inside(surface))
+            .nth(nested)
+            .map(|(index, _)| index)
+            .or(Some(first))
     }
 
     /// The last paragraph surface of a top-level body element (the last cell
@@ -20262,8 +20284,7 @@ impl WordDocument {
     /// A marker between paragraphs (a child of `w:body`) starts the paragraph
     /// after it or ends the one before it, as [`Self::bookmark_start`] reads
     /// a stored one. A marker inside a paragraph is placed after the runs
-    /// before it; it is left out when a run of its paragraph is not bound to
-    /// the XML, so the stored position is used instead.
+    /// before it.
     pub(crate) fn live_bookmark_markers(&self) -> Option<LiveBookmarkMarkers> {
         #[derive(Default)]
         struct Walk {
@@ -20319,23 +20340,40 @@ impl WordDocument {
         {
             return Some(LiveBookmarkMarkers::default());
         }
-        let surfaces: HashMap<XmlNodeId, usize> = (0..self.paragraph_count())
-            .filter(|index| self.is_body_paragraph_surface(*index))
-            .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
-            .collect();
+        let surfaces = self.body_paragraph_nodes(raw.root());
         let mut walk = Walk::default();
         walk.visit(raw.root(), None);
 
         // Text before a marker: the runs of its paragraph that come before it
-        // in the XML. None when a run is not bound to the XML.
-        let offset_before = |surface: usize, marker: usize| -> Option<usize> {
-            let mut offset = 0;
+        // in the XML. A run that is not bound to the XML (an equation, text
+        // just converted) right at the marker may be on either side of it, so
+        // this is a range: without and with such runs.
+        let offset_before = |surface: usize, marker: usize| -> Option<(usize, usize)> {
+            let (mut offset, mut least, mut most) = (0, 0, 0);
+            let mut passed = false;
             for run in &self.paragraph(surface)?.runs {
-                if *walk.order.get(&run.node_id?)? < marker {
-                    offset += run.text.len();
+                offset += run.text.len();
+                match run.node_id.and_then(|id| walk.order.get(&id)) {
+                    Some(order) if *order < marker => {
+                        (least, most, passed) = (offset, offset, false);
+                    }
+                    Some(_) => passed = true,
+                    None if !passed => most = offset,
+                    None => {}
                 }
             }
-            Some(offset)
+            Some((least, most))
+        };
+        // Which side it is on, where the stored position still says.
+        let stored = |id: &str, start: bool, surface: usize| -> Option<usize> {
+            let bookmarks = &self.document.as_ref()?.bookmarks;
+            let bookmark = bookmarks.iter().find(|bookmark| bookmark.id == id)?;
+            let (at, offset) = if start {
+                (self.bookmark_start_surface(bookmark), bookmark.start_offset)
+            } else {
+                (self.bookmark_end_surface(bookmark), bookmark.end_offset)
+            };
+            (at == Some(surface)).then_some(offset)
         };
         let mut live = LiveBookmarkMarkers::default();
         live.written
@@ -20385,8 +20423,15 @@ impl WordDocument {
                     let Some(&surface) = surfaces.get(paragraph) else {
                         continue;
                     };
-                    let Some(offset) = offset_before(surface, walk.order[node]) else {
+                    let Some((least, most)) = offset_before(surface, walk.order[node]) else {
                         continue;
+                    };
+                    let offset = if least == most {
+                        least
+                    } else {
+                        stored(id, *start, surface)
+                            .unwrap_or(if *start { least } else { most })
+                            .clamp(least, most)
                     };
                     let positions = if *start {
                         &mut live.starts
@@ -20400,6 +20445,70 @@ impl WordDocument {
         Some(live)
     }
 
+    /// The body paragraphs by the XML node that holds them. An edit that
+    /// writes new paragraphs (a table made from text) can leave them unbound
+    /// until the next load; those are matched by their place between bound
+    /// ones.
+    fn body_paragraph_nodes(&self, root: &XmlElement) -> HashMap<XmlNodeId, usize> {
+        fn paragraphs(element: &XmlElement, found: &mut Vec<XmlNodeId>) {
+            if element.name == "w:p" {
+                found.push(element.id);
+                return;
+            }
+            for child in &element.children {
+                if let XmlNode::Element(child) = child {
+                    paragraphs(child, found);
+                }
+            }
+        }
+        let mut nodes = HashMap::new();
+        let mut unbound = Vec::new();
+        for index in 0..self.paragraph_count() {
+            if !self.is_body_paragraph_surface(index) {
+                continue;
+            }
+            match self
+                .paragraph(index)
+                .and_then(|paragraph| paragraph.node_id)
+            {
+                Some(id) => {
+                    nodes.insert(id, index);
+                }
+                None => unbound.push(index),
+            }
+        }
+        if unbound.is_empty() {
+            return nodes;
+        }
+        let mut written = Vec::new();
+        paragraphs(root, &mut written);
+        let mut matched = Vec::new();
+        let mut unbound = unbound.into_iter().peekable();
+        let mut gap = Vec::new();
+        for id in written.into_iter().map(Some).chain([None]) {
+            let next = match id {
+                Some(id) => match nodes.get(&id) {
+                    Some(&index) => index,
+                    None => {
+                        gap.push(id);
+                        continue;
+                    }
+                },
+                None => usize::MAX,
+            };
+            let mut waiting = Vec::new();
+            while let Some(index) = unbound.next_if(|index| *index < next) {
+                waiting.push(index);
+            }
+            if waiting.len() == gap.len() {
+                matched.extend(gap.iter().copied().zip(waiting));
+            }
+            gap.clear();
+        }
+        nodes.extend(matched);
+        nodes
+    }
+
     pub(crate) fn bookmark_render_map(&self) -> HashMap<String, usize> {
         let mut targets: HashMap<String, usize> = self
             .document
@@ -20409,7 +20518,7 @@ impl WordDocument {
                     .bookmarks
                     .iter()
                     .filter_map(|bookmark| {
-                        self.bookmark_surface_index(bookmark.start_paragraph)
+                        self.bookmark_start_surface(bookmark)
                             .map(|index| (bookmark.name.clone(), index))
                     })
                     .collect()
@@ -20425,10 +20534,10 @@ impl WordDocument {
         {
             return targets;
         }
-        let surfaces: HashMap<_, _> = (0..self.paragraph_count())
-            .filter(|index| self.is_body_paragraph_surface(*index))
-            .filter_map(|index| self.paragraph(index)?.node_id.map(|id| (id, index)))
-            .collect();
+        let Some(raw) = self.raw_document.as_ref() else {
+            return targets;
+        };
+        let surfaces = self.body_paragraph_nodes(raw.root());
         // Physical anchors disambiguate paragraphs inside nested tables.
         struct Walk<'a> {
             surfaces: &'a HashMap<XmlNodeId, usize>,
@@ -20474,17 +20583,15 @@ impl WordDocument {
                 }
             }
         }
-        if let Some(raw) = self.raw_document.as_ref() {
-            let mut walk = Walk {
-                surfaces: &surfaces,
-                targets: &mut targets,
-                present: HashSet::new(),
-                pending: Vec::new(),
-            };
-            walk.visit(raw.root(), None);
-            let present = walk.present;
-            targets.retain(|name, _| present.contains(name));
-        }
+        let mut walk = Walk {
+            surfaces: &surfaces,
+            targets: &mut targets,
+            present: HashSet::new(),
+            pending: Vec::new(),
+        };
+        walk.visit(raw.root(), None);
+        let present = walk.present;
+        targets.retain(|name, _| present.contains(name));
         targets
     }
 
@@ -20517,7 +20624,7 @@ impl WordDocument {
                     .as_ref()
                     .and_then(|live| live.starts.get(&bookmark.id).copied())
                     .or_else(|| {
-                        let index = self.bookmark_surface_index(bookmark.start_paragraph)?;
+                        let index = self.bookmark_start_surface(bookmark)?;
                         Some(TextPosition::new(index, bookmark.start_offset))
                     })?;
                 let mut left = start.offset;
@@ -27227,14 +27334,13 @@ impl WordDocument {
         }
 
         let mut nested = false;
-        let anchor_path = if self.paragraph_count() == 0 {
+        let anchor_path: Option<&[PathEntry]> = if self.paragraph_count() == 0 {
             None
         } else {
             let anchor_index = after_paragraph.min(self.paragraph_count().saturating_sub(1));
             match self
                 .paragraph_surfaces
                 .get(anchor_index)
-                .cloned()
                 .ok_or_else(|| "anchor paragraph is unavailable".to_string())?
             {
                 ParagraphSurface::Math(_) => {
@@ -27256,13 +27362,13 @@ impl WordDocument {
         let nested_width = self.nested_table_width(after_paragraph);
         let table = self.build_table_for_insert(rows, columns, column_widths, nested_width);
 
-        if nested || anchor_path.as_ref().is_some_and(|path| path.len() > 1) {
+        if nested || anchor_path.is_some_and(|path| path.len() > 1) {
             let paragraph = after_paragraph.min(self.paragraph_count().saturating_sub(1));
             let end = self.paragraph(paragraph).map_or(0, paragraph_text_len);
             return self.insert_nested_table(paragraph, end, false, table);
         }
 
-        let body_insert_index = match anchor_path.as_deref() {
+        let body_insert_index = match anchor_path {
             None => 0,
             Some([PathEntry::Element(body_index)]) => body_index.saturating_add(1),
             Some(_) => {
@@ -27393,12 +27499,12 @@ impl WordDocument {
         if rows == 0 || columns == 0 {
             return Err("insert_table requires rows >= 1 and columns >= 1".to_string());
         }
-        let path = match self.paragraph_surfaces.get(paragraph).cloned() {
+        let path: &[PathEntry] = match self.paragraph_surfaces.get(paragraph) {
             Some(ParagraphSurface::Body { path }) => path,
-            Some(ParagraphSurface::TextBox { .. }) => Vec::new(),
+            Some(ParagraphSurface::TextBox { .. }) => &[],
             _ => return self.insert_table_after_paragraph(paragraph, rows, columns, column_widths),
         };
-        let [PathEntry::Element(body_index)] = path.as_slice() else {
+        let [PathEntry::Element(body_index)] = path else {
             let width = self.nested_table_width(paragraph);
             let table = self.build_table_for_insert(rows, columns, column_widths, width);
             return self.insert_nested_table(paragraph, offset, offset == 0, table);
@@ -28842,6 +28948,8 @@ impl WordDocument {
                 end_paragraph: paragraph,
                 end_offset: text_len,
                 end_run: run_len,
+                start_nested: 0,
+                end_nested: 0,
             });
         }
 
@@ -41382,7 +41490,9 @@ impl WordDocument {
                     return false;
                 };
                 let previous_body_len = body.elements.len();
-                let removed_id = Self::remove_paragraph_by_path(&mut body.elements, path);
+                let Some(removed) = Self::remove_paragraph_by_path(&mut body.elements, path) else {
+                    return false;
+                };
                 // An ordinary paragraph shifts the existing ranges. If a
                 // section break or the last block of a section went away,
                 // derive the new sections and their inherited properties.
@@ -41393,7 +41503,7 @@ impl WordDocument {
                 {
                     Self::rebuild_section_ranges(doc);
                 }
-                if let Some(node_id) = removed_id.filter(|_| update_body_xml) {
+                if let Some(node_id) = removed.node_id.filter(|_| update_body_xml) {
                     if let Some(raw) = self.raw_document.as_mut() {
                         if let Some(node_path) = raw.path(node_id) {
                             // `remove_node` already rebuilds the node index
@@ -41404,7 +41514,7 @@ impl WordDocument {
                         }
                     }
                 }
-                removed_id.is_some()
+                true
             }
             ParagraphSurface::TextBox {
                 host_path,
@@ -41421,10 +41531,10 @@ impl WordDocument {
                 let Some(text_box) = Self::locate_text_box_mut(doc, host_path, *run_index) else {
                     return false;
                 };
-                let removed = Self::remove_paragraph_by_path(&mut text_box.blocks, block_path);
-                if removed.is_some() {
-                    Self::refresh_text_box_text(text_box);
+                if Self::remove_paragraph_by_path(&mut text_box.blocks, block_path).is_none() {
+                    return false;
                 }
+                Self::refresh_text_box_text(text_box);
                 if let Some(raw) = self.raw_document.as_mut() {
                     for element_id in element_ids {
                         if let Some(node_path) = raw.path(element_id) {
@@ -41432,7 +41542,7 @@ impl WordDocument {
                         }
                     }
                 }
-                removed.is_some()
+                true
             }
             ParagraphSurface::Note {
                 kind,
@@ -42870,10 +42980,9 @@ impl WordDocument {
         // the last paragraph was split: the paragraph count then disagreed
         // with the next full rebuild and a later join failed half-applied.
         let mut original_text_boxes = Vec::new();
-        let original_host_path = original_path.to_vec();
         Self::enumerate_paragraph_text_boxes(
             original_paragraph,
-            &original_host_path,
+            original_path,
             &mut original_text_boxes,
         );
 
@@ -52462,7 +52571,15 @@ impl WordDocument {
             };
             run.node_id = Some(element.id);
             run.text_node_id = text_id;
-            run.revision_node_id = None;
+            // A tracked change in the base stays one.
+            let element = if run.revision.is_some() {
+                let wrapper = Self::wrap_run_element(doc, run, element);
+                run.revision_node_id = Some(wrapper.id);
+                wrapper
+            } else {
+                run.revision_node_id = None;
+                element
+            };
             base_children.push(XmlNode::Element(element));
         }
         let base = doc.create_element_preserving_child_ids("w:rubyBase", Vec::new(), base_children);
@@ -76753,7 +76870,7 @@ mod tests {
         let mut text_box_surfaces = Vec::new();
         WordDocument::enumerate_text_box_surfaces(
             &blocks,
-            &Vec::new(),
+            &[],
             0,
             &mut Vec::new(),
             &mut text_box_surfaces,
@@ -79552,6 +79669,42 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_text_box_paragraph_without_xml_updates_the_host() {
+        let mut doc = text_box_host_document();
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_count(), 2);
+        assert_eq!(doc.paragraph(1).unwrap().runs[0].text, "World");
+        let host = doc.paragraph(0).unwrap();
+        assert_eq!(host.runs[0].text_box.as_ref().unwrap().text, "World");
+    }
+
+    #[test]
+    fn removing_a_paragraph_by_a_table_path_leaves_the_table_intact() {
+        let table = WordDocument::new_empty_table(1, 1, &[None]);
+        let mut blocks = vec![BodyElement::Table(Box::new(table))];
+        let path = [PathEntry::Element(0)];
+        assert!(WordDocument::remove_paragraph_by_path(&mut blocks, &path).is_none());
+        assert!(matches!(blocks.as_slice(), [BodyElement::Table(_)]));
+    }
+
+    #[test]
+    fn removing_a_paragraph_range_without_xml_rebuilds_surfaces() {
+        let mut doc = WordDocument::from_document(Document {
+            body: Some(Body {
+                elements: ["First", "Second", "Last"]
+                    .into_iter()
+                    .map(|text| BodyElement::from_paragraph(make_paragraph(text)))
+                    .collect(),
+            }),
+            ..Default::default()
+        });
+        assert!(doc.remove_paragraph_range_at(0, 1));
+        assert_eq!(doc.paragraph_count(), 1);
+        assert_eq!(doc.body_surface_indices, [0]);
+        assert_eq!(doc.paragraph(0).unwrap().runs[0].text, "Last");
+    }
+
+    #[test]
     fn split_updates_equations_in_the_body_and_in_following_text_boxes() {
         let mut host = make_paragraph("box");
         host.runs[0].text_box = Some(crate::document::RunTextBox {
@@ -79569,12 +79722,33 @@ mod tests {
             ..Default::default()
         });
         assert!(doc.math_paragraph(1).is_some() && doc.math_paragraph(3).is_some());
+        let original = doc.paragraph_surfaces.clone();
         assert!(doc.split_paragraph_at(0, 2));
         assert_eq!(doc.body_surface_indices, [0, 1, 3]);
         assert!(doc.math_paragraph(2).is_some() && doc.math_paragraph(4).is_some());
         let updated = doc.paragraph_surfaces.clone();
         doc.rebuild_paragraph_surfaces();
         assert_eq!(updated, doc.paragraph_surfaces);
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_surfaces, original);
+        assert_eq!(doc.body_surface_indices, [0, 2]);
+    }
+
+    #[test]
+    fn split_and_removal_before_a_table_match_a_full_rebuild() {
+        let mut doc = load_body_document(
+            "<w:p><w:r><w:t>AB</w:t></w:r></w:p>\
+             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+             <w:p><w:r><w:t>After</w:t></w:r></w:p>",
+        );
+        let original = doc.paragraph_surfaces.clone();
+        assert!(doc.split_paragraph_at(0, 1));
+        let shifted = doc.paragraph_surfaces.clone();
+        doc.rebuild_paragraph_surfaces();
+        assert_eq!(shifted, doc.paragraph_surfaces);
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_surfaces, original);
+        assert_eq!(doc.body_surface_indices, [0, 1, 2]);
     }
 
     #[test]

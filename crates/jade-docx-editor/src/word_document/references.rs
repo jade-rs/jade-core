@@ -378,6 +378,8 @@ impl WordDocument {
                 end_paragraph: end_element,
                 end_offset: end.offset,
                 end_run,
+                start_nested: 0,
+                end_nested: 0,
             });
         Ok(())
     }
