@@ -61,6 +61,7 @@ pub mod merge_table_cells;
 pub mod paragraph_format;
 pub(crate) mod paragraph_property_sync;
 pub(crate) mod paragraph_undo;
+mod paragraphs_exchange;
 pub mod range_notes;
 pub(crate) mod raw_xml_undo;
 pub mod replace_equation;
