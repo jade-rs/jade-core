@@ -17,6 +17,87 @@ expression: paragraphs
   in_textbox: false
   in_shape: false
   para_id: 53BBDFC1
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 0
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 6983E1AD
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 1
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 5279F85F
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 1
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 2C3A2B48
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 4054C074
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 0E6807D2
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 613C0EAC
 - text: World
   numbering_text: ""
   accepted_text: World
@@ -35,3 +116,212 @@ expression: paragraphs
   in_textbox: false
   in_shape: false
   para_id: 0D8393D1
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 0
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 0BCA7E2A
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 1
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 04D4BCD6
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 1
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 705D11AA
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 0
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 44E1741C
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 0
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 18303ED9
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 0
+      cell: 2
+  in_textbox: false
+  in_shape: false
+  para_id: 0DE7DB29
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 1
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 381F8BCF
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 1
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 2D434936
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 1
+      cell: 2
+  in_textbox: false
+  in_shape: false
+  para_id: 095C5B43
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 2
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 3F54C96D
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 2
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 32C03A48
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+    - table: 0
+      row: 2
+      cell: 2
+  in_textbox: false
+  in_shape: false
+  para_id: 1388B446
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 1
+      cell: 1
+  in_textbox: false
+  in_shape: false
+  para_id: 580BBF8A
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
+  para_id: 63C3DAD9

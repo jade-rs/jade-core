@@ -244,6 +244,11 @@ pub enum LineSpacing {
     AtLeast(u32),
 }
 
+/// The left and first-line indents the written lists give `level`.
+pub(crate) fn list_level_indents(level: u8) -> (i32, i32) {
+    (720 + 720 * level.min(8) as i32, -360)
+}
+
 /// A paragraph in a list: bulleted or numbered, and how deep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListItem {
@@ -323,6 +328,79 @@ impl Paragraph {
     pub fn is_empty(&self) -> bool {
         self.inlines.is_empty()
     }
+
+    /// The left and first-line indents a list paragraph is written with: its
+    /// own, or else those of its level.
+    pub fn list_indents(&self, level: (i32, i32)) -> (i32, i32) {
+        let own = |own: i32, level: i32| if own == 0 { level } else { own };
+        (
+            own(self.indent_left, level.0),
+            own(self.indent_first_line, level.1),
+        )
+    }
+
+    /// The other way around: an indent that is the level's is not the
+    /// paragraph's own.
+    pub fn drop_list_indents(&mut self, level: (i32, i32)) {
+        if self.indent_left == level.0 {
+            self.indent_left = 0;
+        }
+        if self.indent_first_line == level.1 {
+            self.indent_first_line = 0;
+        }
+    }
+
+    /// Whether the written format must undo its heading style's keeping with
+    /// the next paragraph.
+    pub fn heading_lets_go(&self) -> bool {
+        matches!(self.kind, ParagraphKind::Heading(_)) && !self.keep_with_next
+    }
+
+    /// For readers that resolve styles, where nothing said means the
+    /// document's default: a heading or a title says so, or it would take
+    /// the spacing and size the written format's own style has.
+    pub fn spell_out_defaults(&mut self, default_size: u32) {
+        fn sizes(inlines: &mut [Inline], size: u32) {
+            for inline in inlines {
+                match inline {
+                    Inline::Text(_, format) => {
+                        format.size.get_or_insert(size);
+                    }
+                    Inline::Ruby(ruby) => sizes(&mut ruby.base, size),
+                    _ => {}
+                }
+            }
+        }
+        if matches!(self.kind, ParagraphKind::Heading(_) | ParagraphKind::Title) {
+            self.space_before.get_or_insert(0);
+            self.space_after.get_or_insert(0);
+        }
+        if !matches!(self.kind, ParagraphKind::Normal | ParagraphKind::Quote) {
+            sizes(&mut self.inlines, default_size);
+        }
+    }
+}
+
+/// Whether a font, by its name, is a Japanese one: text in any script set in
+/// it is meant to use it.
+pub fn is_japanese_font(name: &str) -> bool {
+    !name.is_ascii()
+        || [
+            "MS Mincho",
+            "MS Gothic",
+            "MS PMincho",
+            "MS PGothic",
+            "Meiryo",
+            "Yu Mincho",
+            "Yu Gothic",
+        ]
+        .contains(&name)
+}
+
+/// 240ths of a line as a percentage, to the hundredth: enough to read the
+/// same number back.
+pub(crate) fn line_percent(line: u32) -> f64 {
+    (line as f64 / 2.4 * 100.0).round() / 100.0
 }
 
 #[derive(Clone, Debug, PartialEq)]

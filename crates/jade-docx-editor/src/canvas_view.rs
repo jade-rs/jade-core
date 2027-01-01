@@ -17351,12 +17351,13 @@ impl OffscreenDocumentView {
                 .content;
             if let Some(budget) = event_budget {
                 if state.roundtrip_parser.is_none() {
-                    state.roundtrip_parser = Some(DocxXmlIncrementalParser::new(source.clone()));
+                    state.roundtrip_parser =
+                        Some(DocxXmlIncrementalParser::new(source.to_string()));
                 }
                 let parser = state.roundtrip_parser.as_mut().expect("parser initialized");
                 match parser.advance(budget) {
                     Ok(None) => return Ok(false),
-                    Ok(Some(xml)) if parser.source() == source => {
+                    Ok(Some(xml)) if parser.source() == source.as_str() => {
                         state.roundtrip_parser = None;
                         Some(xml)
                     }
@@ -17372,7 +17373,7 @@ impl OffscreenDocumentView {
             } else if let Some(mut parser) = state
                 .roundtrip_parser
                 .take()
-                .filter(|parser| parser.source() == source)
+                .filter(|parser| parser.source() == source.as_str())
             {
                 parser
                     .advance(usize::MAX)

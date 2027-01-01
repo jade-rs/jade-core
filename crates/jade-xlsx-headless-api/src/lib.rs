@@ -521,7 +521,9 @@ pub enum CellKind {
 }
 
 /// What a formula's stored result means to the current headless session.
-/// Jade preserves cached results but does not run Excel's calculation engine.
+/// Opening a workbook to read it keeps the results the file stored; an explicit
+/// recalculation, or a write outside manual calculation mode, refreshes them
+/// with jade's own engine rather than Excel's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FormulaState {
@@ -796,8 +798,8 @@ pub struct CellView {
     pub display: String,
     /// The formula without its `=`, when there is one. OOXML shared formulas
     /// are expanded to this cell's actual A1 references rather than reported
-    /// only on the master cell. The value beside it is what the file cached;
-    /// nothing recalculates yet.
+    /// only on the master cell. The value beside it is the cached result: the
+    /// file's own until a recalculation refreshes it. See `formula_state`.
     /// Legacy CSE members expose their anchor's original formula without
     /// translation or outer CSE braces. Their own cached values remain separate.
     #[serde(skip_serializing_if = "Option::is_none")]

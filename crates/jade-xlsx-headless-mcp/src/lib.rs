@@ -17,13 +17,14 @@
 //! is then a lookup rather than a parse, and a sequence of writes patches one
 //! copy in memory instead of the file five times over.
 //!
-//! ## What it cannot do
+//! ## When formulas recalculate
 //!
-//! Recalculate. A write leaves the cached values of dependent formulas stale;
-//! the exported file asks the spreadsheet that opens it to recalculate, but a
-//! `read_cell` through this server keeps reporting the cached value until jade
-//! grows a calculation engine. Formula cells carry both the expression and a
-//! `formula_state` that remains `stale` after export and reopen.
+//! Opening a workbook keeps the results the file stored. A write then
+//! recalculates the workbook, unless it is in manual calculation mode, and the
+//! `recalculate` tool does so on demand. A formula the engine cannot evaluate
+//! keeps its cached value, and the exported file asks the spreadsheet that
+//! opens it to recalculate. Formula cells carry both the expression and a
+//! `formula_state` saying where the result beside it stands.
 
 pub mod server;
 

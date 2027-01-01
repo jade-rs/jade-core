@@ -295,6 +295,21 @@ pub fn normalize(xml: &str) -> Result<Cow<'_, str>, Error> {
     normalize_namespaces(xml, true)
 }
 
+/// Canonicalize only a part that binds the Word namespace to a prefix other
+/// than `w`, for readers that match `w:` names as text. A part that cannot be
+/// canonicalized comes back as it is.
+pub fn with_word_prefix(xml: &str) -> Cow<'_, str> {
+    let aliased = memchr::memmem::find_iter(xml.as_bytes(), WORD).any(|at| {
+        let before = &xml.as_bytes()[..at];
+        let declares = before.ends_with(b"=\"") || before.ends_with(b"='");
+        declares && !before[..at - 2].ends_with(b"xmlns:w")
+    });
+    if !aliased {
+        return Cow::Borrowed(xml);
+    }
+    normalize(xml).unwrap_or(Cow::Borrowed(xml))
+}
+
 /// Preserve DrawingML spellings in the editable tree.
 pub(crate) fn normalize_word_only(xml: &str) -> Result<Cow<'_, str>, Error> {
     normalize_namespaces(xml, false)

@@ -114,6 +114,51 @@ pub struct ParagraphChange {
     pub segments: Vec<Segment>,
 }
 
+impl ParagraphChange {
+    /// 箇条書きの番号を除いた、本文だけの内訳。
+    ///
+    /// `segments` は番号込みの `old_text` / `new_text` の内訳。番号は文書の中に
+    /// 文字として無いので、本文を組み直す側がそのまま使うと番号を書き込んで
+    /// しまう。片側だけが番号だった文字は、もう片側だけの文字として残す。
+    pub fn body_segments(&self) -> Vec<Segment> {
+        let prefix = |text: &Option<String>, body: &Option<String>| match (text, body) {
+            (Some(text), Some(body)) => text.chars().count().saturating_sub(body.chars().count()),
+            _ => 0,
+        };
+        let mut old_prefix = prefix(&self.old_text, &self.old_body_text);
+        let mut new_prefix = prefix(&self.new_text, &self.new_body_text);
+        if old_prefix == 0 && new_prefix == 0 {
+            return self.segments.clone();
+        }
+
+        let mut out: Vec<Segment> = Vec::new();
+        for segment in &self.segments {
+            for ch in segment.text.chars() {
+                let on_old = segment.kind != SegmentKind::Insert;
+                let on_new = segment.kind != SegmentKind::Delete;
+                let skip_old = on_old && old_prefix > 0;
+                let skip_new = on_new && new_prefix > 0;
+                old_prefix -= usize::from(skip_old);
+                new_prefix -= usize::from(skip_new);
+                let kind = match (on_old && !skip_old, on_new && !skip_new) {
+                    (true, true) => SegmentKind::Equal,
+                    (true, false) => SegmentKind::Delete,
+                    (false, true) => SegmentKind::Insert,
+                    (false, false) => continue,
+                };
+                match out.last_mut() {
+                    Some(last) if last.kind == kind => last.text.push(ch),
+                    _ => out.push(Segment {
+                        kind,
+                        text: ch.to_string(),
+                    }),
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TableChange {
     pub kind: ChangeKind,
@@ -130,6 +175,17 @@ pub struct RowChange {
     pub new_index: Option<usize>,
     pub moved: bool,
     pub cells: Vec<CellChange>,
+}
+
+impl RowChange {
+    /// 両側にある行で、セルの数が違うか。
+    pub fn cells_differ(&self) -> bool {
+        self.kind == ChangeKind::Changed
+            && self
+                .cells
+                .iter()
+                .any(|cell| matches!(cell.kind, ChangeKind::Added | ChangeKind::Removed))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -305,23 +361,32 @@ fn diff_blocks(
     );
     recover_moves(&mut pairings, &old_keys, &new_keys, old, new);
 
-    let mut out: Vec<BlockChange> = Vec::new();
+    // 並べ替えは `old` / `new` の中の位置で行う。段落と表は別々の通し番号を
+    // 持つので、番号で並べると表が段落を追い越して先頭に集まる。
+    let mut out: Vec<(Option<usize>, Option<usize>, BlockChange)> = Vec::new();
     for pairing in &pairings {
-        match *pairing {
+        out.push(match *pairing {
             Pairing::Matched {
                 old: o,
                 new: n,
                 moved,
-            } => out.push(diff_block(&old[o], &new[n], moved, options, embeddings)),
-            Pairing::Removed(o) => out.push(one_sided_block(&old[o], true)),
-            Pairing::Added(n) => out.push(one_sided_block(&new[n], false)),
-        }
+            } => {
+                let change = diff_block(&old[o], &new[n], moved, options, embeddings);
+                (Some(o), Some(n), change)
+            }
+            Pairing::Removed(o) => (Some(o), None, one_sided_block(&old[o], true)),
+            Pairing::Added(n) => (None, Some(n), one_sided_block(&new[n], false)),
+        });
     }
 
     // 新しいほうの並びで見せる。消えたものは旧の並びで直前だった位置の後ろへ。
-    out.sort_by_key(|block| (new_order(block), old_order(block)));
-    reposition_removed(&mut out);
-    out
+    out.sort_by_key(|(_, new, _)| new.unwrap_or(usize::MAX));
+    reposition_removed(
+        &mut out,
+        |(_, new, _)| new.is_none(),
+        |(old, _, _)| old.map_or(0, |old| old + 1),
+    );
+    out.into_iter().map(|(_, _, change)| change).collect()
 }
 
 /// 順番が入れ替わっただけのものを拾い直す。
@@ -587,12 +652,13 @@ fn diff_table(
             Pairing::Added(n) => rows.push(one_sided_row(&new.rows[n], false)),
         }
     }
-    rows.sort_by_key(|row| {
-        (
-            row.new_index.unwrap_or(usize::MAX),
-            row.old_index.unwrap_or(0),
-        )
-    });
+    // 消えた行は末尾ではなく、旧の表で直前だった行の後ろに見せる。
+    rows.sort_by_key(|row| row.new_index.unwrap_or(usize::MAX));
+    reposition_removed(
+        &mut rows,
+        |row| row.new_index.is_none(),
+        |row| row.old_index.unwrap_or(0),
+    );
 
     let changed = rows.iter().any(|row| row.kind != ChangeKind::Unchanged);
     TableChange {
@@ -679,6 +745,90 @@ fn diff_cell(
     }
 }
 
+/// 動いたものを「元の位置で消えた」と「移った先で入った」に分ける。
+///
+/// 変更履歴には位置だけの変更が無い。分けずに組み立てると、動いた段落は
+/// 印の無いまま新の位置に出て、すべて却下しても旧の並びに戻らない。
+pub fn split_moves(blocks: &mut Vec<BlockChange>) {
+    for block in std::mem::take(blocks) {
+        match block {
+            BlockChange::Paragraph(change) if change.moved => {
+                let side = |removed: bool| {
+                    let text = |text: &Option<String>, on: bool| text.clone().filter(|_| on);
+                    BlockChange::Paragraph(ParagraphChange {
+                        kind: one_sided_kind(removed),
+                        old_index: change.old_index.filter(|_| removed),
+                        new_index: change.new_index.filter(|_| !removed),
+                        old_text: text(&change.old_text, removed),
+                        new_text: text(&change.new_text, !removed),
+                        old_body_text: text(&change.old_body_text, removed),
+                        new_body_text: text(&change.new_body_text, !removed),
+                        moved: false,
+                        segments: Vec::new(),
+                        ..change.clone()
+                    })
+                };
+                blocks.extend([side(true), side(false)]);
+            }
+            BlockChange::Table(change) if change.moved => {
+                blocks.extend([true, false].map(|removed| {
+                    let rows = change.rows.iter();
+                    BlockChange::Table(TableChange {
+                        kind: one_sided_kind(removed),
+                        old_index: change.old_index.filter(|_| removed),
+                        new_index: change.new_index.filter(|_| !removed),
+                        moved: false,
+                        rows: rows.filter_map(|row| side_of_row(row, removed)).collect(),
+                    })
+                }));
+            }
+            BlockChange::Table(mut change) => {
+                for mut row in std::mem::take(&mut change.rows) {
+                    if row.moved {
+                        let sides = [true, false].map(|removed| side_of_row(&row, removed));
+                        change.rows.extend(sides.into_iter().flatten());
+                        // 入れ替わっただけの行しか無くても、表は変わっている。
+                        if change.kind == ChangeKind::Unchanged {
+                            change.kind = ChangeKind::Changed;
+                        }
+                        continue;
+                    }
+                    for cell in &mut row.cells {
+                        split_moves(&mut cell.blocks);
+                    }
+                    change.rows.push(row);
+                }
+                blocks.push(BlockChange::Table(change));
+            }
+            block => blocks.push(block),
+        }
+    }
+}
+
+fn one_sided_kind(removed: bool) -> ChangeKind {
+    if removed {
+        ChangeKind::Removed
+    } else {
+        ChangeKind::Added
+    }
+}
+
+/// 行の、旧または新の側だけ。中身の内訳は行ごと印を付けるので要らない。
+fn side_of_row(row: &RowChange, removed: bool) -> Option<RowChange> {
+    let index = if removed {
+        row.old_index
+    } else {
+        row.new_index
+    };
+    index.map(|_| RowChange {
+        kind: one_sided_kind(removed),
+        old_index: row.old_index.filter(|_| removed),
+        new_index: row.new_index.filter(|_| !removed),
+        moved: false,
+        cells: Vec::new(),
+    })
+}
+
 fn one_sided_block(block: &BlockIr, removed: bool) -> BlockChange {
     let kind = if removed {
         ChangeKind::Removed
@@ -748,42 +898,27 @@ fn one_sided_cell(cell: &CellIr, removed: bool) -> CellChange {
     }
 }
 
-fn new_order(block: &BlockChange) -> usize {
-    match block {
-        BlockChange::Paragraph(change) => change.new_index.unwrap_or(usize::MAX),
-        BlockChange::Table(change) => change.new_index.unwrap_or(usize::MAX),
-    }
-}
-
-fn old_order(block: &BlockChange) -> usize {
-    match block {
-        BlockChange::Paragraph(change) => change.old_index.unwrap_or(0),
-        BlockChange::Table(change) => change.old_index.unwrap_or(0),
-    }
-}
-
 /// 消えたものを、旧の並びで直前だった位置の後ろへ戻す。
-fn reposition_removed(blocks: &mut Vec<BlockChange>) {
-    let mut removed: Vec<BlockChange> = Vec::new();
-    let mut kept: Vec<BlockChange> = Vec::new();
-    for block in blocks.drain(..) {
-        if new_order(&block) == usize::MAX {
-            removed.push(block);
-        } else {
-            kept.push(block);
-        }
-    }
-    removed.sort_by_key(old_order);
+///
+/// 置き場所は「自分より後ろの旧の番号を持つ、最初の残っているもの」の前。
+/// 消えたものを番号順に見れば、この位置は戻ることがないので 1 回なめれば済む。
+fn reposition_removed<T>(
+    items: &mut Vec<T>,
+    is_removed: impl Fn(&T) -> bool,
+    old_order: impl Fn(&T) -> usize,
+) {
+    let (mut removed, kept): (Vec<T>, Vec<T>) = items.drain(..).partition(is_removed);
+    removed.sort_by_key(&old_order);
 
-    for block in removed {
-        let old_index = old_order(&block);
-        let position = kept
-            .iter()
-            .position(|candidate| old_order(candidate) > old_index)
-            .unwrap_or(kept.len());
-        kept.insert(position, block);
+    let mut removed = removed.into_iter().peekable();
+    for item in kept {
+        let order = old_order(&item);
+        while let Some(before) = removed.next_if(|candidate| old_order(candidate) < order) {
+            items.push(before);
+        }
+        items.push(item);
     }
-    *blocks = kept;
+    items.extend(removed);
 }
 
 /// 文字列の編集手順。

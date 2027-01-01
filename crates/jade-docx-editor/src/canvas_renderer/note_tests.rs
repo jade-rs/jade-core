@@ -782,10 +782,12 @@ fn continuation_notice_leaves_per_surface_caches_alone() {
         .expect("settings")
         .content;
     assert!(settings.contains("</w:footnotePr>"));
-    *settings = settings.replace(
-        "</w:footnotePr>",
-        r#"<w:footnote w:id="1"/></w:footnotePr>"#,
-    );
+    *settings = settings
+        .replace(
+            "</w:footnotePr>",
+            r#"<w:footnote w:id="1"/></w:footnotePr>"#,
+        )
+        .into();
     let bytes = model.export_docx().expect("export selected notice");
     let model = futures::executor::block_on(WordDocument::load(&bytes, &Options::default()))
         .expect("reload selected notice");

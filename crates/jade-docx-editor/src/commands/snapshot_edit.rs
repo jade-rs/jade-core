@@ -15,6 +15,7 @@
 
 use super::body_element_undo::BodyElementUndo;
 use super::paragraph_undo::ParagraphRangeUndo;
+use super::paragraphs_exchange::ParagraphsExchange;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::{WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -239,9 +240,18 @@ impl Command for SnapshotEditCommand {
 pub struct RunOnceEditCommand {
     name: &'static str,
     mutate: Option<RunOnceMutation>,
+    /// The body paragraphs the edit changes, if it changes no others; see
+    /// [`Self::changing_only`].
+    paragraphs: Option<Vec<usize>>,
     /// The document before the edit, or after it once it is undone.
-    other: Option<Box<WordDocumentSnapshot>>,
+    other: Option<OtherSide>,
     previous_selection: Option<SelectionRange>,
+}
+
+/// What a [`RunOnceEditCommand`] exchanges with the document.
+enum OtherSide {
+    Document(Box<WordDocumentSnapshot>),
+    Paragraphs(Box<ParagraphsExchange>),
 }
 
 type RunOnceMutation = Box<dyn FnOnce(&mut WordDocument) -> Result<(), String>>;
@@ -254,9 +264,20 @@ impl RunOnceEditCommand {
         Self {
             name,
             mutate: Some(Box::new(mutate)),
+            paragraphs: None,
             other: None,
             previous_selection: None,
         }
+    }
+
+    /// Promises that the edit changes the text of no body paragraph but these
+    /// (ascending) and adds and removes none, so that only they are copied
+    /// for undo. `None` promises nothing: the whole document is copied.
+    // Called by the browser view, which the headless core does not compile.
+    #[allow(dead_code)]
+    pub(crate) fn changing_only(mut self, paragraphs: Option<Vec<usize>>) -> Self {
+        self.paragraphs = paragraphs;
+        self
     }
 
     fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -264,11 +285,16 @@ impl RunOnceEditCommand {
             .other
             .take()
             .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?;
-        self.other = Some(Box::new(
-            ctx.document
-                .exchange_snapshot(*other)
-                .ok_or(CommandError::DocumentUnavailable)?,
-        ));
+        self.other = Some(match other {
+            OtherSide::Document(snapshot) => OtherSide::Document(Box::new(
+                ctx.document
+                    .exchange_snapshot(*snapshot)
+                    .ok_or(CommandError::DocumentUnavailable)?,
+            )),
+            OtherSide::Paragraphs(paragraphs) => {
+                OtherSide::Paragraphs(Box::new(paragraphs.exchange(ctx)?))
+            }
+        });
         Ok(())
     }
 }
@@ -283,15 +309,31 @@ impl Command for RunOnceEditCommand {
             self.previous_selection = *ctx.selection;
             return self.exchange(ctx);
         };
-        let before = ctx
-            .document
-            .snapshot_including_package()
-            .ok_or(CommandError::DocumentUnavailable)?;
-        if let Err(error) = mutate(ctx.document) {
-            ctx.document.restore_snapshot(before);
-            return Err(CommandError::Custom(error));
+        // The journal can only cover round-trip XML that exists.
+        let paragraphs = self
+            .paragraphs
+            .take()
+            .filter(|_| ctx.document.raw_document.is_some());
+        if let Some(paragraphs) = paragraphs {
+            let mut before = ParagraphsExchange::begin(ctx, &paragraphs)?;
+            let result = mutate(ctx.document);
+            before.finish(ctx)?;
+            if let Err(error) = result {
+                before.exchange(ctx)?;
+                return Err(CommandError::Custom(error));
+            }
+            self.other = Some(OtherSide::Paragraphs(Box::new(before)));
+        } else {
+            let before = ctx
+                .document
+                .snapshot_including_package()
+                .ok_or(CommandError::DocumentUnavailable)?;
+            if let Err(error) = mutate(ctx.document) {
+                ctx.document.restore_snapshot(before);
+                return Err(CommandError::Custom(error));
+            }
+            self.other = Some(OtherSide::Document(Box::new(before)));
         }
-        self.other = Some(Box::new(before));
         self.previous_selection = *ctx.selection;
         Ok(())
     }
@@ -575,6 +617,7 @@ impl Command for PackageSnapshotCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::replace_in_paragraph::replaced_paragraphs;
     use crate::commands::CommandExecutor;
     use crate::headless_api::apply_headless_commands_with_executor_to_document;
     use crate::word_document::RevisionSession;
@@ -1201,6 +1244,85 @@ mod tests {
         });
         assert!(executor.execute(Box::new(failing), &mut ctx).is_err());
         assert!(state(ctx.document) == after);
+    }
+
+    /// Copying only the replaced paragraphs undoes and redoes what a copy of
+    /// the whole document does, a failed edit included.
+    #[test]
+    fn replacements_that_list_their_paragraphs_undo_and_redo_exactly() {
+        for (fixture, query) in [
+            ("contract.docx", "契約"),
+            ("yokohama.docx", "横浜"),
+            ("header-footer-sections.docx", "e"),
+        ] {
+            let loaded = || {
+                let mut doc = load(fixture);
+                doc.ensure_roundtrip_xml().expect("round-trip XML");
+                doc
+            };
+            let doc = loaded();
+            let commands: Vec<_> = (0..doc.paragraph_count())
+                .rev()
+                .filter(|&index| doc.is_body_paragraph_surface(index))
+                .flat_map(|index| {
+                    let text = text(&doc, index);
+                    let places: Vec<_> = text.match_indices(query).map(|(at, _)| at).collect();
+                    places.into_iter().rev().map(move |at| (index, at))
+                })
+                .map(|(index, at)| HeadlessCommand::ReplaceRange {
+                    start_paragraph: index,
+                    start_offset: at,
+                    end_paragraph: index,
+                    end_offset: at + query.len(),
+                    text: "置き換え".into(),
+                })
+                .filter(|command| {
+                    replaced_paragraphs(&doc, std::slice::from_ref(command)).is_some()
+                })
+                .collect();
+            let listed = replaced_paragraphs(&doc, &commands);
+            assert!(
+                listed.as_ref().is_some_and(|list| !list.is_empty()),
+                "{fixture}"
+            );
+            let run = |changes: Option<Vec<usize>>, fails: bool| {
+                let mut doc = loaded();
+                let before = state(&doc);
+                let commands = commands.clone();
+                let edit = RunOnceEditCommand::new("word_test", move |document| {
+                    apply_headless_commands_with_executor_to_document(
+                        document,
+                        &mut CommandExecutor::new(),
+                        None,
+                        &HeadlessEditRequest { commands },
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if fails {
+                        return Err("no".into());
+                    }
+                    Ok(())
+                })
+                .changing_only(changes);
+                let mut executor = CommandExecutor::new();
+                let mut selection = None;
+                let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                let result = executor.execute(Box::new(edit), &mut ctx);
+                assert_eq!(result.is_err(), fails, "{fixture}: {result:?}");
+                let after = state(ctx.document);
+                assert!((after == before) == fails, "{fixture}: edit");
+                if !fails {
+                    for _ in 0..2 {
+                        assert!(executor.undo(&mut ctx).expect("undo"));
+                        assert!(state(ctx.document) == before, "{fixture}: undo");
+                        assert!(executor.redo(&mut ctx).expect("redo"));
+                        assert!(state(ctx.document) == after, "{fixture}: redo");
+                    }
+                }
+                after
+            };
+            assert!(run(listed.clone(), false) == run(None, false), "{fixture}");
+            run(listed, true);
+        }
     }
 
     /// A table edit keeps its table rather than a copy of the whole document.

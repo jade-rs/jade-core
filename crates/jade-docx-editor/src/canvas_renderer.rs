@@ -26797,18 +26797,8 @@ where
         let vector_pattern = |kind| {
             kind != BorderKind::DashSmallGap && windows_paragraph_dash_pattern(kind).is_some()
         };
-        // A box nobody sees has nothing to join, and its paragraphs stay in
-        // the render cache.
-        let box_is_seen = paragraph_box_borders
-            .is_some_and(|borders| borders.shapes_the_paragraph())
-            || paragraph
-                .properties
-                .as_ref()
-                .and_then(|props| props.shading.as_ref())
-                .is_some_and(|shading| !shading.is_blank());
         let windows_grouped_border = (border_box_continues_from_previous || border_box_continues)
             && windows_word
-            && box_is_seen
             && paragraph_box_borders.is_some_and(|borders| {
                 [
                     (&borders.top, false),
