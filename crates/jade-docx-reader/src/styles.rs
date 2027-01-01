@@ -159,7 +159,42 @@ impl PartialEq for StylesPart {
     }
 }
 
+/// Adds `id` at the end of document order. Reading a part again, as an edit
+/// that adds a style does, lists each id once.
+fn push_last(order: &mut Vec<String>, id: &str) {
+    order.retain(|other| other != id);
+    order.push(id.to_owned());
+}
+
 impl StylesPart {
+    /// Whether this part is `base` with zero or more styles added: every
+    /// style of `base` is defined as it was there, and the document defaults
+    /// and the default paragraph style are the same.
+    pub fn only_adds_styles_to(&self, base: &Self) -> bool {
+        fn holds<V: PartialEq>(all: &HashMap<String, V>, some: &HashMap<String, V>) -> bool {
+            some.iter().all(|(id, style)| all.get(id) == Some(style))
+        }
+        fn in_order(all: &[String], some: &[String]) -> bool {
+            let mut all = all.iter();
+            some.iter().all(|id| all.any(|other| other == id))
+        }
+        holds(&self.paragraph_styles, &base.paragraph_styles)
+            && holds(&self.character_styles, &base.character_styles)
+            && holds(&self.table_paragraph_styles, &base.table_paragraph_styles)
+            && holds(
+                &self.table_cell_margin_styles,
+                &base.table_cell_margin_styles,
+            )
+            && holds(&self.table_styles, &base.table_styles)
+            && in_order(&self.paragraph_style_order, &base.paragraph_style_order)
+            && in_order(&self.table_style_order, &base.table_style_order)
+            && self.doc_default_run_properties == base.doc_default_run_properties
+            && self.doc_default_paragraph_properties == base.doc_default_paragraph_properties
+            && self.levels_without_indent == base.levels_without_indent
+            && self.normal_named_paragraph_styles == base.normal_named_paragraph_styles
+            && self.default_paragraph_style_id() == base.default_paragraph_style_id()
+    }
+
     /// Creates an empty `StylesPart`. Useful when the package omits
     /// `word/styles.xml` but we still want a neutral default to avoid
     /// conditional logic downstream.
@@ -462,6 +497,24 @@ impl StylesPart {
                         == Some(requested_key.as_str())
             })
             .map(|style| style.style_id.as_str())
+    }
+
+    /// The id of the style a table whose `w:tblStyle` is `named` shows: the
+    /// style with exactly that id, or the package's default table style. Word
+    /// does not look a `w:tblStyle` up by the style's name.
+    pub fn table_style_id_in_use(&self, named: Option<&str>) -> Option<&str> {
+        named
+            .and_then(|id| self.table_styles.get(id.trim()))
+            .map(|style| style.style_id.as_str())
+            .or_else(|| self.default_table_style_id())
+    }
+
+    /// What [`Self::table_style_id_in_use`] shows.
+    pub fn table_style_in_use(&self, named: Option<&str>) -> Option<TableStyleDisplay> {
+        named
+            .filter(|id| self.table_styles.contains_key(id.trim()))
+            .and_then(|id| self.resolve_table_style(id))
+            .or_else(|| self.default_table_style())
     }
 
     /// Returns the id of the table style marked `w:default="1"` ("Normal
@@ -1516,39 +1569,42 @@ impl StylesPart {
                 }
             }
             b"w:pBdr" => {
-                // Paragraph borders carried by a style (ECMA-376 §17.3.1.24).
-                // The edge children (`w:top`/`w:bottom`/...) arrive as separate
-                // events, so flag that we are inside a `w:pBdr` and ensure the
-                // borders container exists.
-                if state.in_paragraph_properties {
-                    state.in_paragraph_border = true;
-                    if let Some(style) = current_style.as_mut() {
-                        let props = style
-                            .paragraph_properties
-                            .get_or_insert_with(ParagraphProperties::default);
-                        props.borders.get_or_insert_with(ParagraphBorders::default);
-                    }
+                // A default edge participates in inheritance, including "nil":
+                // Windows Word still uses it to limit hanging punctuation.
+                let props = if state.in_doc_default_paragraph_properties {
+                    self.doc_default_paragraph_properties.as_mut()
+                } else if state.in_paragraph_properties {
+                    current_style
+                        .as_mut()
+                        .map(|style| style.paragraph_properties.get_or_insert_default())
+                } else {
+                    None
+                };
+                state.in_paragraph_border = props.is_some();
+                if let Some(props) = props {
+                    props.borders.get_or_insert_with(ParagraphBorders::default);
                 }
             }
             b"w:top" | b"w:bottom" | b"w:left" | b"w:right" | b"w:between" | b"w:bar"
                 if state.in_paragraph_border =>
             {
-                if let Some(style) = current_style.as_mut() {
-                    if let Some(borders) = style
-                        .paragraph_properties
+                let props = if state.in_doc_default_paragraph_properties {
+                    self.doc_default_paragraph_properties.as_mut()
+                } else {
+                    current_style
                         .as_mut()
-                        .and_then(|props| props.borders.as_mut())
-                    {
-                        let edge = DocumentParser::build_border_edge(element.attributes());
-                        match element.name().as_ref() {
-                            b"w:top" => borders.top = Some(edge),
-                            b"w:bottom" => borders.bottom = Some(edge),
-                            b"w:left" => borders.left = Some(edge),
-                            b"w:right" => borders.right = Some(edge),
-                            b"w:between" => borders.between = Some(edge),
-                            b"w:bar" => borders.bar = Some(edge),
-                            _ => {}
-                        }
+                        .and_then(|style| style.paragraph_properties.as_mut())
+                };
+                if let Some(borders) = props.and_then(|p| p.borders.as_mut()) {
+                    let edge = DocumentParser::build_border_edge(element.attributes());
+                    match element.name().as_ref() {
+                        b"w:top" => borders.top = Some(edge),
+                        b"w:bottom" => borders.bottom = Some(edge),
+                        b"w:left" => borders.left = Some(edge),
+                        b"w:right" => borders.right = Some(edge),
+                        b"w:between" => borders.between = Some(edge),
+                        b"w:bar" => borders.bar = Some(edge),
+                        _ => {}
                     }
                 }
             }
@@ -2113,10 +2169,9 @@ impl StylesPart {
                                     .as_deref()
                                     .is_some_and(|name| name.eq_ignore_ascii_case("Normal"))
                             {
-                                self.normal_named_paragraph_styles
-                                    .push(style.style_id.clone());
+                                push_last(&mut self.normal_named_paragraph_styles, &style.style_id);
                             }
-                            self.paragraph_style_order.push(style.style_id.clone());
+                            push_last(&mut self.paragraph_style_order, &style.style_id);
                             self.paragraph_styles.insert(style.style_id.clone(), style);
                         } else if state.in_character_style {
                             self.character_styles.insert(style.style_id.clone(), style);
@@ -4830,6 +4885,40 @@ mod tests {
         assert_eq!(settings.word_wrap, Some(false));
         assert_eq!(settings.overflow_punctuation, Some(true));
         assert_eq!(settings.top_line_punctuation, Some(true));
+    }
+
+    #[test]
+    fn windows_default_paragraph_borders_keep_nil_and_do_not_leak_into_styles() {
+        let styles = StylesPart::from_xml(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:docDefaults><w:pPrDefault><w:pPr><w:pBdr>
+              <w:top w:val="single" w:sz="8"/><w:right w:val="nil"/>
+            </w:pBdr></w:pPr></w:pPrDefault></w:docDefaults>
+            <w:style w:type="paragraph" w:styleId="WithLeft"><w:pPr>
+              <w:pBdr><w:left w:val="double"/></w:pBdr>
+            </w:pPr></w:style></w:styles>"#,
+        )
+        .unwrap();
+        let borders = styles
+            .doc_default_paragraph_properties()
+            .unwrap()
+            .borders
+            .as_ref()
+            .unwrap();
+        assert_eq!(borders.top.as_ref().unwrap().size_eighths, Some(8));
+        assert_eq!(borders.right.as_ref().unwrap().val.as_deref(), Some("nil"));
+        assert!(borders.left.is_none());
+        let own = styles
+            .get_style("WithLeft")
+            .unwrap()
+            .paragraph_properties
+            .as_ref()
+            .unwrap()
+            .borders
+            .as_ref()
+            .unwrap();
+        assert_eq!(own.left.as_ref().unwrap().val.as_deref(), Some("double"));
+        assert!(own.right.is_none());
     }
 
     #[test]

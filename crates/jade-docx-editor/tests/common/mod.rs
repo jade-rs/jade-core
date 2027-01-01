@@ -80,6 +80,35 @@ pub fn package(body: &str, media: &[(&str, Vec<u8>)]) -> Vec<u8> {
     cursor.into_inner()
 }
 
+/// [`package`] with `styles` as the styles of its `styles.xml`.
+pub fn styled_package(body: &str, styles: &str) -> Vec<u8> {
+    const TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut input = zip::ZipArchive::new(std::io::Cursor::new(package(body, &[]))).unwrap();
+    let mut output = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for index in 0..input.len() {
+        let mut file = input.by_index(index).unwrap();
+        let name = file.name().unwrap().into_owned();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        if name == "[Content_Types].xml" {
+            text = text.replace("</Types>", &format!(r#"<Override PartName="/word/styles.xml" ContentType="{TYPE}.styles+xml"/></Types>"#));
+        } else if name == "word/_rels/document.xml.rels" {
+            text = text.replace("</Relationships>", &format!(r#"<Relationship Id="rStyles" Type="{REL}/styles" Target="styles.xml"/></Relationships>"#));
+        }
+        output.start_file(name, options).unwrap();
+        std::io::Write::write_all(&mut output, text.as_bytes()).unwrap();
+    }
+    output.start_file("word/styles.xml", options).unwrap();
+    std::io::Write::write_all(
+        &mut output,
+        format!(r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{styles}</w:styles>"#).as_bytes(),
+    )
+    .unwrap();
+    output.finish().unwrap().into_inner()
+}
+
 pub fn load(bytes: &[u8]) -> WordDocument {
     futures::executor::block_on(WordDocument::load(bytes, &Default::default())).expect("load")
 }

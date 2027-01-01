@@ -205,9 +205,7 @@ impl DocumentParser {
                         self.skip_element(reader, b"w:tblStyleRowBandSize")?;
                     }
                     b"w:tblW" => {
-                        if let Some(width) = Self::parse_table_width(e.attributes()) {
-                            table.style.insert("width".to_string(), width);
-                        }
+                        Self::read_preferred_table_width(table, e);
                         self.skip_element(reader, b"w:tblW")?;
                     }
                     b"w:tblInd" => {
@@ -301,11 +299,7 @@ impl DocumentParser {
                     b"w:tblStyleRowBandSize" => {
                         table.row_band_size = Self::read_int_attribute(e.attributes());
                     }
-                    b"w:tblW" => {
-                        if let Some(width) = Self::parse_table_width(e.attributes()) {
-                            table.style.insert("width".to_string(), width);
-                        }
-                    }
+                    b"w:tblW" => Self::read_preferred_table_width(table, e),
                     b"w:tblInd" => {
                         let (indent, ignored_type) = Self::parse_table_indent(e.attributes());
                         if let Some(indent) = indent {
@@ -1069,32 +1063,73 @@ impl DocumentParser {
         Ok(borders)
     }
 
+    /// Windows Word accepts decimal twips from other producers but uses
+    /// the whole part of each measurement before accumulating the rows.
+    /// Truncating after a conversion to f32 can round 369.999999 up to 370.
+    #[inline]
+    fn table_twips(value: &str) -> Option<f32> {
+        use crate::word_platform::{word_layout_platform, WordLayoutPlatform};
+        if value.as_bytes().contains(&b'.') && word_layout_platform() == WordLayoutPlatform::Windows
+        {
+            return Some(value.parse::<f64>().ok()?.trunc() as f32);
+        }
+        value.parse().ok()
+    }
+
     /// Converts a single `w:tblCellMar`/`w:tcMar` edge element's attributes into
     /// a margin measured in points. `w:w` is in twentieths of a point (dxa);
     /// `w:type="nil"` forces a zero margin regardless of `w:w`. Percentage
     /// margins are uncommon and currently ignored (treated as absent).
     fn cell_margin_value(attributes: Attributes<'_>) -> Option<f32> {
-        let mut width: Option<f32> = None;
-        let mut width_type: Option<String> = None;
+        let mut width = None;
+        let mut width_type = None;
         for attr in attributes.flatten() {
+            let value = || Some(String::from_utf8_lossy(&attr.value).into_owned());
             match attr.key.as_ref() {
-                b"w:w" => {
-                    width = String::from_utf8_lossy(&attr.value)
-                        .trim()
-                        .parse::<f32>()
-                        .ok();
-                }
-                b"w:type" => {
-                    width_type = Some(String::from_utf8_lossy(&attr.value).trim().to_string());
-                }
+                b"w:w" => width = value(),
+                b"w:type" => width_type = value(),
                 _ => {}
             }
         }
-        match width_type.as_deref() {
+        Self::cell_margin_points(width.as_deref(), width_type.as_deref())
+    }
+
+    fn cell_margin_points(width: Option<&str>, width_type: Option<&str>) -> Option<f32> {
+        match width_type.map(str::trim) {
             Some("nil") => Some(0.0),
             Some("pct") => None,
-            _ => width.map(|value| value / 20.0),
+            _ => Self::table_twips(width?.trim()).map(|value| value / 20.0),
         }
+    }
+
+    /// The edges a `w:tblCellMar` or `w:tcMar` element of an edited document
+    /// sets, read as a load reads them; `None` when it sets none.
+    pub fn cell_margins_of_element(
+        element: &crate::docx_xml::XmlElement,
+    ) -> Option<crate::document::TableCellMargins> {
+        let mut margins = crate::document::TableCellMargins::default();
+        for node in &element.children {
+            let crate::docx_xml::XmlNode::Element(edge) = node else {
+                continue;
+            };
+            let attribute = |name: &str| {
+                edge.attributes
+                    .iter()
+                    .find(|attribute| attribute.name == name)
+                    .map(|attribute| attribute.value.as_str())
+            };
+            let value = Self::cell_margin_points(attribute("w:w"), attribute("w:type"));
+            match edge.name.as_str() {
+                "w:top" => margins.top = value,
+                "w:bottom" => margins.bottom = value,
+                "w:left" => margins.left = value,
+                "w:right" => margins.right = value,
+                "w:start" => margins.start = value,
+                "w:end" => margins.end = value,
+                _ => {}
+            }
+        }
+        (!margins.is_empty()).then_some(margins)
     }
 
     /// Converts `w:tblCellSpacing` to points. The element shares the common
@@ -1112,10 +1147,7 @@ impl DocumentParser {
             match attr.key.as_ref() {
                 b"w:w" => {
                     raw_width = String::from_utf8_lossy(&attr.value).trim().to_string();
-                    width = String::from_utf8_lossy(&attr.value)
-                        .trim()
-                        .parse::<f32>()
-                        .ok();
+                    width = Self::table_twips(&raw_width);
                 }
                 b"w:type" => {
                     width_type = Some(
@@ -1323,17 +1355,28 @@ impl DocumentParser {
         }
     }
 
+    fn read_preferred_table_width(table: &mut Table, element: &BytesStart<'_>) {
+        if let Some(width) = Self::parse_table_width(element.attributes()) {
+            table.style.insert("width".to_string(), width);
+        } else if element
+            .attributes()
+            .flatten()
+            .any(|attr| attr.key.as_ref() == b"w:type" && attr.value.as_ref() == b"auto")
+        {
+            // As for table-indent-width-type, retain the authored choice
+            // without setting a CSS width. Word's print records distinguish
+            // an explicit auto width from an omitted tblW.
+            table.style.insert("table-width-type".into(), "auto".into());
+        }
+    }
+
     fn parse_table_width(attributes: Attributes<'_>) -> Option<String> {
-        let mut width: Option<f32> = None;
+        let mut width = None;
         let mut width_type: Option<String> = None;
 
         for attr in attributes.flatten() {
             match attr.key.as_ref() {
-                b"w:w" => {
-                    if let Ok(val) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
-                        width = Some(val);
-                    }
-                }
+                b"w:w" => width = Some(attr.value),
                 b"w:type" => {
                     width_type = Some(String::from_utf8_lossy(&attr.value).to_string());
                 }
@@ -1341,9 +1384,11 @@ impl DocumentParser {
             }
         }
 
-        match (width, width_type.as_deref()) {
-            (Some(val), Some("pct")) => Some(format!("{:.2}%", val / 50.0)),
-            (Some(val), Some("dxa")) | (Some(val), None) => Some(format!("{:.2}pt", val / 20.0)),
+        let raw = width?;
+        let value = String::from_utf8_lossy(&raw);
+        match width_type.as_deref() {
+            Some("pct") => Some(format!("{:.2}%", value.parse::<f32>().ok()? / 50.0)),
+            Some("dxa") | None => Some(format!("{:.2}pt", Self::table_twips(&value)? / 20.0)),
             _ => None,
         }
     }
@@ -1359,10 +1404,7 @@ impl DocumentParser {
         for attr in attributes.flatten() {
             match attr.key.as_ref() {
                 b"w:w" => {
-                    width = String::from_utf8_lossy(&attr.value)
-                        .trim()
-                        .parse::<f32>()
-                        .ok();
+                    width = Self::table_twips(String::from_utf8_lossy(&attr.value).trim());
                 }
                 b"w:type" => {
                     width_type = Some(
@@ -1471,7 +1513,7 @@ impl DocumentParser {
     fn parse_grid_column_width(attributes: Attributes<'_>) -> Option<f32> {
         for attr in attributes.flatten() {
             if attr.key.as_ref() == b"w:w" {
-                if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                if let Some(value) = Self::table_twips(&String::from_utf8_lossy(&attr.value)) {
                     return Some(value / 20.0);
                 }
             }
@@ -1541,7 +1583,7 @@ impl DocumentParser {
         for attr in attributes.flatten() {
             match attr.key.as_ref() {
                 b"w:val" => {
-                    if let Ok(value) = String::from_utf8_lossy(&attr.value).parse::<f32>() {
+                    if let Some(value) = Self::table_twips(&String::from_utf8_lossy(&attr.value)) {
                         height = Some(value / 20.0);
                     }
                 }
@@ -1929,6 +1971,31 @@ mod tests {
 
         assert_eq!(row.height, Some(1134.0 / 20.0));
         assert_eq!(row.height_rule, Some(TableRowHeightRule::AtLeast));
+    }
+
+    #[test]
+    fn windows_table_twips_truncate_before_rounding_to_single_precision() {
+        use crate::word_platform::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        let xml =
+            r#"<w:trPr xmlns:w="urn:w"><w:trHeight w:val="369.999999" w:hRule="exact"/></w:trPr>"#;
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let row = parse_row_pr(xml);
+        let negative = DocumentParser::table_twips("-108.75");
+        let min = parse_row_pr(
+            r#"<w:trPr xmlns:w="urn:w"><w:trHeight w:val="2930.999755859375"/></w:trPr>"#,
+        );
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        let decimal = DocumentParser::table_twips("369.5");
+        set_word_layout_platform(previous);
+        assert_eq!(row.height_rule, Some(TableRowHeightRule::Exact));
+        assert_eq!(row.height, Some(369.0 / 20.0));
+        assert_eq!(negative, Some(-108.0));
+        assert_eq!(min.height_rule, Some(TableRowHeightRule::AtLeast));
+        assert_eq!(min.height, Some(2930.0 / 20.0));
+        assert_eq!(decimal, Some(369.5));
     }
 
     fn parse_row_pr(xml: &str) -> TableRow {
@@ -2432,6 +2499,23 @@ mod tests {
         }
 
         table
+    }
+
+    #[test]
+    fn explicit_auto_table_width_has_no_preferred_css_length() {
+        for tag in [
+            r#"<w:tblW w:w="0" w:type="auto"/>"#,
+            r#"<w:tblW w:type="auto" w:w="0"></w:tblW>"#,
+        ] {
+            let table = parse_table_props(&format!("<w:tblPr>{tag}</w:tblPr>"));
+            assert_eq!(
+                table.style.get("table-width-type").map(String::as_str),
+                Some("auto")
+            );
+            assert!(!table.style.contains_key("width"));
+        }
+        let none = parse_table_props("<w:tblPr></w:tblPr>");
+        assert!(!none.style.contains_key("table-width-type"));
     }
 
     #[test]

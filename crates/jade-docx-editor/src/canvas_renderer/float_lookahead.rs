@@ -449,6 +449,10 @@ pub(super) fn line_square_picture(image: &RunImage) -> bool {
         && line_positioned(&image.layout)
 }
 
+pub(super) fn paragraph_square_wrap(layout: &RunImageLayout) -> bool {
+    layout.wrap == WrapMode::Square && paragraph_offset(layout).is_some()
+}
+
 pub(super) fn square_picture_wrap_top(top: f64, automatic_leading: f64) -> f64 {
     // The first line must reach the upper clearance edge with its font box.
     top + automatic_leading + jade_docx_layout::paragraph_pagination::FLOW_EPSILON_PX

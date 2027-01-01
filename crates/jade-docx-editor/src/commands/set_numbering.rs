@@ -34,6 +34,38 @@ fn style_supplies_numbering(
         .is_some_and(|numbering| numbering.list_id().is_some())
 }
 
+/// The numbering of a paragraph whose `w:pPr` is `properties` once its style
+/// numbers its paragraphs as `style`: the level or the list its own `w:numPr`
+/// leaves out is the style's. `current` is the numbering it has now, and stays
+/// as it is when the `w:numPr` cannot be read.
+pub(crate) fn numbering_under_style(
+    properties: Option<&XmlElement>,
+    current: Option<Numbering>,
+    style: Option<&Numbering>,
+) -> Option<Numbering> {
+    fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
+        element.children.iter().find_map(|node| match node {
+            XmlNode::Element(child) if child.name == name => Some(child),
+            _ => None,
+        })
+    }
+    let mut numbering = current?;
+    let Some(declared) = properties.and_then(|properties| child(properties, "w:numPr")) else {
+        return Some(numbering);
+    };
+    let has_id = child(declared, "w:numId").is_some();
+    if has_id && numbering.list_id().is_none() {
+        return Some(numbering);
+    }
+    if !has_id {
+        numbering.id = style.and_then(|style| style.id.clone());
+    }
+    if child(declared, "w:ilvl").is_none() {
+        numbering.level = style.and_then(|style| style.level);
+    }
+    Some(numbering)
+}
+
 /// Whether the paragraph's tracked property change (`w:pPrChange`) holds a
 /// list. The reader numbers such a paragraph by it while the change is
 /// pending, so taking its numbering off needs an explicit `w:numId="0"`.
