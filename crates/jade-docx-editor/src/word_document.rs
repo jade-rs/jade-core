@@ -14401,24 +14401,44 @@ impl WordDocument {
         self.rebuild_paragraph_surfaces();
     }
 
-    /// [`Self::restore_snapshot`] that returns the state it replaces, as
-    /// [`Self::snapshot_including_package`] would have copied it. The body,
-    /// the round-trip XML and the package parts the snapshot holds move, so
-    /// undo and redo can pass them back and forth.
+    /// [`Self::snapshot_for_replacement`] of a document loaded only to replace
+    /// another: its body, round-trip XML and package move instead of being
+    /// copied.
+    pub fn into_replacement_snapshot(mut self) -> Option<WordDocumentSnapshot> {
+        Some(WordDocumentSnapshot {
+            document: Rc::unwrap_or_clone(self.document.take()?),
+            raw_document: self.raw_document.take(),
+            next_revision_id: self.next_revision_id,
+            package_state: Some(self.take_package_state()),
+            source_package: self.package.take(),
+            source_archive: self.source_archive.take(),
+        })
+    }
+
+    /// [`Self::restore_snapshot`] that returns the state it replaces, with
+    /// what `snapshot` carries of the package. All of it moves, so undo and
+    /// redo can pass the two back and forth without copying the document.
     pub(crate) fn exchange_snapshot(
         &mut self,
         snapshot: WordDocumentSnapshot,
     ) -> Option<WordDocumentSnapshot> {
-        let document = self.document.take()?;
+        let document = Rc::unwrap_or_clone(self.document.take()?);
+        // `restore_snapshot` keeps what the snapshot lacks, so take no more
+        // than it puts back.
+        let (source_package, source_archive) = if snapshot.source_package.is_some() {
+            (self.package.take(), self.source_archive.take())
+        } else {
+            (None, None)
+        };
         let package_state = if snapshot.package_state.is_some() {
             self.take_package_state()
         } else {
             self.package_state()
         };
         let replaced = WordDocumentSnapshot {
-            source_package: None,
-            source_archive: None,
-            document: Rc::unwrap_or_clone(document),
+            source_package,
+            source_archive,
+            document,
             raw_document: self.raw_document.take(),
             next_revision_id: self.next_revision_id,
             package_state: Some(package_state),

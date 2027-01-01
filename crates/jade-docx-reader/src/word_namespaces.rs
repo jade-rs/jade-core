@@ -232,6 +232,32 @@ fn rename_drawing_aliases(
     }
 }
 
+/// Whether every namespace declaration in `body` binds a canonical namespace
+/// to its own prefix or leaves both alone, as pasted content and drawings do.
+/// Names there then need renaming only where they use an alias of the root.
+/// A default declaration, or a value this cannot compare as written, says no.
+fn declares_only_canonical_prefixes(body: &str) -> bool {
+    memchr::memmem::find_iter(body.as_bytes(), b"xmlns").all(|at| {
+        let Some(declaration) = body[at..].strip_prefix("xmlns:") else {
+            return false;
+        };
+        let Some((prefix, value)) = declaration.split_once('=') else {
+            return false;
+        };
+        let Some(uri) = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.split_once(quote))
+            .map(|(uri, _)| uri)
+        else {
+            return false;
+        };
+        !uri.contains('&')
+            && CANONICAL_NAMESPACES
+                .iter()
+                .all(|&(canonical, known)| (canonical == prefix) == (known == uri))
+    })
+}
+
 type Error = Box<dyn std::error::Error>;
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -368,9 +394,8 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
             // Most Word files declare namespaces once, on the root. Avoid a
             // second tokenization of their potentially very large body.
             let after_root = reader.buffer_position() as usize;
-            if canonical_binding
-                && memchr::memmem::find(&xml.as_bytes()[after_root..], b"xmlns").is_none()
-            {
+            let body = &xml[after_root..];
+            if canonical_binding && memchr::memmem::find(body.as_bytes(), b"xmlns").is_none() {
                 if !aliased_namespace {
                     return Ok(Cow::Borrowed(xml));
                 }
@@ -390,6 +415,15 @@ fn normalize_namespaces(xml: &str, include_drawings: bool) -> Result<Cow<'_, str
                     )?;
                     break;
                 }
+            } else if canonical_binding
+                && only_explicit_drawing_aliases
+                && changes.is_empty()
+                && !drawing_aliases
+                    .iter()
+                    .any(|alias| memchr::memmem::find(body.as_bytes(), alias).is_some())
+                && declares_only_canonical_prefixes(body)
+            {
+                return Ok(Cow::Borrowed(xml));
             }
             if !canonical_binding {
                 declarations.insert("w");
@@ -509,6 +543,44 @@ mod tests {
                 &format!("<w:document xmlns:a=\"{drawing}\" xmlns:wps=\"{shape}\""),
             );
         assert_eq!(normalize(&xml).unwrap(), expected);
+    }
+
+    #[test]
+    fn canonical_declarations_in_the_body_change_nothing() {
+        let drawing = CANONICAL_NAMESPACES[3].1;
+        let document = |body: &str| {
+            format!("<w:document xmlns:w='{WORD}' xmlns:ns5='{drawing}'>{body}</w:document>")
+        };
+        for body in [
+            format!(r#"<w:p xmlns:w="{WORD}"><a:t xmlns:a='{drawing}' a:k='1'/></w:p>"#),
+            format!(r#"<w:p><x:y xmlns:x="urn:x" x:k="1"/><w:t>xmlns:a="{drawing}"</w:t></w:p>"#),
+        ] {
+            let xml = document(&body);
+            assert!(declares_only_canonical_prefixes(&body));
+            assert!(matches!(normalize(&xml).unwrap(), Cow::Borrowed(_)));
+        }
+        // Another alias, a default declaration, and a value to be unescaped.
+        for (body, renamed) in [
+            (format!(r#"<b:t xmlns:b="{drawing}"/>"#), "<a:t "),
+            (format!(r#"<p xmlns="{WORD}"/>"#), "<w:p "),
+            (
+                format!(
+                    r#"<b:t xmlns:b="{}"/>"#,
+                    drawing.replace("main", "m&#97;in")
+                ),
+                "<a:t ",
+            ),
+            // The root's alias, used next to a canonical declaration.
+            (format!(r#"<ns5:t/><a:t xmlns:a="{drawing}"/>"#), "<a:t/>"),
+        ] {
+            let xml = document(&body);
+            assert!(normalize(&xml).unwrap().contains(renamed), "{body}");
+        }
+        // A reserved prefix bound to another namespace is still refused where
+        // a name needs it.
+        assert!(!declares_only_canonical_prefixes(
+            r#"<a:t xmlns:a="urn:x"/>"#
+        ));
     }
 
     #[test]
