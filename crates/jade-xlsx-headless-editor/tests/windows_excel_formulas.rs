@@ -4,6 +4,10 @@ use jade_xlsx_reader::ArrayFormulaKind;
 
 const RELATIVE_NUMBER_TOLERANCE: f64 = 2e-14;
 
+// Windows Excel captured yearless dates (e.g. "2 /3") in 2026. Use the
+// same year for both imported and reauthored formulas, in either date system.
+const CAPTURE_TIME_MS: i64 = 1_782_873_000_000; // 2026-07-01 02:30 UTC
+
 #[test]
 fn windows_excel_reference_union_aggregation() {
     compare_imported_and_reauthored_formulas(include_bytes!(
@@ -99,9 +103,9 @@ fn compare_imported_formulas_with_relative_tolerance(bytes: &[u8], relative_tole
     let expected: Vec<_> = (2..=rows)
         .map(|row| workbook.cell("Cases", &format!("B{row}")).unwrap())
         .collect();
-    let summary = workbook
-        .recalculate()
-        .expect("recalculate imported Excel formulas");
+    let summary =
+        ironcalc_base::clock::with_milliseconds(CAPTURE_TIME_MS, || workbook.recalculate())
+            .expect("recalculate imported Excel formulas");
     assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
     compare_exported_formula_results(&workbook, &expected, 'B', relative_tolerance, |_| 0.0);
 }
@@ -6140,8 +6144,7 @@ fn compare_formulas_with_number_tolerances(
             )
         })
         .collect();
-    workbook
-        .set_cells(SHEET, &edits)
+    ironcalc_base::clock::with_milliseconds(CAPTURE_TIME_MS, || workbook.set_cells(SHEET, &edits))
         .expect("calculate formulas");
     assert_eq!(
         workbook.workbook().compatibility_version,
