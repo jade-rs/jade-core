@@ -50,7 +50,9 @@ use crate::commands::snapshot_edit::PackageSnapshotCommand;
 use crate::commands::transform_object::TransformObjectCommand;
 use crate::commands::unmerge_table_cells::UnmergeTableCellsCommand;
 use crate::commands::update_chart::UpdateChartCommand;
-use crate::commands::{Command, CommandContext, CommandExecutor, HistoryRenderFootprint};
+use crate::commands::{
+    ChangedParagraphs, Command, CommandContext, CommandExecutor, HistoryRenderFootprint,
+};
 use crate::document::{
     resolve_cell_margin_edge_points, ImageCrop, ParagraphProperties, RunChart, RunImageKind,
     RunProperties, TableCellMargins, TextBoxBorderStyle, TextBoxShape, TextBoxVerticalAlignment,
@@ -9666,7 +9668,7 @@ impl OffscreenDocumentView {
         // owner so `make_mut` is a no-op, mirroring the insert/paragraph-break
         // edit paths. The guard outlives the block so a failed or no-op action
         // leaves the renderer pointed at the document again.
-        let (history_footprint_before, edit_cache, history_join_band) = {
+        let (history_footprint_before, edit_cache, history_join_band, history_changed) = {
             let state = self.state.borrow();
             let renderer = self.renderer.borrow();
             let footprint = match action {
@@ -9698,7 +9700,24 @@ impl OffscreenDocumentView {
                 }
                 _ => (renderer.local_text_edit_cache(), None),
             };
-            (footprint, cache, band)
+            // How many of the noted paragraphs the action leaves, and the
+            // paragraph count that shows it did just that.
+            let changed = match action {
+                HistoryAction::Undo => state
+                    .command_executor
+                    .next_undo_changed_paragraphs()
+                    .map(|changed| (changed.first, changed.after, changed.before)),
+                HistoryAction::Redo => state
+                    .command_executor
+                    .next_redo_changed_paragraphs()
+                    .map(|changed| (changed.first, changed.before, changed.after)),
+            }
+            .zip(state.word_doc.as_ref())
+            .and_then(|((first, now, then), doc)| {
+                let count = (doc.paragraph_count() + then).checked_sub(now)?;
+                Some((first, then, count))
+            });
+            (footprint, cache, band, changed)
         };
         let _document_cache = self.drop_renderer_document_cache();
         let maybe_context = {
@@ -9997,6 +10016,12 @@ impl OffscreenDocumentView {
                         renderer.restore_local_text_edit_cache(edit_cache, word_doc, index);
                     } else if let Some(index) = trailing_join {
                         renderer.restore_trailing_body_edit_cache(edit_cache, word_doc, index);
+                    } else if let Some((first, changed, _)) =
+                        history_changed.filter(|(_, _, count)| word_doc.paragraph_count() == *count)
+                    {
+                        renderer.restore_body_paragraphs_edit_cache(
+                            edit_cache, word_doc, first, changed,
+                        );
                     }
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     if lazy_mode {
@@ -10479,6 +10504,8 @@ impl OffscreenDocumentView {
             return Ok(result.into());
         }
 
+        // Run formatting touches only the text of the selected paragraphs.
+        let edit_cache = self.renderer.borrow().local_text_edit_cache();
         // See `apply_inline_style_with_scope`.
         let _document_cache = self.drop_renderer_document_cache();
         let (options, numbering_part, header_lines, footer_lines, new_selection) = {
@@ -10503,6 +10530,15 @@ impl OffscreenDocumentView {
                     &request,
                 );
                 command_executor.limit_latest_render_footprint(history_before, dirty_from);
+                let formatted = dirty_to - dirty_from + 1;
+                command_executor.note_latest_changed_paragraphs(
+                    history_before,
+                    ChangedParagraphs {
+                        first: dirty_from,
+                        before: formatted,
+                        after: formatted,
+                    },
+                );
                 state.command_executor = command_executor;
                 match apply_result {
                     Ok(selection_after) => state.selection = selection_after,
@@ -10593,6 +10629,12 @@ impl OffscreenDocumentView {
             let state_ref = self.state.borrow();
             if let Some(word_doc) = state_ref.word_doc.as_ref() {
                 if let Some(document) = word_doc.document.as_ref() {
+                    renderer.restore_body_paragraphs_edit_cache(
+                        edit_cache,
+                        word_doc,
+                        dirty_from,
+                        dirty_to - dirty_from + 1,
+                    );
                     renderer.render_with_numbering_rc(
                         Rc::clone(document),
                         &options,
@@ -12442,6 +12484,23 @@ impl OffscreenDocumentView {
                 })
                 .unwrap_or_default()
         };
+        // A split elsewhere changes one body paragraph and those it adds.
+        let split_edit_cache = self
+            .state
+            .borrow()
+            .word_doc
+            .as_ref()
+            .filter(|word_doc| {
+                tail_edit_cache.is_none()
+                    && selection_before.is_collapsed()
+                    && word_doc.is_body_paragraph_surface(edited_paragraph_index)
+            })
+            .map(|word_doc| {
+                (
+                    self.renderer.borrow().local_text_edit_cache(),
+                    word_doc.paragraph_count(),
+                )
+            });
         let _document_cache = self.drop_renderer_document_cache();
 
         let (
@@ -12492,12 +12551,25 @@ impl OffscreenDocumentView {
                     count: break_count,
                 });
                 let request = HeadlessEditRequest { commands };
+                let history_before = command_executor.history_revision();
                 let command_result = apply_headless_commands_with_executor_to_document(
                     &mut word_doc,
                     &mut command_executor,
                     state.selection,
                     &request,
                 );
+                if let Some((_, count_before)) = split_edit_cache.as_ref() {
+                    if word_doc.paragraph_count() == count_before + break_count {
+                        command_executor.note_latest_changed_paragraphs(
+                            history_before,
+                            ChangedParagraphs {
+                                first: edited_paragraph_index,
+                                before: 1,
+                                after: break_count + 1,
+                            },
+                        );
+                    }
+                }
                 state.command_executor = command_executor;
                 let selection_after = match command_result {
                     Ok(selection) => selection,
@@ -12799,6 +12871,15 @@ impl OffscreenDocumentView {
                             cache,
                             word_doc,
                             edited_paragraph_index,
+                        );
+                    } else if let Some((cache, _)) = split_edit_cache
+                        .filter(|(_, before)| paragraph_count_after == before + break_count)
+                    {
+                        renderer.restore_body_paragraphs_edit_cache(
+                            cache,
+                            word_doc,
+                            edited_paragraph_index,
+                            break_count + 1,
                         );
                     }
                     if lazy_mode {
@@ -17544,6 +17625,21 @@ impl OffscreenDocumentView {
                 })
                 .unwrap_or_default()
         };
+        // Deleting at the caret changes one body paragraph, or joins it with
+        // the next; the recorded command and the paragraph count show which.
+        let (edit_cache, history_revision_before) = {
+            let state = self.state.borrow();
+            let cache = state
+                .word_doc
+                .as_ref()
+                .filter(|_| selected_object.is_none() && selection_before.is_collapsed())
+                .map(|word_doc| {
+                    self.renderer
+                        .borrow()
+                        .local_text_edit_cache_for_paragraph(word_doc, dirty_from)
+                });
+            (cache, state.command_executor.history_revision())
+        };
         // Drop the renderer's document cache before mutating.
         let _document_cache = self.drop_renderer_document_cache();
 
@@ -17554,6 +17650,7 @@ impl OffscreenDocumentView {
             footer_lines,
             new_selection,
             merged_paragraphs,
+            removed_one_paragraph,
             trailing_join,
         ) = {
             let mut state = self.state.borrow_mut();
@@ -17636,6 +17733,17 @@ impl OffscreenDocumentView {
             let trailing_join = command_executor.history_revision() != history_revision
                 && command_executor.next_undo_render_footprint()
                     == Some(HistoryRenderFootprint::TrailingParagraphJoin { index: dirty_from });
+            let removed_one_paragraph = word_doc.paragraph_count() + 1 == paragraph_count_before;
+            if edit_cache.is_some() && removed_one_paragraph && !joins_across_stories {
+                command_executor.note_latest_changed_paragraphs(
+                    history_revision,
+                    ChangedParagraphs {
+                        first: dirty_from,
+                        before: 2,
+                        after: 1,
+                    },
+                );
+            }
             state.command_executor = command_executor;
             state.selection = match command_result {
                 Ok(selection) => selection,
@@ -17663,6 +17771,7 @@ impl OffscreenDocumentView {
                 footer_lines,
                 new_selection,
                 merged_paragraphs,
+                removed_one_paragraph,
                 trailing_join,
             )
         };
@@ -17814,6 +17923,19 @@ impl OffscreenDocumentView {
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     if let Some(cache) = tail_edit_cache.filter(|_| trailing_join) {
                         renderer.restore_trailing_body_edit_cache(cache, word_doc, dirty_from);
+                    } else if let Some(cache) = edit_cache {
+                        if !merged_paragraphs {
+                            renderer.restore_local_text_edit_cache_after_command(
+                                cache,
+                                word_doc,
+                                dirty_from,
+                                &state_ref.command_executor,
+                                history_revision_before,
+                            );
+                        } else if removed_one_paragraph && !joins_across_stories {
+                            renderer
+                                .restore_body_paragraphs_edit_cache(cache, word_doc, dirty_from, 1);
+                        }
                     }
                     renderer.render_with_numbering_rc(
                         Rc::clone(document),
