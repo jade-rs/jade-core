@@ -60,8 +60,6 @@ pub(super) fn drop_unused(
         let Some(content) = text(package, overrides, &source) else {
             continue;
         };
-        let original = original_text(package, &source);
-        let original_rels = original_text(package, &rels_path);
         let relationships = relationships(package, &rels);
         let ids: HashSet<&str> = relationships
             .iter()
@@ -72,6 +70,11 @@ pub(super) fn drop_unused(
         used.extend(diagram_drawings(&relationships, &source, &used, |path| {
             text(package, overrides, path)
         }));
+        if ids.is_subset(&used) {
+            continue;
+        }
+        let original = original_text(package, &source);
+        let original_rels = original_text(package, &rels_path);
         let mut used_when_opened = named_ids(original.as_deref().unwrap_or_default(), &ids);
         used_when_opened.extend(diagram_drawings(
             &relationships,
@@ -315,11 +318,12 @@ fn source_of(path: &str) -> Option<String> {
 /// however many there are.
 fn named_ids<'a>(xml: &'a str, ids: &HashSet<&str>) -> HashSet<&'a str> {
     let mut named = HashSet::new();
+    let longest = ids.iter().map(|id| id.len()).max().unwrap_or(0);
     for quote in ['"', '\''] {
         let mut value_start = None;
         for (at, _) in xml.match_indices(quote) {
             let value = value_start.map(|start| &xml[start..at]);
-            named.extend(value.filter(|value| ids.contains(value)));
+            named.extend(value.filter(|value| value.len() <= longest && ids.contains(value)));
             value_start = Some(at + 1);
         }
     }

@@ -1557,6 +1557,11 @@ pub(super) struct MarkersBefore {
     without_places: Option<XmlElement>,
 }
 
+/// Whether the content of a part can hold an old place.
+fn has_place(content: &str) -> bool {
+    content.contains(PREFIX)
+}
+
 /// The name and the id of each bookmark in `element` that is an old place or a
 /// copy of one.
 fn push_places(element: &XmlElement, found: &mut Vec<(String, String)>) {
@@ -1744,14 +1749,17 @@ impl WordDocument {
             })
     }
 
-    /// The stories that hold a marker, but for the main one.
-    fn parts_with_markers(&self) -> Result<Vec<(String, DocxXmlDocument)>, String> {
+    /// The stories that `holds_marker` says hold one, but for the main one.
+    fn parts_with_markers(
+        &self,
+        holds_marker: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, DocxXmlDocument)>, String> {
         let mut parts = Vec::new();
         for path in self.compared_part_paths() {
             let Some(content) = self.read_xml_part_content(&path) else {
                 continue;
             };
-            if content.contains("<w:bookmark") || content.contains("<w:comment") {
+            if holds_marker(&content) {
                 let xml = DocxXmlDocument::parse(&content).map_err(|error| error.to_string())?;
                 parts.push((path, xml));
             }
@@ -1760,7 +1768,9 @@ impl WordDocument {
     }
 
     fn markers(&mut self) -> Result<(Markers, Vec<(String, DocxXmlDocument)>), String> {
-        let parts = self.parts_with_markers()?;
+        let parts = self.parts_with_markers(|content| {
+            content.contains("<w:bookmark") || content.contains("<w:comment")
+        })?;
         let mut markers = Markers::default();
         markers.read_part(self.current_raw_document()?.root());
         for (_, part) in &parts {
@@ -1962,18 +1972,19 @@ impl WordDocument {
     /// made in, so the edit cannot bring one along with a copy.
     pub fn snapshot_to_replace(mut self, current: &Self) -> Result<WordDocumentSnapshot, String> {
         let empty = || "the edited document is empty".to_string();
-        let mut parts = self.parts_with_markers()?;
-        let mut main = self.raw_document.as_ref().ok_or_else(empty)?.root().clone();
+        let main = self.raw_document.as_ref().ok_or_else(empty)?.root();
+        let mut parts = self.parts_with_markers(has_place)?;
         let mut names = Vec::new();
-        for root in iter::once(&main).chain(parts.iter().map(|(_, part)| part.root())) {
+        for root in iter::once(main).chain(parts.iter().map(|(_, part)| part.root())) {
             push_places(root, &mut names);
         }
         if !names.is_empty() {
+            let mut main = main.clone();
             let mut known = Vec::new();
             if let Some(raw) = &current.raw_document {
                 push_places(raw.root(), &mut known);
             }
-            for (_, part) in current.parts_with_markers()? {
+            for (_, part) in current.parts_with_markers(has_place)? {
                 push_places(part.root(), &mut known);
             }
             let is_brought = |name: &str, id: &str| {
