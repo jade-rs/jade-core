@@ -6727,6 +6727,97 @@ def print_link_gaps_cases():
         yield f'n{count}-p{prior}-s1-{style}', sample(count, prior, 1, style)
 
 
+def print_eq_enclosure_cases():
+    """Vary the prefix, argument order and sizes at each Windows EQ boundary."""
+    from itertools import product
+    import re
+
+    def instruction(value, properties=''):
+        mark = f'<w:rPr>{properties}</w:rPr>' if properties else ''
+        return f'<w:r>{mark}<w:instrText xml:space="preserve">{value}</w:instrText></w:r>'
+
+    def field(kind):
+        return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+    page = section(size='<w:pgSz w:w="11906" w:h="29500"/>',
+                   margins='<w:pgMar w:top="1418" w:right="1701" w:bottom="1701" '
+                           'w:left="1701" w:header="851" w:footer="992"/>')
+    settings = ('<w:defaultTabStop w:val="709"/><w:compat>'
+                '<w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    spacing = '<w:spacing w:before="0" w:after="0" w:line="640" w:lineRule="exact"/>'
+    hint = '<w:rFonts w:hint="eastAsia"/>'
+    opening = field('begin') + instruction(' ') + instruction(r'eq \o\ac(', hint)
+    variants = product(('ＭＳ 明朝', '游明朝'), (18, 20, 21, 22, 24, 28), (False, True), range(4))
+    for i, (face, size, text_first, prefix) in enumerate(variants):
+        props = (f'<w:rFonts w:ascii="Century" w:eastAsia="{face}" w:hAnsi="Century" '
+                 f'w:hint="eastAsia"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/>'
+                 '<w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+        closing = instruction(')', hint) + (field('separate') if prefix == 3 else '') + field('end')
+        body = ''
+        for height in range(13, 46):
+            circle = instruction('○', f'<w:rFonts w:ascii="{face}" w:hint="eastAsia"/>'
+                                 f'<w:position w:val="0"/><w:sz w:val="{height}"/>')
+            text = instruction('印', hint)
+            first, second = (text, circle) if text_first else (circle, text)
+            overlay = opening + first + instruction(',', hint) + second + closing
+            body += para(run('左' + '羊' * prefix, props) + overlay + run('中', props), spacing)
+        parts = package(body, page, settings=settings)
+        styles = re.sub(r'<w:rPr>.*?</w:rPr>', f'<w:rPr>{props}</w:rPr>', parts['word/styles.xml'])
+        parts['word/styles.xml'] = styles.replace(
+            '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>', '')
+        yield f'd{i:03}', parts
+
+
+def print_list_suffix_cases():
+    """A generated separator and a literal label space choose different ascents."""
+    from itertools import product
+    import re
+
+    faces = ('ＭＳ 明朝', '游ゴシック', 'Meiryo UI')
+    patterns = (
+        ('(%1)', '第%1', '%1条', '%1．', '第%1)', '(%1）', '%1　', '%1 '),
+        ('第%1項　', '第%1項', '%1項a', '第%1a', '%1項a。', '%1　a', 'あ%1いa', '%1　 '),
+        ('%1　a', '1%1', '第%1', '%1　(', '1　%1', '%1　', 'a%1a', 'a%1a。'),
+    )
+    settings = ('<w:defaultTabStop w:val="709"/><w:compat>'
+                '<w:balanceSingleByteDoubleByteWidth/><w:doNotExpandShiftReturn/><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    defaults = ('<w:rFonts w:ascii="Times New Roman" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/>'
+                '<w:sz w:val="21"/><w:szCs w:val="21"/>'
+                '<w:lang w:val="en-US" w:eastAsia="ja-JP" w:bidi="ar-SA"/>')
+    variants = product(faces, (False, True), (False, True), range(3), ('space', 'tab'))
+    for i, (face, fixed_label, grid, kind, suffix) in enumerate(variants):
+        page = section(properties='<w:docGrid w:type="lines" w:linePitch="360"/>' if grid else '',
+                       size='<w:pgSz w:w="11906" w:h="16837"/>',
+                       margins='<w:pgMar w:top="1887" w:right="1592" w:bottom="1887" '
+                               'w:left="1592" w:header="851" w:footer="992"/>')
+        label = faces[0] if fixed_label else face
+        fmt = 'decimalFullWidth' if kind == 2 else 'decimal'
+        face_props = f'<w:rFonts w:eastAsia="{face}" w:hAnsi="{face}"/>'
+        body = definitions = refs = ''
+        for n, pattern in enumerate(patterns[kind], 1):
+            definitions += (
+                f'<w:abstractNum w:abstractNumId="{n}"><w:multiLevelType w:val="singleLevel"/>'
+                f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+                f'<w:suff w:val="{suffix}"/><w:lvlText w:val="{pattern}"/><w:lvlJc w:val="left"/>'
+                '<w:pPr><w:ind w:left="806" w:right="0"/></w:pPr>'
+                f'<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="{label}" w:hAnsi="{label}"/>'
+                '</w:rPr></w:lvl></w:abstractNum>')
+            refs += f'<w:num w:numId="{n}"><w:abstractNumId w:val="{n}"/></w:num>'
+            mark = f'<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{n}"/></w:numPr>'
+            body += ''.join(para(run(text, face_props), mark) for text in ('朝の散歩', 'ABC', 'job'))
+            body += para(run('day', face_props))
+        parts = package(body, page, settings=settings, numbering=definitions + refs)
+        styles = parts['word/styles.xml'].replace(
+            '<w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>', '')
+        parts['word/styles.xml'] = re.sub(
+            r'<w:rPr>.+?</w:rPr>', f'<w:rPr>{defaults}</w:rPr>', styles, count=1)
+        yield f'd{i:03}', parts
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -6972,6 +7063,8 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-list-suffix': ('print-list-suffix-', print_list_suffix_cases),
+    'feature-print-eq-enclosure': ('print-eq-enclosure-', print_eq_enclosure_cases),
     'feature-print-link-gaps': ('print-link-gaps-', print_link_gaps_cases),
     'feature-print-cell-records': ('print-cell-records-', print_cell_records_cases),
     'feature-print-grid-indent': ('print-grid-indent-', print_grid_indent_cases),
