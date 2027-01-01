@@ -141626,6 +141626,198 @@
     {
       "fixture": "word-windows-feature-print-tab-successor-d007",
       "docx_sha256": "d4fac39a15691eeba33a0d320b5444871ddeafd1f8b8779c85e2a3338b563d83"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-balanced-both",
+      "docx_sha256": "5d669aa3633e86cb2a7a74b154a687f52b900ae54f3c28a4d4c4c3b6078dbfc7"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-balanced-literal",
+      "docx_sha256": "6c6f2bd787c4a26a972cce63db4269a38e69bcdff2ed0b5de11364c0db93b7cb"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-balanced-page",
+      "docx_sha256": "fc5d908e9dba89918b6a9843a7f235e0529eeb7b60e547760319342e2c61e440"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-balanced-total",
+      "docx_sha256": "ca47b17b8c5cbca2d45f157307abac94ae0fc1feeec285b538a1cf6374be5256"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-regular-both",
+      "docx_sha256": "b56fcfc6759516353806aa73c2c2980fb0ab81bef24194f283d4d36799df8925"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-regular-literal",
+      "docx_sha256": "f7d79882ca16bb3c1523b77e7d0827b8509b10753cb63b80c116e9e92ec71a73"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-regular-page",
+      "docx_sha256": "46fb1e3edc8a24bc3981422ffe15610bd84e1839964c80f4886e39566a45cfc6"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-14-regular-total",
+      "docx_sha256": "9204c133010ff0621ad0fa2682bf1f5487288dfb72868443fbf72c5764dc993f"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-balanced-both",
+      "docx_sha256": "e3b2048fad6b608b457230f98719a6e580ba7ee1b792826b675af97e98946688"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-balanced-literal",
+      "docx_sha256": "2ba4f373b98f9a8d0d9f22a9238e1ffd683292402c62c530da160fffae2ff020"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-balanced-page",
+      "docx_sha256": "7df9202bd0454c1f492b884ca769c2f2d82b1605fdb5062142d2f84b04b34826"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-balanced-total",
+      "docx_sha256": "c3b8ecb4d963ff9e4425a14491fe10471ad8ea64d7940f84189fd22357365533"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-regular-both",
+      "docx_sha256": "9f00abc677b426454d62647ee6b6759648aab810c9c9c409553150ddf7ad2fbc"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-regular-literal",
+      "docx_sha256": "01e7e323b35a10192b067fc7b65ba48f2c67b3cd09e8dd5783f51456fcdf5b5d"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-regular-page",
+      "docx_sha256": "b02defefd157770b858c055db0f30029a4f2a0ba0c1b836c696b7ec1484f4119"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-body-15-regular-total",
+      "docx_sha256": "0547be44ab03b72c49d0f357279d6abd71f08f85af6281b0ae9c0ff889407bfd"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-balanced-both",
+      "docx_sha256": "df9d0249f385a5e1060c5c5426ec95f4b0f2c090778cf76f53444792114b8da6"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-balanced-literal",
+      "docx_sha256": "399e502eab92a921b66799273555b5dd9969d7ae5e64f13538c06252363840f9"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-balanced-page",
+      "docx_sha256": "131e22b54b121e9543c78c9397ffb7accf113ec8b85b04a5389b61bb65e41eab"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-balanced-total",
+      "docx_sha256": "fc7880fda9de957a99c5f5bffa1bb4513aeaf72f37c531908681d2600cc0db4c"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-regular-both",
+      "docx_sha256": "3aa81ccc878da9fbbf95c5f31046f86154a7f84410fef4521444992441858b3e"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-regular-literal",
+      "docx_sha256": "20aef5e19e33fa2ab821ef301a12835399f7ab67ecd2424e11ee9ca53ef549c9"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-regular-page",
+      "docx_sha256": "2f3a50262e1e7775c2be27af125b079fe246157e0a54f26d6ab86324b3e4154a"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-14-regular-total",
+      "docx_sha256": "95cae94ef5f269f2e8b9138daf178ce583fdba9217f3c36bfed113245b959e5e"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-balanced-both",
+      "docx_sha256": "508ad02bd13a1e9f84a9982917d98c5039cda187a225d8f7b8c0f8069e8be895"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-balanced-literal",
+      "docx_sha256": "0d397e6e01078d7a766d3c3affd3ca11f9be4f5a5f84646c6af308b602035638"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-balanced-page",
+      "docx_sha256": "697e35c0da6964d8fb0007cac3a53d6b7a23dd0a13ae251955ed62f24fade824"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-balanced-total",
+      "docx_sha256": "9b76c657499eaccd255a78c93ac14908fcda37288226e1b1b8f780e967fcf1c3"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-regular-both",
+      "docx_sha256": "ac728ba825df47636ca47780e3969bb40bfd309accb1f9ace616dcf20c6f4675"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-regular-literal",
+      "docx_sha256": "eaf92009e99998bc6b3989743da7e21bb39dbb08e0b50583a0713e3a780b69db"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-regular-page",
+      "docx_sha256": "20d3601592bae05d186a1502de10cc1b2786f213a980a06b943edfd467e189c9"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-footer-15-regular-total",
+      "docx_sha256": "004d559b118dda7a779a19fa686aabff1370879b04ba5a3b8fbaae2b960160bd"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-balanced-both",
+      "docx_sha256": "a0a4bd511f25f0a4d51c1e77026be081c47aedb0aacc9e6e67fd004814317b53"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-balanced-literal",
+      "docx_sha256": "d11919389535ee86c7acd91fe6d04c5b1a22763777878a84da907b07b005d64b"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-balanced-page",
+      "docx_sha256": "63f70bb3113530bdf9ed0504ce20263ab4867607a704390b97ddf1a060c2591c"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-balanced-total",
+      "docx_sha256": "bbc2abc60dbc8ae985a6093a3dd9b60e366b5191c9c87f976fb6eec85aa431a8"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-regular-both",
+      "docx_sha256": "64313d9d7bb7c1448163ba4de6dfd443e1eacc49d92c537faea0931ed5c41608"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-regular-literal",
+      "docx_sha256": "d8a25e8f49c27220267f92fa1b24d38adb8c91709cc4724dea8d96ba8e5843cc"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-regular-page",
+      "docx_sha256": "40527e35e502c667b382aa7fbe15ec5395723046c98adde8abb0e4928b76cd95"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-14-regular-total",
+      "docx_sha256": "9f45642cf394c409206da6d8dc62e508d8af2990c69040233ffe85aa117a5407"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-balanced-both",
+      "docx_sha256": "37145c26e14898d080c0ee130951c4088e619b2c92151593a565d87965c29ec7"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-balanced-literal",
+      "docx_sha256": "b2f02fca0e688d8df73e8b3504e50b5cdf5fecab67ae5c76a1777ad5f22023a0"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-balanced-page",
+      "docx_sha256": "a6a025642017098260b3fb617ef722cee61552979db7419fa43130f98cb580aa"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-balanced-total",
+      "docx_sha256": "036f212e15bb0de52e2468f4b7deeb5a9e1f29ef8cb632c6ac42fd3a6cb4d9ec"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-regular-both",
+      "docx_sha256": "1d7d1fb028ae8b36a4ef6e4a9dab50a097e6d7c88a03dc1d0766f74d1d2f25f2"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-regular-literal",
+      "docx_sha256": "20967696423fb351008af75e688cc2691d8a4256df15cd6f3da87f1da3de29ed"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-regular-page",
+      "docx_sha256": "a3fb7531568e6afc8a9ec3101fe1401e1aee76ff20256674de9ce7f937860fb3"
+    },
+    {
+      "fixture": "word-windows-feature-print-page-field-spaces-header-15-regular-total",
+      "docx_sha256": "dfdd9ede74824d2bd5039458fd4093d7f595e29909e3979ebe618ed38b803ab0"
     }
   ]
 }

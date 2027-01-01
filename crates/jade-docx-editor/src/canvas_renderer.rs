@@ -1110,6 +1110,40 @@ const MAX_FOOTNOTE_CONTINUATION_PAGES: usize = 64;
 const REVISION_INSERTED_COLOR: &str = "#1b5e20";
 const REVISION_DELETED_COLOR: &str = "#b71c1c";
 
+/// In a Windows header or footer, a space next to a live PAGE or NUMPAGES
+/// result takes a half cell even between Latin characters. The same fields
+/// in the body and stored results such as SECTION keep the normal space.
+fn record_windows_counter_spaces(
+    text: &str,
+    runs: &[Run],
+    starts: &[usize],
+    offsets: &mut Vec<usize>,
+) {
+    let mut mark = |at: usize| {
+        if text.as_bytes().get(at) == Some(&b' ') {
+            // Two counters can share one space. Keep the offsets ordered
+            // with any note separators already recorded while building text.
+            if let Err(index) = offsets.binary_search(&at) {
+                offsets.insert(index, at);
+            }
+        }
+    };
+    for (i, run) in runs.iter().enumerate() {
+        let Some(field) = &run.field else { continue };
+        if !field.kind.live_in_windows_header_footer() {
+            continue;
+        }
+        let start = starts[i];
+        let end = starts.get(i + 1).copied().unwrap_or(text.len());
+        if start < end {
+            if let Some(before) = start.checked_sub(1) {
+                mark(before);
+            }
+            mark(end);
+        }
+    }
+}
+
 /// Whether Word for Mac sets the spaces that open a paragraph, follow a tab or
 /// a line break, or flank a field at half an em.
 fn balances_field_spaces(style: &ParagraphStyle) -> bool {
@@ -30135,6 +30169,20 @@ where
                 &mut paragraph_style.unspaced_field_results,
                 run,
                 run_layout_starts[run_index]..end,
+            );
+        }
+        if self.rendering_header_footer_story
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style
+                .east_asian_rules
+                .balance_single_byte_double_byte_width
+        {
+            record_windows_counter_spaces(
+                &layout_text,
+                &paragraph.runs,
+                &run_layout_starts,
+                &mut paragraph_style.inline_note_separator_offsets,
             );
         }
         // Runs, fields and note markers have now contributed all their
@@ -89762,6 +89810,41 @@ mod tests {
             assert!((actual - expected).abs() < 1e-9, "{widths:?}");
         }
         assert_eq!(serde_json::to_value(&document).unwrap(), original);
+    }
+
+    #[test]
+    fn windows_header_spaces_follow_visible_page_counters_only() {
+        let counter = |kind| {
+            let mut run = note_test_run("", None);
+            run.field = Some(RunField {
+                word_mac_body_result: None,
+                kind,
+                source_field_id: None,
+                cached_text: None,
+                resolved_value: None,
+            });
+            run
+        };
+        let runs = [
+            note_test_run("表 ", None),
+            counter(RunFieldKind::PageNumber.with_lock(true)),
+            note_test_run(" ", None),
+            counter(RunFieldKind::NumPages),
+            note_test_run(" / ", None),
+            counter(RunFieldKind::SectionNumber),
+            note_test_run(" a ", None),
+            counter(RunFieldKind::PageNumber),
+        ];
+        // The final field has no displayed result. The two visible counters
+        // share a single space and follow a three-byte character.
+        let mut offsets = vec![11];
+        record_windows_counter_spaces(
+            "表 1 2 / 3 a ",
+            &runs,
+            &[0, 4, 5, 6, 7, 10, 11, 14],
+            &mut offsets,
+        );
+        assert_eq!(offsets, [3, 5, 7, 11]);
     }
 
     /// Word for Mac 16.118: a balanced space that opens a paragraph or stands

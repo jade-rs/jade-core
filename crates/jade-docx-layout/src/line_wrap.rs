@@ -427,8 +427,9 @@ pub struct ParagraphStyle {
     /// Windows' balanced cell for an explicitly matched proportional run.
     pub windows_note_separator_uses_font_average: bool,
     /// Logical UTF-8 offsets of authored ASCII spaces after inline note marks,
-    /// and of those Word for Mac balances although no East Asian neighbour
-    /// asks for it: a paragraph's first character and spaces beside a field.
+    /// and spaces balanced without an East Asian neighbour. Mac includes
+    /// paragraph starts and field edges. Windows includes spaces beside
+    /// live page counters in headers and footers.
     pub inline_note_separator_offsets: Vec<usize>,
     /// Ordered field-result ranges. Word 97 line breaking before mode 15
     /// suppresses automatic spacing on both sides. The Windows printer

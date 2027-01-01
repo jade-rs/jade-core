@@ -6852,6 +6852,38 @@ def print_tab_successor_cases():
         yield f'd{i:03}', parts
 
 
+def print_page_field_spaces_cases():
+    """Compare the same page fields and literal digits in the three document stories."""
+    face = ('<w:rFonts w:ascii="ＭＳ Ｐゴシック" w:hAnsi="ＭＳ Ｐゴシック" w:eastAsia="ＭＳ Ｐゴシック"/>'
+            '<w:sz w:val="20"/><w:lang w:val="en-US" w:eastAsia="ja-JP"/>')
+
+    def digit(code):
+        if not code:
+            return run('1', face)
+        return ('<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                f'<w:r><w:instrText xml:space="preserve"> {code} </w:instrText></w:r>'
+                '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+                + run('1', face) + '<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+
+    for mode in (14, 15):
+        for spacing in ('regular', 'balanced'):
+            flag = '<w:balanceSingleByteDoubleByteWidth/>' if spacing == 'balanced' else ''
+            settings = (f'<w:compat>{flag}<w:useFELayout/>'
+                        '<w:compatSetting w:name="compatibilityMode" '
+                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            for kind, first, second in [('literal', '', ''), ('page', 'PAGE', ''),
+                                        ('total', '', 'NUMPAGES'), ('both', 'PAGE', 'NUMPAGES')]:
+                content = para(digit(first) + run(' / ', face) + digit(second))
+                for story in ('body', 'header', 'footer'):
+                    name = f'{story}-{mode}-{spacing}-{kind}'
+                    if story == 'body':
+                        yield name, package(content, settings=settings)
+                    else:
+                        key = story + '1'
+                        page = section(references=reference(story, key))
+                        yield name, package('<w:p/>', page, settings=settings, stories={key: (story, content)})
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -7097,6 +7129,7 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-page-field-spaces': ('print-page-field-spaces-', print_page_field_spaces_cases),
     'feature-print-tab-successor': ('print-tab-successor-', print_tab_successor_cases),
     'feature-print-list-suffix': ('print-list-suffix-', print_list_suffix_cases),
     'feature-print-eq-enclosure': ('print-eq-enclosure-', print_eq_enclosure_cases),
