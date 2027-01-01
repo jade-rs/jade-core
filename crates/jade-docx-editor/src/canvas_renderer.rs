@@ -18908,6 +18908,16 @@ where
             return None;
         };
 
+        // An overflowing line clears the right margin under its device-aligned
+        // line clip. Include those rows before checking neighbours and objects,
+        // or a one-pixel overhang forces a page repaint on every subsequent key.
+        // A join has its own retained/removed line bounds; keep its old guard.
+        let overflow_erasure = layout.overflow_erasure.map(|(top, bottom)| {
+            (
+                layout.start_y + top - layout.start_page_offset_y,
+                layout.start_y + bottom - layout.start_page_offset_y,
+            )
+        });
         let (local_top, local_bottom) = match trailing_join {
             Some(candidate) if retains_edited_line && candidate.page == page => {
                 (candidate.local_top, candidate.local_bottom)
@@ -18917,7 +18927,12 @@ where
                 local_bottom.max(removed.local_bottom),
             ),
             Some(_) => return None,
-            None => (local_top, local_bottom),
+            None => match overflow_erasure {
+                Some((top, bottom)) if top >= 0.0 && bottom <= self.page_height => {
+                    (local_top.min(top), local_bottom.max(bottom))
+                }
+                _ => (local_top, local_bottom),
+            },
         };
 
         // An empty paragraph has a placeholder line, not measured text ink.
@@ -19065,11 +19080,7 @@ where
         }
         // The erasure behind a line of it that overflowed the right edge
         // follows that line's clip; the part past the band would stay.
-        if layout.overflow_erasure.is_some_and(|(top, bottom)| {
-            let top = layout.start_y + top - layout.start_page_offset_y;
-            let bottom = layout.start_y + bottom - layout.start_page_offset_y;
-            top < clip_top || bottom > clip_bottom
-        }) {
+        if overflow_erasure.is_some_and(|(top, bottom)| top < clip_top || bottom > clip_bottom) {
             self.band_redraw_fallback_ink_overflow
                 .set(self.band_redraw_fallback_ink_overflow.get() + 1);
             return None;
@@ -41320,6 +41331,21 @@ where
             // Asked per line, on the page the line landed on: a paragraph
             // that starts on a page this render skips and breaks onto one it
             // draws has its lines drawn, clip and marks with the text.
+            // The conservative band cull keeps nearby lines for marks and
+            // borders. Only the glyphs below are inside this exact line clip.
+            // Still record their commands for a later full-page replay.
+            let glyphs_clipped_out = self.band_redraw_clip_active
+                && !self.band_redraw_escalate
+                && !self.band_redraw_in_edited_paragraph
+                && !self.rendering_header_footer_story
+                && self.band_redraw_plan.is_some_and(|plan| {
+                    let (band_top, _) = Self::device_aligned_vertical_clip_rect_for_dpr(
+                        plan.local_top,
+                        plan.local_bottom,
+                        self.host.device_pixel_ratio(),
+                    );
+                    self.current_page_number == plan.page && clip_top + clip_height < band_top
+                });
             let draw_enabled = self.should_draw_current_page_for_render();
             if draw_enabled {
                 context.save();
@@ -41710,19 +41736,21 @@ where
                         glyph_steps,
                     );
                 }
-                self.draw_planned_text(
-                    &context,
-                    *start_x,
-                    text_y,
-                    &text_style,
-                    (
-                        &prepared.segment.text,
-                        style.resolved.as_ref(),
-                        prepared.has_soft_hyphen,
-                    ),
-                    glyph_steps,
-                )
-                .map_err(PainterError::into_js_value)?;
+                if !glyphs_clipped_out {
+                    self.draw_planned_text(
+                        &context,
+                        *start_x,
+                        text_y,
+                        &text_style,
+                        (
+                            &prepared.segment.text,
+                            style.resolved.as_ref(),
+                            prepared.has_soft_hyphen,
+                        ),
+                        glyph_steps,
+                    )
+                    .map_err(PainterError::into_js_value)?;
+                }
                 // Paint the line-end hyphen in the final cluster's run style.
                 if let (Some(hyphen), Some(last_step), true) = (
                     wrapped_line.hyphen,
@@ -66157,6 +66185,42 @@ mod tests {
             renderer.should_draw_current_page_for_render(),
             "the edited paragraph's own last line must always repaint inside the band"
         );
+    }
+
+    #[test]
+    fn band_includes_previous_right_margin_erasure_within_page() {
+        let model = WordDocument::from_document(doc_with_paragraph_texts(&["long word"]));
+        let document = model.document.as_ref().unwrap();
+        let (host, _) = PerPageRecordingHost::new(1);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(document),
+                &Options::default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        renderer.set_incremental_dirty_from(0);
+        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
+        let plan = || renderer.compute_band_redraw_plan(document, Some(&model), None);
+        let original =
+            plan().unwrap_or_else(|| panic!("plain line: {:?}", renderer.band_redraw_stats()));
+        let record_erasure = |bottom: f64| {
+            let mut cache = renderer.paragraph_layout_cache.borrow_mut();
+            let mut layout = cache.get_entry(0).unwrap().clone();
+            let origin = layout.start_y - layout.start_page_offset_y;
+            layout.overflow_erasure = Some((original.local_top - origin, bottom - origin));
+            cache.insert(0, layout);
+        };
+        let bottom = original.local_bottom.ceil() + 2.0;
+        record_erasure(bottom);
+        assert!(plan().expect("include erasure").local_bottom >= bottom);
+        record_erasure(renderer.page_height + 1.0);
+        assert!(plan().is_none());
     }
 
     #[test]
