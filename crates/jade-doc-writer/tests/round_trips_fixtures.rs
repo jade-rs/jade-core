@@ -159,7 +159,7 @@ fn a_font_of_one_run_does_not_become_the_default_of_another() {
     );
     paragraph.push_text("b", &CharFormat::default());
     let document = FlowDocument {
-        default_font: Some("Times New Roman".into()),
+        default_font: Some("Calibri".into()),
         sections: vec![FlowSection {
             blocks: vec![Block::Paragraph(paragraph)],
             ..FlowSection::default()

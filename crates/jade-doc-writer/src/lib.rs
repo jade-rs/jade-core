@@ -196,12 +196,10 @@ impl Builder {
             .clone()
             .unwrap_or_else(|| "Times New Roman".to_string());
         let mut fonts = vec![(body.clone(), charset_of(&body))];
-        let east_asian = if is_japanese_font(&body) {
-            body.as_str()
-        } else if japanese {
+        let east_asian = if japanese && !is_japanese_font(&body) {
             "ＭＳ 明朝"
         } else {
-            "Times New Roman"
+            body.as_str()
         };
         if !fonts.iter().any(|(name, _)| name == east_asian) {
             fonts.push((east_asian.to_string(), charset_of(east_asian)));

@@ -1047,6 +1047,8 @@ impl RtfReader {
         if let Some(item) = paragraph.list {
             paragraph.drop_list_indents(list_level_indents(item.level));
         }
+        // What a paragraph leaves out is zero, whatever its style says.
+        paragraph.spell_out_defaults(self.default_size());
         paragraph
             .inlines
             .retain(|inline| !matches!(inline, Inline::Text(text, _) if text.is_empty()));
@@ -1742,10 +1744,16 @@ impl RtfWriter {
         if paragraph.indent_right != 0 {
             let _ = write!(out, "\\ri{0}\\rin{0}", paragraph.indent_right);
         }
-        if let Some(before) = paragraph.space_before {
+        // A style's spacing holds only where the paragraph repeats it.
+        let (before, after) = match paragraph.kind {
+            ParagraphKind::Heading(_) => (Some(240), Some(60)),
+            ParagraphKind::Title => (Some(240), Some(120)),
+            _ => (None, None),
+        };
+        if let Some(before) = paragraph.space_before.or(before) {
             let _ = write!(out, "\\sb{before}");
         }
-        if let Some(after) = paragraph.space_after {
+        if let Some(after) = paragraph.space_after.or(after) {
             let _ = write!(out, "\\sa{after}");
         }
         match paragraph.line_spacing {

@@ -348,3 +348,23 @@ fn the_background_of_a_paragraph_is_not_its_texts() {
         }
     }
 }
+
+/// Word takes nothing from an RTF style: what a paragraph leaves out is zero.
+#[test]
+fn rtf_headings_say_their_spacing_themselves() {
+    let bare = r"{\rtf1{\stylesheet{\s1\sb240\sa60 heading 1;}}\pard\plain\s1 a\par}";
+    let read = rtf::read_rtf(bare.as_bytes()).unwrap();
+    let spacing = |p: &Paragraph| (p.space_before, p.space_after);
+    assert_eq!(spacing(read.paragraphs()[0]), (Some(0), Some(0)));
+
+    let document = FlowDocument {
+        sections: vec![section(vec![paragraph(
+            ParagraphKind::Heading(1),
+            "見出し",
+            false,
+        )])],
+        ..FlowDocument::default()
+    };
+    let read = rtf::read_rtf(rtf::write_rtf(&document).as_bytes()).unwrap();
+    assert_eq!(spacing(read.paragraphs()[0]), (Some(240), Some(60)));
+}
