@@ -4605,7 +4605,9 @@ fn apply_headless_command(
                         *columns,
                         column_widths.clone(),
                     ),
-                };
+                }
+                // Word's 挿入 ▸ 表 draws a grid, which its Normal Table lacks.
+                .with_style("Table Grid");
                 command_executor
                     .execute(Box::new(command), &mut ctx)
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -7390,8 +7392,10 @@ fn clone_table_row(
         WordDocument::normalize_vertical_merges(table);
     }
 
-    word_doc.rewrite_table_xml_from_model(table_order_index)?;
+    let source = source_row + usize::from(insert_at <= source_row);
+    word_doc.rewrite_table_xml_with_copied_row(table_order_index, source, insert_at)?;
     word_doc.rebuild_paragraph_surfaces();
+    word_doc.refresh_table_paragraph_properties(table_order_index);
     if let Some(mark) = word_doc.new_row_revision(jade_docx_reader::RevisionKind::Inserted) {
         word_doc.set_table_row_revision(table_order_index, insert_at, Some(mark))?;
     }
@@ -7543,6 +7547,11 @@ fn clear_body_element_text(block: &mut BodyElement) {
         BodyElement::Paragraph(paragraph) => {
             for run in &mut paragraph.runs {
                 run.text.clear();
+                // A field shows its saved result without any run text, and
+                // a second mark for the same note is none of this row's.
+                run.field = None;
+                run.footnote_reference_ids.clear();
+                run.endnote_reference_ids.clear();
                 if let Some(text_box) = run.text_box.as_mut() {
                     for block in &mut text_box.blocks {
                         clear_body_element_text(block);

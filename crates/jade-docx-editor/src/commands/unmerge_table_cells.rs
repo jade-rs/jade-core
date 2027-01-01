@@ -248,6 +248,9 @@ impl UnmergeTableCellsCommand {
             .map_err(CommandError::Custom)?;
 
         document.rebuild_paragraph_surfaces();
+        // The restored cells' paragraphs take the table style's spacing, as
+        // they will when the file is reopened.
+        document.refresh_table_paragraph_properties(table_order_index);
         Ok(())
     }
 
