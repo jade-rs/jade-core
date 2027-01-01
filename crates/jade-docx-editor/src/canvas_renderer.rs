@@ -26585,6 +26585,14 @@ where
                 .filter(|document| {
                     jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before(document)
                         || Self::windows_text_after_leading_break_collapses(paragraph)
+                        // Modern Word suppresses the gap at a page break but
+                        // still uses its collapsed size to round the first
+                        // printed baseline. Keep the input in the cache key.
+                        || (page_break_before
+                            && !self.pageless_mode
+                            && document.sections.get(section_index)
+                                .is_none_or(|section| section.start != body_element_index)
+                            && self.host.windows_print_page(self.page_width, self.page_height).is_some())
                 })
                 .map_or(0.0, |_| {
                     self.paragraph_spacing_after_input(paragraph, body_element_index, section_index)
@@ -28623,6 +28631,23 @@ where
                 }
                 self.current_y += spacing_before;
                 applied_spacing_before = spacing_before;
+                if spacing_before == 0.0
+                    && preceding_spacing_after > 0.0
+                    && paragraph_style.exact_line_spacing
+                    && paragraph
+                        .properties
+                        .as_ref()
+                        .is_some_and(|p| p.page_break_before == Some(true))
+                    && word_platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                    && self.last_document.as_deref().is_some_and(|doc| {
+                        !jade_docx_layout::line_metrics::preserves_spacing_at_page_break_before(doc)
+                    })
+                {
+                    // Only the print origin uses this distance. The line
+                    // still occupies the top of the new page.
+                    requested_before =
+                        collapsed_spacing_before(requested_before, preceding_spacing_after);
+                }
             }
         }
 
