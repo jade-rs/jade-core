@@ -423,11 +423,7 @@ impl WordDocument {
         // Through the XML document, so the part stays well formed text.
         let serialized = DocxXmlDocument::parse(&serialized).ok()?.to_string().ok()?;
         self.upsert_xml_part_content(&styles_path, serialized.clone());
-        match self.styles_part.as_mut() {
-            Some(styles) => styles.parse(&serialized).ok()?,
-            None => self.styles_part = StylesPart::from_xml(&serialized).ok(),
-        }
-        Some(style_id)
+        self.reparse_styles_part(&serialized).then_some(style_id)
     }
 
     // ---- converting ----------------------------------------------------------

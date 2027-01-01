@@ -121,3 +121,32 @@ fn style_without_colour_preserves_direct_theme_colour() {
     session.redo();
     assert_eq!(session.xml(), after);
 }
+
+#[test]
+fn inserting_a_table_keeps_the_theme_colours_of_the_styles() {
+    // The table brings its style into styles.xml, which is then read again:
+    // without the theme each style showed its cached `w:val` instead.
+    let mut session = common::Session::new(common::load(&package("Theme", "")));
+    let themed = |document: &jade_docx_editor::word_document::WordDocument| {
+        document
+            .styles_part
+            .as_ref()
+            .unwrap()
+            .resolve_run_properties("Theme")
+            .unwrap()
+            .color
+    };
+    let opened = themed(&session.document);
+    assert_ne!(opened.as_deref(), Some("#4472C4"), "the tint applies");
+    jade_docx_editor::headless_api::apply_headless_commands_to_document(
+        &mut session.document,
+        &serde_json::from_value(serde_json::json!({"commands": [
+            {"type": "insert_table", "after_paragraph": 0, "rows": 1, "columns": 1}
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(session.xml().contains("<w:tblStyle"));
+    assert_eq!(themed(&session.document), opened);
+    assert_eq!(themed(&session.reopened()), opened);
+}

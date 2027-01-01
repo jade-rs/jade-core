@@ -45179,6 +45179,13 @@ impl WordDocument {
             &settings.color_scheme_mapping,
         );
         let parsed = match self.styles_part.as_mut() {
+            // The default table style a load took from the effects part stays.
+            Some(styles)
+                if jade_docx_reader::word_platform::word_layout_platform()
+                    == jade_docx_reader::word_platform::WordLayoutPlatform::Windows =>
+            {
+                styles.parse_with_windows_table_fallback(serialized).is_ok()
+            }
             Some(styles) => styles.parse(serialized).is_ok(),
             None => match StylesPart::from_xml(serialized) {
                 Ok(styles) => {

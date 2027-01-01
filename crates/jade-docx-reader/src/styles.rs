@@ -159,7 +159,42 @@ impl PartialEq for StylesPart {
     }
 }
 
+/// Adds `id` at the end of document order. Reading a part again, as an edit
+/// that adds a style does, lists each id once.
+fn push_last(order: &mut Vec<String>, id: &str) {
+    order.retain(|other| other != id);
+    order.push(id.to_owned());
+}
+
 impl StylesPart {
+    /// Whether this part is `base` with zero or more styles added: every
+    /// style of `base` is defined as it was there, and the document defaults
+    /// and the default paragraph style are the same.
+    pub fn only_adds_styles_to(&self, base: &Self) -> bool {
+        fn holds<V: PartialEq>(all: &HashMap<String, V>, some: &HashMap<String, V>) -> bool {
+            some.iter().all(|(id, style)| all.get(id) == Some(style))
+        }
+        fn in_order(all: &[String], some: &[String]) -> bool {
+            let mut all = all.iter();
+            some.iter().all(|id| all.any(|other| other == id))
+        }
+        holds(&self.paragraph_styles, &base.paragraph_styles)
+            && holds(&self.character_styles, &base.character_styles)
+            && holds(&self.table_paragraph_styles, &base.table_paragraph_styles)
+            && holds(
+                &self.table_cell_margin_styles,
+                &base.table_cell_margin_styles,
+            )
+            && holds(&self.table_styles, &base.table_styles)
+            && in_order(&self.paragraph_style_order, &base.paragraph_style_order)
+            && in_order(&self.table_style_order, &base.table_style_order)
+            && self.doc_default_run_properties == base.doc_default_run_properties
+            && self.doc_default_paragraph_properties == base.doc_default_paragraph_properties
+            && self.levels_without_indent == base.levels_without_indent
+            && self.normal_named_paragraph_styles == base.normal_named_paragraph_styles
+            && self.default_paragraph_style_id() == base.default_paragraph_style_id()
+    }
+
     /// Creates an empty `StylesPart`. Useful when the package omits
     /// `word/styles.xml` but we still want a neutral default to avoid
     /// conditional logic downstream.
@@ -2113,10 +2148,9 @@ impl StylesPart {
                                     .as_deref()
                                     .is_some_and(|name| name.eq_ignore_ascii_case("Normal"))
                             {
-                                self.normal_named_paragraph_styles
-                                    .push(style.style_id.clone());
+                                push_last(&mut self.normal_named_paragraph_styles, &style.style_id);
                             }
-                            self.paragraph_style_order.push(style.style_id.clone());
+                            push_last(&mut self.paragraph_style_order, &style.style_id);
                             self.paragraph_styles.insert(style.style_id.clone(), style);
                         } else if state.in_character_style {
                             self.character_styles.insert(style.style_id.clone(), style);
