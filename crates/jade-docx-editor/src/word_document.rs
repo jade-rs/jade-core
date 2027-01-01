@@ -14203,6 +14203,29 @@ impl WordDocument {
         }
     }
 
+    /// [`Self::package_state`] moved out, for a caller about to replace it.
+    fn take_package_state(&mut self) -> PackageStateSnapshot {
+        PackageStateSnapshot {
+            comments: std::mem::take(&mut self.comments),
+            parts: std::mem::take(&mut self.parts),
+            relationships: std::mem::take(&mut self.relationships),
+            document_part: self.document_part.take(),
+            numbering_part: self.numbering_part.take(),
+            styles_part: self.styles_part.take(),
+            binary_parts: std::mem::take(&mut self.binary_parts),
+            removed_parts: std::mem::take(&mut self.removed_parts),
+            revision_session: self.revision_session.take(),
+            header_lines: self.header_lines.take(),
+            footer_lines: self.footer_lines.take(),
+            header_lines_first: self.header_lines_first.take(),
+            footer_lines_first: self.footer_lines_first.take(),
+            header_lines_even: self.header_lines_even.take(),
+            footer_lines_even: self.footer_lines_even.take(),
+            title_page: self.title_page,
+            even_and_odd_headers: self.even_and_odd_headers,
+        }
+    }
+
     /// Puts back what [`Self::package_state`] kept.
     pub(crate) fn restore_package_state(&mut self, package_state: PackageStateSnapshot) {
         self.comments = package_state.comments;
@@ -14249,18 +14272,44 @@ impl WordDocument {
         self.rebuild_paragraph_surfaces();
     }
 
-    /// [`Self::restore_snapshot`] that returns the state it replaces, as
-    /// [`Self::snapshot_including_package`] would have copied it. The body and
-    /// the round-trip XML move, so undo and redo can pass them back and forth.
+    /// [`Self::snapshot_for_replacement`] of a document loaded only to replace
+    /// another: its body, round-trip XML and package move instead of being
+    /// copied.
+    pub fn into_replacement_snapshot(mut self) -> Option<WordDocumentSnapshot> {
+        Some(WordDocumentSnapshot {
+            document: Rc::unwrap_or_clone(self.document.take()?),
+            raw_document: self.raw_document.take(),
+            next_revision_id: self.next_revision_id,
+            package_state: Some(self.take_package_state()),
+            source_package: self.package.take(),
+            source_archive: self.source_archive.take(),
+        })
+    }
+
+    /// [`Self::restore_snapshot`] that returns the state it replaces, with
+    /// what `snapshot` carries of the package. All of it moves, so undo and
+    /// redo can pass the two back and forth without copying the document.
     pub(crate) fn exchange_snapshot(
         &mut self,
         snapshot: WordDocumentSnapshot,
     ) -> Option<WordDocumentSnapshot> {
-        let package_state = self.package_state();
+        let document = Rc::unwrap_or_clone(self.document.take()?);
+        // `restore_snapshot` keeps what the snapshot lacks, so take no more
+        // than it puts back.
+        let (source_package, source_archive) = if snapshot.source_package.is_some() {
+            (self.package.take(), self.source_archive.take())
+        } else {
+            (None, None)
+        };
+        let package_state = if snapshot.package_state.is_some() {
+            self.take_package_state()
+        } else {
+            self.package_state()
+        };
         let replaced = WordDocumentSnapshot {
-            source_package: None,
-            source_archive: None,
-            document: Rc::unwrap_or_clone(self.document.take()?),
+            source_package,
+            source_archive,
+            document,
             raw_document: self.raw_document.take(),
             next_revision_id: self.next_revision_id,
             package_state: Some(package_state),

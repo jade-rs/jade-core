@@ -497,7 +497,7 @@ fn replace_with(doc: &mut WordDocument, files: &HashMap<String, Vec<u8>>) -> Res
     // Change tracking goes on as it was.
     loaded.set_revision_session(doc.revision_session().cloned());
     let snapshot = loaded
-        .snapshot_for_replacement()
+        .into_replacement_snapshot()
         .ok_or("the rebuilt document has no body")?;
     doc.restore_snapshot(snapshot);
     Ok(())

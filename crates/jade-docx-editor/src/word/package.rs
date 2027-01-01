@@ -466,7 +466,7 @@ pub fn edit_package<S: WordSession + ?Sized>(
     edit(&mut package)?;
     let edited = package.write()?;
     let replacement = load(&edited)?
-        .snapshot_for_replacement()
+        .into_replacement_snapshot()
         .ok_or("the edited document is empty")?;
     let caret = session.selection_range().map(|range| range.focus);
     let mut steps = vec![package_edit_command(bytes, replacement, caret)];
