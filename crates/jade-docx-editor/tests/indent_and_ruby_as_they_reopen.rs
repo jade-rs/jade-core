@@ -1,13 +1,15 @@
-//! An indent or a ruby set in the editor reads the same when the saved file
+//! An indent, a ruby or a multilevel list set in the editor reads the same when the saved file
 //! opens again.
 
 use jade_docx_editor::commands::adjust_paragraph_indent::{
     AdjustParagraphIndentCommand, IndentDirection, IndentTarget,
 };
+use jade_docx_editor::commands::apply_multilevel_list::ApplyMultilevelListCommand;
 use jade_docx_editor::commands::set_paragraph_indent::SetParagraphIndentCommand;
 use jade_docx_editor::commands::set_ruby::SetRubyCommand;
 use jade_docx_editor::commands::Command;
 use jade_docx_headless_api::HeadlessRuby;
+use jade_docx_reader::numbering::MultilevelListPreset;
 use jade_docx_reader::word_platform::{
     set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
 };
@@ -109,5 +111,28 @@ fn a_ruby_has_the_size_and_height_the_file_gets() {
         let live = ruby(&session.document);
         assert!(live.0.is_some() && live.1.is_some());
         assert_eq!(live, ruby(&session.reopened()), "{}", session.xml());
+    }
+}
+
+#[test]
+fn a_multilevel_list_has_the_tabs_the_file_gets() {
+    for preset in [
+        MultilevelListPreset::DecimalHierarchy,
+        MultilevelListPreset::BulletHierarchy,
+    ] {
+        let mut session = open();
+        session.run(Box::new(ApplyMultilevelListCommand::new(0, 1, preset, 1)));
+        let tabs = |document: &jade_docx_editor::word_document::WordDocument| {
+            let id = document.paragraph(0).unwrap().properties.as_ref().unwrap();
+            let id = id.numbering.as_ref().unwrap().id.clone().unwrap();
+            let part = document.numbering_part.as_ref().unwrap();
+            let instance = &part.numbering_instances[&id];
+            part.abstract_nums[&instance.abstract_num_id]
+                .levels
+                .iter()
+                .map(|level| level.paragraph_props.as_ref().unwrap().tabs.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tabs(&session.document), tabs(&session.reopened()));
     }
 }
