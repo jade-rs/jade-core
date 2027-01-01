@@ -5879,6 +5879,73 @@ impl WordDocument {
                 .is_none_or(|styles| styles.numbering_sets_indent(numbering))
     }
 
+    /// The indent the paragraph takes from its style and the document
+    /// defaults when it has none of its own.
+    pub(crate) fn inherited_style_indent(&self, paragraph_index: usize) -> Option<Indent> {
+        let styles = self.styles_part.as_ref()?;
+        let style_id = self
+            .paragraph(paragraph_index)
+            .and_then(|paragraph| paragraph.properties.as_ref())
+            .and_then(|props| props.style.clone())
+            .or_else(|| styles.default_paragraph_style_id().map(Rc::<str>::from));
+        let mut merged = style_id
+            .and_then(|style_id| styles.resolve_paragraph_properties(&style_id))
+            .and_then(|props| props.indent);
+        if let Some(defaults) = styles
+            .doc_default_paragraph_properties()
+            .and_then(|props| props.indent.as_ref())
+        {
+            match merged.as_mut() {
+                Some(indent) => Self::fill_missing_indent_groups(indent, defaults),
+                None => merged = Some(defaults.clone()),
+            }
+        }
+        merged
+    }
+
+    /// Makes an edited `indent` hold against what the paragraph inherits, as
+    /// Word writes it: `w:ind` inherits attribute by attribute, and an
+    /// inherited character value wins over a point value, so a point value
+    /// needs an explicit zero beside it, and a removed first-line or hanging
+    /// indent an explicit zero in its place. `left` and `special` say which
+    /// parts the edit set.
+    pub(crate) fn hold_indent_over_inherited(
+        indent: &mut Indent,
+        inherited: Option<&Indent>,
+        in_list: bool,
+        left: bool,
+        special: bool,
+    ) {
+        let chars = |value: Option<i32>| value.is_some_and(|value| value != 0);
+        let points = |value: Option<f32>| value.is_some_and(|value| value != 0.0);
+        if left
+            && (indent.left.is_some() || indent.start.is_some())
+            && indent.left_chars.is_none()
+            && indent.start_chars.is_none()
+            && inherited.is_some_and(|from| chars(from.left_chars) || chars(from.start_chars))
+        {
+            indent.left_chars = Some(0);
+        }
+        if !special || indent.first_line_chars.is_some() || indent.hanging_chars.is_some() {
+            return;
+        }
+        let inherits_chars =
+            inherited.is_some_and(|from| chars(from.first_line_chars) || chars(from.hanging_chars));
+        let inherits = inherits_chars
+            || in_list
+            || inherited.is_some_and(|from| points(from.first_line) || points(from.hanging));
+        if indent.first_line.is_none() && indent.hanging.is_none() && inherits {
+            indent.first_line = Some(0.0);
+        }
+        if inherits_chars {
+            if indent.hanging.is_some() {
+                indent.hanging_chars = Some(0);
+            } else if indent.first_line.is_some() {
+                indent.first_line_chars = Some(0);
+            }
+        }
+    }
+
     /// Re-applies Word's indent precedence after a paragraph gains or loses
     /// numbering at edit time, as a load resolves it. `direct_indent` is the
     /// paragraph's own `w:ind`. A numbered paragraph takes the level's
@@ -5894,29 +5961,10 @@ impl WordDocument {
         has_numbering_override: bool,
         direct_indent: Option<Indent>,
     ) {
-        let style_indent = {
-            let Some(styles) = self.styles_part.as_ref() else {
-                return;
-            };
-            let style_id = self
-                .paragraph(paragraph_index)
-                .and_then(|paragraph| paragraph.properties.as_ref())
-                .and_then(|props| props.style.clone())
-                .or_else(|| styles.default_paragraph_style_id().map(Rc::<str>::from));
-            let mut merged = style_id
-                .and_then(|style_id| styles.resolve_paragraph_properties(&style_id))
-                .and_then(|props| props.indent);
-            if let Some(defaults) = styles
-                .doc_default_paragraph_properties()
-                .and_then(|props| props.indent.as_ref())
-            {
-                match merged.as_mut() {
-                    Some(indent) => Self::fill_missing_indent_groups(indent, defaults),
-                    None => merged = Some(defaults.clone()),
-                }
-            }
-            merged
-        };
+        if self.styles_part.is_none() {
+            return;
+        }
+        let style_indent = self.inherited_style_indent(paragraph_index);
         let Some(paragraph) = self.paragraph_mut(paragraph_index) else {
             return;
         };
