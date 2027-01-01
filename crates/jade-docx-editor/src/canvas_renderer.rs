@@ -580,6 +580,8 @@ where
 }
 
 #[cfg(test)]
+mod added_styles_tests;
+#[cfg(test)]
 mod advance_field_tests;
 mod art_borders;
 mod border_styles;
@@ -26466,6 +26468,12 @@ where
                 .borrow_mut()
                 .forget(paragraph_index);
         }
+        // Everything the edited paragraph paints goes into the cleared band,
+        // also a floating object it paints after its lines and the space
+        // below them, when `current_y` is already past the band.
+        let saved_band_in_edited = self.band_redraw_in_edited_paragraph;
+        self.band_redraw_in_edited_paragraph |= self.band_redraw_plan.is_some()
+            && self.band_redraw_edited_paragraph == Some(paragraph_index);
         let result = self.render_paragraph_with_numbering_inner(
             paragraph,
             options,
@@ -26476,6 +26484,7 @@ where
             body_element_index,
             section_index,
         );
+        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
         if std::mem::take(&mut self.paragraph_replayed) {
             // The replay set its own fonts and colours on the painter. Without
             // this, the next painted paragraph trusts the ones set before it,
@@ -55917,7 +55926,7 @@ where
             .bookmarks
             .iter()
             .filter_map(|bookmark| {
-                let paragraph = document.bookmark_surface_index(bookmark.start_paragraph)?;
+                let paragraph = document.bookmark_start_surface(bookmark)?;
                 let caret = self.selection.caret_metrics_at_position(TextPosition {
                     paragraph,
                     offset: bookmark.start_offset,
@@ -58771,15 +58780,10 @@ where
         }
     }
 
-    /// Installs styles that only gained or lost whole definitions since the
-    /// last sync: the first footnote, header or table of a document brings
-    /// its style along, and undo takes it out again. Every style the text
-    /// already used still resolves to the same properties, so the measured
-    /// text and the wrapped lines, which are keyed by resolved properties,
-    /// stay. Returns whether the change was one of those.
-    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
-        let only_added = self
-            .synced_layout_inputs
+    /// Whether `document` differs from what was last synced only by whole
+    /// style definitions added or removed.
+    fn only_adds_styles(&self, document: &WordDocument) -> bool {
+        self.synced_layout_inputs
             .as_ref()
             .is_some_and(|inputs| inputs.matches(document))
             && self.theme_part.as_deref() == document.loaded_theme_part().as_ref()
@@ -58788,8 +58792,29 @@ where
                     new.only_adds_styles_to(old) || old.only_adds_styles_to(new)
                 }
                 _ => false,
-            };
-        if !only_added {
+            }
+    }
+
+    /// Installs added styles that nothing in the document used before the
+    /// edit that added them: what is laid out and painted stays. Returns
+    /// whether only such definitions changed.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn take_unused_styles(&mut self, document: &WordDocument) -> bool {
+        let only_added = self.only_adds_styles(document);
+        if only_added {
+            self.styles_part = document.styles_part.clone().map(Rc::new);
+        }
+        only_added
+    }
+
+    /// Installs styles that only gained or lost whole definitions since the
+    /// last sync: the first footnote, header or table of a document brings
+    /// its style along, and undo takes it out again. Every style the text
+    /// already used still resolves to the same properties, so the measured
+    /// text and the wrapped lines, which are keyed by resolved properties,
+    /// stay. Returns whether the change was one of those.
+    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
+        if !self.only_adds_styles(document) {
             return false;
         }
         self.styles_part = document.styles_part.clone().map(Rc::new);
@@ -70553,6 +70578,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             origins,
         );
+    }
+
+    #[test]
+    fn paragraphs_whose_borders_are_all_nil_stay_in_the_paint_cache() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let nil = || {
+            Some(jade_docx_reader::document::BorderEdge {
+                val: Some("nil".into()),
+                ..Default::default()
+            })
+        };
+        let mut document = doc_with_paragraph_texts(&["Hello", "World"]);
+        for element in &mut document.body.as_mut().unwrap().elements {
+            let BodyElement::Paragraph(paragraph) = element else {
+                panic!("expected a paragraph");
+            };
+            paragraph
+                .properties
+                .get_or_insert_with(Default::default)
+                .borders = Some(jade_docx_reader::document::ParagraphBorders {
+                top: nil(),
+                bottom: nil(),
+                left: nil(),
+                right: nil(),
+                between: nil(),
+                bar: nil(),
+            });
+        }
+        let before = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let cached = renderer.paragraph_render_cache_stats().cached_entries;
+        set_word_layout_platform(before);
+        assert_eq!(cached, 2);
     }
 
     #[test]
