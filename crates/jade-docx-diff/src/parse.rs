@@ -71,6 +71,8 @@ fn build(paragraphs: Vec<Paragraph>, limits: &Limits) -> DocumentIr {
     let mut blocks: Vec<BlockIr> = Vec::new();
     // 今開いている表の道筋。`open` の i 番目は `path` の i 段目に対応する。
     let mut open: Vec<OpenTable> = Vec::new();
+    // これまでに開いた表の数。表は開いた順 (文書順) に通し番号を振る。
+    let mut tables = 0usize;
 
     for (position, paragraph) in paragraphs
         .into_iter()
@@ -99,8 +101,8 @@ fn build(paragraphs: Vec<Paragraph>, limits: &Limits) -> DocumentIr {
 
         // 足りないぶんを開く。
         for coord in &path[shared..] {
-            let index = count_tables(&blocks, &open) + 1;
-            open.push(OpenTable::new(index, *coord));
+            tables += 1;
+            open.push(OpenTable::new(tables, *coord));
         }
 
         // 同じ表の中で行やセルが変わっていたら、その区切りを入れる。
@@ -150,27 +152,6 @@ fn push_block(blocks: &mut Vec<BlockIr>, open: &mut [OpenTable], block: BlockIr)
         Some(table) => table.push(block),
         None => blocks.push(block),
     }
-}
-
-/// これまでに見た表の数。通し番号を振るのに使う。
-fn count_tables(blocks: &[BlockIr], open: &[OpenTable]) -> usize {
-    fn walk(blocks: &[BlockIr]) -> usize {
-        blocks
-            .iter()
-            .map(|block| match block {
-                BlockIr::Paragraph(_) => 0,
-                BlockIr::Table(table) => {
-                    1 + table
-                        .rows
-                        .iter()
-                        .flat_map(|row| row.cells.iter())
-                        .map(|cell| walk(&cell.blocks))
-                        .sum::<usize>()
-                }
-            })
-            .sum()
-    }
-    walk(blocks) + open.iter().map(OpenTable::table_count).sum::<usize>()
 }
 
 /// 組み立て中の表。
@@ -251,11 +232,6 @@ impl OpenTable {
             index: self.index,
             rows: self.rows,
         }
-    }
-
-    /// この表と、その中で組み立て中の表の数。
-    fn table_count(&self) -> usize {
-        1
     }
 }
 

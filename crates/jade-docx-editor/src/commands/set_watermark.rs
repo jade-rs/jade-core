@@ -239,7 +239,8 @@ mod tests {
                 "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"",
                 "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:x=\"urn:jade:test\"",
             )
-            .replace("</w:hdr>", "<x:keep x:value=\"yes\"/></w:hdr>");
+            .replace("</w:hdr>", "<x:keep x:value=\"yes\"/></w:hdr>")
+            .into();
 
         assert!(document
             .set_watermark_text(Some("社外秘 & <draft> \"A\""))
@@ -263,10 +264,13 @@ mod tests {
             .parts
             .get_mut(&divergent_path)
             .expect("variant header part");
-        divergent.content = divergent.content.replace(
-            "string=\"社外秘 &amp; &lt;draft> &quot;A&quot;\"",
-            "string=\"OTHER\"",
-        );
+        divergent.content = divergent
+            .content
+            .replace(
+                "string=\"社外秘 &amp; &lt;draft> &quot;A&quot;\"",
+                "string=\"OTHER\"",
+            )
+            .into();
         assert!(divergent.content.contains("string=\"OTHER\""));
         assert!(document
             .set_watermark_text(Some("社外秘 & <draft> \"A\""))
@@ -587,7 +591,8 @@ mod tests {
                     .content
                     .replace("<w:r/>", "")
                     .replace("<w:r>", "\n    <w:r>")
-                    .replace("</w:r>", "</w:r>\n  ");
+                    .replace("</w:r>", "</w:r>\n  ")
+                    .into();
             }
         }
 

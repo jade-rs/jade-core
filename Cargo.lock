@@ -2106,6 +2106,7 @@ name = "jade-docx-extract"
 version = "0.1.0"
 dependencies = [
  "insta",
+ "jade-docx-reader",
  "jade-number-format",
  "quick-xml 0.41.0",
  "serde",
@@ -2199,6 +2200,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "jade-docx-diff",
+ "jade-docx-reader",
  "quick-xml 0.41.0",
  "tempfile",
  "zip 9.0.5",

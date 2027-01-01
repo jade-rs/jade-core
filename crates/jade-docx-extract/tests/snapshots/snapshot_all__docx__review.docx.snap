@@ -1,5 +1,5 @@
 ---
-source: crates/docx-extract/tests/snapshot_all.rs
+source: crates/jade-docx-extract/tests/snapshot_all.rs
 expression: paragraphs
 ---
 - text: Hello ~~World~~
@@ -10,3 +10,11 @@ expression: paragraphs
   in_textbox: false
   in_shape: false
   para_id: 7D50D6B3
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
+  para_id: 12D9FE30

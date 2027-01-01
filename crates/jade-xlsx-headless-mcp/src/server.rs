@@ -25,10 +25,11 @@ every other tool; close_workbook frees it. Sheets are named or numbered from 0. 
 Cells use A1 references and ranges use A1:D10. \
 Values come back twice: `number`/`text` is what the file stores and `display` is \
 what a spreadsheet shows, which is the only one that reads a date as a date. \
-Writes do not recalculate: a cell whose formula depended on what you changed \
-keeps its cached value here, and the exported file asks the spreadsheet opening \
-it to recalculate. Formula cells carry `formula_state`: `cached`, `stale`, or \
-`uncalculated`.";
+Opening keeps the formula results the file stored. Writes recalculate, unless \
+the workbook is in manual calculation mode; call recalculate to refresh on \
+demand. A formula the engine cannot evaluate keeps its cached value, and the \
+exported file asks the spreadsheet opening it to recalculate. Formula cells \
+carry `formula_state`: `cached`, `stale`, or `uncalculated`.";
 
 /// An open workbook and where it came from.
 struct Session {

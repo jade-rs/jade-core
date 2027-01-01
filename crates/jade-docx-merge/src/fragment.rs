@@ -1,179 +1,143 @@
-//! `word/document.xml` を、本文直下の要素ごとに切り出す。
+//! `word/document.xml` の段落と表に、差分と同じ番号を振る。
 //!
-//! 合成では「新の文書のこの段落」「旧の文書のこの段落」を丸ごと持ってきて
-//! 並べ直す。そのためには元の XML をそのまま取り出せる必要がある
-//! (書式や図をこちらで組み直すと必ず落ちるものが出る)。
-//!
-//! 解析には quick-xml を使うが、**書き出しは元のバイト列の切り出し**にする。
-//! 読んで書き直すと、名前空間の前置きや属性の並びが変わってしまう。
+//! 差分は段落と表を文書全体の通し番号で指してくる。その番号は
+//! `jade-docx-extract` が返す順なので、ここでも同じ順に数える:
+//! 段落は**閉じた順** (テキストボックスの中の段落は、それを抱える段落より
+//! 先)、表は**開いた順**で段落を 1 つも含まない表は数えない。
+
+use std::collections::HashMap;
+use std::ops::Range;
 
 use anyhow::{anyhow, Result};
-use quick_xml::events::Event;
-use quick_xml::Reader;
 
-/// 本文直下の要素 1 つ。
-#[derive(Debug, Clone)]
-pub struct Fragment {
-    /// `w:p` / `w:tbl` など、前置き込みのタグ名。
-    pub tag: String,
-    /// 元の XML そのまま。
-    pub xml: String,
+use crate::markup::{element_end, is_spare_copy, tags, TagKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockId {
+    Paragraph(usize),
+    Table(usize),
 }
 
-impl Fragment {
-    pub fn is_paragraph(&self) -> bool {
-        self.tag == "w:p"
-    }
-
-    pub fn is_table(&self) -> bool {
-        self.tag == "w:tbl"
-    }
-
-    /// この中にある `w:p` の数。表の中の段落も数える。
-    pub fn paragraph_count(&self) -> usize {
-        count_paragraphs(&self.xml)
-    }
+pub struct Body<'a> {
+    pub xml: &'a str,
+    /// `<w:body>` の中身の範囲。末尾の `w:sectPr` は含めない。
+    pub inner: Range<usize>,
+    /// 番号順 (0 始まり) の範囲。
+    paragraphs: Vec<Range<usize>>,
+    tables: Vec<Range<usize>>,
+    /// 開始位置から番号を引く。
+    ids: HashMap<usize, BlockId>,
+    /// すべての段落と表の開始位置 (昇順) と終わり。
+    blocks: Vec<Range<usize>>,
 }
 
-/// `<w:p>` の数。開始タグだけを数える (`<w:pPr>` などは数えない)。
-fn count_paragraphs(xml: &str) -> usize {
-    let bytes = xml.as_bytes();
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while let Some(at) = xml[i..].find("<w:p") {
-        let at = i + at;
-        let after = bytes.get(at + 4).copied();
-        // `<w:p>` `<w:p ` `<w:p/>` だけ。`<w:pPr` `<w:pStyle` は違う。
-        if matches!(after, Some(b'>') | Some(b' ') | Some(b'/')) {
-            count += 1;
-        }
-        i = at + 4;
-    }
-    count
-}
+impl<'a> Body<'a> {
+    pub fn parse(xml: &'a str) -> Result<Self> {
+        let mut paragraphs: Vec<Range<usize>> = Vec::new();
+        let mut tables: Vec<Range<usize>> = Vec::new();
+        let mut open_paragraphs: Vec<usize> = Vec::new();
+        // 表の開始位置と、開いたときの段落の数。
+        let mut open_tables: Vec<(usize, usize)> = Vec::new();
+        let mut body_start: Option<usize> = None;
+        let mut body_end: Option<usize> = None;
+        let mut section: Option<Range<usize>> = None;
 
-/// 本文の中身を切り出した結果。
-///
-/// 番号で引けるようにもしておく。差分は段落を文書順の通し番号で指してくるが、
-/// その番号は表の中の段落にも振られていて、本文直下の何番目かとは一致しない。
-pub struct Body {
-    /// `<w:body>` の開始タグより前 (宣言や `<w:document ...>`)。
-    pub prologue: String,
-    /// 本文直下の要素。`w:sectPr` は含めない (末尾として別に持つ)。
-    pub children: Vec<Fragment>,
-    /// 最後の `w:sectPr` と `</w:body></w:document>`。
-    pub epilogue: String,
-}
+        let mut skipped_to = 0usize;
 
-impl Body {
-    /// 表の通し番号 (1 始まり) から引く。
-    pub fn table(&self, index: usize) -> Option<&Fragment> {
-        self.children
-            .iter()
-            .filter(|child| child.is_table())
-            .nth(index.saturating_sub(1))
-    }
-}
-
-/// `<w:body>` の中身を、直下の要素ごとに切り出す。
-pub fn split_body(xml: &str) -> Result<Body> {
-    let bytes = xml.as_bytes();
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut depth = 0usize;
-    let mut in_body = false;
-    let mut body_inner_start: Option<usize> = None;
-    let mut children: Vec<Fragment> = Vec::new();
-    // いま切り出している最中の要素。
-    let mut current: Option<(String, usize)> = None;
-    let mut sect_start: Option<usize> = None;
-    let mut body_end: Option<usize> = None;
-
-    loop {
-        // 各イベントの開始位置は「読む前の位置」で押さえる。
-        let before = reader.buffer_position() as usize;
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if !in_body && name == "w:body" {
-                    in_body = true;
-                    body_inner_start = Some(reader.buffer_position() as usize);
-                    depth = 0;
-                    continue;
-                }
-                if in_body {
-                    if depth == 0 {
-                        if name == "w:sectPr" {
-                            sect_start = Some(before);
-                        }
-                        current = Some((name, before));
-                    }
-                    depth += 1;
-                }
+        for tag in tags(xml) {
+            if tag.start < skipped_to {
+                continue;
             }
-            Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if in_body && name == "w:body" {
-                    body_end = Some(before);
-                    in_body = false;
-                    continue;
+            match (tag.name, tag.kind) {
+                ("mc:Fallback", TagKind::Open) if is_spare_copy(xml, &tag) => {
+                    skipped_to = element_end(xml, &tag)
                 }
-                if in_body {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        if let Some((tag, start)) = current.take() {
-                            // 末尾の sectPr は本文の一部として扱わない。
-                            if sect_start == Some(start) {
-                                continue;
-                            }
-                            let end = reader.buffer_position() as usize;
-                            children.push(Fragment {
-                                tag,
-                                xml: slice(bytes, start, end)?,
-                            });
+                ("w:body", TagKind::Open) => body_start = Some(tag.end),
+                ("w:body", TagKind::Close) => body_end = Some(tag.start),
+                ("w:p", TagKind::Open) => open_paragraphs.push(tag.start),
+                ("w:p", TagKind::Empty) => paragraphs.push(tag.start..tag.end),
+                ("w:p", TagKind::Close) => {
+                    if let Some(start) = open_paragraphs.pop() {
+                        paragraphs.push(start..tag.end);
+                    }
+                }
+                ("w:tbl", TagKind::Open) => open_tables.push((tag.start, paragraphs.len())),
+                ("w:tbl", TagKind::Close) => {
+                    if let Some((start, before)) = open_tables.pop() {
+                        if paragraphs.len() > before {
+                            tables.push(start..tag.end);
                         }
                     }
                 }
-            }
-            Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if in_body && depth == 0 {
-                    if name == "w:sectPr" {
-                        sect_start = Some(before);
-                        continue;
-                    }
-                    let end = reader.buffer_position() as usize;
-                    children.push(Fragment {
-                        tag: name,
-                        xml: slice(bytes, before, end)?,
-                    });
+                ("w:sectPr", TagKind::Open | TagKind::Empty)
+                    if open_paragraphs.is_empty() && open_tables.is_empty() =>
+                {
+                    section = Some(tag.start..tag.end)
                 }
+                ("w:sectPr", TagKind::Close) => {
+                    if let Some(section) = section.as_mut().filter(|_| open_paragraphs.is_empty()) {
+                        section.end = tag.end;
+                    }
+                }
+                _ => {}
             }
-            Ok(_) => {}
-            Err(error) => return Err(anyhow!("document.xml を読めません: {error}")),
         }
+        tables.sort_by_key(|range| range.start);
+
+        let start = body_start.ok_or_else(|| anyhow!("document.xml に <w:body> がありません"))?;
+        let end = body_end.ok_or_else(|| anyhow!("document.xml の </w:body> が見つかりません"))?;
+        // 本文の最後にあるものだけが、文書の節の設定。
+        let end = section
+            .filter(|section| xml[section.end..end].trim().is_empty())
+            .map_or(end, |section| section.start);
+
+        let mut ids = HashMap::with_capacity(paragraphs.len() + tables.len());
+        for (index, range) in paragraphs.iter().enumerate() {
+            ids.insert(range.start, BlockId::Paragraph(index + 1));
+        }
+        for (index, range) in tables.iter().enumerate() {
+            ids.insert(range.start, BlockId::Table(index + 1));
+        }
+        let mut blocks: Vec<_> = paragraphs.iter().chain(&tables).cloned().collect();
+        blocks.sort_by_key(|range| range.start);
+
+        Ok(Self {
+            xml,
+            inner: start..end,
+            paragraphs,
+            tables,
+            ids,
+            blocks,
+        })
     }
 
-    let inner_start =
-        body_inner_start.ok_or_else(|| anyhow!("document.xml に <w:body> がありません"))?;
-    let body_end = body_end.ok_or_else(|| anyhow!("document.xml の </w:body> が見つかりません"))?;
-    let tail_start = sect_start.unwrap_or(body_end);
-
-    Ok(Body {
-        prologue: slice(bytes, 0, inner_start)?,
-        children,
-        epilogue: slice(bytes, tail_start, bytes.len())?,
-    })
-}
-
-fn slice(bytes: &[u8], start: usize, end: usize) -> Result<String> {
-    let end = end.min(bytes.len());
-    if start > end {
-        return Err(anyhow!("XML の切り出し範囲がおかしい ({start}..{end})"));
+    /// 番号 (1 始まり) の段落や表がある範囲。
+    pub fn range(&self, id: BlockId) -> Option<Range<usize>> {
+        let (list, index) = match id {
+            BlockId::Paragraph(index) => (&self.paragraphs, index),
+            BlockId::Table(index) => (&self.tables, index),
+        };
+        list.get(index.checked_sub(1)?).cloned()
     }
-    Ok(String::from_utf8(bytes[start..end].to_vec())?)
+
+    /// `within` の中の段落と表を、いちばん外側のものだけ順に返す。
+    pub fn outer_blocks(&self, within: Range<usize>) -> Vec<(BlockId, Range<usize>)> {
+        let first = self
+            .blocks
+            .partition_point(|range| range.start < within.start);
+        let mut out = Vec::new();
+        let mut at = within.start;
+        for range in &self.blocks[first..] {
+            if range.start >= within.end {
+                break;
+            }
+            if range.start >= at {
+                out.push((self.ids[&range.start], range.clone()));
+                at = range.end;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -181,46 +145,57 @@ fn slice(bytes: &[u8], start: usize, end: usize) -> Result<String> {
 mod tests {
     use super::*;
 
-    const DOC: &str = concat!(
-        r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>"#,
-        r#"<w:p><w:r><w:t>あ</w:t></w:r></w:p>"#,
-        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>い</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
-        r#"<w:p><w:r><w:t>う</w:t></w:r></w:p>"#,
-        r#"<w:sectPr><w:pgSz/></w:sectPr>"#,
-        r#"</w:body></w:document>"#,
-    );
-
-    #[test]
-    fn 本文直下だけを切り出す() {
-        let body = split_body(DOC).unwrap();
-        let tags: Vec<&str> = body.children.iter().map(|c| c.tag.as_str()).collect();
-        // 表の中の段落は直下ではないので出てこない。
-        assert_eq!(tags, ["w:p", "w:tbl", "w:p"]);
-        assert!(body.children[0].xml.contains("あ"));
-        assert!(body.children[1].xml.starts_with("<w:tbl>"));
-        assert!(body.children[1].xml.ends_with("</w:tbl>"));
+    fn texts(xml: &str, body: &Body<'_>, within: Range<usize>) -> Vec<String> {
+        body.outer_blocks(within)
+            .into_iter()
+            .map(|(id, range)| format!("{id:?}={}", &xml[range]))
+            .collect()
     }
 
     #[test]
-    fn 前置きと末尾を分けて持つ() {
-        let body = split_body(DOC).unwrap();
-        assert!(body.prologue.contains("<w:body>"));
-        assert!(body.epilogue.starts_with("<w:sectPr>"));
-        assert!(body.epilogue.ends_with("</w:document>"));
-    }
-
-    #[test]
-    fn 切り出したものを繋ぐと元に戻る() {
-        let body = split_body(DOC).unwrap();
-        let joined = format!(
-            "{}{}{}",
-            body.prologue,
-            body.children
-                .iter()
-                .map(|c| c.xml.as_str())
-                .collect::<String>(),
-            body.epilogue,
+    fn 本文直下だけを順に返し_末尾の節の設定は含めない() {
+        let xml = concat!(
+            "<w:document><w:body><w:p>あ</w:p>",
+            "<w:sdt><w:sdtContent><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:sdtContent></w:sdt>",
+            "<w:p>う</w:p><w:sectPr><w:pgSz/></w:sectPr></w:body></w:document>",
         );
-        assert_eq!(joined, DOC);
+        let body = Body::parse(xml).unwrap();
+        assert_eq!(
+            texts(xml, &body, body.inner.clone()),
+            [
+                "Paragraph(1)=<w:p>あ</w:p>",
+                "Table(1)=<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>",
+                "Paragraph(3)=<w:p>う</w:p>",
+            ]
+        );
+        assert!(xml[body.inner.end..].starts_with("<w:sectPr>"));
+    }
+
+    #[test]
+    fn テキストボックスの段落は抱える段落より先に数える() {
+        let xml = concat!(
+            "<w:body><w:p><w:txbxContent><w:p>中</w:p></w:txbxContent></w:p>",
+            "<w:p>後</w:p></w:body>",
+        );
+        let body = Body::parse(xml).unwrap();
+        let ids: Vec<_> = body
+            .outer_blocks(body.inner.clone())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, [BlockId::Paragraph(2), BlockId::Paragraph(3)]);
+    }
+
+    #[test]
+    fn 互換用の写しの段落は数えない() {
+        let xml = concat!(
+            "<w:body><w:p><mc:AlternateContent>",
+            "<mc:Choice><w:txbxContent><w:p>中</w:p></w:txbxContent></mc:Choice>",
+            "<mc:Fallback><w:txbxContent><w:p>写し</w:p></w:txbxContent></mc:Fallback>",
+            "</mc:AlternateContent></w:p><w:p>後</w:p></w:body>",
+        );
+        let body = Body::parse(xml).unwrap();
+        let after = body.range(BlockId::Paragraph(3)).unwrap();
+        assert_eq!(&xml[after], "<w:p>後</w:p>");
     }
 }

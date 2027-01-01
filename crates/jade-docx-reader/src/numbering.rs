@@ -7,7 +7,7 @@ pub(crate) use jade_number_format::{
 #[cfg(test)]
 mod counter_histories;
 
-use crate::document::{FontHint, ParagraphProperties, RunFonts, RunProperties};
+use crate::document::{FontHint, ParagraphProperties, RunFonts, RunProperties, TabStop};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
@@ -992,7 +992,7 @@ impl NumberingPart {
                 id.clone(),
                 AbstractNum {
                     id: id.clone(),
-                    levels: multilevel_preset_levels(preset),
+                    levels: with_number_tabs(multilevel_preset_levels(preset)),
                     preset: Some(preset),
                 },
             );
@@ -1022,7 +1022,7 @@ impl NumberingPart {
             abstract_id.clone(),
             AbstractNum {
                 id: abstract_id.clone(),
-                levels,
+                levels: with_number_tabs(levels),
                 preset: None,
             },
         );
@@ -1446,6 +1446,27 @@ fn windows_ordinal(value: u32, language: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("{value}{suffix}"))
+}
+
+/// The levels with the tab a list definition gets in the file: the text
+/// starts at the level's left indent, also in a paragraph that has an indent
+/// of its own.
+fn with_number_tabs(mut levels: Vec<NumberingLevel>) -> Vec<NumberingLevel> {
+    for level in &mut levels {
+        let Some(left) = level.indent.as_ref().and_then(|indent| indent.left) else {
+            continue;
+        };
+        let props = level.paragraph_props.get_or_insert_with(Default::default);
+        if props.tabs.is_empty() {
+            props.tabs.push(TabStop {
+                kind: Some("num".to_string()),
+                // The file holds whole twips.
+                position: Some((left * 20.0).round() / 20.0),
+                leader: None,
+            });
+        }
+    }
+    levels
 }
 
 fn multilevel_preset_levels(preset: MultilevelListPreset) -> Vec<NumberingLevel> {

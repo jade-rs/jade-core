@@ -862,7 +862,8 @@ mod tests {
                 document.restore_settings_xml(protected_settings.clone());
                 assert_forms_guards(&document, true);
                 // The public part can also be changed without a setter.
-                document.parts.get_mut(SETTINGS_PATH).unwrap().content = plain_settings.clone();
+                document.parts.get_mut(SETTINGS_PATH).unwrap().content =
+                    plain_settings.clone().into();
                 assert_forms_guards(&document, false);
                 document.parts.remove(SETTINGS_PATH);
                 assert_forms_guards(&document, source_protected);

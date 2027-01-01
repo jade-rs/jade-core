@@ -165,10 +165,27 @@ struct ParagraphState {
     shading: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Association {
+    #[default]
+    None,
+    Low,
+    High,
+    DoubleByte,
+}
+
+/// Half-points after `\plain`.
+const DEFAULT_SIZE: u32 = 24;
+
 #[derive(Clone, Debug, Default)]
 struct CharState {
     format: CharFormat,
+    /// The font the bytes of the text are in the code page of.
     font: Option<i32>,
+    latin: Option<i32>,
+    east_asian: Option<i32>,
+    /// The characters the next font is for: `\loch`, `\hich`, `\dbch`.
+    association: Association,
     color: Option<usize>,
     highlight: Option<usize>,
     background: Option<usize>,
@@ -234,6 +251,7 @@ struct RtfReader {
     style_name: String,
     default_encoding: TextEncoding,
     default_font: Option<i32>,
+    normal_size: Option<u32>,
     lists: HashMap<i32, Vec<bool>>,
     list_being_read: Option<(Option<i32>, Vec<bool>)>,
     overrides: HashMap<i32, i32>,
@@ -275,6 +293,7 @@ pub fn read_rtf(bytes: &[u8]) -> Result<FlowDocument, String> {
         style_name: String::new(),
         default_encoding: TextEncoding::Windows1252,
         default_font: None,
+        normal_size: None,
         lists: HashMap::new(),
         list_being_read: None,
         overrides: HashMap::new(),
@@ -482,14 +501,23 @@ impl RtfReader {
         }
     }
 
+    /// The size of Normal, which the written formats take their default from.
+    fn default_size(&self) -> u32 {
+        self.normal_size.unwrap_or(DEFAULT_SIZE)
+    }
+
     fn char_format(&self, state: &CharState) -> CharFormat {
         let mut format = state.format.clone();
-        format.font = state
-            .font
-            .filter(|font| Some(*font) != self.default_font)
-            .and_then(|font| self.fonts.get(&font))
-            .map(|(name, _)| name.clone())
-            .filter(|name| !name.is_empty());
+        let face = |font: Option<i32>| {
+            font.filter(|font| Some(*font) != self.default_font)
+                .and_then(|font| self.fonts.get(&font))
+                .map(|(name, _)| name.clone())
+                .filter(|name| !name.is_empty())
+        };
+        format.font = face(state.latin);
+        format.east_asian_font = face(state.east_asian);
+        let size = format.size.unwrap_or(DEFAULT_SIZE);
+        format.size = (size != self.default_size()).then_some(size);
         let color = |index: Option<usize>| {
             index.and_then(|index| self.colors.get(index).cloned().flatten())
         };
@@ -648,6 +676,9 @@ impl RtfReader {
                     self.flush_text(state);
                     self.style_being_read = Some(if word == "s" { value } else { -1 - value });
                     self.style_name.clear();
+                }
+                "fs" if matches!(self.style_being_read, None | Some(0)) => {
+                    self.normal_size.get_or_insert(value.max(1) as u32);
                 }
                 _ => {}
             },
@@ -882,7 +913,23 @@ impl RtfReader {
             "scaps" => self.set(state, |c| c.format.small_caps = on),
             "v" => self.set(state, |c| c.format.hidden = on),
             "fs" => self.set(state, |c| c.format.size = Some(value.max(1) as u32)),
-            "f" => self.set(state, |c| c.font = parameter),
+            "f" => self.set(state, |c| {
+                c.font = parameter;
+                match c.association {
+                    Association::DoubleByte => c.east_asian = parameter,
+                    Association::High => {}
+                    Association::None | Association::Low => c.latin = parameter,
+                }
+            }),
+            "af" => self.set(state, |c| match c.association {
+                Association::DoubleByte => c.east_asian = parameter,
+                Association::Low => c.latin = parameter,
+                Association::None | Association::High => {}
+            }),
+            "loch" => self.set(state, |c| c.association = Association::Low),
+            "hich" => self.set(state, |c| c.association = Association::High),
+            "dbch" => self.set(state, |c| c.association = Association::DoubleByte),
+            "ltrch" | "rtlch" => self.set(state, |c| c.association = Association::None),
             "cf" => self.set(state, |c| c.color = (value > 0).then_some(value as usize)),
             "highlight" => self.set(state, |c| {
                 c.highlight = (value > 0).then_some(value as usize)
@@ -997,11 +1044,11 @@ impl RtfReader {
                 .legacy_list
                 .map(|ordered| ListItem { ordered, level: 0 }),
         };
-        // A list paragraph's indent belongs to the list.
-        if paragraph.list.is_some() {
-            paragraph.indent_left = 0;
-            paragraph.indent_first_line = 0;
+        if let Some(item) = paragraph.list {
+            paragraph.drop_list_indents(list_level_indents(item.level));
         }
+        // What a paragraph leaves out is zero, whatever its style says.
+        paragraph.spell_out_defaults(self.default_size());
         paragraph
             .inlines
             .retain(|inline| !matches!(inline, Inline::Text(text, _) if text.is_empty()));
@@ -1173,7 +1220,7 @@ impl RtfReader {
             title,
             author,
             default_font,
-            default_size: None,
+            default_size: Some(self.default_size()),
             language: matches!(self.default_encoding, TextEncoding::ShiftJis)
                 .then(|| "ja-JP".to_string()),
             sections: self.sections,
@@ -1369,7 +1416,10 @@ fn codepage_encoding(codepage: i32) -> Option<TextEncoding> {
 /// A document as RTF, as Word writes it: Unicode as `\uN` with a `?` for
 /// readers that do not know it.
 pub fn write_rtf(document: &FlowDocument) -> String {
-    let mut writer = RtfWriter::default();
+    let mut writer = RtfWriter {
+        default_size: document.default_size.unwrap_or(21),
+        ..RtfWriter::default()
+    };
     writer.fonts.push(
         document
             .default_font
@@ -1423,11 +1473,7 @@ pub fn write_rtf(document: &FlowDocument) -> String {
         "{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0\\deflang1033\\deflangfe1041\n{\\fonttbl",
     );
     for (index, font) in writer.fonts.iter().enumerate() {
-        let charset = if !font.is_ascii() || JAPANESE_FONTS.contains(&font.as_str()) {
-            128
-        } else {
-            0
-        };
+        let charset = if is_japanese_font(font) { 128 } else { 0 };
         let _ = write!(
             out,
             "{{\\f{index}\\fnil\\fcharset{charset} {};}}",
@@ -1446,16 +1492,17 @@ pub fn write_rtf(document: &FlowDocument) -> String {
             value(4..6)
         );
     }
-    out.push_str("}\n{\\stylesheet{\\ql\\f0 Normal;}");
+    out.push_str("}\n{\\stylesheet{\\ql\\f0");
+    let _ = write!(out, "\\fs{} Normal;}}", writer.default_size);
     for level in 1..=9u32 {
         let size = [32u32, 28, 26, 24, 22, 22, 21, 21, 21][level as usize - 1];
         let _ = write!(
             out,
-            "{{\\s{level}\\ql\\keepn\\sb240\\sa60\\outlinelevel{}\\b\\fs{size}\\sbasedon0\\snext0 heading {level};}}",
+            "{{\\s{level}\\ql\\keepn\\sb240\\sa60\\outlinelevel{}\\fs{size}\\sbasedon0\\snext0 heading {level};}}",
             level - 1
         );
     }
-    out.push_str("{\\s20\\qc\\sb240\\sa120\\b\\fs40\\sbasedon0\\snext0 Title;}{\\s21\\li864\\ri864\\i\\sbasedon0\\snext0 Quote;}{\\s22\\f0\\fs20\\sbasedon0\\snext22 HTML Preformatted;}}\n");
+    out.push_str("{\\s20\\sb240\\sa120\\fs40\\sbasedon0\\snext0 Title;}{\\s21\\li864\\ri864\\sbasedon0\\snext0 Quote;}{\\s22\\f0\\fs20\\sbasedon0\\snext22 HTML Preformatted;}}\n");
     // A bullet list and one numbered list per list in the document.
     out.push_str("{\\*\\listtable");
     out.push_str(&list_definition(1, false));
@@ -1496,23 +1543,10 @@ pub fn write_rtf(document: &FlowDocument) -> String {
             if page.landscape() { "\\landscape" } else { "" }
         );
     }
-    if let Some(size) = document.default_size {
-        let _ = writeln!(out, "\\fs{size}");
-    }
     out.push_str(&body);
     out.push('}');
     out
 }
-
-const JAPANESE_FONTS: &[&str] = &[
-    "MS Mincho",
-    "MS Gothic",
-    "MS PMincho",
-    "MS PGothic",
-    "Meiryo",
-    "Yu Mincho",
-    "Yu Gothic",
-];
 
 fn list_definition(id: i32, ordered: bool) -> String {
     let mut out = format!("{{\\list\\listtemplateid{id}\\listhybrid");
@@ -1537,6 +1571,7 @@ fn list_definition(id: i32, ordered: bool) -> String {
 
 #[derive(Default)]
 struct RtfWriter {
+    default_size: u32,
     fonts: Vec<String>,
     colors: Vec<String>,
     numbered_lists: usize,
@@ -1649,18 +1684,19 @@ impl RtfWriter {
     fn paragraph(&mut self, paragraph: &Paragraph, in_table: bool, out: &mut String) {
         out.push_str("\\pard\\plain");
         match &paragraph.kind {
-            ParagraphKind::Normal => {}
+            // `\plain` leaves 12 points, whatever Normal is.
+            ParagraphKind::Normal => {
+                let _ = write!(out, "\\fs{}", self.default_size);
+            }
             ParagraphKind::Heading(level) => {
                 let level = (*level).clamp(1, 9);
                 let size = [32u32, 28, 26, 24, 22, 22, 21, 21, 21][level as usize - 1];
-                let _ = write!(
-                    out,
-                    "\\s{level}\\keepn\\outlinelevel{}\\b\\fs{size}",
-                    level - 1
-                );
+                let _ = write!(out, "\\s{level}\\outlinelevel{}\\fs{size}", level - 1);
             }
-            ParagraphKind::Title => out.push_str("\\s20\\qc\\b\\fs40"),
-            ParagraphKind::Quote => out.push_str("\\s21\\li864\\ri864\\i"),
+            ParagraphKind::Title => out.push_str("\\s20\\fs40"),
+            ParagraphKind::Quote => {
+                let _ = write!(out, "\\s21\\li864\\ri864\\fs{}", self.default_size);
+            }
             ParagraphKind::Preformatted => out.push_str("\\s22\\fs20"),
         }
         if in_table {
@@ -1688,10 +1724,10 @@ impl RtfWriter {
                 } else {
                     1
                 };
-                let indent = 720 + 720 * item.level.min(8) as i32;
+                let (indent, first) = paragraph.list_indents(list_level_indents(item.level));
                 let _ = write!(
                     out,
-                    "\\fi-360\\li{indent}\\lin{indent}\\ls{ls}\\ilvl{}",
+                    "\\fi{first}\\li{indent}\\lin{indent}\\ls{ls}\\ilvl{}",
                     item.level.min(8)
                 );
             }
@@ -1708,10 +1744,16 @@ impl RtfWriter {
         if paragraph.indent_right != 0 {
             let _ = write!(out, "\\ri{0}\\rin{0}", paragraph.indent_right);
         }
-        if let Some(before) = paragraph.space_before {
+        // A style's spacing holds only where the paragraph repeats it.
+        let (before, after) = match paragraph.kind {
+            ParagraphKind::Heading(_) => (Some(240), Some(60)),
+            ParagraphKind::Title => (Some(240), Some(120)),
+            _ => (None, None),
+        };
+        if let Some(before) = paragraph.space_before.or(before) {
             let _ = write!(out, "\\sb{before}");
         }
-        if let Some(after) = paragraph.space_after {
+        if let Some(after) = paragraph.space_after.or(after) {
             let _ = write!(out, "\\sa{after}");
         }
         match paragraph.line_spacing {
@@ -1806,11 +1848,15 @@ impl RtfWriter {
         let mut out = String::new();
         if let Some(font) = &format.font {
             let index = self.font_index(font);
-            let _ = write!(out, "\\f{index}");
+            if format.east_asian_font.is_none() {
+                let _ = write!(out, "\\f{index}");
+            }
         }
         if let Some(font) = &format.east_asian_font {
+            // As Word writes a run's fonts, back to single-byte text last.
             let index = self.font_index(font);
-            let _ = write!(out, "\\dbch\\af{index}");
+            let latin = format.font.as_ref().map_or(0, |font| self.font_index(font));
+            let _ = write!(out, "\\hich\\af{latin}\\dbch\\af{index}\\loch\\f{latin}");
         }
         if let Some(size) = format.size {
             let _ = write!(out, "\\fs{size}");

@@ -21588,6 +21588,13 @@ where
             && self.horizontal_float_wrap_cache.get(document_rc)
             && !self.horizontal_float_wrap_cache.no_floating_tables
             && floating_table_wrap::document_may_wrap_before_floating_tables(document_rc);
+        if measure_floating_tables {
+            // An edit that keeps the paragraph's height stops the walk below
+            // it. The measuring pass has to reach the tables after it, or the
+            // text that wraps around them is laid out as if there were none.
+            self.clear_fast_replay();
+            self.preserve_completed_pagination_on_stable_edit = false;
+        }
         self.page_drawing_wrap.forget_other_documents(document_rc);
         self.floating_table_wrap =
             measure_floating_tables.then(floating_table_wrap::FloatingTableWrap::start_measurement);

@@ -5845,6 +5845,22 @@ pub struct ParagraphBorders {
 }
 
 impl ParagraphBorders {
+    /// Whether no edge draws a line or keeps space for one: an explicit `nil`
+    /// or `none` only blocks inheritance.
+    pub fn leave_no_mark(&self) -> bool {
+        [
+            &self.top,
+            &self.bottom,
+            &self.left,
+            &self.right,
+            &self.between,
+            &self.bar,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|edge| !edge.is_visible() && edge.space.unwrap_or(0) == 0)
+    }
+
     /// Each omitted paragraph border inherits independently. An explicit `nil`
     /// or `none` edge is present and therefore blocks inheritance.
     pub fn inherit_missing_from(&mut self, fallback: &Self) {

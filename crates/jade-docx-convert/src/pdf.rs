@@ -1707,6 +1707,7 @@ fn paragraphs_of(
                 {
                     if line.text().chars().count() < 150 {
                         paragraph.kind = ParagraphKind::Heading((level as u8 + 1).min(9));
+                        paragraph.keep_with_next = true;
                     }
                 }
                 if let Some((_, ordered)) = list_marker(&line.text()) {

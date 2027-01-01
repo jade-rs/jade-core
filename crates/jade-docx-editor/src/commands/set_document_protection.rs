@@ -111,7 +111,7 @@ mod tests {
                 DocumentPart {
                     path: "word/settings.xml".to_string(),
                     relationships: Vec::new(),
-                    content: imported.clone(),
+                    content: imported.clone().into(),
                     parsed_document: None,
                 },
             );
