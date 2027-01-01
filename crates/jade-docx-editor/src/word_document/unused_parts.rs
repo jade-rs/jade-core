@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use jade_docx_reader::OpenXmlPackage;
+use quick_xml::events::Event;
 
 /// The relationships a part names by id, by the last segment of their type.
 /// Others (styles, comments, settings, custom XML data) are used without being
@@ -146,20 +147,22 @@ fn unreachable_parts(
         .files
         .keys()
         .chain(overrides.keys())
-        .filter(|path| path.ends_with(".rels") && !removed.contains(*path))
+        .filter(|path| path.to_ascii_lowercase().ends_with(".rels") && !removed.contains(*path))
         .cloned()
         .collect();
     for path in rels_paths {
         let source = part_key(&source_of(&path).unwrap_or_default());
-        // What an unread part (in UTF-16, say) points at may be any of them.
-        let Some(rels) = text(package, overrides, &path) else {
+        // What an unread one (in UTF-16, cut off or with a namespace prefix,
+        // say) points at may be any of them.
+        let rels = text(package, overrides, &path);
+        let Some(relationships) = rels.and_then(|rels| all_relationships(package, &rels)) else {
             return gone;
         };
-        let parts = relationships(package, &rels)
+        let parts = relationships
             .iter()
-            .filter_map(|relationship| relationship.part(&source))
-            .collect();
-        targets.insert(source, parts);
+            .filter_map(|relationship| relationship.part(&source));
+        let parts: Vec<_> = parts.collect();
+        targets.entry(source).or_default().extend(parts);
     }
     // The names are [`part_key`] until here.
     while let Some(part) = candidates.pop() {
@@ -228,6 +231,36 @@ impl Named {
     }
 }
 
+/// The relationships in `rels`, if the reader takes every one written there.
+fn all_relationships(package: &OpenXmlPackage, rels: &str) -> Option<Vec<Named>> {
+    let read = relationships(package, rels);
+    (written_relationships(rels)? == read.len()).then_some(read)
+}
+
+/// How many relationships `rels` has under any namespace prefix, or none if it
+/// is not whole.
+fn written_relationships(rels: &str) -> Option<usize> {
+    let mut reader = quick_xml::Reader::from_str(rels);
+    let (mut count, mut depth, mut elements) = (0, 0_usize, 0);
+    loop {
+        let element = match reader.read_event().ok()? {
+            Event::Start(element) => {
+                depth += 1;
+                element
+            }
+            Event::Empty(element) => element,
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                continue;
+            }
+            Event::Eof => return (depth == 0 && elements > 0).then_some(count),
+            _ => continue,
+        };
+        elements += 1;
+        count += usize::from(element.local_name().as_ref() == b"Relationship");
+    }
+}
+
 fn relationships(package: &OpenXmlPackage, rels: &str) -> Vec<Named> {
     package
         .parse_relationships(rels.as_bytes())
@@ -273,7 +306,9 @@ fn is_story(path: &str) -> bool {
 /// The part whose relationships `path` holds.
 fn source_of(path: &str) -> Option<String> {
     let (directory, name) = path.rsplit_once("_rels/")?;
-    Some(format!("{directory}{}", name.strip_suffix(".rels")?))
+    let stem = name.len().checked_sub(".rels".len())?;
+    (name.get(stem..)?.eq_ignore_ascii_case(".rels"))
+        .then(|| format!("{directory}{}", &name[..stem]))
 }
 
 /// Those of `ids` that an attribute of `xml` has as its value, found in one pass
@@ -319,7 +354,7 @@ fn part_key(path: &str) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|_| path.to_string())
         .replace('\\', "/")
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn text<'a>(
@@ -353,6 +388,15 @@ fn named_otherwise<'a>(files: &'a HashMap<String, Vec<u8>>, path: &str) -> Optio
 mod tests {
     use super::*;
 
+    fn package<const N: usize>(files: [(&str, String); N]) -> OpenXmlPackage {
+        let files = files.map(|(path, content)| (path.to_string(), content.into_bytes()));
+        OpenXmlPackage {
+            files: std::sync::Arc::new(files.into()),
+            relationships: Vec::new(),
+            original_size_bytes: None,
+        }
+    }
+
     #[test]
     fn a_name_is_the_same_however_it_is_written() {
         assert_eq!(part_key("word/a%20b/%E3%82%B01.xml"), "word/a b/グ1.xml");
@@ -360,6 +404,56 @@ mod tests {
         for plain in ["word/グ1.xml", "100%.xml", "a%zz", "a%+1", "a%ff"] {
             assert_eq!(part_key(plain), plain);
         }
+    }
+
+    #[test]
+    fn relationships_that_cannot_all_be_read_are_not_taken_for_none() {
+        let one = r#"Id="a" Type="t/image" Target="a.png"/>"#;
+        let count = |rels: &str| {
+            let package = package([]);
+            all_relationships(&package, rels).map(|read| read.len())
+        };
+        assert_eq!(
+            count(&format!(
+                "<Relationships><Relationship {one}</Relationships>"
+            )),
+            Some(1)
+        );
+        assert_eq!(count("<Relationships/>"), Some(0));
+        for unread in [
+            format!("<n:Relationships><n:Relationship {one}</n:Relationships>"),
+            format!("<Relationships><Relationship {one}"),
+            format!("<Relationships><Relationship {one}<Relationship Id="),
+            "<Relationships><Relationship Target=\"a.png\"/></Relationships>".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(count(&unread), None, "{unread}");
+        }
+    }
+
+    #[test]
+    fn a_picture_stays_when_the_other_relationships_cannot_be_read() {
+        let named = |prefix: &str| {
+            format!(
+                r#"<{prefix}Relationships><{prefix}Relationship Id="r1" Type="t/image" Target="media/logo.png"/></{prefix}Relationships>"#
+            )
+        };
+        let dropped = |header_rels: String| {
+            let package = package([
+                (
+                    "word/document.xml",
+                    r#"<w:p><a:blip r:embed="r1"/></w:p>"#.to_string(),
+                ),
+                ("word/_rels/document.xml.rels", named("")),
+                ("word/_rels/header1.XML.RELS", header_rels),
+                ("word/media/logo.png", String::new()),
+            ]);
+            let edited = ("word/document.xml".to_string(), b"<w:p/>".to_vec());
+            drop_unused(&package, &mut [edited].into(), &HashSet::new())
+        };
+        assert!(dropped("<Relationships/>".to_string()).contains("word/media/logo.png"));
+        assert!(dropped(named("")).is_empty());
+        assert!(dropped(named("n:")).is_empty());
     }
 
     #[test]
