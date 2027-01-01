@@ -1,3 +1,4 @@
+use super::cut_field::outside_struck_start;
 use super::paragraph_property_sync::{
     snapshot_paragraph_properties_xml, sync_paragraph_numbering_xml, sync_paragraph_style_xml,
 };
@@ -5,7 +6,7 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::set_numbering::{tracked_change_supplies_numbering, NUMBERING_OFF};
 use super::text_edit::append_runs;
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
-use crate::document::{Numbering, Paragraph};
+use crate::document::{Numbering, Paragraph, Run};
 use crate::word_document::{keep_declared_paragraph_properties, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
@@ -24,11 +25,18 @@ fn next_story_paragraph(ctx: &CommandContext<'_>, paragraph_index: usize) -> Opt
 /// Whether `paragraph` carries text boxes or note references, whose own
 /// paragraphs are listed by where it stands and which of its runs holds them.
 fn places_other_stories(paragraph: &Paragraph) -> bool {
-    paragraph.runs.iter().any(|run| {
-        run.text_box.is_some()
-            || !run.footnote_reference_ids.is_empty()
-            || !run.endnote_reference_ids.is_empty()
-    })
+    placed_stories(paragraph) > 0
+}
+
+/// How many text boxes and notes `paragraph` places, whose paragraphs follow
+/// it in the document's order.
+pub(crate) fn placed_stories(paragraph: &Paragraph) -> usize {
+    let placed = |run: &Run| {
+        usize::from(run.text_box.is_some())
+            + run.footnote_reference_ids.len()
+            + run.endnote_reference_ids.len()
+    };
+    paragraph.runs.iter().map(placed).sum()
 }
 
 fn merge_paragraph_with_next(
@@ -267,7 +275,7 @@ impl Command for InsertParagraphBreakCommand {
         }
         let recording = ctx.document.revision_session().is_some();
 
-        let position = self.range.focus;
+        let position = outside_struck_start(ctx.document, self.range.focus);
         let paragraph_count = ctx.document.paragraph_count();
         if position.paragraph >= paragraph_count {
             return Err(CommandError::ParagraphUnavailable);
@@ -285,10 +293,6 @@ impl Command for InsertParagraphBreakCommand {
             .rendered_to_model_text_position(position)
             .offset
             .min(paragraph_len);
-        // After a reference mark ("Hello¹|") the mark stays in this paragraph,
-        // and so does an inline object right before the caret ("AB🖼|C").
-        let behind_mark = behind_reference_mark(ctx.document, position);
-        let after_objects = ctx.document.rendered_objects_before_caret(position);
 
         let split_at_end = at_rendered_end(ctx.document, position);
 
@@ -305,8 +309,7 @@ impl Command for InsertParagraphBreakCommand {
         if !ctx.document.split_paragraph_at_keeping(
             position.paragraph,
             caret_offset,
-            behind_mark,
-            after_objects,
+            Some(position.offset),
         ) {
             if let Some(snapshot) = self.previous_snapshot.take() {
                 ctx.document.restore_snapshot(*snapshot);
@@ -372,16 +375,6 @@ impl Command for InsertParagraphBreakCommand {
         *ctx.selection = self.previous_selection;
         Ok(())
     }
-}
-
-/// Whether the caret is right behind a note reference mark, which Enter
-/// then leaves in this paragraph. A mark and a picture at the same model
-/// offset are told apart by which one the caret is right after: between a
-/// picture and the mark after it ("AB🖼|¹CD") the mark goes down, behind
-/// both ("AB🖼¹|CD") it stays.
-fn behind_reference_mark(document: &WordDocument, position: TextPosition) -> bool {
-    document.rendered_position_follows_reference_mark(position)
-        && !document.rendered_position_follows_object(position)
 }
 
 /// Whether rendered `position` is at the very end of its paragraph, where
@@ -576,7 +569,8 @@ impl Command for InsertParagraphBreaksCommand {
         self.previous_selection = *ctx.selection;
         self.applied_start_paragraph = Some(self.range.focus.paragraph);
 
-        let mut collapsed = self.range;
+        let mut collapsed =
+            SelectionRange::collapsed(outside_struck_start(ctx.document, self.range.focus));
         for _ in 0..self.count {
             let position = collapsed.focus;
             let Some(paragraph) = ctx.document.paragraph(position.paragraph) else {
@@ -593,15 +587,12 @@ impl Command for InsertParagraphBreaksCommand {
                 .rendered_to_model_text_position(position)
                 .offset
                 .min(paragraph_len);
-            let behind_mark = behind_reference_mark(ctx.document, position);
-            let after_objects = ctx.document.rendered_objects_before_caret(position);
             let split_at_end = at_rendered_end(ctx.document, position);
 
             if !ctx.document.split_paragraph_at_keeping(
                 position.paragraph,
                 caret_offset,
-                behind_mark,
-                after_objects,
+                Some(position.offset),
             ) {
                 if let Some(snapshot) = self.previous_snapshot.take() {
                     ctx.document.restore_snapshot(*snapshot);
@@ -1288,15 +1279,6 @@ mod tests {
             for offset in [0, "mm".len(), "mmmm".len(), "mmmm7".len(), "mmmm78".len()] {
                 let mut doc = executor::block_on(WordDocument::load(&data, &Options::default()))
                     .expect("load");
-                eprintln!(
-                    "DBG {result:?} {offset} {:?}",
-                    doc.paragraph(0)
-                        .unwrap()
-                        .runs
-                        .iter()
-                        .map(|r| (r.text.clone(), r.node_id, r.field.is_some()))
-                        .collect::<Vec<_>>()
-                );
                 let range = SelectionRange::collapsed(
                     doc.model_to_rendered_text_position(TextPosition::new(0, offset)),
                 );
@@ -2156,13 +2138,7 @@ mod tests {
                     image: None,
                     text_box: None,
                     math: None,
-                    field: Some(RunField {
-                        word_mac_body_result: None,
-                        kind: RunFieldKind::PageNumber,
-                        cached_text: None,
-                        source_field_id: None,
-                        resolved_value: None,
-                    }),
+                    field: Some(RunField::new(RunFieldKind::PageNumber)),
                     hyperlink: None,
                     node_id: None,
                     text_node_id: None,
@@ -2404,7 +2380,7 @@ mod tests {
             (
                 simple(r#" QUOTE &quot;xyz uvw&quot; "#, "xyz uvw"),
                 "xyz uvw",
-                false,
+                true,
             ),
             (simple(" PAGE ", "12"), "12", false),
             (simple(" DATE ", "2026"), "2026", false),
@@ -2860,9 +2836,10 @@ mod tests {
         let check = |doc: &WordDocument, at: &str| {
             let exported = doc.export_docx().expect("export");
             let xml = part_xml(&exported, "word/document.xml");
-            assert_eq!(xml.matches("<w:fldSimple").count(), 1, "{at}: {xml}");
-            let field = &xml[xml.find("<w:fldSimple").expect("field")..];
-            let field = &field[..field.find("</w:fldSimple>").expect("field end")];
+            let fields = field_contents(&xml);
+            let [field] = fields[..] else {
+                panic!("one field {at}: {xml}");
+            };
             for tag in [
                 r#"<w:commentRangeStart w:id="0"/>"#,
                 r#"<w:commentRangeEnd w:id="0"/>"#,
@@ -2888,8 +2865,7 @@ mod tests {
                 assert!(comments.contains(&format!("w:id=\"{id}\"")), "{comments}");
             }
         };
-        // The QUOTE's result is not editable text: "abcdef" in the model.
-        for offset in 0.."abcdef".len() {
+        for offset in 0.."abxyzuvwcdef".len() {
             let mut doc = enter_with_undo_redo(&data, offset);
             check(&doc, &format!("Enter at {offset}"));
             check(&reload(&doc), &format!("Enter at {offset}, reloaded"));
@@ -3004,17 +2980,33 @@ mod tests {
         tags
     }
 
-    /// The markers inside each `w:fldSimple` of `xml`, field by field.
-    fn markers_by_field(xml: &str) -> Vec<Vec<&str>> {
+    /// What each field of `xml` holds: a `w:fldSimple`, or, when Enter went
+    /// into its result, what its `begin` and `end` have between them.
+    fn field_contents(xml: &str) -> Vec<&str> {
+        const FORMS: [(&str, &str); 2] = [
+            ("<w:fldSimple ", "</w:fldSimple>"),
+            (
+                r#"<w:fldChar w:fldCharType="begin""#,
+                r#"<w:fldChar w:fldCharType="end""#,
+            ),
+        ];
         let mut fields = Vec::new();
         let mut rest = xml;
-        while let Some(start) = rest.find("<w:fldSimple ") {
+        while let Some((start, close)) = (FORMS.iter())
+            .filter_map(|(open, close)| Some((rest.find(open)?, close)))
+            .min()
+        {
             let from = &rest[start..];
-            let end = from.find("</w:fldSimple>").expect("field end");
-            fields.push(marker_tags(&from[..end]));
+            let end = from.find(close).expect("field end");
+            fields.push(&from[..end]);
             rest = &from[end..];
         }
         fields
+    }
+
+    /// The markers inside each field of `xml`, field by field.
+    fn markers_by_field(xml: &str) -> Vec<Vec<&str>> {
+        field_contents(xml).into_iter().map(marker_tags).collect()
     }
 
     /// Enter at every offset of a paragraph holding two simple fields, one
@@ -3026,7 +3018,8 @@ mod tests {
     /// markers. Each field must stay a field holding its own markers, each
     /// marker written once with a comment's reference after its range end,
     /// tracked or not, after a reload, after Backspace joins the paragraphs
-    /// again, and undo and redo must give back the XML byte for byte.
+    /// again, and undo and redo must give back the XML byte for byte. Enter
+    /// inside a result leaves the field over both paragraphs, as in Word.
     #[test]
     fn enter_keeps_markers_in_a_simple_field_beside_another_field_or_a_note_mark() {
         let commented = |instr: &str| {

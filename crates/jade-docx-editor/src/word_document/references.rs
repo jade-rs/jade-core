@@ -54,6 +54,23 @@ pub struct FieldBlock {
     pub instruction: String,
 }
 
+impl ReferenceStyle {
+    /// The style an engine-built line names by its Western id (`Index2`).
+    fn from_western_id(id: &str) -> Option<Self> {
+        (1..=9)
+            .flat_map(|level| [Self::Toc(level), Self::Index(level)])
+            .chain([
+                Self::TocHeading,
+                Self::TableOfFigures,
+                Self::Caption,
+                Self::IndexHeading,
+                Self::ToaHeading,
+                Self::TableOfAuthorities,
+            ])
+            .find(|style| style.western_id() == id)
+    }
+}
+
 impl FieldBlock {
     /// The field's name, uppercased: `TOC`, `INDEX`, `TOA`, …
     pub fn name(&self) -> String {
@@ -63,6 +80,19 @@ impl FieldBlock {
             .unwrap_or_default()
             .to_ascii_uppercase()
     }
+}
+
+/// Where a field block's new paragraphs go, and what they leave out.
+#[derive(Clone, Copy)]
+pub(super) struct FieldBlockSlot {
+    /// The body element the first one becomes, and its place in the XML.
+    pub body_index: usize,
+    pub location: Option<(XmlNodeId, usize)>,
+    /// The width of the text there.
+    pub tab_twips: i64,
+    /// The paragraph after them holds the field's end already, as Word
+    /// writes it: none of them closes the field.
+    pub closed: bool,
 }
 
 fn is_xml_character(character: char) -> bool {
@@ -77,7 +107,12 @@ pub(crate) fn authored_result_field(instruction: &str) -> bool {
         .next()
         .unwrap_or_default()
         .to_ascii_uppercase();
-    matches!(name.as_str(), "CITATION" | "STYLEREF" | "BIBLIOGRAPHY")
+    // A REF, PAGEREF or NOTEREF is one of these only with a switch the renderer does
+    // not resolve; the others have kinds of their own.
+    matches!(
+        name.as_str(),
+        "CITATION" | "STYLEREF" | "BIBLIOGRAPHY" | "REF" | "PAGEREF" | "NOTEREF"
+    )
 }
 
 /// Names of hidden marker fields (no result) the host authors.
@@ -112,6 +147,117 @@ pub struct CaptionOptions {
     /// separator after its number (`-`, `.`, `:`, `—`, `–`) and the
     /// chapter number itself.
     pub chapter: Option<(u8, String, String)>,
+}
+
+/// The blocks a paragraph `source` becomes when each of `containers`, the
+/// first among `children` and the next in it, becomes a block: a paragraph
+/// with what is before it, the container, and a paragraph with the rest.
+fn paragraphs_around(
+    source: &XmlElement,
+    children: &[XmlNode],
+    containers: &[XmlNodeId],
+) -> Vec<XmlNode> {
+    // The paragraph's mark and its identity are the field's.
+    let paragraph = |content: &[XmlNode], is_field: bool| {
+        let mut paragraph = source.clone();
+        (paragraph.children)
+            .retain(|node| matches!(node, XmlNode::Element(e) if e.name == "w:pPr"));
+        if !is_field {
+            (paragraph.attributes)
+                .retain(|a| !matches!(a.name.as_str(), "w14:paraId" | "w14:textId"));
+        }
+        paragraph.children.extend(content.iter().cloned());
+        XmlNode::Element(paragraph)
+    };
+    let is_properties =
+        |node: &XmlNode| matches!(node, XmlNode::Element(e) if e.name.ends_with("Pr"));
+    let content: Vec<XmlNode> = (children.iter())
+        .filter(|node| !is_properties(node))
+        .cloned()
+        .collect();
+    let split = containers.split_first().and_then(|(container, rest)| {
+        content
+            .iter()
+            .enumerate()
+            .find_map(|(at, node)| match node {
+                XmlNode::Element(element) if element.id == *container => Some((at, element, rest)),
+                _ => None,
+            })
+    });
+    let Some((at, container, rest)) = split else {
+        return vec![paragraph(&content, true)];
+    };
+    // A bookmark's ends stand between blocks as they do between runs.
+    let beside = |nodes: &[XmlNode]| {
+        let is_text = |node: &XmlNode| {
+            matches!(node, XmlNode::Element(e)
+                if !e.name.ends_with("Start") && !e.name.ends_with("End"))
+        };
+        match nodes.iter().any(is_text) {
+            true => vec![paragraph(nodes, false)],
+            false => nodes.to_vec(),
+        }
+    };
+    let mut container = container.clone();
+    let inner = match rest.split_first() {
+        // `w:sdtContent` is all of a control besides its properties.
+        Some((_, inside)) if container.name == "w:sdt" => {
+            for node in &mut container.children {
+                if let XmlNode::Element(content) = node {
+                    if content.name == "w:sdtContent" {
+                        content.children = paragraphs_around(source, &content.children, inside);
+                    }
+                }
+            }
+            container.children
+        }
+        _ => (container.children.iter())
+            .filter(|node| is_properties(node))
+            .cloned()
+            .chain(paragraphs_around(source, &container.children, rest))
+            .collect(),
+    };
+    container.children = inner;
+    let mut blocks = beside(&content[..at]);
+    blocks.push(XmlNode::Element(container));
+    blocks.extend(beside(&content[at + 1..]));
+    blocks
+}
+
+/// How many paragraphs [`paragraphs_around`] made.
+fn text_paragraphs(nodes: &[XmlNode]) -> usize {
+    (nodes.iter())
+        .map(|node| match node {
+            XmlNode::Element(element) if element.name == "w:p" => 1,
+            XmlNode::Element(element) => text_paragraphs(&element.children),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Takes the section break out of every paragraph in `nodes` but the last.
+fn keep_last_section_break(nodes: &mut [XmlNode]) {
+    fn visit(nodes: &mut [XmlNode], kept: &mut bool) {
+        for node in nodes.iter_mut().rev() {
+            let XmlNode::Element(element) = node else {
+                continue;
+            };
+            if element.name != "w:p" {
+                visit(&mut element.children, kept);
+                continue;
+            }
+            for child in &mut element.children {
+                if let XmlNode::Element(properties) = child {
+                    if properties.name == "w:pPr" && *kept {
+                        (properties.children)
+                            .retain(|n| !matches!(n, XmlNode::Element(e) if e.name == "w:sectPr"));
+                    }
+                }
+            }
+            *kept = true;
+        }
+    }
+    visit(nodes, &mut false);
 }
 
 impl WordDocument {
@@ -436,6 +582,63 @@ impl WordDocument {
             })
     }
 
+    /// The separators of a notes part this session wrote: they are in its
+    /// XML and not in the model until the document is opened again.
+    fn read_authored_separators(&mut self, kind: NoteKind) {
+        let Some(notes) = self
+            .resolve_existing_notes_part_path(kind)
+            .ok()
+            .and_then(|path| self.read_xml_part_content(&path))
+            .and_then(|content| DocxXmlDocument::parse(&content).ok())
+        else {
+            return;
+        };
+        let attribute = |element: &XmlElement, name: &str| {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == name)
+                .map(|attribute| attribute.value.clone())
+        };
+        for node in &notes.root().children {
+            let XmlNode::Element(element) = node else {
+                continue;
+            };
+            let (Some(id), Some(note_type)) =
+                (attribute(element, "w:id"), attribute(element, "w:type"))
+            else {
+                continue;
+            };
+            let separator = match note_type.as_str() {
+                "separator" => crate::document::NoteSeparatorKind::Separator,
+                "continuationSeparator" => {
+                    crate::document::NoteSeparatorKind::ContinuationSeparator
+                }
+                _ => continue,
+            };
+            let mut rule = blank_run("");
+            rule.note_separator = Some(separator);
+            let note = crate::document::Note {
+                id: id.clone(),
+                note_type: Some(note_type),
+                body: vec![BodyElement::from_paragraph(Paragraph {
+                    runs: vec![rule],
+                    properties: None,
+                    node_id: None,
+                    comment_ranges: Vec::new(),
+                    comment_markers: Vec::new(),
+                })],
+            };
+            if let Some(document) = self.document_mut() {
+                let notes = match kind {
+                    NoteKind::Footnote => &mut document.footnotes,
+                    NoteKind::Endnote => &mut document.endnotes,
+                };
+                notes.entry(id).or_insert(note);
+            }
+        }
+    }
+
     /// Draws a separator's rule again (`w:separator`,
     /// `w:continuationSeparator`), or empties the separator so none is
     /// drawn, as deleting the line in Word's notes pane does.
@@ -453,6 +656,7 @@ impl WordDocument {
         } else {
             NoteKind::Endnote
         };
+        self.read_authored_separators(kind);
         let wanted = if continuation {
             "continuationSeparator"
         } else {
@@ -645,8 +849,11 @@ impl WordDocument {
             );
         }
         Self::validate_field_text(display)?;
-        if !self.is_body_paragraph_surface(at.paragraph) {
-            return Err("fields can only be inserted in body paragraphs".to_string());
+        // A note takes a reference, and no entry of an index or a table.
+        if !self.is_body_paragraph_surface(at.paragraph)
+            && (hidden || !self.is_note_paragraph_surface(at.paragraph))
+        {
+            return Err("the field cannot be inserted here".to_string());
         }
         let model = self.rendered_to_model_text_position(at);
         self.validate_text_position_boundary(model)?;
@@ -672,42 +879,36 @@ impl WordDocument {
                 instruction: instruction.to_string(),
             }
         };
-        let zero_width = self.zero_width_runs(model.paragraph);
+        self.open_simple_field_at(model);
+        let revision = self.recorded_insertion();
+        let zero_width = self.begin_run_edit(model.paragraph);
         let paragraph = self
             .paragraph_mut(model.paragraph)
             .ok_or_else(|| "field paragraph is unavailable".to_string())?;
         let tail = split_runs_at_preserving_source(&mut paragraph.runs, model.offset, &zero_width);
-        let mut run = blank_run(&text);
+        let mut run = blank_run("");
+        run.revision = revision;
         run.properties = Some(properties);
-        run.field = Some(RunField {
-            word_mac_body_result: None,
-            kind,
-            cached_text: (!hidden).then(|| text.clone()),
-            source_field_id: None,
-            resolved_value: (!hidden).then(|| text.clone()),
-        });
+        run.field = Some(RunField::new(kind));
+        if !hidden {
+            run.set_field_result(&text);
+            if let Some(field) = run.field.as_mut() {
+                field.resolved_value = Some(text.clone());
+            }
+        }
         let run_index = paragraph.runs.len();
         paragraph.runs.push(run);
         paragraph.runs.extend(tail);
-        // Authored fields are written again from the model, as the XE
-        // markers are, so a split elsewhere in the paragraph keeps them.
-        for run in &mut paragraph.runs {
-            let authored = match run.field.as_ref().map(|field| &field.kind) {
-                Some(RunFieldKind::NonDisplay { instruction }) => {
-                    authored_marker_field(instruction)
-                }
-                Some(RunFieldKind::Unsupported { instruction }) => {
-                    authored_result_field(instruction)
-                }
-                _ => false,
-            };
-            if authored {
-                run.node_id = None;
-                run.text_node_id = None;
-                run.revision_node_id = None;
-            }
-        }
-        self.sync_paragraph_text_preserving_drawings(model.paragraph);
+        rebase_comment_anchors_for_edit(paragraph, model.offset, model.offset, text.len());
+        self.sync_inserted_field(model.paragraph);
+        // A recorded field has its code before its result.
+        let runs = &self
+            .paragraph(model.paragraph)
+            .ok_or("the field is unavailable")?
+            .runs;
+        let run_index = (run_index..runs.len())
+            .find(|&index| runs[index].field.is_some())
+            .ok_or("the field is unavailable")?;
         let after = TextPosition::new(model.paragraph, model.offset + text.len());
         Ok((
             SelectionRange::collapsed(self.model_to_rendered_text_position(after)),
@@ -751,19 +952,7 @@ impl WordDocument {
                 if field_name(instruction) != name {
                     continue;
                 }
-                let text = if run.text.is_empty() {
-                    run.field
-                        .as_ref()
-                        .and_then(|field| {
-                            field
-                                .resolved_value
-                                .clone()
-                                .or_else(|| field.cached_text.clone())
-                        })
-                        .unwrap_or_default()
-                } else {
-                    run.text.clone()
-                };
+                let text = run.saved_result().to_string();
                 fields.push(InlineField {
                     paragraph,
                     run: index,
@@ -790,6 +979,11 @@ impl WordDocument {
             );
         }
         Self::validate_field_text(text)?;
+        let source = (self.paragraph(paragraph))
+            .and_then(|own| own.runs.get(run)?.field.as_ref()?.source_field_id);
+        let is_simple = source
+            .and_then(|source| self.paragraph_tree(paragraph)?.element(source))
+            .is_some_and(|element| element.name == "w:fldSimple");
         let model = self
             .paragraph_mut(paragraph)
             .ok_or_else(|| "field paragraph is unavailable".to_string())?;
@@ -832,12 +1026,14 @@ impl WordDocument {
                 }
             }
             replace_instruction(&mut field.kind, instruction)?;
+            // The element that names it holds the code it had.
+            if is_simple {
+                field.source_field_id = None;
+            }
         }
         let hidden = matches!(field.kind.base_kind(), RunFieldKind::NonDisplay { .. });
         if !hidden && !locked {
-            field.cached_text = Some(text.to_string());
-            field.resolved_value = Some(text.to_string());
-            target.text = text.to_string();
+            target.set_field_result(text);
         }
         // Written again from the model.
         target.node_id = None;
@@ -926,8 +1122,7 @@ impl WordDocument {
             .into_iter()
             .filter_map(|(start, end, instruction)| {
                 let instruction = instruction.trim().to_string();
-                let name = field_name(&instruction);
-                if !matches!(name.as_str(), "TOC" | "INDEX" | "TOA" | "BIBLIOGRAPHY") {
+                if !Self::is_field_block_instruction(&instruction) {
                     return None;
                 }
                 Some(FieldBlock {
@@ -939,9 +1134,87 @@ impl WordDocument {
             .collect()
     }
 
-    /// Content outside the outer field, retaining its run/hyperlink wrappers.
-    /// Bookmarks, comments and editing exceptions retain surrounding markers.
-    fn field_boundary_content(
+    /// Whether a field with this code can be a block of paragraphs.
+    pub(super) fn is_field_block_instruction(instruction: &str) -> bool {
+        let name = field_name(instruction);
+        matches!(name.as_str(), "TOC" | "INDEX" | "TOA" | "BIBLIOGRAPHY")
+    }
+
+    /// The content controls and `w:customXml` in the paragraph of a block
+    /// that hold all of its field, outermost first, each `w:sdt` with its
+    /// `w:sdtContent`.
+    pub(super) fn field_block_containers(&self, block: &FieldBlock) -> Vec<XmlNodeId> {
+        let find = || {
+            let raw = self.raw_document.as_ref()?;
+            let paragraph = self.paragraph(block.start)?.node_id?;
+            let mut markers = Vec::new();
+            Self::visit_field_markers(raw.element(paragraph)?, &mut |marker| {
+                if let FieldMarker::Begin(id, _) | FieldMarker::End(id) = marker {
+                    markers.push(id);
+                }
+            });
+            let around = |marker: XmlNodeId| {
+                let mut containers: Vec<_> =
+                    std::iter::successors(raw.parent_id(marker), |id| raw.parent_id(*id))
+                        .take_while(|id| *id != paragraph)
+                        .filter(|id| raw.element(*id).is_some_and(|e| e.name != "w:r"))
+                        .collect();
+                containers.reverse();
+                containers
+            };
+            let containers = around(*markers.first()?);
+            let holds_text_only = |id: &XmlNodeId| {
+                raw.element(*id).is_some_and(|element| {
+                    matches!(
+                        element.name.as_str(),
+                        "w:sdt" | "w:sdtContent" | "w:customXml"
+                    )
+                })
+            };
+            (around(*markers.last()?) == containers && containers.iter().all(holds_text_only))
+                .then_some(containers)
+        };
+        if block.start != block.end {
+            return Vec::new();
+        }
+        find().unwrap_or_default()
+    }
+
+    /// Gives a field block in inline content controls or `w:customXml` a
+    /// paragraph of its own in them: one inside a paragraph holds no
+    /// paragraph marks, and the block's lines do. What is beside a container
+    /// in the paragraph keeps to the paragraphs before and after.
+    fn lift_field_block(&mut self, block: &FieldBlock) -> Result<FieldBlock, String> {
+        let containers = self.field_block_containers(block);
+        if containers.is_empty() {
+            return Ok(block.clone());
+        }
+        let unavailable = "the field block is unavailable";
+        let ordinal = (self.field_blocks().iter())
+            .position(|candidate| candidate == block)
+            .ok_or(unavailable)?;
+        let paragraph = (self.paragraph(block.start))
+            .and_then(|paragraph| paragraph.node_id)
+            .ok_or(unavailable)?;
+        let mut rewrite: super::rewrite::XmlRewrite = Box::new(move |raw, _| {
+            let parent = raw.parent_id(paragraph).ok_or(unavailable)?;
+            let source = raw.element(paragraph).cloned().ok_or(unavailable)?;
+            let mut lifted = paragraphs_around(&source, &source.children, &containers);
+            keep_last_section_break(&mut lifted);
+            let siblings = &mut raw.element_mut(parent).ok_or(unavailable)?.children;
+            let at = (siblings.iter())
+                .position(|node| matches!(node, XmlNode::Element(e) if e.id == paragraph))
+                .ok_or(unavailable)?;
+            siblings.splice(at..=at, lifted);
+            Ok(super::rewrite::CaretAfter::Keep)
+        });
+        self.rewrite_document_xml(&mut rewrite)?;
+        (self.field_blocks().into_iter().nth(ordinal)).ok_or_else(|| unavailable.into())
+    }
+
+    /// A paragraph's content before (or after) `marker`, retaining its
+    /// run/hyperlink wrappers.
+    pub(super) fn field_boundary_slice(
         raw: &DocxXmlDocument,
         paragraph: &XmlElement,
         marker: XmlNodeId,
@@ -979,12 +1252,32 @@ impl WordDocument {
                 result.extend_from_slice(&parent.children[index + 1..]);
             }
             result.retain(|node| match node {
-                XmlNode::Element(e) => e.name != "w:pPr",
+                XmlNode::Element(e) => !matches!(e.name.as_str(), "w:pPr" | "w:customXmlPr"),
                 XmlNode::Text(text) => !text.trim().is_empty(),
                 _ => true,
             });
             result
         }
+        let paragraph_path = raw
+            .path(paragraph.id)
+            .ok_or("field paragraph XML is unavailable")?;
+        let marker_path = raw.path(marker).ok_or("field marker XML is unavailable")?;
+        let path = marker_path
+            .as_slice()
+            .strip_prefix(paragraph_path.as_slice())
+            .ok_or("field marker is outside its paragraph")?;
+        Ok(slice(paragraph, path, before))
+    }
+
+    /// Content outside the outer field that a regeneration moves to the new
+    /// paragraphs. Bookmarks, comments and editing exceptions retain
+    /// surrounding markers.
+    fn field_boundary_content(
+        raw: &DocxXmlDocument,
+        paragraph: &XmlElement,
+        marker: XmlNodeId,
+        before: bool,
+    ) -> Result<Vec<XmlNode>, String> {
         fn safe(node: &XmlNode) -> bool {
             match node {
                 XmlNode::Text(_) => true,
@@ -1010,21 +1303,92 @@ impl WordDocument {
                 _ => false,
             }
         }
-        let paragraph_path = raw
-            .path(paragraph.id)
-            .ok_or("field paragraph XML is unavailable")?;
-        let marker_path = raw.path(marker).ok_or("field marker XML is unavailable")?;
-        let path = marker_path
-            .as_slice()
-            .strip_prefix(paragraph_path.as_slice())
-            .ok_or("field marker is outside its paragraph")?;
-        let content = slice(paragraph, path, before);
+        let content = Self::field_boundary_slice(raw, paragraph, marker, before)?;
         if !content.iter().all(safe) {
             return Err(
                 "field regeneration cannot relocate surrounding range markers or objects".into(),
             );
         }
         Ok(content)
+    }
+
+    /// The outermost field's `end` in a paragraph that closes a block.
+    pub(super) fn field_block_end_marker(&self, block: &FieldBlock) -> Option<XmlNodeId> {
+        let raw = self.raw_document.as_ref()?;
+        let mut depth = 0usize;
+        let mut end = None;
+        for index in block.start..=block.end {
+            let paragraph = raw.element(self.paragraph(index)?.node_id?)?;
+            Self::visit_field_markers(paragraph, &mut |marker| match marker {
+                FieldMarker::Begin(..) => depth += 1,
+                FieldMarker::End(id) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(id);
+                    }
+                }
+                _ => {}
+            });
+        }
+        end
+    }
+
+    /// Whether the paragraph that closes a block shows none of its result:
+    /// Word ends a block's last line with a paragraph mark and puts the
+    /// field's end after it, at the start of the paragraph that follows,
+    /// which is then the document's own and not the block's.
+    pub(super) fn field_block_closes_in_next_paragraph(&self, block: &FieldBlock) -> bool {
+        fn any(nodes: &[XmlNode], test: &dyn Fn(&XmlElement) -> bool) -> bool {
+            nodes.iter().any(|node| match node {
+                XmlNode::Element(element) => test(element) || any(&element.children, test),
+                _ => false,
+            })
+        }
+        let shows = |element: &XmlElement| match element.name.as_str() {
+            "w:t" => element
+                .children
+                .iter()
+                .any(|node| matches!(node, XmlNode::Text(text) if !text.is_empty())),
+            "w:tab" | "w:ptab" | "w:br" | "w:cr" | "w:sym" | "w:instrText" | "w:drawing"
+            | "w:pict" | "w:object" | "m:oMath" => true,
+            _ => false,
+        };
+        if block.start == block.end {
+            return false;
+        }
+        let (Some(raw), Some(marker)) = (
+            self.raw_document.as_ref(),
+            self.field_block_end_marker(block),
+        ) else {
+            return false;
+        };
+        let paragraph = |index| {
+            self.paragraph(index)
+                .and_then(|paragraph| paragraph.node_id)
+                .and_then(|id| raw.element(id))
+        };
+        let Some(last) = paragraph(block.end) else {
+            return false;
+        };
+        let Ok(before) = Self::field_boundary_slice(raw, last, marker, true) else {
+            return false;
+        };
+        if !any(&before, &shows) {
+            return true;
+        }
+        // Text typed at the start of that paragraph lands before the end
+        // marker. It is no line of the table: those have a style of the
+        // table's, are links, or have a tab or a page number.
+        let links = |element: &XmlElement| {
+            matches!(
+                element.name.as_str(),
+                "w:hyperlink" | "w:tab" | "w:ptab" | "w:instrText"
+            )
+        };
+        block.name() == "TOC"
+            && !self.is_table_of_contents_entry(block.end)
+            && !any(&before, &links)
+            && self.is_table_of_contents_entry(block.start)
     }
 
     fn field_boundary_text_len(nodes: &[XmlNode]) -> usize {
@@ -1073,8 +1437,44 @@ impl WordDocument {
                 .and_then(|id| raw.element(id))
                 .ok_or("field paragraph XML is unavailable")
         };
-        let first = paragraph(block.start)?;
-        let last = paragraph(block.end)?;
+        // The containers of the field stay around it.
+        let containers = self.field_block_containers(block);
+        if !containers.is_empty() {
+            if self.revision_session().is_some() {
+                return Err("splitting a paragraph around a field block is not recorded".into());
+            }
+            let controls = containers.iter().filter_map(|id| raw.element(*id));
+            if !controls
+                .clone()
+                .all(super::content_controls::holds_paragraphs)
+            {
+                return Err(
+                    "a content control that is locked, bound to data or not rich text cannot \
+                     hold the paragraphs of a field block"
+                        .into(),
+                );
+            }
+            // The text on each side would be a numbered paragraph of its own,
+            // and every number after them one higher.
+            let source = paragraph(block.start)?;
+            let lifted = paragraphs_around(source, &source.children, &containers);
+            if text_paragraphs(&lifted) > 2
+                && crate::fields::paragraph_numbers::paragraph_numbers(self)
+                    .contains_key(&source.id)
+            {
+                return Err(
+                    "splitting a numbered paragraph around a field block changes the numbers \
+                     after it"
+                        .into(),
+                );
+            }
+        }
+        let line = |surface| match containers.last() {
+            Some(container) => raw.element(*container).ok_or("field XML is unavailable"),
+            None => paragraph(surface),
+        };
+        let first = line(block.start)?;
+        let last = line(block.end)?;
         let mut depth = 0usize;
         let mut outer_count = 0;
         let mut begin = None;
@@ -1082,7 +1482,7 @@ impl WordDocument {
         let mut locked = false;
         let mut malformed = false;
         for index in block.start..=block.end {
-            Self::visit_field_markers(paragraph(index)?, &mut |marker| match marker {
+            Self::visit_field_markers(line(index)?, &mut |marker| match marker {
                 FieldMarker::Begin(id, lock) => {
                     if depth == 0 {
                         outer_count += 1;
@@ -1118,7 +1518,14 @@ impl WordDocument {
             return Err(invalid.into());
         }
         let prefix = Self::field_boundary_content(raw, first, begin.unwrap(), true)?;
-        let suffix = Self::field_boundary_content(raw, last, end.unwrap(), false)?;
+        // A last paragraph that only closes the field stays: nothing in it
+        // moves.
+        let closed = self.field_block_closes_in_next_paragraph(block);
+        let suffix = if closed {
+            Vec::new()
+        } else {
+            Self::field_boundary_content(raw, last, end.unwrap(), false)?
+        };
         fn ranges(element: &XmlElement, output: &mut Vec<(XmlNodeId, (&'static str, String))>) {
             let kind = match element.name.as_str() {
                 "w:bookmarkStart" | "w:bookmarkEnd" => Some("bookmark"),
@@ -1147,8 +1554,8 @@ impl WordDocument {
         }
         let boundary_nodes: HashSet<_> = boundary.iter().map(|(node, _)| *node).collect();
         let mut replaced = Vec::new();
-        for index in block.start..=block.end {
-            ranges(paragraph(index)?, &mut replaced);
+        for index in block.start..=block.end - usize::from(closed) {
+            ranges(line(index)?, &mut replaced);
         }
         let removed: Vec<_> = replaced
             .iter()
@@ -1174,6 +1581,25 @@ impl WordDocument {
         Ok(locked)
     }
 
+    /// Whether a block's field is locked (⌘F11), which updates leave alone.
+    pub fn is_field_block_locked(&self, block: &FieldBlock) -> bool {
+        let Some(paragraph) = self
+            .raw_document
+            .as_ref()
+            .zip(self.paragraph(block.start).and_then(|start| start.node_id))
+            .and_then(|(raw, id)| raw.element(id))
+        else {
+            return false;
+        };
+        let mut locked = None;
+        Self::visit_field_markers(paragraph, &mut |marker| {
+            if let FieldMarker::Begin(_, lock) = marker {
+                locked.get_or_insert(lock);
+            }
+        });
+        locked == Some(true)
+    }
+
     /// Inserts a field block after a top-level body paragraph: the field
     /// opens in the first line and closes in the last. Returns the caret at
     /// the end of the block.
@@ -1183,15 +1609,10 @@ impl WordDocument {
         instruction: &str,
         lines: &[FieldBlockLine],
     ) -> Result<SelectionRange, String> {
-        let body_index = match self.paragraph_surfaces.get(after_paragraph) {
-            Some(ParagraphSurface::Body { path }) => match path.as_slice() {
-                [PathEntry::Element(index)] => index + 1,
-                _ => return Err("blocks go after top-level body paragraphs".to_string()),
-            },
-            None if self.paragraph_count() == 0 => 0,
-            _ => return Err("blocks go after top-level body paragraphs".to_string()),
-        };
-        self.insert_field_block_at(body_index, instruction, lines, None, None)
+        let slot = self.block_slot_after(after_paragraph)?;
+        self.recording_new_blocks(slot.body_index, |document| {
+            document.insert_field_block_at(slot, instruction, lines)
+        })
     }
 
     /// Replaces a field block's paragraphs with new ones under a new
@@ -1205,6 +1626,7 @@ impl WordDocument {
         let instruction = Self::validate_field_block_instruction(instruction)?;
         Self::validate_field_block_lines(lines)?;
         self.validate_field_block(block)?;
+        let block = &self.lift_field_block(block)?;
         let prefix_bytes = if lines.len() <= 1 {
             let raw = self.raw_document.as_ref().unwrap();
             let first = raw
@@ -1227,16 +1649,9 @@ impl WordDocument {
         } else {
             0
         };
-        let selection =
-            self.replace_field_block_content(block, |document, start, location, tab_twips| {
-                document.insert_field_block_at(
-                    start,
-                    instruction,
-                    lines,
-                    Some(location),
-                    Some(tab_twips),
-                )
-            })?;
+        let selection = self.replace_field_block_content(block, |document, slot| {
+            document.insert_field_block_at(slot, instruction, lines)
+        })?;
         let mut caret = self.rendered_to_model_text_position(selection.focus);
         caret.offset += prefix_bytes;
         Ok(SelectionRange::collapsed(
@@ -1250,9 +1665,13 @@ impl WordDocument {
     pub(super) fn replace_field_block_content<T>(
         &mut self,
         block: &FieldBlock,
-        insert: impl FnOnce(&mut Self, usize, (XmlNodeId, usize), i64) -> Result<T, String>,
+        insert: impl FnOnce(&mut Self, FieldBlockSlot) -> Result<T, String>,
     ) -> Result<T, String> {
         self.validate_field_block(block)?;
+        let block = &self.lift_field_block(block)?;
+        // A last paragraph that only closes the field stays as it is.
+        let closed = self.field_block_closes_in_next_paragraph(block);
+        let block_end = block.end - usize::from(closed);
         let raw = self
             .raw_document
             .as_ref()
@@ -1261,7 +1680,7 @@ impl WordDocument {
             .element(self.paragraph(block.start).unwrap().node_id.unwrap())
             .unwrap();
         let last = raw
-            .element(self.paragraph(block.end).unwrap().node_id.unwrap())
+            .element(self.paragraph(block_end).unwrap().node_id.unwrap())
             .unwrap();
         let mut depth = 0usize;
         let mut begin = None;
@@ -1287,7 +1706,11 @@ impl WordDocument {
             });
         }
         let prefix = Self::field_boundary_content(raw, first, begin.unwrap(), true)?;
-        let suffix = Self::field_boundary_content(raw, last, end_marker.unwrap(), false)?;
+        let suffix = if closed {
+            Vec::new()
+        } else {
+            Self::field_boundary_content(raw, last, end_marker.unwrap(), false)?
+        };
         let first_properties = first
             .children
             .iter()
@@ -1309,15 +1732,16 @@ impl WordDocument {
             };
         let start = body_element(self, block.start)
             .ok_or_else(|| "the field's first paragraph is unavailable".to_string())?;
-        let end = body_element(self, block.end)
+        let end = body_element(self, block_end)
             .ok_or_else(|| "the field's last paragraph is unavailable".to_string())?;
-        let location = self.field_block_xml_location(block.start, block.end)?;
-        let ending = self.paragraph(block.end).unwrap();
+        let location = self.field_block_xml_location(block.start, block_end)?;
+        let ending = self.paragraph(block_end).unwrap();
         let section = ending.properties.as_ref().and_then(|p| p.section.clone());
         let raw_section = self.raw_document.as_ref().and_then(|raw| {
             Self::paragraph_section_properties_id(raw, ending.node_id?)
                 .and_then(|id| raw.element(id).cloned())
         });
+        let inserted = insertion_around(raw, begin.unwrap());
         // Resolve the original section before removing its terminating break.
         let tab_twips = self.field_tab_position_twips_at(start);
         let mut reserved_bookmarks: Vec<_> = self
@@ -1342,7 +1766,18 @@ impl WordDocument {
             bookmark.end_paragraph = remaining;
         }
         document.bookmarks.extend(reserved_bookmarks);
-        let result = insert(self, start, location, tab_twips)?;
+        let slot = FieldBlockSlot {
+            body_index: start,
+            location: Some(location),
+            tab_twips,
+            closed,
+        };
+        let result = insert(self, slot)?;
+        // The new result of a table still to be accepted is as new as it.
+        if let Some(mark) = &inserted {
+            let count = self.body_element_count() - remaining;
+            self.mark_inserted_blocks(start, count, mark)?;
+        }
         let body = self
             .document_mut()
             .and_then(|doc| doc.body.as_mut())
@@ -1491,14 +1926,9 @@ impl WordDocument {
             if let Some((parent, first, last)) = sibling_range {
                 raw.remove_child_nodes(parent, &(first..=last).collect::<Vec<_>>())
                     .map_err(|error| error.to_string())?;
-            } else if let Some(body_id) = Self::find_body_element_id(raw) {
-                let first = Self::body_child_insert_index(raw, body_id, start);
-                let last = Self::body_child_insert_index(raw, body_id, end);
-                if let (Some(first), Some(last)) = (first, last) {
-                    let indices: Vec<usize> = (first..=last).collect();
-                    raw.remove_child_nodes(body_id, &indices)
-                        .map_err(|error| error.to_string())?;
-                }
+            } else if let Some((body_id, indices)) = Self::body_children_of(raw, start, end) {
+                raw.remove_child_nodes(body_id, &indices)
+                    .map_err(|error| error.to_string())?;
             } else {
                 for node_id in node_ids.into_iter().flatten() {
                     if let Some(path) = raw.path(node_id) {
@@ -1535,13 +1965,267 @@ impl WordDocument {
 
     fn insert_field_block_at(
         &mut self,
-        body_index: usize,
+        slot: FieldBlockSlot,
         instruction: &str,
         lines: &[FieldBlockLine],
-        location: Option<(XmlNodeId, usize)>,
-        tab_twips: Option<i64>,
     ) -> Result<SelectionRange, String> {
         let instruction = Self::validate_field_block_instruction(instruction)?;
+        self.insert_lines_at(slot, Some(instruction), lines)
+    }
+
+    /// `line` in the document's own built-in style: its id is looked up by
+    /// the style's name and the style is added when the document has none.
+    /// The style then sets the indents and weight the line would have had
+    /// directly, as in Word's result.
+    fn in_reference_style(&mut self, line: &FieldBlockLine) -> FieldBlockLine {
+        let mut line = line.clone();
+        let Some(id) = line.style.as_deref() else {
+            return line;
+        };
+        if id == "Bibliography" {
+            line.style = self
+                .styles_part
+                .as_ref()
+                .and_then(|styles| styles.resolve_paragraph_style_id(id))
+                .map(str::to_string);
+        } else if id == "Heading1" {
+            if let Some(own) = self.ensure_builtin_paragraph_style("heading 1") {
+                line.style = Some(own);
+            }
+        } else if let Some(own) =
+            ReferenceStyle::from_western_id(id).and_then(|style| self.ensure_reference_style(style))
+        {
+            line = FieldBlockLine {
+                style: Some(own),
+                indent: 0.0,
+                hanging: 0.0,
+                bold: false,
+                space_before: 0.0,
+                ..line
+            };
+        }
+        line
+    }
+
+    /// Plain paragraphs after a top-level body paragraph, set as a field
+    /// block's lines are: a heading over one. Returns the caret at the end
+    /// of the last.
+    pub fn insert_lines(
+        &mut self,
+        after_paragraph: usize,
+        lines: &[FieldBlockLine],
+    ) -> Result<SelectionRange, String> {
+        let slot = self.block_slot_after(after_paragraph)?;
+        self.insert_new_lines_at(slot, lines)
+    }
+
+    fn insert_new_lines_at(
+        &mut self,
+        slot: FieldBlockSlot,
+        lines: &[FieldBlockLine],
+    ) -> Result<SelectionRange, String> {
+        self.recording_new_blocks(slot.body_index, |document| {
+            document.insert_lines_at(slot, None, lines)
+        })
+    }
+
+    /// A paragraph that can take section breaks where a block after
+    /// `after_paragraph` goes: that one, or a new empty one after the control
+    /// around it that takes no new paragraphs.
+    // The renderer-free document crate has no caller.
+    #[allow(dead_code)]
+    pub(crate) fn paragraph_for_sections_after(
+        &mut self,
+        after_paragraph: usize,
+    ) -> Result<usize, String> {
+        let Some(element) = self.element_in_refusing_control(after_paragraph) else {
+            return Ok(after_paragraph);
+        };
+        let slot = self.block_slot_beside(element);
+        let added = self.insert_new_lines_at(slot, &[FieldBlockLine::default()])?;
+        Ok(added.normalized().0.paragraph)
+    }
+
+    /// Leaves a paragraph nothing of its own but the section it ends: the
+    /// empty ones a section break splits off a heading are not headings.
+    // The renderer-free document crate has no caller.
+    #[allow(dead_code)]
+    pub(crate) fn clear_paragraph_formatting(&mut self, surface: usize) {
+        let Some(paragraph) = self.paragraph_mut(surface) else {
+            return;
+        };
+        // Its section break stays, and the record of who added the paragraph.
+        let old = paragraph.properties.take().unwrap_or_default();
+        paragraph.properties = Some(ParagraphProperties {
+            section: old.section,
+            mark_revision: old.mark_revision,
+            ..ParagraphProperties::default()
+        });
+        let node = paragraph.node_id;
+        let mut filled = paragraph.clone();
+        self.fill_load_defaults(&mut filled);
+        if let Some(paragraph) = self.paragraph_mut(surface) {
+            *paragraph = filled;
+        }
+        let is_recorded = self.revision_session().is_some();
+        let element = node.and_then(|id| self.raw_document.as_mut()?.element_mut(id));
+        for child in element.into_iter().flat_map(|e| e.children.iter_mut()) {
+            if let XmlNode::Element(properties) = child {
+                if properties.name == "w:pPr" {
+                    properties.children.retain_mut(|node| match node {
+                        XmlNode::Element(e) if e.name == "w:rPr" => {
+                            e.children.retain(|node| {
+                                matches!(node, XmlNode::Element(e)
+                                    if matches!(e.name.as_str(), "w:ins" | "w:del"))
+                            });
+                            !e.children.is_empty()
+                        }
+                        // A rejection still gives back what a recorded
+                        // change says was there.
+                        XmlNode::Element(e) => {
+                            e.name == "w:sectPr" || (is_recorded && e.name == "w:pPrChange")
+                        }
+                        _ => false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The outermost content control around a body element that takes no new
+    /// paragraphs: one that is locked, bound to data or not rich text.
+    pub(super) fn control_refusing_blocks(&self, element: usize) -> Option<XmlNodeId> {
+        let raw = self.raw_document.as_ref()?;
+        let path = raw.path(self.body_element_id(element)?)?;
+        let mut ancestor = raw.root();
+        for &position in path.as_slice() {
+            if !super::content_controls::holds_paragraphs(ancestor) {
+                return Some(ancestor.id);
+            }
+            let XmlNode::Element(child) = ancestor.children.get(position)? else {
+                return None;
+            };
+            ancestor = child;
+        }
+        None
+    }
+
+    /// The body element holding `paragraph`, a table counting for what is in
+    /// it, when a control around that element takes no new paragraphs.
+    fn element_in_refusing_control(&self, paragraph: usize) -> Option<usize> {
+        let element = Self::surface_body_element(self.paragraph_surfaces.get(paragraph)?)?;
+        self.control_refusing_blocks(element).map(|_| element)
+    }
+
+    fn body_element_id(&self, element: usize) -> Option<XmlNodeId> {
+        match self
+            .document
+            .as_ref()?
+            .body
+            .as_ref()?
+            .elements
+            .get(element)?
+        {
+            BodyElement::Paragraph(paragraph) => paragraph.node_id,
+            BodyElement::Table(table) => table.node_id,
+            BodyElement::Math(_) => None,
+        }
+    }
+
+    /// Where a new block goes beside a body element, before it or after it,
+    /// in the body and in the XML the element is in. A control that takes no
+    /// new paragraphs keeps its content: the block goes beside the control.
+    pub(super) fn block_place(
+        &self,
+        element: usize,
+        after: bool,
+    ) -> (usize, Option<(XmlNodeId, usize)>) {
+        let beside = element + usize::from(after);
+        let place = || {
+            let raw = self.raw_document.as_ref()?;
+            let control = self.control_refusing_blocks(element);
+            let node = control.or_else(|| self.body_element_id(element))?;
+            let beside = match control {
+                None => beside,
+                Some(control) => {
+                    let control = raw.path(control)?;
+                    let inside = |element: &usize| {
+                        self.body_element_id(*element)
+                            .and_then(|id| raw.path(id))
+                            .is_some_and(|path| path.as_slice().starts_with(control.as_slice()))
+                    };
+                    if after {
+                        (element..).take_while(inside).last()? + 1
+                    } else {
+                        (0..=element).rev().take_while(inside).last()?
+                    }
+                }
+            };
+            let (parent, position) = raw.parent_with_child_position(node)?;
+            // The end of a range that ends with the element stays beside it.
+            let ends = |node: &XmlNode| {
+                matches!(node, XmlNode::Element(node)
+                    if super::table_wrappers::range_key(node).is_some_and(|(_, start, _)| !start))
+            };
+            let behind = parent.children[position + 1..]
+                .iter()
+                .take_while(|node| ends(node));
+            let position = if after {
+                position + 1 + behind.count()
+            } else {
+                position
+            };
+            Some((beside, (parent.id, position)))
+        };
+        match place() {
+            Some((beside, location)) => (beside, Some(location)),
+            None => (beside, None),
+        }
+    }
+
+    /// The place right after a top-level body paragraph.
+    fn block_slot_after(&self, after_paragraph: usize) -> Result<FieldBlockSlot, String> {
+        match self.top_level_body_index(after_paragraph) {
+            Some(element) => Ok(self.block_slot_beside(element)),
+            None if self.paragraph_count() == 0 => Ok(self.block_slot(0, None)),
+            None => Err("blocks go after top-level body paragraphs".to_string()),
+        }
+    }
+
+    /// The place after a body element, or after the control around it that
+    /// takes no new paragraphs.
+    fn block_slot_beside(&self, element: usize) -> FieldBlockSlot {
+        let (body_index, location) = self.block_place(element, true);
+        self.block_slot(body_index, location)
+    }
+
+    fn block_slot(
+        &self,
+        body_index: usize,
+        location: Option<(XmlNodeId, usize)>,
+    ) -> FieldBlockSlot {
+        FieldBlockSlot {
+            body_index,
+            location,
+            tab_twips: self.field_tab_position_twips_at(body_index),
+            closed: false,
+        }
+    }
+
+    /// Inserts `lines` as top-level paragraphs, the result of a field with
+    /// `instruction` when there is one.
+    fn insert_lines_at(
+        &mut self,
+        slot: FieldBlockSlot,
+        instruction: Option<&str>,
+        lines: &[FieldBlockLine],
+    ) -> Result<SelectionRange, String> {
+        let FieldBlockSlot {
+            body_index,
+            location,
+            tab_twips,
+            closed,
+        } = slot;
         Self::validate_field_block_lines(lines)?;
         // An empty result still needs a paragraph to hold the field.
         let placeholder = [FieldBlockLine::default()];
@@ -1550,55 +2234,16 @@ impl WordDocument {
         } else {
             lines
         };
-        let tab_twips = tab_twips.unwrap_or_else(|| self.field_tab_position_twips_at(body_index));
-        let tab_points = tab_twips as f32 / 20.0;
-        let mut model_paragraphs = Vec::with_capacity(lines.len());
+        let lines: Vec<FieldBlockLine> = lines
+            .iter()
+            .map(|line| self.in_reference_style(line))
+            .collect();
         let mut xml = String::from(
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
         );
         for (index, line) in lines.iter().enumerate() {
             let leader = line.leader.as_deref().unwrap_or("dot");
             let tabbed = line.page.is_some() && line.separator.is_none();
-            let run_properties = line.bold.then(|| RunProperties {
-                bold: Some(true),
-                ..RunProperties::default()
-            });
-            let mut runs = vec![blank_run(&line.text)];
-            runs[0].properties = run_properties.clone();
-            if let Some(page) = &line.page {
-                runs.push(blank_run(line.separator.as_deref().unwrap_or("\t")));
-                runs.push(blank_run(page));
-            }
-            let indent = (line.indent != 0.0 || line.hanging != 0.0).then(|| Indent {
-                left: Some(line.indent),
-                hanging: (line.hanging != 0.0).then_some(line.hanging),
-                ..Indent::default()
-            });
-            model_paragraphs.push(Paragraph {
-                runs,
-                properties: Some(ParagraphProperties {
-                    style: line.style.as_deref().map(Rc::from),
-                    alignment: line.centered.then(|| Rc::from("center")),
-                    indent,
-                    spacing: (line.space_before != 0.0).then(|| Spacing {
-                        before: Some(line.space_before),
-                        ..Spacing::default()
-                    }),
-                    tabs: if tabbed {
-                        vec![TabStop {
-                            kind: Some("right".to_string()),
-                            position: Some(tab_points),
-                            leader: Some(leader.to_string()),
-                        }]
-                    } else {
-                        Vec::new()
-                    },
-                    ..ParagraphProperties::default()
-                }),
-                node_id: None,
-                comment_ranges: Vec::new(),
-                comment_markers: Vec::new(),
-            });
             let mut properties = String::new();
             if let Some(style) = &line.style {
                 properties.push_str(&format!("<w:pStyle w:val=\"{}\"/>", xml_escape_attr(style)));
@@ -1628,17 +2273,19 @@ impl WordDocument {
             if line.centered {
                 properties.push_str("<w:jc w:val=\"center\"/>");
             }
-            let begin = if index == 0 {
-                format!(
+            let begin = match instruction.filter(|_| index == 0) {
+                Some(instruction) => format!(
                     "<w:r><w:fldChar w:fldCharType=\"begin\" w:dirty=\"true\"/></w:r>\
                      <w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r>\
                      <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
-                    xml_escape_text(instruction)
-                )
-            } else {
-                String::new()
+                    xml_escape_text(instruction).replace(
+                        '\t',
+                        "</w:instrText><w:tab/><w:instrText xml:space=\"preserve\">"
+                    )
+                ),
+                None => String::new(),
             };
-            let end = if index + 1 == lines.len() {
+            let end = if instruction.is_some() && index + 1 == lines.len() && !closed {
                 "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
             } else {
                 ""
@@ -1668,6 +2315,10 @@ impl WordDocument {
         xml.push_str("</w:body></w:document>");
         let raw_paragraphs = Self::parse_body_paragraph_nodes(&xml)?;
         if raw_paragraphs.len() != lines.len() {
+            return Err("failed to build the field's paragraphs".to_string());
+        }
+        let model_paragraphs = self.read_generated_paragraphs(&xml)?;
+        if model_paragraphs.len() != lines.len() {
             return Err("failed to build the field's paragraphs".to_string());
         }
         let count = lines.len();
@@ -1710,6 +2361,11 @@ impl WordDocument {
             }
         }
         self.rebuild_paragraph_surfaces();
+        for element in body_index..body_index + count {
+            if let Some(index) = self.bookmark_surface_index(element) {
+                self.name_runs(index);
+            }
+        }
         let last = self
             .bookmark_surface_index(body_index + count - 1)
             .ok_or_else(|| "the inserted paragraphs are unavailable".to_string())?;
@@ -1724,7 +2380,8 @@ impl WordDocument {
 
     fn validate_field_block_instruction(instruction: &str) -> Result<&str, String> {
         let instruction = instruction.trim();
-        if instruction.is_empty() || !instruction.chars().all(Self::is_printable_xml_character) {
+        let allowed = |ch| ch == '\t' || Self::is_printable_xml_character(ch);
+        if instruction.is_empty() || !instruction.chars().all(allowed) {
             return Err("the field needs a printable instruction".to_string());
         }
         Ok(instruction)
@@ -1752,6 +2409,28 @@ impl WordDocument {
     }
 
     // ---- moving top-level blocks ------------------------------------------
+
+    /// The body and the children of its XML that hold the blocks `start..=end`
+    /// and no others.
+    fn body_children_of(
+        raw: &DocxXmlDocument,
+        start: usize,
+        end: usize,
+    ) -> Option<(XmlNodeId, Vec<usize>)> {
+        let body_id = Self::find_body_element_id(raw)?;
+        let first = Self::body_child_insert_index(raw, body_id, start)?;
+        let children = &raw.element(body_id)?.children;
+        let mut missing = end + 1 - start;
+        let mut indices = Vec::new();
+        for (index, child) in children.iter().enumerate().skip(first) {
+            missing = missing.checked_sub(Self::body_block_count(child))?;
+            indices.push(index);
+            if missing == 0 {
+                return Some((body_id, indices));
+            }
+        }
+        None
+    }
 
     /// Moves top-level body elements `start..=end` to stand before element
     /// `before` (counted before the move; the body's length puts them
@@ -1795,13 +2474,11 @@ impl WordDocument {
         if let Some(raw) = self.raw_document.as_mut() {
             let body_id = Self::find_body_element_id(raw)
                 .ok_or_else(|| "failed to find w:body in raw xml".to_string())?;
-            let first = Self::body_child_insert_index(raw, body_id, start)
-                .ok_or_else(|| "the blocks' XML is unavailable".to_string())?;
-            let last = Self::body_child_insert_index(raw, body_id, end)
-                .ok_or_else(|| "the blocks' XML is unavailable".to_string())?;
+            let (_, indices) = Self::body_children_of(raw, start, end)
+                .ok_or_else(|| "the blocks are part of a content control".to_string())?;
+            let last = indices[indices.len() - 1];
             let target = Self::body_child_insert_index(raw, body_id, before)
                 .ok_or_else(|| "the destination's XML is unavailable".to_string())?;
-            let indices: Vec<usize> = (first..=last).collect();
             let nodes = raw
                 .remove_child_nodes(body_id, &indices)
                 .map_err(|error| error.to_string())?;
@@ -2062,9 +2739,8 @@ impl WordDocument {
                     // loaded from a generated TOC. Formatted fragments of one
                     // result receive the number once, as the saved XML does.
                     let text = if continuation { "" } else { page.as_str() };
-                    if run.text != text || field.cached_text.is_some() {
-                        run.text = text.to_string();
-                        field.cached_text = None;
+                    if run.saved_result() != text || run.cached_display_text() != text {
+                        run.set_field_result(text);
                         paragraph_changed = true;
                         if !counted {
                             changed += 1;
@@ -2096,94 +2772,32 @@ impl WordDocument {
             Self::validate_field_text(text)?;
             Self::validate_field_text(page)?;
         }
-        let body_index = match self.paragraph_surfaces.get(after_paragraph) {
-            Some(ParagraphSurface::Body { path }) => match path.as_slice() {
-                [PathEntry::Element(index)] => index + 1,
-                _ => return Err("the contents go after top-level body paragraphs".to_string()),
-            },
-            _ => return Err("the contents go after top-level body paragraphs".to_string()),
+        let (body_index, location) = self
+            .top_level_body_index(after_paragraph)
+            .map(|element| self.block_place(element, true))
+            .ok_or_else(|| "the contents go after top-level body paragraphs".to_string())?;
+        let tab_twips = self.field_tab_position_twips_at(body_index) - 10;
+        let mut style_id = |style: ReferenceStyle| {
+            let id = self
+                .ensure_reference_style(style)
+                .unwrap_or_else(|| style.western_id());
+            xml_escape_attr(&id)
         };
-        let tab_twips = self.field_tab_position_twips_at(body_index);
-        let mut xml = String::from(
-            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
-        );
-        let mut model = Vec::new();
-        xml.push_str(&format!(
-            "<w:p><w:pPr><w:pStyle w:val=\"TOCHeading\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+        let mut paragraphs = format!(
+            "<w:p><w:pPr><w:pStyle w:val=\"{}\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            style_id(ReferenceStyle::TocHeading),
             xml_escape_text(heading)
-        ));
-        model.push(Paragraph {
-            runs: vec![blank_run(heading)],
-            properties: Some(ParagraphProperties {
-                style: Some(Rc::from("TOCHeading")),
-                ..ParagraphProperties::default()
-            }),
-            node_id: None,
-            comment_ranges: Vec::new(),
-            comment_markers: Vec::new(),
-        });
+        );
         for (level, text, page) in lines {
-            let style = format!("TOC{}", level.clamp(&1, &9));
-            xml.push_str(&format!(
-                "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/><w:tabs><w:tab w:val=\"right\" w:leader=\"{leader}\" w:pos=\"{tab_twips}\"/></w:tabs></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>{}</w:t></w:r></w:p>",
+            paragraphs.push_str(&format!(
+                "<w:p><w:pPr><w:pStyle w:val=\"{}\"/><w:tabs><w:tab w:val=\"right\" w:leader=\"{leader}\" w:pos=\"{tab_twips}\"/></w:tabs></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>{}</w:t></w:r></w:p>",
+                style_id(ReferenceStyle::Toc(*level)),
                 xml_escape_text(text),
                 xml_escape_text(page)
             ));
-            model.push(Paragraph {
-                runs: vec![blank_run(text), blank_run("\t"), blank_run(page)],
-                properties: Some(ParagraphProperties {
-                    style: Some(Rc::from(style.as_str())),
-                    tabs: vec![TabStop {
-                        kind: Some("right".to_string()),
-                        position: Some(tab_twips as f32 / 20.0),
-                        leader: Some(leader.to_string()),
-                    }],
-                    ..ParagraphProperties::default()
-                }),
-                node_id: None,
-                comment_ranges: Vec::new(),
-                comment_markers: Vec::new(),
-            });
         }
-        xml.push_str("</w:body></w:document>");
-        let raw_paragraphs = Self::parse_body_paragraph_nodes(&xml)?;
-        let count = model.len();
-        {
-            let document = self
-                .document_mut()
-                .ok_or_else(|| "document is unavailable".to_string())?;
-            let body = document
-                .body
-                .as_mut()
-                .ok_or_else(|| "document body is unavailable".to_string())?;
-            for (offset, paragraph) in model.into_iter().enumerate() {
-                body.elements
-                    .insert(body_index + offset, BodyElement::from_paragraph(paragraph));
-            }
-            for bookmark in &mut document.bookmarks {
-                if bookmark.start_paragraph >= body_index {
-                    bookmark.start_paragraph += count;
-                }
-                if bookmark.end_paragraph >= body_index {
-                    bookmark.end_paragraph += count;
-                }
-            }
-            Self::rebuild_section_ranges(document);
-        }
-        let inserted = self.insert_toc_xml(body_index, raw_paragraphs)?;
-        if let Some(body) = self
-            .document_mut()
-            .and_then(|document| document.body.as_mut())
-        {
-            for (offset, node_id) in inserted.into_iter().enumerate() {
-                if let Some(BodyElement::Paragraph(paragraph)) =
-                    body.elements.get_mut(body_index + offset)
-                {
-                    paragraph.node_id = node_id;
-                }
-            }
-        }
-        self.rebuild_paragraph_surfaces();
+        let count = self.insert_generated_paragraphs(body_index, location, &paragraphs, None)?;
+        self.record_inserted_blocks(body_index, count)?;
         let first = self
             .bookmark_surface_index(body_index + 1)
             .or_else(|| self.bookmark_surface_index(body_index))
@@ -2203,8 +2817,12 @@ impl WordDocument {
         anchor: usize,
         options: &CaptionOptions,
     ) -> Result<SelectionRange, String> {
-        let caret =
-            self.insert_caption_after_paragraph(anchor, &options.label, &options.description)?;
+        let caret = self.insert_caption_paragraph(
+            anchor,
+            &options.label,
+            &options.description,
+            options.above,
+        )?;
         let caption = caret.focus.paragraph;
         let label = options.label.trim().to_string();
         // Rebuild the caption's runs from the plain one: label, chapter,
@@ -2228,7 +2846,11 @@ impl WordDocument {
             })
             .ok_or_else(|| "the caption has no number".to_string())?;
         let mut seq = model.runs[seq_index].clone();
-        let rest: Vec<Run> = model.runs[seq_index + 1..].to_vec();
+        let rest: Vec<Run> = model.runs[seq_index + 1..]
+            .iter()
+            .skip_while(|run| run.field.as_ref().is_some_and(|field| field.continues))
+            .cloned()
+            .collect();
         if let Some(RunFieldKind::Seq {
             number_format,
             restart_after_heading,
@@ -2255,15 +2877,12 @@ impl WordDocument {
         }
         if let Some((level, separator, number)) = &options.chapter {
             let mut chapter = piece(number);
-            chapter.field = Some(RunField {
-                word_mac_body_result: None,
-                kind: RunFieldKind::Unsupported {
+            chapter.field = Some(
+                RunField::new(RunFieldKind::Unsupported {
                     instruction: format!("STYLEREF {level} \\s"),
-                },
-                cached_text: Some(number.clone()),
-                source_field_id: None,
-                resolved_value: Some(number.clone()),
-            });
+                })
+                .with_resolved_value(Some(number.clone())),
+            );
             runs.push(chapter);
             runs.push(piece(separator));
         }
@@ -2285,31 +2904,17 @@ impl WordDocument {
             raw.rebuild_index_for_subtree(paragraph_id);
         }
         self.sync_paragraph_text_preserving_drawings(caption);
-        if options.above {
-            // Below is where it went; above is one paragraph up.
-            let element =
-                |document: &Self, surface: usize| match document.paragraph_surfaces.get(surface) {
-                    Some(ParagraphSurface::Body { path }) => match path.as_slice() {
-                        [PathEntry::Element(index)] => Some(*index),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-            let caption_element =
-                element(self, caption).ok_or_else(|| "the caption is unavailable".to_string())?;
-            let anchor_element =
-                element(self, anchor).ok_or_else(|| "the anchor is unavailable".to_string())?;
-            self.move_body_elements(caption_element, caption_element, anchor_element)?;
-        }
         if let Some(document) = self.document_mut() {
             document.resolve_structural_fields();
         }
+        self.save_caption_numbers();
         let caption = (0..self.paragraph_count())
             .find(|&index| {
                 self.paragraph(index)
                     .is_some_and(|paragraph| paragraph.node_id == paragraph_id)
             })
             .unwrap_or(caption);
+        self.record_inserted_caption(caption)?;
         let end = self.paragraph(caption).map(paragraph_text_len).unwrap_or(0);
         Ok(SelectionRange::collapsed(
             self.model_to_rendered_text_position(TextPosition::new(caption, end)),

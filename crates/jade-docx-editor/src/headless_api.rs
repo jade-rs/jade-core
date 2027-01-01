@@ -7,9 +7,11 @@ use crate::commands::apply_superscript::ApplySuperscriptCommand;
 use crate::commands::apply_underline::ApplyUnderlineCommand;
 use crate::commands::change_case::ChangeCaseCommand;
 use crate::commands::clear_formatting::ClearFormattingCommand;
+use crate::commands::cut_field::cut_by;
 use crate::commands::delete_object::DeleteObjectCommand;
 use crate::commands::delete_table::DeleteTableCommand;
 use crate::commands::delete_text::{DeleteDirection, DeleteTextRunCommand};
+use crate::commands::emptied_bookmarks::WatchedBookmarks;
 use crate::commands::insert_blank_page::InsertBlankPageCommand;
 use crate::commands::insert_caption::InsertCaptionCommand;
 use crate::commands::insert_citation::{
@@ -29,8 +31,9 @@ use crate::commands::insert_paragraph_break::InsertParagraphBreaksCommand;
 use crate::commands::insert_section_break::InsertSectionBreakCommand;
 use crate::commands::insert_shape::InsertShapeCommand;
 use crate::commands::insert_table::InsertTableCommand;
-use crate::commands::insert_text::InsertTextCommand;
+use crate::commands::insert_text::{sibling_story_paragraphs, InsertTextCommand};
 use crate::commands::insert_toc::{InsertTableOfContentsCommand, UpdateTableOfContentsCommand};
+use crate::commands::keep_selected;
 use crate::commands::merge_table_cells::{MergeTableCellsCommand, TableCellSelection};
 use crate::commands::replace_equation::ReplaceEquationCommand;
 use crate::commands::replace_in_paragraph::ReplaceInParagraphCommand;
@@ -67,6 +70,7 @@ use crate::commands::set_typography::{
     SetJapaneseTypographyCommand, SetParagraphTypographyCommand,
 };
 use crate::commands::set_watermark::SetWatermarkCommand;
+use crate::commands::shown_result::{end_of_result, text_in_result, ShownResult};
 use crate::commands::snapshot_edit::{EditScope, PackageSnapshotCommand, SnapshotEditCommand};
 use crate::commands::split_table::SplitTableCommand;
 use crate::commands::table_structure::{TableStructureCommand, TableStructureOp};
@@ -81,6 +85,9 @@ use crate::legal_structure::{
     is_ascii_or_full_width_digit, ChunkOptions, ParagraphInput,
 };
 use crate::numbering::{MultilevelListPreset, NumberingCounter, NumberingIndent, NumberingLevel};
+use crate::word_document::table_property_revisions::{
+    is_equation_change, property_change_place, Nth,
+};
 use crate::word_document::{
     AddCommentRequest, BorderEdgeSpec, CitationSourceInfo, CoverPageParagraphSpec,
     DocumentProtectionInfo, DocumentThemeSpec, EquationPlacement, FloatingObjectKind,
@@ -97,17 +104,18 @@ use jade_docx_headless_api::{
     HeadlessOutlineItem, HeadlessPageSetupSnapshot, HeadlessParagraphIndent,
     HeadlessParagraphSnapshot, HeadlessParagraphSpacing, HeadlessParagraphText,
     HeadlessProtectedCommentRange, HeadlessQuery, HeadlessQueryRequest, HeadlessQueryResponse,
-    HeadlessQueryResult, HeadlessRevisionKindFilter, HeadlessRevisionSnapshot,
-    HeadlessRevisionTarget, HeadlessRunSnapshot, HeadlessRunStyle, HeadlessSearchMatch,
-    HeadlessSectionBreakType, HeadlessShapeKind, HeadlessStyleKindFilter, HeadlessStyleSnapshot,
-    HeadlessTableCellDeleteDirection, HeadlessTableCellInsertDirection, HeadlessTableCellSelection,
-    HeadlessTableCellSnapshot, HeadlessTableColumnDetailSnapshot, HeadlessTableColumnSnapshot,
-    HeadlessTableFitMode, HeadlessTableRowSnapshot, HeadlessTableSnapshot,
-    HeadlessTableTextWrapping,
+    HeadlessQueryResult, HeadlessRevisionChange, HeadlessRevisionKindFilter,
+    HeadlessRevisionSnapshot, HeadlessRevisionTarget, HeadlessRunSnapshot, HeadlessRunStyle,
+    HeadlessSearchMatch, HeadlessSectionBreakType, HeadlessShapeKind, HeadlessStyleKindFilter,
+    HeadlessStyleSnapshot, HeadlessTableCellDeleteDirection, HeadlessTableCellInsertDirection,
+    HeadlessTableCellSelection, HeadlessTableCellSnapshot, HeadlessTableColumnDetailSnapshot,
+    HeadlessTableColumnSnapshot, HeadlessTableFitMode, HeadlessTableRowSnapshot,
+    HeadlessTableSnapshot, HeadlessTableTextWrapping,
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use jade_docx_reader::docx_xml::{XmlElement, XmlNode};
 use jade_docx_reader::styles::StyleDefinition;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -351,6 +359,221 @@ fn table_scope(document: &WordDocument, table_order_index: usize) -> EditScope {
         .map_or(EditScope::Document, EditScope::BodyElement)
 }
 
+/// Where a batch that types on from `command` puts its next text. The caret can
+/// be elsewhere: behind the note marks that open the paragraph, or past the
+/// notes listed between a paragraph and the one a break starts.
+fn caret_expected_after(command: &HeadlessCommand) -> Option<TextPosition> {
+    match command {
+        HeadlessCommand::InsertText {
+            paragraph,
+            offset,
+            text,
+        } => Some(TextPosition::new(*paragraph, offset + text.len())),
+        HeadlessCommand::InsertParagraphBreak {
+            paragraph, count, ..
+        } => Some(TextPosition::new(paragraph + (*count).max(1), 0)),
+        _ => None,
+    }
+}
+
+/// The format of the first text in `range`, or of the text before it.
+fn format_of_replaced(word_doc: &WordDocument, range: SelectionRange) -> Option<RunProperties> {
+    let (start, end) = range.normalized();
+    let (start, end) = (
+        word_doc.rendered_to_model_text_position(start),
+        word_doc.rendered_to_model_text_position(end),
+    );
+    let mut before = None;
+    for index in start.paragraph..=end.paragraph {
+        let mut offset = 0;
+        for run in word_doc.paragraph(index).map_or(&[][..], |p| &p.runs) {
+            if run.text.is_empty() || !word_doc.paragraphs_share_a_story(start.paragraph, index) {
+                continue;
+            }
+            let at = TextPosition::new(index, offset);
+            offset += run.text.len();
+            if at >= end {
+                break;
+            }
+            before = Some(run);
+            if TextPosition::new(index, offset) > start {
+                return run.properties.clone();
+            }
+        }
+    }
+    before.and_then(|run| run.properties.clone())
+}
+
+/// `command` at the caret, if it is written for the place the command before
+/// it was `expected` to leave the caret at.
+fn typed_on<'a>(
+    command: &'a HeadlessCommand,
+    expected: Option<TextPosition>,
+    selection: Option<SelectionRange>,
+) -> std::borrow::Cow<'a, HeadlessCommand> {
+    let mut command = std::borrow::Cow::Borrowed(command);
+    if let (
+        HeadlessCommand::InsertText {
+            paragraph, offset, ..
+        }
+        | HeadlessCommand::InsertParagraphBreak {
+            paragraph, offset, ..
+        },
+        Some(expected),
+        Some(SelectionRange { focus: caret, .. }),
+    ) = (&*command, expected, selection)
+    {
+        if expected == TextPosition::new(*paragraph, *offset) && caret != expected {
+            if let HeadlessCommand::InsertText {
+                paragraph, offset, ..
+            }
+            | HeadlessCommand::InsertParagraphBreak {
+                paragraph, offset, ..
+            } = command.to_mut()
+            {
+                (*paragraph, *offset) = (caret.paragraph, caret.offset);
+            }
+        }
+    }
+    command
+}
+
+/// Looks at the bookmarks `command` can take the text of, and opens the undo
+/// step that taking them belongs to. Close it with
+/// [`remove_emptied_bookmarks`].
+fn watch_bookmarks(
+    word_doc: &WordDocument,
+    command_executor: &mut CommandExecutor,
+    command: &HeadlessCommand,
+) -> Option<WatchedBookmarks> {
+    let watched = match command {
+        HeadlessCommand::ReplaceRange {
+            start_paragraph: start,
+            start_offset,
+            end_paragraph: end,
+            end_offset,
+            ..
+        } if (start, start_offset) != (end, end_offset) => {
+            if start == end {
+                WatchedBookmarks::before(word_doc, Some(*start..=*start), None)
+            } else {
+                let range = range_from_bounds(*start, *start_offset, *end, *end_offset);
+                // Tracked, the text stays until the deletion is accepted.
+                let replaced = (word_doc.revision_session().is_none()
+                    && word_doc.table_cell_rectangle(range).is_none())
+                .then_some(range);
+                WatchedBookmarks::before(word_doc, None, replaced)
+            }
+        }
+        HeadlessCommand::DeleteText {
+            paragraph, count, ..
+        } => {
+            let near = paragraph.saturating_sub(1)..=paragraph + 1;
+            WatchedBookmarks::before(word_doc, (*count <= 1).then_some(near), None)
+        }
+        HeadlessCommand::AcceptRevisions { .. } | HeadlessCommand::RejectRevisions { .. } => {
+            WatchedBookmarks::before(word_doc, None, None)
+        }
+        _ => None,
+    };
+    if watched.is_some() {
+        command_executor.begin_group();
+    }
+    watched
+}
+
+fn remove_emptied_bookmarks(
+    word_doc: &mut WordDocument,
+    command_executor: &mut CommandExecutor,
+    selection: &mut Option<SelectionRange>,
+    index: usize,
+    watched: Option<WatchedBookmarks>,
+) -> Result<(), HeadlessApiApplyError> {
+    let Some(watched) = watched else {
+        return Ok(());
+    };
+    let removed = match watched.emptied(word_doc) {
+        Some(command) => command_executor.execute(
+            Box::new(command),
+            &mut CommandContext::new(word_doc, selection),
+        ),
+        None => Ok(()),
+    };
+    command_executor.end_group();
+    removed.map_err(|source| HeadlessApiApplyError::Command { index, source })
+}
+
+/// `command` with its offsets out of the units of a line (see
+/// [`WordDocument::range_outside_units`]). A caret deletes the unit it was in.
+fn outside_units<'a>(
+    word_doc: &WordDocument,
+    command: &'a HeadlessCommand,
+) -> std::borrow::Cow<'a, HeadlessCommand> {
+    let mut command = std::borrow::Cow::Borrowed(command);
+    let caret = |paragraph: usize, offset: usize| {
+        let caret = SelectionRange::collapsed(TextPosition::new(paragraph, offset));
+        Some(word_doc.range_outside_units(caret).focus.offset).filter(|&at| at != offset)
+    };
+    match &*command {
+        HeadlessCommand::InsertText {
+            paragraph, offset, ..
+        }
+        | HeadlessCommand::InsertParagraphBreak {
+            paragraph, offset, ..
+        } => {
+            if let Some(at) = caret(*paragraph, *offset) {
+                if let HeadlessCommand::InsertText { offset, .. }
+                | HeadlessCommand::InsertParagraphBreak { offset, .. } = command.to_mut()
+                {
+                    *offset = at;
+                }
+            }
+        }
+        HeadlessCommand::DeleteText {
+            paragraph,
+            offset,
+            direction,
+            ..
+        } if caret(*paragraph, *offset).is_some() => {
+            let unit = word_doc.range_outside_units(SelectionRange::new(
+                TextPosition::new(*paragraph, *offset),
+                TextPosition::new(*paragraph, *offset + 1),
+            ));
+            let (start, end) = unit.normalized();
+            let at = match DeleteDirection::from(*direction) {
+                DeleteDirection::Backward => end.offset,
+                DeleteDirection::Forward => start.offset,
+            };
+            if let HeadlessCommand::DeleteText { offset, .. } = command.to_mut() {
+                *offset = at;
+            }
+        }
+        HeadlessCommand::ReplaceRange {
+            start_paragraph,
+            start_offset,
+            end_paragraph,
+            end_offset,
+            ..
+        } => {
+            let range =
+                range_from_bounds(*start_paragraph, *start_offset, *end_paragraph, *end_offset);
+            let wide = word_doc.range_outside_units(range);
+            if wide != range {
+                if let HeadlessCommand::ReplaceRange {
+                    start_offset,
+                    end_offset,
+                    ..
+                } = command.to_mut()
+                {
+                    (*start_offset, *end_offset) = (wide.anchor.offset, wide.focus.offset);
+                }
+            }
+        }
+        _ => {}
+    }
+    command
+}
+
 /// Checks an offset a caller supplied against the paragraph it names.
 ///
 /// Byte offsets come out of an earlier read, and a document that has moved on
@@ -408,6 +631,8 @@ fn validate_text_offset(
 
 /// Formatting commands mutate model runs, while the public API accepts
 /// rendered positions (including note numbers and inline reference markers).
+/// Returns the range in the model, for the command, and as given, for the
+/// selection it leaves (`keep_selected`).
 fn formatting_range(
     word_doc: &WordDocument,
     index: usize,
@@ -415,13 +640,15 @@ fn formatting_range(
     from: usize,
     last: usize,
     to: usize,
-) -> Result<SelectionRange, HeadlessApiApplyError> {
+) -> Result<(SelectionRange, SelectionRange), HeadlessApiApplyError> {
     validate_text_offset(word_doc, index, first, from)?;
     validate_text_offset(word_doc, index, last, to)?;
-    Ok(SelectionRange::new(
-        word_doc.rendered_to_model_text_position(TextPosition::new(first, from)),
-        word_doc.rendered_to_model_text_position(TextPosition::new(last, to)),
-    ))
+    let selected = word_doc.range_outside_units(range_from_bounds(first, from, last, to));
+    let model = SelectionRange::new(
+        word_doc.rendered_to_model_text_position(selected.anchor),
+        word_doc.rendered_to_model_text_position(selected.focus),
+    );
+    Ok((model, selected))
 }
 
 /// The wire form of one border edge, as the model layer wants it.
@@ -2137,11 +2364,14 @@ pub fn apply_headless_commands_with_selection_to_document(
     request: &HeadlessEditRequest,
 ) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
     let mut command_executor = CommandExecutor::new();
-    apply_headless_commands_with_executor_to_document(
+    apply_headless_commands(
         word_doc,
         &mut command_executor,
         initial_selection,
         request,
+        false,
+        false,
+        None,
     )
 }
 
@@ -2253,7 +2483,10 @@ fn try_apply_headless_text_command(
             }
             // 同じままの前後の文字を変更履歴や書式変更に巻き込まない。
             // 削除済み文字がある選択は、既存履歴を保護する通常の経路に渡す。
+            let requested_start = start_offset;
             let original_end_offset = *end_offset;
+            let start_offset_selected = start_offset;
+            let replaces = !text.is_empty();
             // Normalize before comparing unchanged prefixes/suffixes, so a
             // replacement with equivalent line endings remains a history no-op.
             let normalized_text;
@@ -2271,18 +2504,103 @@ fn try_apply_headless_text_command(
                 *end_offset,
                 text,
             );
+            let selected = range_from_bounds(
+                *start_paragraph,
+                *start_offset_selected,
+                *end_paragraph,
+                original_end_offset,
+            );
+            let at = TextPosition::new(*start_paragraph, start_offset);
+            let selected = Some(at)
+                .filter(|&at| {
+                    selected.is_collapsed() && command_executor.caret_in_result() == Some(at)
+                })
+                .and_then(|at| end_of_result(word_doc, at))
+                .unwrap_or(selected);
             let range =
                 range_from_bounds(*start_paragraph, start_offset, *end_paragraph, end_offset);
+            // The notes whose reference marks the range holds go with
+            // them, as in Word.
+            let marks = crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range);
+            // Behind an object or a mark, a replacement that takes no text next
+            // to it leaves no trace of which side it was on: the text is typed
+            // at the caret the deletion leaves.
+            // Not across a table's edge, where a deletion takes whole rows: the
+            // text would go, or be struck, with the row the range starts in.
+            let start = range.anchor;
+            let is_behind = (word_doc.rendered_position_follows_reference_mark(start)
+                || word_doc.rendered_position_follows_object(start))
+                && word_doc
+                    .expanded_table_row_selection(SelectionRange::new(
+                        word_doc.rendered_to_model_text_position(start),
+                        word_doc.rendered_to_model_text_position(range.focus),
+                    ))
+                    .is_none_or(|crossed| crossed.tables.is_empty());
+            let has_no_text_there = *start_paragraph != *end_paragraph
+                || (!marks.is_empty()
+                    && word_doc.rendered_to_model_text_position(start)
+                        == word_doc.rendered_to_model_text_position(range.focus));
+            let paragraphs: Vec<usize> = (*start_paragraph..=*end_paragraph).collect();
+            if !text.is_empty()
+                && has_no_text_there
+                && is_behind
+                && cut_by(word_doc, &paragraphs, range, false).is_none()
+            {
+                let deletion = HeadlessCommand::ReplaceRange {
+                    start_paragraph: *start_paragraph,
+                    start_offset,
+                    end_paragraph: *end_paragraph,
+                    end_offset,
+                    text: String::new(),
+                };
+                let format = format_of_replaced(word_doc, range);
+                let len = word_doc.rendered_paragraph_len(*start_paragraph);
+                let end = if start_paragraph == end_paragraph {
+                    end_offset
+                } else {
+                    len
+                };
+                command_executor.begin_group();
+                let applied = try_apply_headless_text_command(
+                    word_doc,
+                    command_executor,
+                    selection,
+                    index,
+                    &deletion,
+                )
+                .and_then(|_| {
+                    // Recorded, the text goes behind what is struck.
+                    let taken = len - word_doc.rendered_paragraph_len(*start_paragraph).min(len);
+                    let caret = match word_doc.revision_session() {
+                        Some(_) => TextPosition::new(*start_paragraph, end - taken.min(end)),
+                        None => start,
+                    };
+                    let caret = SelectionRange::collapsed(caret);
+                    let typed =
+                        InsertTextCommand::new(caret, text.to_owned(), None).formatted_as(format);
+                    *selection = Some(caret);
+                    command_executor
+                        .execute(
+                            Box::new(typed),
+                            &mut CommandContext::new(word_doc, selection),
+                        )
+                        .map_err(|source| HeadlessApiApplyError::Command { index, source })
+                });
+                command_executor.end_group();
+                return applied.map(|()| true);
+            }
             // The inline pictures and equations the range holds go with its text, as in
             // Word; the text edit then covers the range without them.
-            let objects = if word_doc.revision_session().is_none() {
-                crate::commands::inline_objects::inline_objects_in_range(word_doc, range)
-            } else {
-                Vec::new()
-            };
+            let objects =
+                if word_doc.revision_session().is_none() || word_doc.selects_an_equation(range) {
+                    crate::commands::inline_objects::inline_objects_in_range(word_doc, range)
+                } else {
+                    Vec::new()
+                };
             if !objects.is_empty() {
                 use crate::commands::inline_objects::DeleteInlineObjectsCommand;
-                let text_range = DeleteInlineObjectsCommand::range_without(&objects, range);
+                let text_range =
+                    DeleteInlineObjectsCommand::range_without(word_doc, &objects, range);
                 let (text_start, text_end) = text_range.normalized();
                 *selection = Some(range);
                 let inner: Option<(Box<dyn Command>, SelectionRange)> = if text_start == text_end
@@ -2290,8 +2608,15 @@ fn try_apply_headless_text_command(
                 {
                     None
                 } else {
+                    // With an object beside it gone, a result is all that is
+                    // left of a selection that held more.
+                    let selected = match text_in_result(word_doc, range) {
+                        Some(_) => text_range,
+                        None => SelectionRange::collapsed(text_start),
+                    };
                     let command: Box<dyn Command> = Box::new(
                         InsertTextCommand::new(text_range, text.to_owned(), None)
+                            .replacing(selected)
                             .deleting_selected_tables(),
                     );
                     let command: Box<dyn Command> = if text_start.paragraph != text_end.paragraph {
@@ -2301,12 +2626,14 @@ fn try_apply_headless_text_command(
                     };
                     Some((command, text_range))
                 };
+                let command = deleting_notes_in(
+                    word_doc,
+                    range,
+                    Box::new(DeleteInlineObjectsCommand::new(objects, inner, text_start)),
+                );
                 let mut ctx = CommandContext::new(word_doc, selection);
                 command_executor
-                    .execute(
-                        Box::new(DeleteInlineObjectsCommand::new(objects, inner, text_start)),
-                        &mut ctx,
-                    )
+                    .execute(command, &mut ctx)
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
                 return Ok(true);
             }
@@ -2320,13 +2647,21 @@ fn try_apply_headless_text_command(
                 )));
                 return Ok(true);
             }
-            *selection = Some(range);
+            // Undo selects what was to be replaced, the text kept at its ends
+            // included.
+            *selection = Some(range_from_bounds(
+                *start_paragraph,
+                *requested_start,
+                *end_paragraph,
+                original_end_offset,
+            ));
 
             // A replacement that spans paragraphs removes the ones in
             // between, and any comment anchored there goes with them.
             let spans_paragraphs = start_paragraph != end_paragraph;
             let command: Box<dyn Command> = Box::new(
                 InsertTextCommand::new(range, text.to_owned(), None)
+                    .replacing(selected)
                     .deleting_selected_tables()
                     .with_retained_suffix_len(if spans_paragraphs {
                         0
@@ -2339,24 +2674,41 @@ fn try_apply_headless_text_command(
             } else {
                 command
             };
-            // The notes whose reference marks the range holds go with
-            // them, as in Word.
-            let marks = crate::commands::range_notes::note_marks_in_rendered_range(word_doc, range);
-            let command: Box<dyn Command> = if marks.is_empty() {
-                command
-            } else {
-                Box::new(crate::commands::range_notes::DeleteRangeNotesCommand::new(
-                    command, marks,
-                ))
-            };
+            let command = deleting_notes_in(word_doc, range, command);
             let mut ctx = CommandContext::new(word_doc, selection);
             command_executor
                 .execute(command, &mut ctx)
                 .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
+            if spans_paragraphs && is_behind && text.is_empty() {
+                *selection = Some(SelectionRange::collapsed(start));
+            }
+            if replaces && !selected.is_collapsed() {
+                let caret = selection.map(|range| range.focus);
+                command_executor.set_caret_in_result(
+                    caret.filter(|&caret| end_of_result(word_doc, caret).is_some()),
+                );
+            }
         }
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// `command`, which replaces `range`, together with the deletion of the notes
+/// whose reference marks the range holds, as in Word.
+fn deleting_notes_in(
+    word_doc: &WordDocument,
+    range: SelectionRange,
+    command: Box<dyn Command>,
+) -> Box<dyn Command> {
+    use crate::commands::range_notes::{note_marks_in_rendered_range, DeleteRangeNotesCommand};
+
+    let marks = note_marks_in_rendered_range(word_doc, range);
+    if marks.is_empty() {
+        command
+    } else {
+        Box::new(DeleteRangeNotesCommand::new(command, marks))
+    }
 }
 
 /// Applies the interactive editor's single text replacement with the same
@@ -2374,17 +2726,16 @@ pub(crate) fn apply_headless_text_replacement(
 ) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
     let commands = std::slice::from_ref(command);
     refuse_locked_edits(word_doc, commands)?;
+    let command = &*outside_units(word_doc, command);
     if let Some(selection) = type_over_placeholder(word_doc, command_executor, selection, commands)?
     {
         return Ok(selection);
     }
-    assert!(try_apply_headless_text_command(
-        word_doc,
-        command_executor,
-        &mut selection,
-        0,
-        command,
-    )?);
+    let watched = watch_bookmarks(word_doc, command_executor, command);
+    let applied =
+        try_apply_headless_text_command(word_doc, command_executor, &mut selection, 0, command);
+    remove_emptied_bookmarks(word_doc, command_executor, &mut selection, 0, watched)?;
+    assert!(applied?);
     Ok(selection)
 }
 
@@ -2394,7 +2745,113 @@ pub fn apply_headless_commands_with_executor_to_document(
     selection: Option<SelectionRange>,
     request: &HeadlessEditRequest,
 ) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
-    apply_headless_commands(word_doc, command_executor, selection, request, false, None)
+    apply_headless_commands(
+        word_doc,
+        command_executor,
+        selection,
+        request,
+        true,
+        false,
+        None,
+    )
+}
+
+/// Enter: puts what is selected, if anything, away and splits the paragraph
+/// `count` times where that leaves the caret, which need not be where the
+/// selection began. All of it happens or nothing does.
+#[allow(dead_code, reason = "only the canvas has a selection to replace")]
+pub(crate) fn break_paragraph_at_selection(
+    word_doc: &mut WordDocument,
+    command_executor: &mut CommandExecutor,
+    selection: SelectionRange,
+    count: usize,
+) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
+    let one = |command| HeadlessEditRequest {
+        commands: vec![command],
+    };
+    command_executor.all_or_nothing(
+        word_doc,
+        &mut Some(selection),
+        |command_executor, word_doc, selected| {
+            let (start, end) = selection.normalized();
+            let mut caret = start;
+            if start != end {
+                let replacement = one(HeadlessCommand::ReplaceRange {
+                    start_paragraph: start.paragraph,
+                    start_offset: start.offset,
+                    end_paragraph: end.paragraph,
+                    end_offset: end.offset,
+                    text: String::new(),
+                });
+                let left = apply_headless_commands_with_executor_to_document(
+                    word_doc,
+                    command_executor,
+                    *selected,
+                    &replacement,
+                )?;
+                caret = left.map_or(start, |left| left.focus);
+            }
+            apply_headless_commands_with_executor_to_document(
+                word_doc,
+                command_executor,
+                Some(SelectionRange::collapsed(caret)),
+                &one(HeadlessCommand::InsertParagraphBreak {
+                    paragraph: caret.paragraph,
+                    offset: caret.offset,
+                    count,
+                }),
+            )
+        },
+    )
+}
+
+/// A copy of `word_doc` with `text` in place of `selection`, for a host that
+/// puts blocks of its own where the text is: it is where typing would put it,
+/// on its side of a field, and what the selection held is gone by the rules of
+/// every other edit. Where the blocks break a line, they take the place of a
+/// field whose whole result is selected. `None` for a range from one container
+/// (the body, a cell, a content control) into another.
+pub fn copy_with_text_over(
+    word_doc: &WordDocument,
+    selection: SelectionRange,
+    text: &str,
+    breaks_line: bool,
+) -> Result<Option<WordDocument>, HeadlessApiApplyError> {
+    let (start, end) = selection.normalized();
+    if !word_doc.paragraphs_share_a_container(start.paragraph, end.paragraph) {
+        return Ok(None);
+    }
+    let mut document = word_doc.clone_apart();
+    // Only a deletion takes the tables that a range holds.
+    let holds_table = sibling_story_paragraphs(word_doc, start.paragraph, end.paragraph).is_none();
+    let breaks_result = breaks_line && text_in_result(word_doc, selection).is_some();
+    let texts = match holds_table || breaks_result {
+        true => vec!["", text],
+        false => vec![text],
+    };
+    let mut executor = CommandExecutor::new();
+    let mut selection = selection;
+    for text in texts {
+        let (start, end) = selection.normalized();
+        let command = HeadlessCommand::ReplaceRange {
+            start_paragraph: start.paragraph,
+            start_offset: start.offset,
+            end_paragraph: end.paragraph,
+            end_offset: end.offset,
+            text: text.to_string(),
+        };
+        let request = HeadlessEditRequest {
+            commands: vec![command],
+        };
+        selection = apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            Some(selection),
+            &request,
+        )?
+        .unwrap_or(SelectionRange::collapsed(start));
+    }
+    Ok(Some(document))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2445,6 +2902,7 @@ pub fn apply_headless_commands_with_resize_measurement(
         command_executor,
         selection,
         request,
+        true,
         false,
         Some(measure),
     )
@@ -2458,7 +2916,15 @@ pub fn apply_protected_headless_commands_with_executor_to_document(
     selection: Option<SelectionRange>,
     request: &HeadlessEditRequest,
 ) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
-    apply_headless_commands(word_doc, command_executor, selection, request, true, None)
+    apply_headless_commands(
+        word_doc,
+        command_executor,
+        selection,
+        request,
+        true,
+        true,
+        None,
+    )
 }
 
 /// Builds the round-trip tree a deferred load left out: saving patches it,
@@ -2482,13 +2948,40 @@ fn apply_headless_commands(
     command_executor: &mut CommandExecutor,
     mut selection: Option<SelectionRange>,
     request: &HeadlessEditRequest,
+    interactive: bool,
     protected: bool,
-    mut measure: Option<&mut MeasureColumnResize<'_>>,
+    measure: Option<&mut MeasureColumnResize<'_>>,
 ) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
     if request.commands.is_empty() {
         return Err(HeadlessApiApplyError::EmptyCommands);
     }
     ensure_roundtrip_xml(word_doc)?;
+    command_executor.all_or_nothing(
+        word_doc,
+        &mut selection,
+        |command_executor, word_doc, selection| {
+            apply_each_headless_command(
+                word_doc,
+                command_executor,
+                *selection,
+                request,
+                interactive,
+                protected,
+                measure,
+            )
+        },
+    )
+}
+
+fn apply_each_headless_command(
+    word_doc: &mut WordDocument,
+    command_executor: &mut CommandExecutor,
+    mut selection: Option<SelectionRange>,
+    request: &HeadlessEditRequest,
+    interactive: bool,
+    protected: bool,
+    mut measure: Option<&mut MeasureColumnResize<'_>>,
+) -> Result<Option<SelectionRange>, HeadlessApiApplyError> {
     refuse_locked_edits(word_doc, &request.commands)?;
     if !protected {
         if let Some(selection) =
@@ -2499,32 +2992,51 @@ fn apply_headless_commands(
     }
 
     let mut joined = 0;
+    let mut expected_caret = None;
     for (index, command) in request.commands.iter().enumerate() {
         if index < joined {
             continue;
         }
+        let expected = std::mem::replace(&mut expected_caret, caret_expected_after(command));
+        let command = &*typed_on(command, expected, selection);
+        let command = &*outside_units(word_doc, command);
         // Outside a group each replacement is an undo step of its own.
         if !protected && command_executor.is_grouping() {
-            if let Some((command, count)) =
+            if let Some((joint, count)) =
                 ReplaceInParagraphCommand::from_leading(word_doc, &request.commands[index..])
             {
-                let command = if command_executor.discards_history() {
-                    command.without_undo()
+                let joint = if command_executor.discards_history() {
+                    joint.without_undo()
                 } else {
-                    command
+                    joint
                 };
-                command_executor
+                let watched = watch_bookmarks(word_doc, command_executor, command);
+                let applied = command_executor
                     .execute(
-                        Box::new(command),
+                        Box::new(joint),
                         &mut CommandContext::new(word_doc, &mut selection),
                     )
-                    .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
+                    .map_err(|source| HeadlessApiApplyError::Command { index, source });
+                remove_emptied_bookmarks(
+                    word_doc,
+                    command_executor,
+                    &mut selection,
+                    index,
+                    watched,
+                )?;
+                applied?;
                 joined = index + count;
                 continue;
             }
         }
         if protected {
             validate_protected_edit(word_doc, index, command)?;
+        }
+        if !interactive && deletes_only_deleted_marks(word_doc, command) {
+            return Err(HeadlessApiApplyError::Command {
+                index,
+                source: CommandError::Custom("the range is already deleted".into()),
+            });
         }
         if matches!(
             command,
@@ -2536,13 +3048,16 @@ fn apply_headless_commands(
                         .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
                 }
             }
-            try_apply_headless_text_command(
+            let watched = watch_bookmarks(word_doc, command_executor, command);
+            let applied = try_apply_headless_text_command(
                 word_doc,
                 command_executor,
                 &mut selection,
                 index,
                 command,
-            )?;
+            );
+            remove_emptied_bookmarks(word_doc, command_executor, &mut selection, index, watched)?;
+            applied?;
             continue;
         }
         let geometry = match (measure.as_deref_mut(), command) {
@@ -2563,7 +3078,9 @@ fn apply_headless_commands(
             .map_err(|source| HeadlessApiApplyError::Command { index, source })?,
             _ => None,
         };
-        selection = apply_headless_command(
+        let watched = watch_bookmarks(word_doc, command_executor, command);
+        let caret_in_result = command_executor.caret_in_result();
+        let applied = apply_headless_command(
             word_doc,
             command_executor,
             selection,
@@ -2571,9 +3088,65 @@ fn apply_headless_commands(
             command,
             geometry,
             protected,
-        )?;
+        );
+        if let Ok(after) = &applied {
+            selection = *after;
+        }
+        if let HeadlessCommand::DeleteText {
+            paragraph,
+            offset,
+            direction: HeadlessDeleteDirection::Backward,
+            ..
+        } = command
+        {
+            // Correcting what was typed over a field's result.
+            let caret = selection.map(|range| range.focus).filter(|&caret| {
+                caret_in_result == Some(TextPosition::new(*paragraph, *offset))
+                    && end_of_result(word_doc, caret).is_some()
+            });
+            command_executor.set_caret_in_result(caret);
+        }
+        remove_emptied_bookmarks(word_doc, command_executor, &mut selection, index, watched)?;
+        applied?;
     }
     Ok(selection)
+}
+
+/// Whether `command` deletes a range of paragraph marks, all already deleted
+/// with changes tracked, and nothing else. A key pressed on such a selection
+/// does nothing; a request to a file that asks for it is a mistake.
+fn deletes_only_deleted_marks(document: &WordDocument, command: &HeadlessCommand) -> bool {
+    let HeadlessCommand::ReplaceRange {
+        start_paragraph,
+        start_offset,
+        end_paragraph,
+        end_offset,
+        text,
+    } = command
+    else {
+        return false;
+    };
+    let (start, end) =
+        range_from_bounds(*start_paragraph, *start_offset, *end_paragraph, *end_offset)
+            .normalized();
+    document.revision_session().is_some()
+        && text.is_empty()
+        && start.paragraph < end.paragraph
+        && end.offset == 0
+        && (start.paragraph..end.paragraph).all(|index| {
+            let from = if index == start.paragraph {
+                start.offset
+            } else {
+                0
+            };
+            document.paragraphs_share_a_container(index, end.paragraph)
+                && from >= document.rendered_paragraph_len(index)
+                && document
+                    .paragraph(index)
+                    .and_then(|paragraph| paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_revision.as_ref())
+                    .is_some_and(|mark| mark.is_deletion())
+        })
 }
 
 fn right_edge_resize_after_insertions(commands: &[HeadlessCommand], start: usize) -> Option<usize> {
@@ -2653,7 +3226,7 @@ fn apply_headless_command(
                 end_paragraph,
                 end_offset,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -2661,10 +3234,13 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
-                    .execute(Box::new(ClearFormattingCommand::new(range)), &mut ctx)
+                    .execute(
+                        keep_selected(selected, ClearFormattingCommand::new(range)),
+                        &mut ctx,
+                    )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
             }
             HeadlessCommand::ChangeCase {
@@ -2958,7 +3534,7 @@ fn apply_headless_command(
                 end_offset,
                 enabled,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -2966,11 +3542,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(ApplyBoldCommand::new_with_enabled(range, *enabled)),
+                        keep_selected(
+                            selected,
+                            ApplyBoldCommand::new_with_enabled(range, *enabled),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -2982,7 +3561,7 @@ fn apply_headless_command(
                 end_offset,
                 enabled,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -2990,11 +3569,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(ApplyItalicCommand::new_with_enabled(range, *enabled)),
+                        keep_selected(
+                            selected,
+                            ApplyItalicCommand::new_with_enabled(range, *enabled),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3007,7 +3589,7 @@ fn apply_headless_command(
                 kind,
                 enabled,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3015,7 +3597,7 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 let command = match (*enabled, kind) {
                     (false, _) => ApplyUnderlineCommand::new_with_enabled(range, false),
@@ -3023,7 +3605,7 @@ fn apply_headless_command(
                     (true, None) => ApplyUnderlineCommand::new(range),
                 };
                 command_executor
-                    .execute(Box::new(command), &mut ctx)
+                    .execute(keep_selected(selected, command), &mut ctx)
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
             }
             HeadlessCommand::ApplyStrike {
@@ -3034,7 +3616,7 @@ fn apply_headless_command(
                 double,
                 enabled,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3042,7 +3624,7 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 let command = if !*enabled {
                     ApplyStrikeCommand::new_with_enabled(range, false)
@@ -3052,7 +3634,7 @@ fn apply_headless_command(
                     ApplyStrikeCommand::new(range)
                 };
                 command_executor
-                    .execute(Box::new(command), &mut ctx)
+                    .execute(keep_selected(selected, command), &mut ctx)
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
             }
             HeadlessCommand::ApplySuperscript {
@@ -3062,7 +3644,7 @@ fn apply_headless_command(
                 end_offset,
                 enabled,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3070,11 +3652,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(ApplySuperscriptCommand::new_with_enabled(range, *enabled)),
+                        keep_selected(
+                            selected,
+                            ApplySuperscriptCommand::new_with_enabled(range, *enabled),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3086,7 +3671,7 @@ fn apply_headless_command(
                 end_offset,
                 enabled,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3094,11 +3679,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(ApplySubscriptCommand::new_with_enabled(range, *enabled)),
+                        keep_selected(
+                            selected,
+                            ApplySubscriptCommand::new_with_enabled(range, *enabled),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3110,7 +3698,7 @@ fn apply_headless_command(
                 end_offset,
                 font_size,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3118,11 +3706,11 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(SetFontSizeCommand::new(range, *font_size)),
+                        keep_selected(selected, SetFontSizeCommand::new(range, *font_size)),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3134,7 +3722,7 @@ fn apply_headless_command(
                 end_offset,
                 font_family,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3142,11 +3730,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(SetFontFamilyCommand::new(range, font_family.clone())),
+                        keep_selected(
+                            selected,
+                            SetFontFamilyCommand::new(range, font_family.clone()),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3158,7 +3749,7 @@ fn apply_headless_command(
                 end_offset,
                 value,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3166,10 +3757,13 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
-                    .execute(Box::new(SetBoldCommand::new(range, *value)), &mut ctx)
+                    .execute(
+                        keep_selected(selected, SetBoldCommand::new(range, *value)),
+                        &mut ctx,
+                    )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
             }
             HeadlessCommand::SetParagraphAlignment {
@@ -3213,7 +3807,7 @@ fn apply_headless_command(
                 end_offset,
                 style_id,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3221,12 +3815,15 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
 
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(SetCharacterStyleCommand::new(range, style_id.clone())),
+                        keep_selected(
+                            selected,
+                            SetCharacterStyleCommand::new(range, style_id.clone()),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3749,7 +4346,7 @@ fn apply_headless_command(
                 end_offset,
                 color,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3757,11 +4354,11 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(SetFontColorCommand::new(range, color.clone())),
+                        keep_selected(selected, SetFontColorCommand::new(range, color.clone())),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3773,7 +4370,7 @@ fn apply_headless_command(
                 end_offset,
                 color,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3781,11 +4378,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(SetHighlightColorCommand::new(range, color.clone())),
+                        keep_selected(
+                            selected,
+                            SetHighlightColorCommand::new(range, color.clone()),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -3797,7 +4397,7 @@ fn apply_headless_command(
                 end_offset,
                 format,
             } => {
-                let range = formatting_range(
+                let (range, selected) = formatting_range(
                     word_doc,
                     index,
                     *start_paragraph,
@@ -3805,11 +4405,14 @@ fn apply_headless_command(
                     *end_paragraph,
                     *end_offset,
                 )?;
-                selection = Some(range);
+                selection = Some(selected);
                 let mut ctx = CommandContext::new(word_doc, &mut selection);
                 command_executor
                     .execute(
-                        Box::new(SetRunFormatCommand::new(range, (**format).clone())),
+                        keep_selected(
+                            selected,
+                            SetRunFormatCommand::new(range, (**format).clone()),
+                        ),
                         &mut ctx,
                     )
                     .map_err(|source| HeadlessApiApplyError::Command { index, source })?;
@@ -4258,32 +4861,45 @@ fn apply_headless_command(
                 } else {
                     ids
                 };
-                let targets = revision_targets.as_ref().map(|targets| {
-                    let mut set = RevisionTargets::default();
-                    for target in targets {
-                        if let Some(kind) = target.format_change.as_ref() {
-                            set.add_format(
-                                target.paragraph,
-                                target.start_offset,
-                                target.end_offset,
-                                target.id.clone(),
-                                kind.clone(),
-                            );
-                        } else if target.paragraph_mark {
-                            set.add_paragraph_mark(target.paragraph, target.id.clone());
-                        } else {
-                            for id in revision_target_run_ids(groups, target) {
-                                set.add_run(
+                let targets =
+                    revision_targets.as_ref().map(|targets| {
+                        let mut set = RevisionTargets::default();
+                        for target in targets {
+                            if let Some(kind) = target.format_change.as_ref() {
+                                let change = target.change.clone().unwrap_or_else(|| {
+                                    HeadlessRevisionChange {
+                                        kind: kind.clone(),
+                                        ..Default::default()
+                                    }
+                                });
+                                set.add_format(
                                     target.paragraph,
                                     target.start_offset,
                                     target.end_offset,
-                                    id,
+                                    target.id.clone(),
+                                    change,
                                 );
+                            } else if target.paragraph_mark {
+                                set.add_listed_paragraph_mark(
+                                    target.paragraph,
+                                    target.start_offset,
+                                    target.id.clone(),
+                                    target.change.clone(),
+                                );
+                            } else {
+                                for id in revision_target_run_ids(groups, target) {
+                                    set.add_listed_run(
+                                        target.paragraph,
+                                        target.start_offset,
+                                        target.end_offset,
+                                        id,
+                                        target.change.clone(),
+                                    );
+                                }
                             }
                         }
-                    }
-                    set
-                });
+                        set
+                    });
                 // An empty id or target list selects nothing: skip it rather
                 // than record an undo step that changes nothing.
                 if ids.is_empty() || targets.as_ref().is_some_and(RevisionTargets::is_empty) {
@@ -4352,11 +4968,9 @@ fn apply_headless_command(
                         let start_offset = start_offset.unwrap_or(0);
                         let end_offset = match end_offset {
                             Some(value) => value,
-                            None => paragraph_text(doc, end_paragraph)
-                                .map(|t| t.len())
-                                .unwrap_or(0),
+                            None => doc.rendered_paragraph_len(end_paragraph),
                         };
-                        doc.add_comment(AddCommentRequest {
+                        doc.add_comment_on_selection(AddCommentRequest {
                             start_paragraph,
                             start_offset,
                             end_paragraph,
@@ -4453,7 +5067,7 @@ fn apply_headless_command(
                     move |doc| {
                         let paragraph = paragraph_index_by_para_id(doc, &para_id)
                             .ok_or_else(|| format!("no paragraph found with paraId {para_id}"))?;
-                        doc.add_comment(AddCommentRequest {
+                        doc.add_comment_on_selection(AddCommentRequest {
                             start_paragraph: paragraph,
                             start_offset,
                             end_paragraph: paragraph,
@@ -6776,16 +7390,16 @@ fn trimmed_replacement<'a>(
     if model_end.checked_sub(model_start) != Some(end - start) {
         return (start, end, replacement);
     }
-    let mut at = 0;
-    for run in &paragraph.runs {
-        let next = at + run.text.len();
-        if at < model_end
-            && next > model_start
-            && run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
-        {
-            return (start, end, replacement);
-        }
-        at = next;
+    // What the edit leaves as it is, deleted or hidden, is no part of the text
+    // being replaced.
+    let zero_width = word_doc.zero_width_runs(start_paragraph);
+    if crate::commands::text_edit::range_contains_protected_text(
+        &paragraph.runs,
+        model_start,
+        model_end,
+        &zero_width,
+    ) {
+        return (start, end, replacement);
     }
     let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
     let Some(selected) = text.get(model_start..model_end) else {
@@ -6793,6 +7407,12 @@ fn trimmed_replacement<'a>(
     };
     let (prefix, suffix) =
         crate::commands::replace_in_paragraph::common_ends(selected, replacement);
+    let (from, to) = ShownResult::with_replaced_fields(
+        &paragraph.runs,
+        (model_start, model_end),
+        (model_start + prefix, model_end - suffix),
+    );
+    let (prefix, suffix) = (from - model_start, model_end - to);
     (
         start + prefix,
         end - suffix,
@@ -7005,10 +7625,11 @@ fn validate_protected_edit(
             let from = to_model(from);
             let to = to.map_or(usize::MAX, to_model);
             let overlaps_deleted = |start, end| {
-                crate::commands::text_edit::range_contains_deleted_revision(
+                crate::commands::text_edit::range_contains_protected_text(
                     &source.runs,
                     start,
                     end,
+                    &Default::default(),
                 )
             };
             // A formatting boundary can divide a deletion into multiple runs.
@@ -7145,15 +7766,13 @@ fn inspection_paragraph_text(
     index: usize,
 ) -> Option<(String, Option<&'static str>)> {
     let paragraph = word_doc.paragraph(index)?;
-    let cached_text = |run: &jade_docx_reader::Run| {
+    let kept_aside = |run: &jade_docx_reader::Run| {
         run.field
             .as_ref()
-            .and_then(|field| field.cached_text.as_deref())
-            .filter(|text| !text.is_empty())
-            .is_some()
-            && run.text.is_empty()
+            .and_then(|field| field.saved_aside())
+            .is_some_and(|text| !text.is_empty())
     };
-    if !paragraph.runs.iter().any(cached_text) {
+    if !paragraph.runs.iter().any(kept_aside) {
         return paragraph_text(word_doc, index).map(|text| (text, None));
     }
     // A display-only projection has no editable offsets. Omit deleted runs
@@ -7163,15 +7782,7 @@ fn inspection_paragraph_text(
         if run.revision.as_ref().is_some_and(|mark| mark.is_deletion()) {
             continue;
         }
-        let value = if run.text.is_empty() {
-            run.field
-                .as_ref()
-                .and_then(|field| field.cached_text.as_deref())
-                .unwrap_or_default()
-        } else {
-            &run.text
-        };
-        text.push_str(value);
+        text.push_str(run.saved_result());
     }
     Some((text, Some("display_utf8")))
 }
@@ -7194,22 +7805,46 @@ fn placeholder_matches(
     }
     let mut matches = Vec::new();
     for paragraph in 0..word_doc.paragraph_count() {
-        let Some(text) = paragraph_text(word_doc, paragraph) else {
+        let Some(runs) = word_doc.paragraph(paragraph).map(|p| &p.runs) else {
             continue;
         };
-        for (start_offset, matched) in text.match_indices(placeholder) {
-            matches.push(PlaceholderMatch {
-                paragraph,
-                start_offset,
-                end_offset: start_offset + matched.len(),
-                replacement_properties: run_properties_at_offset(word_doc, paragraph, start_offset),
-            });
-            if matches.len() >= max_replacements {
-                return matches;
+        let mut start = 0;
+        // Deleted text is no part of what a reader of the document fills in.
+        for runs in runs.chunk_by(|a, b| is_deleted_run(a) == is_deleted_run(b)) {
+            let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+            let end = start + text.len();
+            if !is_deleted_run(&runs[0]) {
+                for (offset, matched) in text.match_indices(placeholder) {
+                    let offset = start + offset;
+                    // An edit counts the notes and equations before it.
+                    let rendered = |offset| {
+                        word_doc
+                            .model_to_rendered_text_position(TextPosition::new(paragraph, offset))
+                            .offset
+                    };
+                    // Behind a note's mark or an equation right before it.
+                    let first = matched.chars().next().map_or(0, char::len_utf8);
+                    matches.push(PlaceholderMatch {
+                        paragraph,
+                        start_offset: rendered(offset + first) - first,
+                        end_offset: rendered(offset + matched.len()),
+                        replacement_properties: run_properties_at_offset(
+                            word_doc, paragraph, offset,
+                        ),
+                    });
+                    if matches.len() >= max_replacements {
+                        return matches;
+                    }
+                }
             }
+            start = end;
         }
     }
     matches
+}
+
+fn is_deleted_run(run: &crate::document::Run) -> bool {
+    run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
 }
 
 fn run_properties_at_offset(
@@ -7993,7 +8628,7 @@ impl RevisionIdSelection {
             .flat_map(|(_, ids)| ids.iter().flatten().map(String::as_str))
             .filter(|id| selected.contains(id))
             .collect();
-        let moves = doc.named_move_groups(&selected_moves);
+        let moves = doc.named_move_groups(&selected_moves, true);
         if moves.is_empty() {
             return self;
         }
@@ -8357,18 +8992,25 @@ pub(crate) fn include_named_move_partners<'a>(
     selected: &mut Vec<&'a HeadlessRevisionSnapshot>,
     snapshots: &'a [HeadlessRevisionSnapshot],
 ) {
+    // The notes number their changes apart.
+    let is_move = |revision: &HeadlessRevisionSnapshot| {
+        is_move_revision(revision)
+            && doc
+                .story_position_for_surface(revision.paragraph)
+                .is_none_or(|place| !matches!(place.story, "footnote" | "endnote"))
+    };
     let selected_ids = selected
         .iter()
-        .filter(|revision| is_move_revision(revision))
+        .filter(|revision| is_move(revision))
         .filter_map(|revision| revision.id.as_deref())
         .collect();
-    let groups = doc.named_move_groups(&selected_ids);
+    let groups = doc.named_move_groups(&selected_ids, false);
     if groups.is_empty() {
         return;
     }
     let visible: HashSet<_> = snapshots
         .iter()
-        .filter(|revision| is_move_revision(revision))
+        .filter(|revision| is_move(revision))
         .filter_map(|revision| revision.id.as_deref())
         .collect();
     let partner_ids: HashSet<_> = groups
@@ -8377,7 +9019,7 @@ pub(crate) fn include_named_move_partners<'a>(
         .flatten()
         .collect();
     let partners = snapshots.iter().filter(|revision| {
-        is_move_revision(revision)
+        is_move(revision)
             && revision
                 .id
                 .as_deref()
@@ -8388,6 +9030,20 @@ pub(crate) fn include_named_move_partners<'a>(
             selected.push(partner);
         }
     }
+}
+
+/// Whether a change of this kind is on properties, not on text, and is so
+/// targeted by its kind.
+fn is_property_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "runFormat"
+            | "paragraphFormat"
+            | "sectionFormat"
+            | "tableFormat"
+            | "insertedCell"
+            | "deletedCell"
+    )
 }
 
 /// The `w:id`s a run target decides inside its span: its own, and every
@@ -8401,14 +9057,15 @@ fn revision_target_run_ids(
     let mut ids = vec![target.id.clone()];
     for (listed, pieces) in groups {
         if !listed.paragraph_mark
-            && !matches!(
-                listed.kind.as_str(),
-                "runFormat" | "paragraphFormat" | "sectionFormat"
-            )
+            && !is_property_kind(&listed.kind)
             && listed.paragraph == target.paragraph
             && target.start_offset <= listed.start_offset
             && listed.end_offset <= target.end_offset
             && listed.id == target.id
+            && target
+                .change
+                .as_ref()
+                .is_none_or(|change| *change == listed_change(listed, change.nth))
         {
             for piece in pieces {
                 if !ids.contains(piece) {
@@ -8429,7 +9086,7 @@ fn revision_target_run_ids(
 /// the same way, and typing with changes tracked stores one a keystroke.
 /// Separate move elements can belong to different named ranges, even when
 /// their reviewer and timestamp match.
-fn revision_groups(
+pub(crate) fn revision_groups(
     word_doc: &WordDocument,
 ) -> Vec<(HeadlessRevisionSnapshot, Vec<Option<String>>)> {
     use std::collections::HashMap;
@@ -8549,14 +9206,29 @@ fn revision_groups(
                 vec![mark.id.clone()],
             ));
         }
-        if let Some(element) = word_doc
-            .raw_document
+        // A note has a part of its own, read when its paragraph's mark changed.
+        let in_note = word_doc.is_note_paragraph_surface(paragraph_index);
+        let has_change = paragraph
+            .properties
             .as_ref()
-            .and_then(|raw| paragraph.node_id.and_then(|id| raw.element(id)))
-            .filter(|element| element.name.rsplit(':').next() == Some("p"))
+            .is_some_and(|properties| properties.mark_revision.is_some());
+        let element = if in_note {
+            has_change
+                .then(|| word_doc.paragraph_xml_element(paragraph_index))
+                .flatten()
+                .map(Cow::Owned)
+        } else {
+            word_doc
+                .raw_document
+                .as_ref()
+                .and_then(|raw| paragraph.node_id.and_then(|id| raw.element(id)))
+                .map(Cow::Borrowed)
+        };
+        if let Some(element) =
+            element.filter(|element| element.name.rsplit(':').next() == Some("p"))
         {
             revisions.extend(
-                paragraph_mark_revision_snapshots(element, paragraph_index, offset)
+                paragraph_mark_revision_snapshots(&element, paragraph_index, offset)
                     .into_iter()
                     .filter(|snapshot| {
                         snapshot
@@ -8576,6 +9248,7 @@ fn revision_groups(
             .formatting_revision_snapshots()
             .into_iter()
             .chain(word_doc.section_revision_snapshots())
+            .chain(word_doc.property_revision_snapshots())
             .map(|snapshot| {
                 let ids = vec![snapshot.id.clone()];
                 (snapshot, ids)
@@ -8604,7 +9277,8 @@ pub struct RevisionSelector {
 fn revision_span(revision: &HeadlessRevisionSnapshot) -> ((usize, usize), (usize, usize)) {
     let start = (revision.paragraph, revision.start_offset);
     let end = if revision.paragraph_mark
-        || matches!(revision.kind.as_str(), "paragraphFormat" | "sectionFormat")
+        || revision.kind != "runFormat"
+            && is_property_kind(&revision.kind)
             && revision.start_offset == revision.end_offset
     {
         (revision.paragraph, revision.start_offset.saturating_add(1))
@@ -8660,19 +9334,29 @@ pub fn select_revisions<'a>(
 /// Whether `revision` passes `selector`'s kind and reviewer filters (its
 /// range is not considered).
 fn revision_is_shown(revision: &HeadlessRevisionSnapshot, selector: &RevisionSelector) -> bool {
+    revision_filters_show(&revision.kind, &revision.author, selector)
+}
+
+/// Whether `selector`'s kind and reviewer filters show a change of kind
+/// `shown` by `author`.
+pub fn revision_filters_show(
+    shown: &str,
+    author: &Option<String>,
+    selector: &RevisionSelector,
+) -> bool {
     selector.kinds.as_ref().is_none_or(|kinds| {
         kinds.iter().any(|kind| {
-            kind == &revision.kind
+            kind == shown
                 || kind == "formatted"
                     && matches!(
-                        revision.kind.as_str(),
-                        "runFormat" | "paragraphFormat" | "sectionFormat"
+                        shown,
+                        "runFormat" | "paragraphFormat" | "sectionFormat" | "tableFormat"
                     )
         })
     }) && selector
         .authors
         .as_ref()
-        .is_none_or(|authors| authors.contains(&revision.author))
+        .is_none_or(|authors| authors.contains(author))
 }
 
 /// The first revision at or after `position` that `selector`'s kind and
@@ -8693,6 +9377,108 @@ pub fn next_revision_from<'a>(
         .or_else(|| shown.next())
 }
 
+fn listed_change(
+    revision: &HeadlessRevisionSnapshot,
+    nth: Option<usize>,
+) -> HeadlessRevisionChange {
+    HeadlessRevisionChange {
+        kind: revision.kind.clone(),
+        author: revision.author.clone(),
+        date: revision.date.clone(),
+        date_utc: revision.date_utc.clone(),
+        nth,
+    }
+}
+
+/// Whether the change is listed at a paragraph it is not text of, where
+/// others like it can be listed too.
+fn is_listed_beside(revision: &HeadlessRevisionSnapshot) -> bool {
+    matches!(
+        revision.kind.as_str(),
+        "tableFormat" | "insertedCell" | "deletedCell" | "insertedRow" | "deletedRow"
+    ) || is_equation_change(revision)
+}
+
+/// The targets of those of `listed`, all the changes of a document, that
+/// `taken` holds of by their place in the list.
+// Only the view asks, which the crate without one leaves out.
+#[allow(dead_code)]
+pub(crate) fn revision_targets_among(
+    listed: &[HeadlessRevisionSnapshot],
+    taken: impl Fn(usize) -> bool,
+) -> Vec<HeadlessRevisionTarget> {
+    let mut nth = Nth::default();
+    let mut targets = Vec::new();
+    for (index, revision) in listed.iter().enumerate() {
+        let nth = is_listed_beside(revision).then(|| nth.of(property_change_place(revision)));
+        if taken(index) {
+            targets.push(HeadlessRevisionTarget {
+                change: Some(listed_change(revision, nth)),
+                ..revision_target(revision)
+            });
+        }
+    }
+    targets
+}
+
+/// The name of each change of `listed` in the whole document. The parts of a
+/// file number their changes apart, and some files give every change one
+/// number, so the name has the story, the kind, the `w:id` and the place among
+/// the changes those do not tell apart. It is not the text position: a name
+/// stays good while the document is edited.
+// Only the view asks, which the crate without one leaves out.
+#[allow(dead_code)]
+pub(crate) fn revision_keys(
+    word_doc: &WordDocument,
+    listed: &[HeadlessRevisionSnapshot],
+) -> Vec<String> {
+    let mut stories = HashMap::new();
+    let names: Vec<_> = listed
+        .iter()
+        .map(|revision| {
+            let story = *stories.entry(revision.paragraph).or_insert_with(|| {
+                word_doc
+                    .story_position_for_surface(revision.paragraph)
+                    .map_or("", |place| place.story)
+            });
+            (
+                story,
+                revision.kind.as_str(),
+                revision.paragraph_mark,
+                revision.id.as_deref(),
+            )
+        })
+        .collect();
+    numbered_names(&names)
+        .into_iter()
+        .zip(names)
+        .map(|(number, (story, kind, mark, id))| {
+            format!("{story}:{}", revision_name(kind, mark, &number, id))
+        })
+        .collect()
+}
+
+/// What of a change's name its story does not say.
+pub(crate) fn revision_name(kind: &str, mark: bool, number: &str, id: Option<&str>) -> String {
+    let mark = if mark { ":mark" } else { "" };
+    let id = id.map_or_else(String::new, |id| format!(":{id}"));
+    format!("{kind}{mark}:{number}{id}")
+}
+
+/// For each of `names`, which of the equal ones it is and how many there are:
+/// with one of them decided, the others' old names are no one's.
+pub(crate) fn numbered_names<K: Eq + std::hash::Hash>(names: &[K]) -> Vec<String> {
+    let mut counts = HashMap::new();
+    for name in names {
+        *counts.entry(name).or_insert(0usize) += 1;
+    }
+    let mut nth = Nth::default();
+    names
+        .iter()
+        .map(|name| format!("{}/{}", nth.of(name) + 1, counts[name]))
+        .collect()
+}
+
 /// The engine targets for exactly these revisions: by position and id, so a
 /// decision never reaches another revision that happens to share the id.
 pub fn revision_targets_for(
@@ -8700,19 +9486,20 @@ pub fn revision_targets_for(
 ) -> Vec<HeadlessRevisionTarget> {
     revisions
         .iter()
-        .map(|revision| HeadlessRevisionTarget {
-            paragraph: revision.paragraph,
-            start_offset: revision.start_offset,
-            end_offset: revision.end_offset,
-            paragraph_mark: revision.paragraph_mark,
-            id: revision.id.clone(),
-            format_change: matches!(
-                revision.kind.as_str(),
-                "runFormat" | "paragraphFormat" | "sectionFormat"
-            )
-            .then(|| revision.kind.clone()),
-        })
+        .map(|revision| revision_target(revision))
         .collect()
+}
+
+fn revision_target(revision: &HeadlessRevisionSnapshot) -> HeadlessRevisionTarget {
+    HeadlessRevisionTarget {
+        change: Some(listed_change(revision, None)),
+        paragraph: revision.paragraph,
+        start_offset: revision.start_offset,
+        end_offset: revision.end_offset,
+        paragraph_mark: revision.paragraph_mark,
+        id: revision.id.clone(),
+        format_change: is_property_kind(&revision.kind).then(|| revision.kind.clone()),
+    }
 }
 
 /// Where `position` — model coordinates in `word_doc` before the decision —
@@ -8770,7 +9557,7 @@ pub fn rebase_position_after_decision(
     TextPosition::new(paragraph, offset)
 }
 
-fn paragraph_mark_revision_snapshots(
+pub(crate) fn paragraph_mark_revision_snapshots(
     paragraph: &XmlElement,
     paragraph_index: usize,
     offset: usize,
@@ -11163,7 +11950,7 @@ mod tests {
     <b:URL>https://example.test/citation</b:URL>
   </b:Source>
 </b:Sources>"#
-                    .to_string(),
+                    .into(),
                 parsed_document: None,
             },
         );
@@ -12025,7 +12812,7 @@ mod tests {
             DocumentPart {
                 path: "word/settings.xml".to_string(),
                 relationships: Vec::new(),
-                content: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#.to_string(),
+                content: r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#.into(),
                 parsed_document: None,
             },
         );
@@ -15952,7 +16739,11 @@ mod tests {
             let reloaded = executor::block_on(WordDocument::load(&exported, &Options::default()))
                 .expect("reload");
             assert_eq!(text(&reloaded), text(&word_doc), "{label}");
-            assert_eq!(text(&word_doc), "Textbox channel: ", "{label}");
+            assert_eq!(
+                text(&word_doc),
+                "Textbox channel: Stale Textbox Channel",
+                "{label}"
+            );
             let mut archive =
                 zip::ZipArchive::new(std::io::Cursor::new(exported)).expect("package");
             let mut xml = String::new();
@@ -16748,11 +17539,11 @@ mod tests {
 
     #[test]
     fn a_selection_from_a_computed_field_into_the_next_paragraph_keeps_it_whole() {
-        // The IF field's result is computed, so it has no width: a selection
-        // from just before it to the next paragraph leaves the field at its
-        // edge, which stays. Joining the paragraphs kept the field's code and
-        // dropped its result run; the field was gone from the page and came
-        // back when the document was reopened.
+        // A selection from right after the IF field to the next paragraph
+        // leaves the field at its edge, which stays. Joining the paragraphs
+        // kept the field's code and dropped its result run; the field was gone
+        // from the page and came back when the document was reopened. One from
+        // right before the field takes it.
         let bytes = std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../public/fixtures/if-compare-field-edge-cases.docx"),
@@ -16761,7 +17552,9 @@ mod tests {
         let mut word_doc =
             executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
         let paragraph = (0..word_doc.paragraph_count())
-            .find(|&index| paragraph_text(&word_doc, index) == "Nested bookmark operand: ")
+            .find(|&index| {
+                paragraph_text(&word_doc, index).starts_with("Nested bookmark operand: ")
+            })
             .expect("field paragraph");
         let if_fields = |word_doc: &WordDocument| {
             word_doc.paragraph(paragraph).map_or(0, |paragraph| {
@@ -16777,31 +17570,35 @@ mod tests {
                     .count()
             })
         };
-        apply_headless_commands_to_document(
-            &mut word_doc,
-            &HeadlessEditRequest {
-                commands: vec![HeadlessCommand::ReplaceRange {
-                    start_paragraph: paragraph,
-                    start_offset: "Nested bookmark operand: ".len(),
-                    end_paragraph: paragraph + 1,
-                    end_offset: "120 - Same-pa".len(),
-                    text: "x".into(),
-                }],
-            },
-        )
-        .expect("edited");
-        let exported = word_doc.export_docx().expect("export");
-        let reloaded =
-            executor::block_on(WordDocument::load(&exported, &Options::default())).expect("reload");
-        assert_eq!(if_fields(&reloaded), 2);
-        assert_eq!(if_fields(&word_doc), if_fields(&reloaded));
+        let after = word_doc.rendered_paragraph_len(paragraph);
+        let original = word_doc.clone();
+        for (from, left) in [(after, 2), ("Nested bookmark operand: ".len(), 1)] {
+            word_doc = original.clone();
+            apply_headless_commands_to_document(
+                &mut word_doc,
+                &HeadlessEditRequest {
+                    commands: vec![HeadlessCommand::ReplaceRange {
+                        start_paragraph: paragraph,
+                        start_offset: from,
+                        end_paragraph: paragraph + 1,
+                        end_offset: "120 - Same-pa".len(),
+                        text: "x".into(),
+                    }],
+                },
+            )
+            .expect("edited");
+            let exported = word_doc.export_docx().expect("export");
+            let reloaded = executor::block_on(WordDocument::load(&exported, &Options::default()))
+                .expect("reload");
+            assert_eq!(if_fields(&reloaded), left);
+            assert_eq!(if_fields(&word_doc), if_fields(&reloaded));
+        }
     }
 
     #[test]
     fn an_index_entry_marked_inside_a_field_result_goes_after_the_field() {
-        // A field inserted while editing keeps its result as the run's text.
-        // An XE marker placed inside that text split the field around it, and
-        // the saved file had the field once and no index entry.
+        // An XE marker placed inside a date split the field around it, and the
+        // saved file had the field once and no index entry.
         let field_kinds = |word_doc: &WordDocument| {
             word_doc.paragraph(0).map_or_else(Vec::new, |paragraph| {
                 let mut kinds: Vec<String> = Vec::new();
@@ -16831,17 +17628,17 @@ mod tests {
             offset: 12,
             term: "t".into(),
         };
-        let split_the_field = HeadlessCommand::ClearFormatting {
+        let format_the_field = HeadlessCommand::ClearFormatting {
             start_paragraph: 0,
-            start_offset: 13,
+            start_offset: 11,
             end_paragraph: 0,
-            end_offset: 19,
+            end_offset: 21,
         };
         let mut cases = vec![vec![date.clone(), mark.clone()]];
         for offset in 12..=21 {
             cases.push(vec![
                 date.clone(),
-                split_the_field.clone(),
+                format_the_field.clone(),
                 HeadlessCommand::MarkIndexEntry {
                     paragraph: 0,
                     offset,
@@ -16913,17 +17710,15 @@ mod tests {
         )
         .expect("edited");
         let marker_offset = |doc: &WordDocument| {
-            let mut offset = 0;
-            for run in &doc.paragraph(0).expect("paragraph").runs {
-                if matches!(
-                    run.field.as_ref().map(|field| &field.kind),
-                    Some(jade_docx_reader::RunFieldKind::NonDisplay { .. })
-                ) {
-                    return Some(offset);
-                }
-                offset += run.text.len();
-            }
-            None
+            let runs = &doc.paragraph(0).expect("paragraph").runs;
+            (runs.iter().zip(doc.rendered_run_ranges(0)))
+                .find(|(run, _)| {
+                    matches!(
+                        run.field.as_ref().map(|field| &field.kind),
+                        Some(jade_docx_reader::RunFieldKind::NonDisplay { .. })
+                    )
+                })
+                .map(|(_, shown)| shown.start)
         };
         assert_eq!(marker_offset(&word_doc), Some(21));
         let reloaded = executor::block_on(WordDocument::load(
@@ -17493,7 +18288,7 @@ mod tests {
                 .map(|paragraph| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
                 .unwrap_or_default()
         };
-        assert_eq!(text(&reloaded), "extbox channel: ");
+        assert_eq!(text(&reloaded), "extbox channel: Stale Textbox Channel");
         assert_eq!(text(&word_doc), text(&reloaded));
     }
 
@@ -24561,6 +25356,7 @@ mod tests {
                         paragraph_mark: false,
                         id: Some("2".to_string()),
                         format_change: None,
+                        change: None,
                     }],
                 )],
             },
@@ -24579,6 +25375,7 @@ mod tests {
                         paragraph_mark: false,
                         id: None,
                         format_change: None,
+                        change: None,
                     }],
                 )],
             },

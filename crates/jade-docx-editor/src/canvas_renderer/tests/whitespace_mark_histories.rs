@@ -39,8 +39,8 @@ fn check_marks(
                 .iter()
                 .enumerate()
                 .map(|(i, offset)| GlyphBox {
-                    start: *offset,
-                    end: offset.saturating_add(1),
+                    start: LayoutOffset::new(*offset),
+                    end: LayoutOffset::new(offset.saturating_add(1)),
                     x: i as f64 * 20.0,
                     width: 14.0,
                 })

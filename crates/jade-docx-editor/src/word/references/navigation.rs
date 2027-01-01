@@ -386,27 +386,12 @@ pub trait WordNavigation: WordSession {
         self.find_all(query, FindOptions::default())
             .into_iter()
             .map(|found| {
-                let text = self
-                    .word_document()
-                    .paragraph(found.paragraph)
-                    .map(|paragraph| {
-                        paragraph
-                            .runs
-                            .iter()
-                            .map(|run| run.text.as_str())
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default();
-                let start = found.start.min(text.len());
-                let end = found.end.min(text.len()).max(start);
-                let before: String = text[..start]
-                    .chars()
-                    .rev()
-                    .take(16)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
+                let text = self.shown_text(found.paragraph);
+                let start = text.shown_before(found.start);
+                let end = text.shown_before(found.end).max(start);
+                let text = text.as_str();
+                let skipped = text[..start].chars().count().saturating_sub(16);
+                let before: String = text[..start].chars().skip(skipped).collect();
                 let after: String = text[end..].chars().take(24).collect();
                 SearchResult {
                     paragraph: found.paragraph,

@@ -14,6 +14,7 @@ pub(crate) mod decoration_results;
 pub mod draw_command;
 pub mod format_convert;
 pub mod headless_api;
+pub(crate) mod index_lines;
 pub(crate) mod legal_structure;
 pub(crate) mod number_format;
 pub mod plugins;
@@ -41,6 +42,7 @@ pub mod fields;
 pub mod picture_effects;
 pub mod serializer;
 pub mod shortcuts;
+pub(crate) mod shown_text;
 pub mod smartart;
 pub(crate) mod snapshot_plan;
 pub(crate) mod text_box_fit;
@@ -864,8 +866,9 @@ impl Options {
         self.revision_date_utc.clone()
     }
 
-    pub(crate) fn clear_revision_metadata(&mut self) {
-        self.revision_author = None;
+    /// Forgets the dates fixed for a recording that ended. The author stays:
+    /// it is the user's name, which comments and the next recording carry.
+    pub(crate) fn clear_revision_dates(&mut self) {
         self.revision_date = None;
         self.revision_date_utc = None;
     }
@@ -1014,6 +1017,40 @@ mod author_name_tests {
         options.set_revision_author(None);
         assert_eq!(options.author_name_or_default(), DEFAULT_AUTHOR_NAME);
     }
+
+    #[test]
+    fn the_author_outlives_a_recording() {
+        let mut options = Options::default();
+        options.set_revision_author(Some("Reviewer".to_string()));
+        options.set_revision_date(Some("2026-01-01T00:00:00Z".to_string()));
+        options.clear_revision_dates();
+        assert_eq!(options.author_name_or_default(), "Reviewer");
+        assert_eq!(options.revision_date_internal(), None);
+    }
 }
 
 pub(crate) mod font_format;
+
+#[cfg(test)]
+pub(crate) use canvas_view::reference_edit;
+
+/// The edit of a field named `kind`, for the tests this crate shares with the
+/// document core.
+#[cfg(test)]
+pub(crate) fn field_command(
+    kind: &str,
+    range: jade_docx_layout::selection::SelectionRange,
+) -> Option<Box<dyn commands::Command>> {
+    use fields::{FieldCommand, FieldEnvironment, FieldScope};
+    let environment = || FieldEnvironment {
+        user_name: "Somebody".into(),
+        ..Default::default()
+    };
+    Some(Box::new(match kind {
+        "update_fields" => FieldCommand::update(FieldScope::Document, environment()),
+        "unlink_fields" => FieldCommand::unlink(FieldScope::Document),
+        "insert_field_code" => FieldCommand::insert("AUTHOR".into(), environment()),
+        "edit_field_code" => FieldCommand::edit(range, "AUTHOR".into(), environment()),
+        _ => return None,
+    }))
+}

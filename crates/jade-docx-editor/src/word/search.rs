@@ -13,13 +13,15 @@
 //!   する, 半角と全角を区別する, ひらがなとカタカナを区別する.
 //!
 //! The document is searched as one text with each paragraph mark a `\r`,
-//! so a pattern can run across paragraphs as Word's can.
+//! so a pattern can run across paragraphs as Word's can. It reads what the
+//! view shows: a match runs across a deletion the view hides, and none is in
+//! one.
 
 use crate::document::RunProperties;
 use crate::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessCommand;
 
-use super::{Position, WordSession};
+use super::{Position, ShownText, WordSession};
 
 /// Which way 次を検索 goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -862,35 +864,56 @@ pub fn expand_replacement(
 /// the document, and a `\r` for each paragraph's mark.
 pub struct FlatText {
     pub chars: Vec<char>,
-    /// Where each character is; one more entry, for the end.
+    /// Where each character is, in document offsets; one more entry, for the
+    /// end.
     pub places: Vec<Position>,
+    /// Where each character ends.
+    ends: Vec<Position>,
 }
 
 impl FlatText {
     /// The paragraphs `paragraphs` of `document`, each as `text_of` gives it,
     /// leaving out what the options skip and what lies outside `within`.
-    pub fn build(
+    pub fn build<T: Into<ShownText>>(
         paragraphs: &[usize],
-        text_of: impl Fn(usize) -> String,
+        text_of: impl Fn(usize) -> T,
+        options: &SearchOptions,
+        within: Option<(Position, Position)>,
+    ) -> FlatText {
+        Self::build_joined(paragraphs, text_of, |_| false, options, within)
+    }
+
+    /// [`Self::build`] where a paragraph whose mark is hidden reads on into
+    /// the next.
+    fn build_joined<T: Into<ShownText>>(
+        paragraphs: &[usize],
+        text_of: impl Fn(usize) -> T,
+        mark_hidden: impl Fn(usize) -> bool,
         options: &SearchOptions,
         within: Option<(Position, Position)>,
     ) -> FlatText {
         let mut chars = Vec::new();
         let mut places = Vec::new();
+        let mut ends = Vec::new();
         let inside =
             |place: Position| within.is_none_or(|(start, end)| place >= start && place < end);
         for &index in paragraphs {
-            let text = text_of(index);
-            for (offset, ch) in text.char_indices() {
-                if skipped(ch, options) || !inside((index, offset)) {
+            let shown: ShownText = text_of(index).into();
+            let text = shown.as_str();
+            for (at, ch) in text.char_indices() {
+                let range = shown.document_range(at..at + ch.len_utf8());
+                if skipped(ch, options) || !inside((index, range.start)) {
                     continue;
                 }
                 chars.push(ch);
-                places.push((index, offset));
+                places.push((index, range.start));
+                ends.push((index, range.end));
             }
-            if inside((index, text.len())) {
+            let end = shown.document_range(text.len()..text.len()).end;
+            if inside((index, end)) && !mark_hidden(index) {
                 chars.push('\r');
-                places.push((index, text.len()));
+                places.push((index, end));
+                ends.push((index + 1, 0));
             }
         }
         let end = places
@@ -898,20 +921,19 @@ impl FlatText {
             .map(|(paragraph, offset)| (*paragraph + 1, 0).max((*paragraph, *offset)))
             .unwrap_or((0, 0));
         places.push(end);
-        FlatText { chars, places }
+        FlatText {
+            chars,
+            places,
+            ends,
+        }
     }
 
     /// The document position after flat character `index - 1`: the end of
     /// a range that ends there.
     pub fn end_place(&self, index: usize) -> Position {
-        if index == 0 {
-            return self.places[0];
-        }
-        let (paragraph, offset) = self.places[index - 1];
-        if self.chars[index - 1] == '\r' {
-            (paragraph + 1, 0)
-        } else {
-            (paragraph, offset + self.chars[index - 1].len_utf8())
+        match index.checked_sub(1) {
+            Some(last) => self.ends[last],
+            None => self.places[0],
         }
     }
 }
@@ -939,23 +961,17 @@ pub fn scope_paragraphs(document: &WordDocument, scope: Scope) -> Vec<usize> {
         .collect()
 }
 
-fn paragraph_text(document: &WordDocument, index: usize) -> String {
-    document
-        .paragraph(index)
-        .map(|paragraph| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
-        .unwrap_or_default()
-}
-
-/// The run properties of every character of a paragraph, by byte offset.
+/// The run properties of the character at document `offset` of a paragraph.
 fn run_at(document: &WordDocument, index: usize, offset: usize) -> Option<RunProperties> {
     let paragraph = document.paragraph(index)?;
-    let mut at = 0;
-    for run in &paragraph.runs {
-        let end = at + run.text.len();
-        if offset >= at && offset < end {
+    for (run, range) in paragraph
+        .runs
+        .iter()
+        .zip(document.rendered_run_ranges(index))
+    {
+        if range.contains(&offset) {
             return run.properties.clone();
         }
-        at = end;
     }
     paragraph.runs.last().and_then(|run| run.properties.clone())
 }
@@ -989,12 +1005,13 @@ pub trait WordSearch: WordSession {
             if options.format.is_empty() {
                 return Ok(Vec::new());
             }
-            return Ok(format_runs(document, &paragraphs, &options.format, within));
+            return Ok(format_runs(self, &paragraphs, &options.format, within));
         }
         let pattern = Pattern::compile(query, options)?;
-        let flat = FlatText::build(
+        let flat = FlatText::build_joined(
             &paragraphs,
-            |index| paragraph_text(document, index),
+            |index| self.shown_text(index),
+            |index| self.paragraph_mark_hidden(index),
             options,
             within,
         );
@@ -1016,7 +1033,7 @@ pub trait WordSearch: WordSession {
                 let count = document.paragraph_count();
                 if hit.end.0 >= count && count > 0 {
                     let last = count - 1;
-                    hit.end = (last, paragraph_text(document, last).len());
+                    hit.end = (last, document.rendered_paragraph_len(last));
                     if hit.found.ends_with('\r') {
                         hit.found.pop();
                     }
@@ -1115,20 +1132,22 @@ fn hit_chars<'a>(flat: &'a FlatText, hit: &'a SearchHit) -> impl Iterator<Item =
 }
 
 /// The runs of `paragraphs` with formatting `format`, as hits.
-fn format_runs(
-    document: &WordDocument,
+fn format_runs<S: WordSession + ?Sized>(
+    session: &S,
     paragraphs: &[usize],
     format: &FormatFilter,
     within: Option<(Position, Position)>,
 ) -> Vec<SearchHit> {
+    let document = session.word_document();
     let mut hits = Vec::new();
     for &index in paragraphs {
         let Some(paragraph) = document.paragraph(index) else {
             continue;
         };
         let style = paragraph_style(document, index);
-        let mut at = 0;
+        let hidden = session.hidden_text(index);
         let mut open: Option<(usize, String)> = None;
+        let mut open_end = 0;
         let close = |open: &mut Option<(usize, String)>, end: usize, hits: &mut Vec<SearchHit>| {
             if let Some((start, text)) = open.take() {
                 if !text.is_empty() {
@@ -1141,8 +1160,19 @@ fn format_runs(
                 }
             }
         };
-        for run in &paragraph.runs {
-            let end = at + run.text.len();
+        for (run, range) in paragraph
+            .runs
+            .iter()
+            .zip(document.rendered_run_ranges(index))
+        {
+            // A hit runs on across what the view hides.
+            if hidden
+                .iter()
+                .any(|gap| gap.start <= range.start && range.end <= gap.end)
+            {
+                continue;
+            }
+            let (at, end) = (range.start, range.end);
             let inside = within.is_none_or(|(from, to)| (index, at) >= from && (index, end) <= to);
             if inside
                 && !run.text.is_empty()
@@ -1152,12 +1182,12 @@ fn format_runs(
                     Some((_, text)) => text.push_str(&run.text),
                     None => open = Some((at, run.text.clone())),
                 }
+                open_end = end;
             } else {
-                close(&mut open, at, &mut hits);
+                close(&mut open, open_end, &mut hits);
             }
-            at = end;
         }
-        close(&mut open, at, &mut hits);
+        close(&mut open, open_end, &mut hits);
     }
     hits
 }

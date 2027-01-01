@@ -1979,6 +1979,35 @@ fn new_floating_objects_go_in_front_like_word() {
     }
 }
 
+/// The caret goes behind a picture pasted into the line, where the next text
+/// typed goes; a floating one takes no place in it.
+#[test]
+fn the_caret_goes_behind_a_pasted_picture() {
+    for (kind, places) in [(RunImageKind::Inline, 1), (RunImageKind::Floating, 0)] {
+        let mut document = load(&seed());
+        let mut executor = CommandExecutor::new();
+        let mut selection = None;
+        let source = pictures(&document)
+            .into_iter()
+            .find(|target| picture(&document, *target).layout.kind == kind)
+            .expect("a picture");
+        let clip = document.copy_object(source).unwrap();
+        let start = TextPosition::new(body_paragraphs(&document)[3], 0);
+        execute(
+            &mut document,
+            &mut executor,
+            &mut selection,
+            Box::new(PasteObjectCommand::new(
+                SelectionRange::collapsed(start),
+                clip,
+            )),
+        )
+        .unwrap();
+        let behind = TextPosition::new(start.paragraph, places * '\u{fffc}'.len_utf8());
+        assert_eq!(selection, Some(SelectionRange::collapsed(behind)));
+    }
+}
+
 /// Word pastes a copy of a floating picture in front of every object,
 /// the original included, rather than at the original's height.
 #[test]

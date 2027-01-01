@@ -205,9 +205,8 @@ pub trait WordLinks: WordSession {
             .filter(|link| link.paragraph == end.0 && end.1 <= link.end && start.1 >= link.start);
         if let Some(link) = inside {
             let display = self
-                .text_of(link.paragraph)
-                .and_then(|text| text.get(link.start..link.end).map(str::to_string))
-                .unwrap_or_default();
+                .shown_text(link.paragraph)
+                .text_in(link.start..link.end);
             return LinkDraft {
                 display,
                 address: link.address,
@@ -216,9 +215,7 @@ pub trait WordLinks: WordSession {
             };
         }
         let display = if start.0 == end.0 {
-            self.text_of(start.0)
-                .and_then(|text| text.get(start.1..end.1).map(str::to_string))
-                .unwrap_or_default()
+            self.shown_text(start.0).text_in(start.1..end.1)
         } else {
             String::new()
         };
@@ -254,10 +251,7 @@ pub trait WordLinks: WordSession {
             self.collapse_to(to);
             return Ok(to);
         }
-        let current = (from.0 == to.0)
-            .then(|| self.text_of(from.0))
-            .flatten()
-            .and_then(|text| text.get(from.1..to.1).map(str::to_string));
+        let current = (from.0 == to.0).then(|| self.shown_text(from.0).text_in(from.1..to.1));
         let display = display.trim();
         // The text stays as it is — formatting and all — unless the dialog
         // changed it; at a bare caret the address is the text, as in Word.

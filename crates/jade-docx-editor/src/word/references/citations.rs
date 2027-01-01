@@ -488,16 +488,12 @@ pub trait WordCitations: WordSession {
             "insert_bibliography",
             false,
             move |document, selection| {
-                let mut lines = Vec::new();
-                if let Some(heading) = &heading {
-                    lines.push(FieldBlockLine {
-                        text: heading.clone(),
-                        style: Some("Heading1".to_string()),
-                        ..FieldBlockLine::default()
-                    });
-                }
-                lines.extend(bibliography_lines(document, style));
-                *selection = Some(document.insert_field_block(after, "BIBLIOGRAPHY", &lines)?);
+                *selection = Some(insert_bibliography_block(
+                    document,
+                    after,
+                    heading.as_deref(),
+                    style,
+                )?);
                 Ok(())
             },
         )
@@ -545,6 +541,29 @@ pub fn insert_citation_command(range: SelectionRange, tag: String) -> DocumentEd
     )
 }
 
+/// The heading, then the `BIBLIOGRAPHY` field under it. The heading is not
+/// part of the field: an update in Word replaces the whole result.
+fn insert_bibliography_block(
+    document: &mut WordDocument,
+    after: usize,
+    heading: Option<&str>,
+    style: BibliographyStyle,
+) -> Result<SelectionRange, String> {
+    let after = match heading {
+        Some(heading) => {
+            let heading = FieldBlockLine {
+                text: heading.to_string(),
+                style: Some("Heading1".to_string()),
+                ..FieldBlockLine::default()
+            };
+            document.insert_lines(after, &[heading])?.focus.paragraph
+        }
+        None => after,
+    };
+    let lines = bibliography_lines(document, style);
+    document.insert_field_block(after, "BIBLIOGRAPHY", &lines)
+}
+
 /// A live bibliography uses the same entries as the reference tools and F9.
 pub fn insert_bibliography_command(after_paragraph: usize, heading: String) -> DocumentEditCommand {
     DocumentEditCommand::new(
@@ -567,14 +586,12 @@ pub fn insert_bibliography_command(after_paragraph: usize, heading: String) -> D
                     .ok_or("the bibliography style is unsupported")?,
                 None => BibliographyStyle::Apa,
             };
-            let mut lines = vec![FieldBlockLine {
-                text: heading.into(),
-                style: Some("Heading1".into()),
-                ..FieldBlockLine::default()
-            }];
-            lines.extend(bibliography_lines(document, style));
-            *selection =
-                Some(document.insert_field_block(after_paragraph, "BIBLIOGRAPHY", &lines)?);
+            *selection = Some(insert_bibliography_block(
+                document,
+                after_paragraph,
+                Some(heading),
+                style,
+            )?);
             Ok(())
         }),
     )
@@ -750,6 +767,7 @@ pub(crate) fn bibliography_lines(
             },
             indent: if style.numbered() { 0.0 } else { 36.0 },
             hanging: if style.numbered() { 0.0 } else { 36.0 },
+            style: Some("Bibliography".to_string()),
             ..FieldBlockLine::default()
         })
         .collect()
@@ -811,7 +829,8 @@ pub(crate) fn supported_bibliography(instruction: &str) -> bool {
         && supported_switches(&parsed)
 }
 
-/// Replace the entries while keeping the heading inside the field result.
+/// Replace the entries. A heading inside the field result, where this
+/// editor used to write it, stays.
 pub(crate) fn replace_bibliography(
     document: &mut WordDocument,
     block: &FieldBlock,

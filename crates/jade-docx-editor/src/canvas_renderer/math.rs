@@ -654,9 +654,9 @@ pub struct MathZone {
     /// The paragraph, in rendered coordinates (a display equation is a
     /// paragraph of its own).
     pub paragraph: usize,
-    /// The equation's byte offset in the paragraph's rendered text (0 for a
-    /// display equation).
-    pub offset: usize,
+    /// Where the equation is in the paragraph's drawn text (0 for a display
+    /// equation).
+    pub offset: jade_docx_layout::selection::LayoutOffset,
     /// Its run in the model paragraph (inline equations).
     pub run_index: Option<usize>,
     pub display: bool,

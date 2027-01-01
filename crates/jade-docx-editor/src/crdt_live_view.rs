@@ -85,6 +85,7 @@ impl OffscreenDocumentView {
         }
         // Borrow disjoint fields directly: cloning the main XML defeats scoped capture.
         let state = &mut *state;
+        state.require_full_crdt_capture_of_other_parts();
         let doc = state
             .word_doc
             .as_mut()
@@ -114,7 +115,9 @@ impl OffscreenDocumentView {
     /// Acknowledge the native edit without waiting for a replica capture.
     #[wasm_bindgen(js_name = finishCrdtEdit)]
     pub fn finish_crdt_edit(&self) {
-        self.state.borrow_mut().crdt_checkpoint = None;
+        let mut state = self.state.borrow_mut();
+        state.require_full_crdt_capture_of_other_parts();
+        state.crdt_checkpoint = None;
     }
 
     /// Only the current command failed; earlier acknowledged edits may be pending.
@@ -327,8 +330,44 @@ impl OffscreenDocumentView {
     }
 }
 
+impl CanvasDocumentState {
+    /// A capture by scope reads `document.xml` alone. An edit that reached a
+    /// header, a note, a comment or the settings asks for the whole package:
+    /// taken for captured, it would stay out of the replica and be gone with
+    /// the next projection.
+    fn require_full_crdt_capture_of_other_parts(&mut self) {
+        let (Some(before), Some(document), Some(live)) =
+            (&self.crdt_checkpoint, &self.word_doc, &mut self.crdt)
+        else {
+            return;
+        };
+        if !document.shares_other_parts_with(before) {
+            live.require_full_capture();
+        }
+    }
+}
+
 impl OffscreenDocumentView {
     async fn crdt_load_projection(&self, bytes: &[u8]) -> Result<(), JsValue> {
+        // The replicas share the recording switch through the settings part.
+        // What this one was last set to must not be written over it.
+        let requested = {
+            let mut state = self.state.borrow_mut();
+            let requested = state.options.record_changes();
+            state.options.set_record_changes(false);
+            requested
+        };
+        let loaded = self.crdt_load_bytes(bytes).await;
+        let mut state = self.state.borrow_mut();
+        let recording = if loaded.is_ok() {
+            state.is_recording()
+        } else {
+            requested
+        };
+        state.options.set_record_changes(recording);
+        loaded
+    }
+    async fn crdt_load_bytes(&self, bytes: &[u8]) -> Result<(), JsValue> {
         // Preserve viewport rendering across history/import. The eager loader
         // snapshots every page, including lazy placeholders with no 2D context.
         let lazy = self.state.borrow().lazy_mode;

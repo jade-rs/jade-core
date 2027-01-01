@@ -130,32 +130,27 @@ pub trait WordReferences: WordSession {
         notes.into_iter().map(|note| note.text).collect()
     }
 
-    /// 目次: a table of contents from headings 1–3, after the caret's
-    /// paragraph.
+    /// 目次: a table of contents from headings 1–3, at the caret.
     ///
     /// The entries get the number their heading's page displays, as
     /// [`toc::WordToc::build_toc`] writes them.
     fn insert_table_of_contents(&mut self) -> Result<(), String> {
         use toc::WordToc;
-        let after_paragraph = self
-            .selection_range()
-            .map(|range| range.normalized().0.paragraph)
-            .unwrap_or(0);
         self.build_toc(
             "insert_table_of_contents",
             None,
-            after_paragraph,
             crate::document::TocOptions::headings(1, 3),
             "dot".to_string(),
         )
+        .map(|_| ())
     }
 
-    /// 目次の更新: the document's (first) table of contents made again from
-    /// its headings as they now are, with the number each heading's page
-    /// displays ([`toc::WordToc::update_toc_at`]).
+    /// 目次の更新: the table of contents at the caret, else the first, made
+    /// again from its headings as they now are, with the number each
+    /// heading's page displays ([`toc::WordToc::update_toc`]).
     fn update_table_of_contents(&mut self) -> Result<(), String> {
         use toc::WordToc;
-        self.update_toc_at(0, false).map(|_| ())
+        self.update_toc(false).map(|_| ())
     }
 }
 

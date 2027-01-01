@@ -72,6 +72,11 @@ fn without_comment(xml: &str, id: &str) -> String {
     out
 }
 
+fn text_len(session: &common::Session, paragraph: usize) -> usize {
+    let paragraph = session.document.paragraph(paragraph).expect("a paragraph");
+    paragraph.runs.iter().map(|run| run.text.len()).sum()
+}
+
 fn first_comment_id(session: &common::Session) -> String {
     session.document.comments.keys().next().unwrap().clone()
 }
@@ -80,10 +85,12 @@ fn first_comment_id(session: &common::Session) -> String {
 fn deleting_a_comment_leaves_the_rest_of_its_paragraph_as_saved() {
     // The comment covers text before the object, then text on both sides of it.
     for (name, object) in objects() {
-        for (start, end) in [(1, 3), (2, 7)] {
+        for (start, end) in [(1, Some(3)), (2, None)] {
             let body =
                 format!("<w:p><w:r><w:t>host</w:t></w:r>{object}<w:r><w:t>tail</w:t></w:r></w:p>");
             let mut session = common::Session::open(&body, &[("image1.png", common::png())]);
+            // A date's result is text before the tail; a picture is not.
+            let end = end.unwrap_or_else(|| text_len(&session, 0) - 1);
             apply(
                 &mut session,
                 HeadlessCommand::AddComment {
@@ -198,13 +205,14 @@ fn deleting_a_comment_ending_beside_an_object_leaves_that_paragraph_as_saved() {
             "<w:p><w:r><w:t>before</w:t></w:r></w:p><w:p>{object}<w:r><w:t>host</w:t></w:r></w:p>"
         );
         let mut session = common::Session::open(&body, &[("image1.png", common::png())]);
+        let end = text_len(&session, 1) - 1;
         apply(
             &mut session,
             HeadlessCommand::AddComment {
                 start_paragraph: 0,
                 start_offset: Some(3),
                 end_paragraph: 1,
-                end_offset: Some(3),
+                end_offset: Some(end),
                 text: "Across paragraphs".into(),
                 author: Some("Reviewer".into()),
                 initials: None,

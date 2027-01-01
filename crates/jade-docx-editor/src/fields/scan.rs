@@ -3,6 +3,8 @@
 //! nested fields included as pieces — their current results, the paragraphs
 //! around them, the bookmarks, the tables and the sections.
 
+use super::paragraph_numbers::direct_numbering;
+pub(crate) use super::paragraph_numbers::{attribute, child_element};
 use crate::docx_xml::{XmlElement, XmlNode, XmlNodeId};
 use std::collections::HashMap;
 
@@ -63,6 +65,8 @@ pub(crate) struct ScannedField {
     pub span_runs: Vec<XmlNodeId>,
     pub parent: Option<(usize, Role)>,
     pub locked: bool,
+    /// Its place among the story's fields, bookmarks and note references.
+    pub order: usize,
     /// The paragraph (index into [`Story::paragraphs`]) the field begins in.
     pub paragraph: usize,
     /// The paragraph it ends in.
@@ -163,17 +167,25 @@ pub(crate) struct ScannedParagraph {
     pub cell: Option<CellRef>,
     /// `w:numPr`: the list and level.
     pub numbering: Option<(String, u32)>,
+    /// The footnote (`true`) or endnote it is in.
+    pub note: Option<(bool, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScannedBookmark {
     pub text: String,
     pub paragraph: usize,
+    /// As [`ScannedField::order`].
+    pub order: usize,
     /// The first footnote (`true`) or endnote reference inside it.
     pub note: Option<(bool, String)>,
+    /// Whether it holds a picture, a shape or an equation.
+    pub object: bool,
+    /// The fields inside it.
+    pub fields: Vec<usize>,
     pub(crate) open: bool,
     /// A bookmark inside ASK/SET stores its value despite the hidden result.
-    assignment: Option<usize>,
+    pub(crate) assignment: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -204,8 +216,9 @@ pub(crate) struct Story {
     pub bookmarks: HashMap<String, ScannedBookmark>,
     pub tables: Vec<ScannedTable>,
     pub sections: Vec<SectionNumbering>,
-    /// Footnote and endnote references in order: (is footnote, id).
-    pub note_references: Vec<(bool, String)>,
+    /// The order and paragraph of each note's reference, by whether it is a
+    /// footnote and its id.
+    pub note_references: HashMap<(bool, String), (usize, usize)>,
 }
 
 impl Story {
@@ -238,6 +251,9 @@ struct Scanner {
     tables: Vec<TableBuilder>,
     paragraph: Option<usize>,
     section: usize,
+    /// The note the paragraphs are in, in a notes part.
+    note: Option<(bool, String)>,
+    order: usize,
 }
 
 /// Scans a story's root element.
@@ -245,23 +261,7 @@ pub(crate) fn scan_story(root: &XmlElement) -> Story {
     let mut scanner = Scanner::default();
     scanner.story.sections.push(SectionNumbering::default());
     scanner.walk(root);
-    // A field left open by a malformed story ends with it.
-    scanner.story
-}
-
-fn attribute<'a>(element: &'a XmlElement, name: &str) -> Option<&'a str> {
-    element
-        .attributes
-        .iter()
-        .find(|attribute| attribute.name == name)
-        .map(|attribute| attribute.value.as_str())
-}
-
-pub(crate) fn child_element<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
-    element.children.iter().find_map(|child| match child {
-        XmlNode::Element(child) if child.name == name => Some(child),
-        _ => None,
-    })
+    scanner.finish()
 }
 
 fn element_text(element: &XmlElement) -> String {
@@ -289,6 +289,13 @@ fn section_numbering(sect_pr: &XmlElement) -> SectionNumbering {
 }
 
 impl Scanner {
+    /// A field left open by a malformed story ends with it. A bookmark that
+    /// never ends is none to Word: it would hold the rest of the document.
+    fn finish(mut self) -> Story {
+        (self.story.bookmarks).retain(|_, bookmark| !bookmark.open);
+        self.story
+    }
+
     fn walk(&mut self, element: &XmlElement) {
         for child in &element.children {
             if let XmlNode::Element(child) = child {
@@ -300,6 +307,12 @@ impl Scanner {
     fn element(&mut self, element: &XmlElement) {
         match element.name.as_str() {
             "w:p" => self.paragraph(element),
+            "w:footnote" | "w:endnote" => {
+                self.note = attribute(element, "w:id")
+                    .map(|id| (element.name == "w:footnote", id.to_string()));
+                self.walk(element);
+                self.note = None;
+            }
             "w:tbl" => {
                 let index = self.story.tables.len();
                 self.story.tables.push(ScannedTable::default());
@@ -351,12 +364,16 @@ impl Scanner {
                     return;
                 };
                 self.open_bookmarks.insert(id.to_string(), name.to_string());
+                let order = self.next_order();
                 self.story.bookmarks.insert(
                     name.to_lowercase(),
                     ScannedBookmark {
                         text: String::new(),
                         paragraph: self.paragraph.unwrap_or(0),
+                        order,
                         note: None,
+                        object: false,
+                        fields: Vec::new(),
                         open: true,
                         assignment: self.open_fields.iter().rev().copied().find(|&field| {
                             self.story.fields[field].assignment_result
@@ -374,10 +391,23 @@ impl Scanner {
                     }
                 }
             }
-            // Deleted content is not in the document Word shows or updates.
-            "w:del" | "w:moveFrom" => {}
+            // Deleted content is not in the document Word shows or updates,
+            // but the bookmarks that start or end in it are.
+            "w:del" | "w:moveFrom" => {
+                for child in &element.children {
+                    if let XmlNode::Element(child) = child {
+                        if matches!(child.name.as_str(), "w:bookmarkStart" | "w:bookmarkEnd") {
+                            self.element(child);
+                        }
+                    }
+                }
+            }
             "w:pPr" | "w:rPr" | "w:sectPr" | "w:tblPr" | "w:tcPr" | "w:trPr" | "w:tblGrid"
             | "w:tblPrEx" => {}
+            "m:oMath" => {
+                self.mark_object();
+                self.walk(element);
+            }
             // Word reads the choice; the fallback repeats it for old readers.
             "mc:AlternateContent" => {
                 if let Some(choice) = child_element(element, "mc:Choice") {
@@ -398,16 +428,7 @@ impl Scanner {
             .and_then(|pr| child_element(pr, "w:outlineLvl"))
             .and_then(|level| attribute(level, "w:val"))
             .and_then(|value| value.parse().ok());
-        let numbering = properties
-            .and_then(|pr| child_element(pr, "w:numPr"))
-            .and_then(|num| {
-                let id = child_element(num, "w:numId").and_then(|id| attribute(id, "w:val"))?;
-                let level = child_element(num, "w:ilvl")
-                    .and_then(|level| attribute(level, "w:val"))
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
-                Some((id.to_string(), level))
-            });
+        let numbering = direct_numbering(element);
         let cell = self.tables.last().and_then(|table| {
             table.cell.map(|cell| CellRef {
                 table: table.index,
@@ -425,6 +446,7 @@ impl Scanner {
             section: self.section,
             cell,
             numbering,
+            note: self.note.clone(),
         });
         self.walk(element);
         // A paragraph inside a table cell adds a break between paragraphs
@@ -473,8 +495,10 @@ impl Scanner {
         if let Some((parent, Role::Operand)) = parent {
             self.story.fields[parent].pieces.push(Piece::Field(index));
         }
+        let order = self.next_order();
         self.story.fields.push(ScannedField {
             parent,
+            order,
             paragraph: self.current_paragraph(),
             end_paragraph: self.current_paragraph(),
             start_offset: self.visible_offset(),
@@ -489,7 +513,17 @@ impl Scanner {
             ..field
         });
         self.open_fields.push(index);
+        for name in self.open_bookmarks.values() {
+            if let Some(bookmark) = self.story.bookmarks.get_mut(&name.to_lowercase()) {
+                bookmark.fields.push(index);
+            }
+        }
         index
+    }
+
+    fn next_order(&mut self) -> usize {
+        self.order += 1;
+        self.order
     }
 
     fn visible_offset(&self) -> usize {
@@ -567,6 +601,15 @@ impl Scanner {
                 self.story.tables[table.index].rows[table.row][cell]
                     .text
                     .push_str(text);
+            }
+        }
+    }
+
+    /// The open bookmarks hold an object.
+    fn mark_object(&mut self) {
+        for name in self.open_bookmarks.values() {
+            if let Some(bookmark) = self.story.bookmarks.get_mut(&name.to_lowercase()) {
+                bookmark.object = true;
             }
         }
     }
@@ -652,7 +695,9 @@ impl Scanner {
                     }
                 }
                 "w:tab" | "w:ptab" => {
-                    if !self.reading_instruction() {
+                    if self.reading_instruction() {
+                        self.instruction("\t", element.id);
+                    } else {
                         self.record_result_run(element.id, 1);
                         self.visible("\t");
                     }
@@ -690,7 +735,11 @@ impl Scanner {
                 "w:footnoteReference" | "w:endnoteReference" => {
                     let footnote = child.name == "w:footnoteReference";
                     if let Some(id) = attribute(child, "w:id") {
-                        self.story.note_references.push((footnote, id.to_string()));
+                        let place = (self.next_order(), self.paragraph.unwrap_or(0));
+                        self.story
+                            .note_references
+                            .entry((footnote, id.to_string()))
+                            .or_insert(place);
                         for name in self.open_bookmarks.values() {
                             if let Some(bookmark) =
                                 self.story.bookmarks.get_mut(&name.to_lowercase())
@@ -702,11 +751,13 @@ impl Scanner {
                     self.record_result_run(element.id, 0);
                 }
                 "w:drawing" | "w:pict" | "w:object" => {
+                    self.mark_object();
                     self.record_result_run(element.id, 0);
                     // Text boxes carry paragraphs of their own.
                     self.walk(child);
                 }
                 "mc:AlternateContent" => {
+                    self.mark_object();
                     self.record_result_run(element.id, 0);
                     if let Some(choice) = child_element(child, "mc:Choice") {
                         self.walk(choice);
@@ -760,7 +811,7 @@ pub(crate) fn scan_document(root: &XmlElement) -> Story {
     if let Some(body) = child_element(root, "w:body") {
         scanner.finish_body(body);
     }
-    scanner.story
+    scanner.finish()
 }
 
 #[cfg(test)]

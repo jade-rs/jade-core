@@ -3,8 +3,11 @@
 use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::Bookmark;
-use crate::word_document::{CrossReferenceKind, CrossReferenceTarget, WordDocumentSnapshot};
+use crate::word_document::{
+    CrossReferenceForm, CrossReferenceKind, CrossReferenceTarget, WordDocumentSnapshot,
+};
 use jade_docx_layout::selection::SelectionRange;
+use std::collections::HashMap;
 
 struct SnapshotState {
     document: WordDocumentSnapshot,
@@ -136,6 +139,9 @@ pub struct InsertCrossReferenceCommand {
     bookmark_name: String,
     target: Option<CrossReferenceTarget>,
     kind: CrossReferenceKind,
+    page_labels: Option<HashMap<usize, String>>,
+    hyperlink: bool,
+    include_position: bool,
     previous: Option<SnapshotState>,
 }
 
@@ -146,8 +152,25 @@ impl InsertCrossReferenceCommand {
             bookmark_name,
             target: None,
             kind,
+            page_labels: None,
+            hyperlink: true,
+            include_position: false,
             previous: None,
         }
+    }
+
+    /// With what a PAGE field shows on each paragraph's page, which a page
+    /// reference is written with.
+    pub fn with_page_labels(mut self, labels: HashMap<usize, String>) -> Self {
+        self.page_labels = Some(labels);
+        self
+    }
+
+    /// ハイパーリンクとして挿入する and 上/下を含める.
+    pub fn with_options(mut self, hyperlink: bool, include_position: bool) -> Self {
+        self.hyperlink = hyperlink;
+        self.include_position = include_position;
+        self
     }
 }
 
@@ -162,6 +185,9 @@ impl InsertCrossReferenceCommand {
             bookmark_name: String::new(),
             target: Some(target),
             kind,
+            page_labels: None,
+            hyperlink: true,
+            include_position: false,
             previous: None,
         }
     }
@@ -174,14 +200,20 @@ impl Command for InsertCrossReferenceCommand {
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous = snapshot(ctx)?;
+        let form = CrossReferenceForm {
+            hyperlink: self.hyperlink,
+            include_position: self.include_position,
+            page_labels: self.page_labels.as_ref(),
+        };
         let result = match self.target.as_ref() {
             Some(target) => ctx
                 .document
-                .insert_target_cross_reference_at_caret(self.range, target, self.kind),
+                .insert_target_cross_reference_at_caret(self.range, target, self.kind, form),
             None => ctx.document.insert_cross_reference_at_caret(
                 self.range,
                 &self.bookmark_name,
                 self.kind,
+                form,
             ),
         };
         match result {
@@ -219,6 +251,12 @@ mod tests {
     use proptest::prelude::*;
     use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
+
+    const LINKED: CrossReferenceForm = CrossReferenceForm {
+        hyperlink: true,
+        include_position: false,
+        page_labels: None,
+    };
 
     fn escape_text(value: &str) -> String {
         value
@@ -405,10 +443,11 @@ mod tests {
             })
             .unwrap();
         document
-            .insert_target_cross_reference_at_caret(
+            .insert_target_cross_reference(
                 SelectionRange::collapsed(TextPosition::new(destination, 0)),
                 &target,
                 CrossReferenceKind::Number,
+                true,
             )
             .unwrap();
         let run = document
@@ -425,7 +464,6 @@ mod tests {
             .unwrap();
         run.text = "cached".into();
         let field = run.field.as_mut().unwrap();
-        field.cached_text = Some("cached".into());
         field.resolved_value = Some("cached".into());
         document
             .set_note_numbering(true, "decimal", 1, "eachPage", Some(0))
@@ -464,10 +502,11 @@ mod tests {
             })
             .unwrap();
         document
-            .insert_target_cross_reference_at_caret(
+            .insert_target_cross_reference(
                 SelectionRange::collapsed(TextPosition::new(destination, 0)),
                 &target,
                 CrossReferenceKind::Page,
+                true,
             )
             .unwrap();
         let name = &document.document.as_ref().unwrap().bookmarks[0].name;
@@ -565,7 +604,7 @@ mod tests {
             let mut range = SelectionRange::collapsed(TextPosition::new(1, 0));
             for kind in kinds {
                 range = document
-                    .insert_cross_reference_at_caret(range, "Target", kind)
+                    .insert_cross_reference_at_caret(range, "Target", kind, LINKED)
                     .unwrap();
             }
             let exported = document.export_docx().unwrap();
@@ -578,7 +617,7 @@ mod tests {
                 .map(|kind| match kind {
                     CrossReferenceKind::Text => "Hello\u{000c}\t\n\u{2011}\u{00ad}",
                     CrossReferenceKind::Page => "1",
-                    CrossReferenceKind::Number => unreachable!(),
+                    _ => unreachable!(),
                 })
                 .collect::<String>()
                 + "World";
@@ -608,7 +647,7 @@ mod tests {
                 ));
             }
             reopened
-                .insert_cross_reference_at_caret(range, "Target", kinds[1])
+                .insert_cross_reference_at_caret(range, "Target", kinds[1], LINKED)
                 .unwrap();
             assert_eq!(
                 document_xml(&reopened.export_docx().unwrap())
@@ -846,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_number_targets_and_selections_leave_package_and_history_unchanged() {
+    fn invalid_number_targets_leave_package_and_history_unchanged() {
         let source = build_docx_body(
             r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p><w:p><w:r><w:t>Figure</w:t></w:r><w:fldSimple w:instr=" SEQ Figure "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p>"#,
         );
@@ -860,20 +899,14 @@ mod tests {
         let range = SelectionRange::collapsed(TextPosition::new(2, 0));
         let mut selection = Some(range);
         let mut history = CommandExecutor::new();
-        for target in &targets {
-            let selected =
-                if target.target_type == crate::word_document::CrossReferenceTargetType::Caption {
-                    SelectionRange {
-                        anchor: TextPosition::new(2, 0),
-                        focus: TextPosition::new(2, 4),
-                    }
-                } else {
-                    range
-                };
+        // The caption is the one target a number can refer to.
+        for target in targets.iter().filter(|target| {
+            target.target_type != crate::word_document::CrossReferenceTargetType::Caption
+        }) {
             assert!(history
                 .execute(
                     Box::new(InsertCrossReferenceCommand::for_target(
-                        selected,
+                        range,
                         target.clone(),
                         CrossReferenceKind::Number
                     )),

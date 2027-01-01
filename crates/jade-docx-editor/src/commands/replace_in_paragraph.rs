@@ -7,6 +7,7 @@
 
 use super::insert_text::plain_body_text_len;
 use super::paragraph_undo::ParagraphRangeUndo;
+use super::shown_result::replace_in_result;
 use super::text_edit::{apply_text_edit, normalize_break_runs, ZeroWidthRuns};
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::word_document::WordDocument;
@@ -14,6 +15,8 @@ use jade_docx_headless_api::HeadlessCommand;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 struct Replacement {
+    /// What is replaced, with the ends it shares with `text`.
+    selected: (usize, usize),
     start: usize,
     end: usize,
     text: String,
@@ -24,7 +27,8 @@ struct Replacement {
 pub(crate) struct ReplaceInParagraphCommand {
     paragraph: usize,
     replacements: Vec<Replacement>,
-    /// What undo selects, as undoing the replacements one by one would.
+    /// What undo selects, as undoing the replacements one by one would: the
+    /// first match whole, with the text kept at its ends.
     first_range: SelectionRange,
     caret: usize,
     undo: Option<ParagraphRangeUndo>,
@@ -83,14 +87,15 @@ impl ReplaceInParagraphCommand {
             };
             let (prefix, suffix) = common_ends(selected, replacement);
             let kept = Replacement {
+                selected: (*start, *end),
                 start: start + prefix,
                 end: end - suffix,
                 text: replacement[prefix..replacement.len() - suffix].to_owned(),
             };
             first_range.get_or_insert_with(|| {
                 SelectionRange::new(
-                    TextPosition::new(paragraph, kept.start),
-                    TextPosition::new(paragraph, kept.end),
+                    TextPosition::new(paragraph, *start),
+                    TextPosition::new(paragraph, *end),
                 )
             });
             if kept.start < kept.end || !kept.text.is_empty() {
@@ -189,13 +194,18 @@ impl Command for ReplaceInParagraphCommand {
             };
             let zero_width = ZeroWidthRuns::default();
             for replacement in &self.replacements {
-                apply_text_edit(
-                    &mut paragraph.runs,
-                    replacement.start,
-                    replacement.end,
+                let changed = (replacement.start, replacement.end);
+                let runs = &mut paragraph.runs;
+                let in_result = replace_in_result(
+                    runs,
+                    replacement.selected,
+                    changed,
                     &replacement.text,
                     &zero_width,
                 );
+                if !in_result {
+                    apply_text_edit(runs, changed.0, changed.1, &replacement.text, &zero_width);
+                }
             }
             normalize_break_runs(&mut paragraph.runs);
             ctx.document

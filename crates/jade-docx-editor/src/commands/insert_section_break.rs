@@ -42,13 +42,18 @@ impl Command for InsertSectionBreakCommand {
             .iter()
             .map(|run| run.text.len())
             .sum::<usize>();
+        // A note number that ends the paragraph comes after its last text.
         let rendered_len = ctx
             .document
             .model_to_rendered_text_position(TextPosition::new(
                 rendered_position.paragraph,
                 model_len,
             ))
-            .offset;
+            .offset
+            .max(
+                ctx.document
+                    .rendered_paragraph_len(rendered_position.paragraph),
+            );
         if rendered_position.offset > rendered_len {
             return Err(CommandError::Custom(format!(
                 "offset {} is past the end of paragraph {}, which is {rendered_len} bytes long",
@@ -76,19 +81,16 @@ impl Command for InsertSectionBreakCommand {
             )));
         }
 
-        // A break in a table cell splits the table and ends its section on an
-        // empty paragraph between the halves; it is tracked too, and
-        // rejecting it joins the halves again.
-        let tracked = ctx.document.revision_session().is_some();
         let previous_selection = *ctx.selection;
         let scope = ctx
             .document
             .containing_body_index(model_position.paragraph)
             .map_or(EditScope::Document, EditScope::SectionBreak);
         let checkpoint = EditCheckpoint::begin(ctx, scope)?;
-        let following = match ctx.document.insert_section_break_at(
+        let following = match ctx.document.insert_recorded_section_break_at(
             model_position.paragraph,
             model_position.offset,
+            Some(rendered_position.offset),
             self.break_type,
         ) {
             Ok(following) => following,
@@ -102,24 +104,6 @@ impl Command for InsertSectionBreakCommand {
                 return Err(CommandError::Custom(error));
             }
         };
-        // Word records a section break typed with Track Changes on as an
-        // inserted paragraph mark: the mark that ends the new section, the
-        // one carrying its `w:sectPr`. Rejecting it joins the paragraphs and
-        // takes the section with it.
-        if tracked {
-            // The section the break starts takes the break's start type;
-            // Word keeps what it said before in `w:sectPrChange`, so Reject
-            // gives it back.
-            if let Err(error) = ctx
-                .document
-                .mark_inserted_paragraph_break(following.saturating_sub(1))
-                .and_then(|()| ctx.document.record_split_section_change(following))
-            {
-                checkpoint.abort(ctx)?;
-                *ctx.selection = previous_selection;
-                return Err(CommandError::Custom(error));
-            }
-        }
 
         self.undo = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;

@@ -271,7 +271,7 @@ impl OffscreenDocumentView {
         ended: JsValue,
         apply: impl FnOnce() -> Result<JsValue, JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let (mode, cursor, variant, document, anchor, revision, body_revision) = {
+        let (mode, cursor, variant, document, anchor, revision) = {
             let state = self.state.borrow();
             let (Some(cursor), Some(document)) = (state.hf_edit_cursor, state.word_doc.as_ref())
             else {
@@ -283,7 +283,6 @@ impl OffscreenDocumentView {
                 state.hf_variant,
                 document.clone(),
                 state.hf_selection_anchor,
-                state.hf_history_revision,
                 state.command_executor.history_revision(),
             )
         };
@@ -297,7 +296,6 @@ impl OffscreenDocumentView {
             mode,
             variant,
             revision,
-            body_revision,
         };
         match payload {
             Ok(payload) if payload.is_object() => {

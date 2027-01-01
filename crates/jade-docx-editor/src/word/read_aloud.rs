@@ -8,14 +8,30 @@
 //! range of the string they were given; [`ReadAloud::word`] turns that into
 //! the document's byte positions.
 
-use super::{Helpers, Position, WordSession};
+use super::{Helpers, Position, ShownText, WordSession, NOTE_MARK, OBJECT};
 
-/// One paragraph to speak, from `offset` (a byte offset) on.
+/// One paragraph to speak, from `offset` (a document offset) on: what the
+/// view shows of it, with a space for a note mark or an object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Utterance {
     pub paragraph: usize,
     pub offset: usize,
     pub text: String,
+    /// Where `text` starts in the paragraph's shown text.
+    pub from: usize,
+}
+
+/// The document range of `length` UTF-16 units of an utterance from `start`
+/// on: `shown` is its paragraph's text, `from` where the utterance starts.
+pub fn spoken_range(
+    shown: &ShownText,
+    from: usize,
+    start: usize,
+    length: usize,
+) -> std::ops::Range<usize> {
+    let text = shown.as_str().get(from..).unwrap_or_default();
+    let (begin, end) = utf16_to_bytes(text, start, length);
+    shown.document_range(from + begin..from + end)
 }
 
 /// The speeds the 読み上げ settings offer, as a multiple of the voice's
@@ -43,11 +59,10 @@ pub fn utterances<S: WordSession + ?Sized>(session: &S, from: Position) -> Vec<U
     let count = session.paragraph_total();
     let mut out = Vec::new();
     for paragraph in from.0..count {
-        let Some(text) = session.text_of(paragraph) else {
-            continue;
-        };
-        let offset = if paragraph == from.0 {
-            let mut offset = from.1.min(text.len());
+        let shown = session.shown_text(paragraph);
+        let text = shown.as_str();
+        let at = if paragraph == from.0 {
+            let mut offset = shown.shown_before(from.1);
             while !text.is_char_boundary(offset) {
                 offset -= 1;
             }
@@ -61,14 +76,15 @@ pub fn utterances<S: WordSession + ?Sized>(session: &S, from: Position) -> Vec<U
         } else {
             0
         };
-        let rest = &text[offset..];
+        let rest = text[at..].replace([NOTE_MARK, OBJECT], " ");
         if rest.trim().is_empty() {
             continue;
         }
         out.push(Utterance {
             paragraph,
-            offset,
-            text: rest.to_string(),
+            offset: shown.document_range(at..at).start,
+            text: rest,
+            from: at,
         });
     }
     out
@@ -117,12 +133,18 @@ impl ReadAloud {
 
     /// The voice is at `start..start + length` (UTF-16) of the utterance:
     /// the word, as the document's positions to select.
-    pub fn word(&mut self, start: usize, length: usize) -> Option<(Position, Position)> {
+    pub fn word<S: WordSession + ?Sized>(
+        &mut self,
+        session: &S,
+        start: usize,
+        length: usize,
+    ) -> Option<(Position, Position)> {
         let utterance = self.utterance()?;
-        let (begin, end) = utf16_to_bytes(&utterance.text, start, length);
+        let shown = session.shown_text(utterance.paragraph);
+        let range = spoken_range(&shown, utterance.from, start, length);
         let word = (
-            (utterance.paragraph, utterance.offset + begin),
-            (utterance.paragraph, utterance.offset + end),
+            (utterance.paragraph, range.start),
+            (utterance.paragraph, range.end),
         );
         self.word = Some(word);
         Some(word)

@@ -46,7 +46,7 @@ impl Command for SetCharacterStyleCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if self.range.is_collapsed() {
+        if ctx.document.formats_nothing(self.range) {
             return Err(CommandError::InvalidSelection);
         }
 
@@ -95,7 +95,7 @@ impl Command for SetCharacterStyleCommand {
 
         format_paragraph_runs(ctx.document, backups, |document, backup, notes| {
             let paragraph_index = backup.paragraph_index;
-            let zero_width = document.zero_width_runs(paragraph_index);
+            let zero_width = document.begin_run_format(paragraph_index, notes);
             let paragraph = document
                 .paragraph_mut(paragraph_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
@@ -123,7 +123,7 @@ impl Command for SetCharacterStyleCommand {
                     .get_or_insert_with(Default::default)
                     .style = style.clone();
             }
-            if range_start >= range_end {
+            if range_start >= range_end && !zero_width.formats_a_unit() {
                 document.flush_note_run_batch(notes.take());
                 if selects_mark {
                     super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(

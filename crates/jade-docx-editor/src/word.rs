@@ -103,6 +103,7 @@ pub mod typography;
 pub mod view;
 pub mod xml;
 
+pub use crate::shown_text::{ShownText, NOTE_MARK, OBJECT};
 pub use count::{WordCount, WordCounting};
 pub use find::{FindOptions, Found, WordFind};
 /// The engine's command and query types, for shells that build commands.
@@ -128,6 +129,22 @@ pub trait WordSession {
     fn selection_range(&self) -> Option<SelectionRange>;
     /// Sets the selection without repainting.
     fn set_selection_range(&mut self, range: Option<SelectionRange>);
+    /// The parts of paragraph `paragraph` the view hides (a deletion under
+    /// No Markup), in order. A copy leaves them out.
+    fn hidden_text(&self, _paragraph: usize) -> Vec<std::ops::Range<usize>> {
+        Vec::new()
+    }
+    /// The text of paragraph `paragraph` as the view shows it, which Find,
+    /// Replace and AutoCorrect read.
+    fn shown_text(&self, paragraph: usize) -> ShownText {
+        self.word_document()
+            .shown_paragraph_text(paragraph, &self.hidden_text(paragraph))
+    }
+    /// Whether the view hides the mark of `paragraph` and draws the next one
+    /// on in the same line.
+    fn paragraph_mark_hidden(&self, _paragraph: usize) -> bool {
+        false
+    }
     /// Applies `command` as one undo step and repaints the whole document.
     /// With `keep_selection` the selection survives the command; otherwise
     /// it is wherever the command left it.
@@ -210,6 +227,22 @@ pub trait WordSession {
     /// A session without a layout has nothing to complete.
     fn complete_layout(&mut self) -> bool {
         true
+    }
+
+    /// Lays the document out through its end as the last edit left it, so
+    /// that [`Self::paragraph_page`] and [`Self::page_label`] read it with
+    /// that edit in. Returns whether they do: `false` in a session that
+    /// only has the layout from before.
+    fn lay_out_edit(&mut self) -> bool {
+        false
+    }
+
+    /// Runs `command` as part of the last edit's undo step, keeping the
+    /// selection: what an edit can only do once it is laid out. A session
+    /// that answers [`Self::lay_out_edit`] joins the two; the default
+    /// records a step of its own.
+    fn extend_last_edit(&mut self, command: Box<dyn Command>) -> Result<(), String> {
+        self.execute_command(command, true)
     }
 
     /// Where a caret at a position would be drawn at the last layout —
@@ -433,17 +466,12 @@ trait Helpers: WordSession {
         query(self.word_document(), request)
     }
 
+    /// The text of `paragraph` in document offsets: the fields the layout
+    /// works out, the objects and the note marks are in it.
     fn text_of(&self, paragraph: usize) -> Option<String> {
-        match self.query(HeadlessQuery::ParagraphSlice {
-            start_paragraph: paragraph,
-            max_paragraphs: 1,
-        })? {
-            HeadlessQueryResult::ParagraphSlice { paragraphs, .. } => paragraphs
-                .into_iter()
-                .find(|entry| entry.paragraph == paragraph)
-                .map(|entry| entry.text),
-            _ => None,
-        }
+        let document = self.word_document();
+        document.paragraph(paragraph)?;
+        Some(document.rendered_paragraph_text(paragraph))
     }
 
     fn paragraph_total(&self) -> usize {

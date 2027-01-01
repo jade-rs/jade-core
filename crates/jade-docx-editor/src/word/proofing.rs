@@ -12,7 +12,7 @@ pub use crate::plugins::spelling::{ProofingIssue, ProofingKind};
 use jade_docx_headless_api::HeadlessCommand;
 
 use super::find::{matches_in, FindOptions};
-use super::{Position, WordSession};
+use super::{Position, ShownText, WordSession};
 
 /// A spelling and grammar checker.
 pub trait SpellChecker {
@@ -83,23 +83,24 @@ impl Issue {
     }
 }
 
-/// A paragraph's text, as the engine's offsets count it.
-fn paragraph_text<S: WordSession + ?Sized>(session: &S, index: usize) -> Option<String> {
-    let paragraph = session.word_document().paragraph(index)?;
-    Some(paragraph.runs.iter().map(|run| run.text.as_str()).collect())
+/// Where `issue` is in the text its paragraph shows.
+fn shown_ends(shown: &ShownText, issue: &Issue) -> (usize, usize) {
+    (
+        shown.shown_before(issue.start),
+        shown.shown_before(issue.end),
+    )
 }
 
 /// Proofing for every session.
 pub trait WordProofing: WordSession {
-    /// Every issue in paragraph `index`, left to right.
+    /// Every issue in the text paragraph `index` shows, left to right.
     fn issues_in(&self, index: usize, checker: &mut dyn SpellChecker) -> Vec<Issue> {
-        let Some(text) = paragraph_text(self, index) else {
-            return Vec::new();
-        };
+        let shown = self.shown_text(index);
+        let text = shown.as_str();
         if text.trim().is_empty() {
             return Vec::new();
         }
-        let mut issues = checker.check(&text, 0, text.len(), None);
+        let mut issues = checker.check(text, 0, text.len(), None);
         issues.sort_by_key(|issue| (issue.start, issue.end));
         issues
             .into_iter()
@@ -109,10 +110,11 @@ pub trait WordProofing: WordSession {
                     && text.is_char_boundary(issue.start)
                     && text.is_char_boundary(issue.end)
             })
-            .map(|issue| Issue {
+            .map(|issue| (shown.document_range(issue.start..issue.end), issue))
+            .map(|(range, issue)| Issue {
                 paragraph: index,
-                start: issue.start,
-                end: issue.end,
+                start: range.start,
+                end: range.end,
                 text: text[issue.start..issue.end].to_string(),
                 kind: issue.kind,
                 suggestions: Vec::new(),
@@ -149,11 +151,11 @@ pub trait WordProofing: WordSession {
                 after && !skipped(issue)
             });
             if let Some(mut issue) = found {
-                let text = paragraph_text(self, index).unwrap_or_default();
-                issue.suggestions =
-                    checker.suggestions(&text, issue.start, issue.end, issue.kind, None);
+                let shown = self.shown_text(index);
+                let (text, (start, end)) = (shown.as_str(), shown_ends(&shown, &issue));
+                issue.suggestions = checker.suggestions(text, start, end, issue.kind, None);
                 if issue.kind == ProofingKind::Grammar {
-                    issue.description = checker.description(&text, issue.start, issue.end);
+                    issue.description = checker.description(text, start, end);
                 }
                 return Some(issue);
             }
@@ -167,8 +169,9 @@ pub trait WordProofing: WordSession {
             .issues_in(at.0, checker)
             .into_iter()
             .find(|issue| issue.start <= at.1 && at.1 <= issue.end)?;
-        let text = paragraph_text(self, at.0)?;
-        issue.suggestions = checker.suggestions(&text, issue.start, issue.end, issue.kind, None);
+        let shown = self.shown_text(at.0);
+        let (start, end) = shown_ends(&shown, &issue);
+        issue.suggestions = checker.suggestions(shown.as_str(), start, end, issue.kind, None);
         Some(issue)
     }
 
@@ -198,10 +201,14 @@ pub trait WordProofing: WordSession {
         let count = self.word_document().paragraph_count();
         let mut commands = Vec::new();
         for index in (0..count).rev() {
-            let Some(text) = paragraph_text(self, index) else {
-                continue;
-            };
-            for (start, end) in matches_in(&text, word, options).into_iter().rev() {
+            let shown = self.shown_text(index);
+            let found = matches_in(shown.as_str(), word, options);
+            for (start, end) in found.into_iter().rev() {
+                let range = shown.document_range(start..end);
+                let (start, end) = (range.start, range.end);
+                if !self.word_document().has_text_to_edit(index, range) {
+                    continue;
+                }
                 commands.push(HeadlessCommand::ReplaceRange {
                     start_paragraph: index,
                     start_offset: start,

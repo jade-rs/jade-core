@@ -979,11 +979,7 @@ pub trait WordInkTools: WordSession {
     /// Puts a shape where a stroke drew it, outlined in the pen's colour.
     fn insert_ink_shape(&mut self, page: usize, shape: InkShape, pen: &Pen) -> Result<(), String> {
         let paragraph = self.ink_anchor_paragraph(page);
-        let offset = self
-            .word_document()
-            .paragraph(paragraph)
-            .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
-            .unwrap_or(0);
+        let offset = self.word_document().rendered_paragraph_len(paragraph);
         let (kind, (l, t, r, b), flip) = match shape {
             InkShape::Line { from, to, arrow } => (
                 if arrow {

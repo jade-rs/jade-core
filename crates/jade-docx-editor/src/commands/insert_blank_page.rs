@@ -350,7 +350,8 @@ mod tests {
         )
         .expect_err("deleted blank-page target must fail");
         assert!(error.to_string().contains("index 1"), "{error}");
-        assert_eq!(document.paragraph_count(), 1);
+        // The deletion before it is taken back.
+        assert_eq!(document.paragraph_count(), 2);
         assert!(!paragraph_text(&document, 0).contains('\u{000c}'));
     }
 }

@@ -213,7 +213,13 @@ impl<'xml> MoveIndex<'xml> {
 impl WordDocument {
     /// Complete named groups in the main part touched by these revision IDs.
     /// Malformed ranges and conflicting IDs cannot expand a decision.
-    pub(crate) fn named_move_groups(&self, selected: &HashSet<&str>) -> Vec<Vec<&str>> {
+    /// Neither can IDs the notes use too if the decision is `by_id` alone:
+    /// it would reach them.
+    pub(crate) fn named_move_groups(
+        &self,
+        selected: &HashSet<&str>,
+        by_id: bool,
+    ) -> Vec<Vec<&str>> {
         let Some(raw) = self.raw_document.as_ref().filter(|_| !selected.is_empty()) else {
             return Vec::new();
         };
@@ -230,7 +236,7 @@ impl WordDocument {
             })
             .collect();
         for kind in [NoteKind::Footnote, NoteKind::Endnote] {
-            if groups.is_empty() {
+            if groups.is_empty() || !by_id {
                 break;
             }
             let Ok(part) = self.resolve_existing_notes_part_path(kind) else {
@@ -242,7 +248,6 @@ impl WordDocument {
             let Ok(notes) = DocxXmlDocument::parse(&content) else {
                 return Vec::new();
             };
-            // An unscoped ID decision can also update a surfaced note.
             let mut note_revisions = MoveIndex::default();
             note_revisions.read_story(notes.root());
             groups.retain(|group| {

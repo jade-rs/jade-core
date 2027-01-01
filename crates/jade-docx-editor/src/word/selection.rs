@@ -6,7 +6,7 @@
 //! Positions are a paragraph and a byte offset into its text; rectangles are
 //! in the document's coordinates, as the caret's are.
 
-use jade_docx_layout::selection::{LineLayout, SelectionManager};
+use jade_docx_layout::selection::{LayoutOffset, LineLayout, SelectionManager};
 
 use super::Position;
 
@@ -102,7 +102,7 @@ pub fn word_at(text: &str, offset: usize) -> (usize, usize) {
 }
 
 /// The x of `offset` on `line`, in the document's coordinates.
-pub fn x_on_line(line: &LineLayout, offset: usize) -> f64 {
+pub fn x_on_line(line: &LineLayout, offset: LayoutOffset) -> f64 {
     for fragment in line.fragments.iter() {
         if offset >= fragment.start && offset < fragment.end {
             return fragment.x + fragment.relative_x_for_start(offset);
@@ -124,21 +124,17 @@ pub type Rect = (f64, f64, f64, f64);
 /// the last layout, without moving the document's own caret: the mark a
 /// drag-and-drop shows where the text will land.
 pub fn caret_rect(manager: &SelectionManager, position: Position) -> Option<Rect> {
-    let paragraph = manager.paragraphs().get(position.0)?;
+    let paragraph = manager.laid_out(position.0)?;
+    let offset = paragraph.layout_offset(position.1);
     let line = paragraph
         .lines
         .iter()
         .find(|line| {
             line.logical_source_range()
-                .is_some_and(|(start, end)| position.1 >= start && position.1 <= end)
+                .is_some_and(|(start, end)| offset >= start && offset <= end)
         })
         .or_else(|| paragraph.lines.last())?;
-    Some((
-        x_on_line(line, position.1),
-        line.absolute_top,
-        1.5,
-        line.height,
-    ))
+    Some((x_on_line(line, offset), line.absolute_top, 1.5, line.height))
 }
 
 /// Where a range from `start` to `end` is drawn: a rectangle per line it
@@ -150,16 +146,19 @@ pub fn range_rects(manager: &SelectionManager, start: Position, end: Position) -
         (end, start)
     };
     let mut rects = Vec::new();
-    let paragraphs = manager.paragraphs();
-    for index in start.0..=end.0.min(paragraphs.len().saturating_sub(1)) {
-        let Some(paragraph) = paragraphs.get(index) else {
+    for index in start.0..=end.0.min(manager.paragraphs().len().saturating_sub(1)) {
+        let Some(paragraph) = manager.laid_out(index) else {
             continue;
         };
-        let from = if index == start.0 { start.1 } else { 0 };
-        let to = if index == end.0 {
-            end.1
+        let from = if index == start.0 {
+            paragraph.layout_offset(start.1)
         } else {
-            paragraph.text.len()
+            LayoutOffset::ZERO
+        };
+        let to = if index == end.0 {
+            paragraph.layout_offset(end.1)
+        } else {
+            paragraph.text.end()
         };
         let runs_on = index < end.0;
         for line in &paragraph.lines {
@@ -172,7 +171,7 @@ pub fn range_rects(manager: &SelectionManager, start: Position, end: Position) -
             };
             let a = from.max(line_start);
             let b = to.min(line_end);
-            let last_line = line_end >= paragraph.text.len();
+            let last_line = line_end >= paragraph.text.end();
             if a > b || (a == b && !(runs_on && last_line && a == to)) {
                 continue;
             }
@@ -202,7 +201,10 @@ pub fn block_ranges(
     let (left, right) = (from.0.min(to.0), from.0.max(to.0));
     let (top, bottom) = (from.1.min(to.1), from.1.max(to.1));
     let mut ranges = Vec::new();
-    for (index, paragraph) in manager.paragraphs().iter().enumerate() {
+    for index in 0..manager.paragraphs().len() {
+        let Some(paragraph) = manager.laid_out(index) else {
+            continue;
+        };
         for line in &paragraph.lines {
             let middle = line.absolute_top + line.height / 2.0;
             if middle < top || middle > bottom {
@@ -211,7 +213,7 @@ pub fn block_ranges(
             let Some((line_start, line_end)) = line.logical_source_range() else {
                 continue;
             };
-            let offset_at = |x: f64| -> usize {
+            let offset_at = |x: f64| -> LayoutOffset {
                 // The first character boundary whose x is past `x`.
                 let mut best = line_start;
                 let mut offset = line_start;
@@ -223,7 +225,7 @@ pub fn block_ranges(
                     }
                     let Some(ch) = paragraph
                         .text
-                        .get(offset..)
+                        .get(offset..paragraph.text.end())
                         .and_then(|rest| rest.chars().next())
                     else {
                         break;
@@ -235,7 +237,8 @@ pub fn block_ranges(
             let a = offset_at(left);
             let b = offset_at(right).max(a);
             if b > a {
-                ranges.push(((index, a), (index, b)));
+                let range = paragraph.document_span(a, b);
+                ranges.push(((index, range.start), (index, range.end)));
             }
         }
     }
@@ -245,7 +248,7 @@ pub fn block_ranges(
 /// The text of several ranges, as copying them gives it: one after another,
 /// a line each.
 pub fn ranges_text(
-    paragraph_text: impl Fn(usize) -> Option<String>,
+    shown_text: impl Fn(usize, std::ops::Range<usize>) -> Option<String>,
     ranges: &[(Position, Position)],
 ) -> String {
     let mut out = Vec::new();
@@ -257,16 +260,12 @@ pub fn ranges_text(
         };
         let mut piece = String::new();
         for index in start.0..=end.0 {
-            let text = paragraph_text(index).unwrap_or_default();
             let from = if index == start.0 { start.1 } else { 0 };
-            let to = if index == end.0 { end.1 } else { text.len() };
+            let to = if index == end.0 { end.1 } else { usize::MAX };
             if index > start.0 {
                 piece.push('\n');
             }
-            piece.push_str(
-                text.get(from.min(text.len())..to.min(text.len()))
-                    .unwrap_or(""),
-            );
+            piece.push_str(&shown_text(index, from..to).unwrap_or_default());
         }
         out.push(piece);
     }
@@ -310,7 +309,10 @@ mod tests {
     #[test]
     fn several_ranges_copy_a_line_each() {
         let texts = ["first line".to_string(), "second line".to_string()];
-        let text = |index: usize| texts.get(index).cloned();
+        let text = |index: usize, range: std::ops::Range<usize>| {
+            let text: &String = texts.get(index)?;
+            Some(text[range.start..range.end.min(text.len())].to_string())
+        };
         assert_eq!(
             ranges_text(text, &[((0, 0), (0, 5)), ((1, 7), (1, 11))]),
             "first\nline"

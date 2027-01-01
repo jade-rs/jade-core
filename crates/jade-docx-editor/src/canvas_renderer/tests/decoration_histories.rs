@@ -92,7 +92,7 @@ fn geometry(renderer: &CanvasRenderer<RecordingPainter>) -> Vec<(String, String)
         .selection
         .paragraphs()
         .iter()
-        .map(|p| (p.text.clone(), format!("{:?}", p.lines)))
+        .map(|p| (p.text.to_string(), format!("{:?}", p.lines)))
         .collect()
 }
 

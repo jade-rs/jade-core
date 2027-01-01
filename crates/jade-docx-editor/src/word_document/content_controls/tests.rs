@@ -596,7 +596,9 @@ fn reads_and_fills_legacy_form_fields() {
         .unwrap()
         .runs
         .iter()
-        .filter_map(|run| run.field.as_ref()?.cached_text.clone())
+        .filter(|run| run.field.is_some())
+        .map(|run| run.cached_display_text().to_string())
+        .filter(|text| !text.is_empty())
         .collect();
     assert_eq!(check_text, vec!["☐".to_string()]);
     // The text box's result is text that can be typed.
@@ -621,7 +623,9 @@ fn reads_and_fills_legacy_form_fields() {
         .unwrap()
         .runs
         .iter()
-        .filter_map(|run| run.field.as_ref()?.cached_text.clone())
+        .filter(|run| run.field.is_some())
+        .map(|run| run.cached_display_text().to_string())
+        .filter(|text| !text.is_empty())
         .collect();
     assert_eq!(ticked, vec!["☒".to_string()]);
     run(
@@ -979,4 +983,105 @@ fn a_delete_from_inside_a_character_does_not_panic() {
         };
         assert_eq!(document.headless_edit_refusal(&command), None);
     }
+}
+
+/// The field is `[begin][code][separate][result][end]`.
+fn field(code: &str, result: &str) -> String {
+    let mark = |kind| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+    [
+        mark("begin"),
+        format!(r#"<w:r><w:instrText xml:space="preserve"> {code} </w:instrText></w:r>"#),
+        mark("separate"),
+        format!("<w:r><w:t>{result}</w:t></w:r>"),
+        mark("end"),
+    ]
+    .concat()
+}
+
+/// The text of the `w:t` elements in `xml`.
+fn written(xml: &str) -> String {
+    (xml.split("<w:t").skip(1))
+        .filter(|piece| piece.starts_with(['>', ' ']))
+        .map(|piece| &piece[piece.find('>').unwrap() + 1..piece.find('<').unwrap()])
+        .collect()
+}
+
+/// A control put around the last characters of a field and what follows it took
+/// in the end of the field and not its beginning, and text put into it then left
+/// the beginning behind.
+#[test]
+fn a_control_around_a_part_of_a_field_takes_the_field_whole() {
+    let text = |text: &str| format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#);
+    let mut faults = Vec::new();
+    for code in ["PAGE", "DATE", "MERGEFIELD Name", r"REF there \h"] {
+        let body = format!(
+            "<w:p>{}{}{}</w:p>",
+            text("p "),
+            field(code, "78"),
+            text(" of")
+        );
+        let length = text_of(&open(&body, ""), 0).len();
+        for start in 0..length {
+            for end in start + 1..=length {
+                let mut document = open(&body, "");
+                let before = document_xml(&document);
+                let mut executor = CommandExecutor::new();
+                let kind = ContentControlKind::RichText;
+                let insert = ContentControlAction::Insert {
+                    kind,
+                    japanese: false,
+                };
+                let range =
+                    SelectionRange::new(TextPosition::new(0, start), TextPosition::new(0, end));
+                if run(&mut document, &mut executor, insert, range).is_err() {
+                    assert_eq!(document_xml(&document), before);
+                    continue;
+                }
+                let xml = document_xml(&document);
+                let control = &xml[xml.find("<w:sdt>").unwrap()..xml.find("</w:sdt>").unwrap()];
+                let marks = control.matches("w:fldChar ").count();
+                if !marks.is_multiple_of(3) {
+                    faults.push(format!("{code} {start}..{end}: {control}"));
+                    continue;
+                }
+                let (before_it, behind) = xml.split_once(control).unwrap();
+                let kept = format!("{}x{}", written(before_it), written(behind));
+                let fill = ContentControlAction::SetText {
+                    control: 0,
+                    text: "x".into(),
+                };
+                run(&mut document, &mut executor, fill, at(0, 0)).expect("fill");
+                assert_eq!(written(&document_xml(&document)), kept);
+                for _ in 0..2 {
+                    executor
+                        .undo(&mut CommandContext::new(&mut document, &mut None))
+                        .unwrap();
+                }
+                assert_eq!(document_xml(&document), before);
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+/// A file can have a control around half a field. Text put into it would take
+/// that half out.
+#[test]
+fn a_control_around_half_a_field_is_not_filled() {
+    let field = field("MERGEFIELD Name", "7");
+    let (first, rest) = field.split_at(field.find("<w:r><w:t>").unwrap());
+    let body = format!(
+        "<w:p><w:sdt><w:sdtPr><w:id w:val=\"3\"/></w:sdtPr><w:sdtContent>{first}</w:sdtContent></w:sdt>{rest}</w:p>"
+    );
+    let mut document = open(&body, "");
+    document.ensure_roundtrip_xml().unwrap();
+    let before = document_xml(&document);
+    let fill = ContentControlAction::SetText {
+        control: 0,
+        text: "x".into(),
+    };
+    let mut executor = CommandExecutor::new();
+    assert!(run(&mut document, &mut executor, fill, at(0, 0)).is_err());
+    assert_eq!(document_xml(&document), before);
+    assert_eq!(executor.undo_depth(), 0);
 }

@@ -47,19 +47,28 @@ impl Command for ChangeCaseCommand {
 
         let mut transformed_end = end;
         for paragraph_index in start.paragraph..=end.paragraph {
-            let zero_width = ctx.document.zero_width_runs(paragraph_index);
+            let zero_width = ctx.document.begin_run_edit(paragraph_index);
+            // The selection counts note marks, objects and shown field
+            // values; run text does not.
+            let in_runs = |position: TextPosition| {
+                ctx.document
+                    .rendered_to_model_text_position(position)
+                    .offset
+            };
+            let model_start = in_runs(start);
+            let model_end = in_runs(end);
             let paragraph = ctx
                 .document
                 .paragraph_mut(paragraph_index)
                 .ok_or(CommandError::ParagraphUnavailable)?;
             let paragraph_len = paragraph_len(paragraph);
             let range_start = if paragraph_index == start.paragraph {
-                start.offset.min(paragraph_len)
+                model_start.min(paragraph_len)
             } else {
                 0
             };
             let range_end = if paragraph_index == end.paragraph {
-                end.offset.min(paragraph_len)
+                model_end.min(paragraph_len)
             } else {
                 paragraph_len
             };
@@ -75,7 +84,7 @@ impl Command for ChangeCaseCommand {
                 &zero_width,
             );
             if paragraph_index == end.paragraph {
-                transformed_end.offset = range_start + new_len;
+                transformed_end.offset = end.offset + new_len - (range_end - range_start);
             }
             ctx.document
                 .sync_paragraph_text_preserving_drawings(paragraph_index);
@@ -122,15 +131,42 @@ fn transform_run_range(
     mode: HeadlessChangeCaseMode,
     zero_width: &ZeroWidthRuns,
 ) -> usize {
-    let right = split_runs_at_preserving_source(runs, end, zero_width);
+    let whole = runs.clone();
+    let mut right = split_runs_at_preserving_source(runs, end, zero_width);
     let mut middle = split_runs_at_preserving_source(runs, start, zero_width);
     let mut left = std::mem::take(runs);
     let mut state = CaseState::new(mode);
     let mut transformed_len = 0;
 
-    for run in &mut middle {
-        state.transform_run(run);
-        transformed_len += run.text.len();
+    let unchanged: Vec<bool> = (middle.iter_mut())
+        .map(|run| {
+            let text = run.text.clone();
+            // What is deleted with changes tracked, or hidden, stays.
+            if !zero_width.protects(run) {
+                state.transform_run(run);
+            }
+            transformed_len += run.text.len();
+            run.text == text
+        })
+        .collect();
+    if unchanged.iter().all(|unchanged| *unchanged) {
+        *runs = whole;
+        return transformed_len;
+    }
+    // A run whose selected part stays as it is stays in one piece: recorded,
+    // the pieces would be a change.
+    if let (true, Some(cut)) = (unchanged[0], left.len().checked_sub(1)) {
+        if left[cut].text.len() < whole[cut].text.len() {
+            left.pop();
+            middle[0] = whole[cut].clone();
+        }
+    }
+    if let (Some(true), Some(rest)) = (unchanged.last(), right.first()) {
+        let cut = &whole[whole.len() - right.len()];
+        if rest.text.len() < cut.text.len() {
+            right.remove(0);
+            *middle.last_mut().expect("a changed run") = cut.clone();
+        }
     }
 
     left.extend(middle);

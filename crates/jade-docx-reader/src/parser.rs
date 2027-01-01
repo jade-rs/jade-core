@@ -115,6 +115,24 @@ struct ActiveField {
     // `fldChar` run is then only a boundary, even when a nested field's run
     // sits between the two.
     has_result_run: bool,
+    // The runs in this paragraph that carry this field with nothing of its
+    // result: they stand for the whole of it until some turns up.
+    placeholder_runs: Vec<usize>,
+    // Whether some of the result, that of a nested field included, was read.
+    has_result: bool,
+}
+
+impl ActiveField {
+    /// Whether the value of the field is worked out where its result is
+    /// empty. A link's text and that of an unknown field never are.
+    fn works_out_its_result(&self) -> bool {
+        (self.kind.as_ref()).is_some_and(|kind| {
+            !matches!(
+                kind.base_kind(),
+                RunFieldKind::Hyperlink { .. } | RunFieldKind::Unsupported { .. }
+            )
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -401,6 +419,7 @@ impl XmlEventSource for RawTreeTeeReader<'_> {
 pub struct DocumentParser {
     text_box_depth: usize,
     marks_field_results: bool,
+    holds_field_results: bool,
     windows_counter_format: bool,
 }
 
@@ -429,6 +448,15 @@ impl DocumentParser {
     /// are laid out by it, so it is off by default.
     pub fn marking_field_results(mut self, marks: bool) -> Self {
         self.marks_field_results = marks;
+        self
+    }
+
+    /// Whether a computed field's saved result is its run's text instead of
+    /// [`RunField::saved_aside`]. An editor needs it there: the caret, a
+    /// selection, a search and an edit all count run text, and a result kept
+    /// beside the run is painted without a length for them to go by.
+    pub fn holding_field_results(mut self, holds: bool) -> Self {
+        self.holds_field_results = holds;
         self
     }
 
@@ -605,7 +633,7 @@ impl DocumentParser {
         let mut current_run_is_instruction_operand = false;
         // Accumulates the field result text for the current run while a field is
         // active (text that would otherwise be suppressed). Attached to the
-        // run's `RunField::cached_text` so the renderer can fall back to Word's
+        // run's `RunField::saved_aside` so the renderer can fall back to Word's
         // last-computed value.
         let mut current_run_field_text = String::new();
         let mut current_run_sequence_result = None;
@@ -1453,9 +1481,11 @@ impl DocumentParser {
                             current_run_sequence_result = current_field
                                 .as_ref()
                                 .and_then(|(_, ctx)| ctx.sequence_result_run);
-                            current_run_field_has_result = current_field
-                                .as_ref()
-                                .is_some_and(|(_, ctx)| ctx.has_result_run);
+                            current_run_field_has_result =
+                                current_field.as_ref().is_some_and(|(_, ctx)| {
+                                    ctx.has_result_run
+                                        || ctx.has_result && ctx.works_out_its_result()
+                                });
                             current_run_is_instruction_operand =
                                 current_field.is_some_and(|(_, ctx)| ctx.is_instruction_operand);
                             current_run_field_text.clear();
@@ -2311,7 +2341,7 @@ impl DocumentParser {
                             // Expanded empty syntax is unusual but valid XML.
                             // Preserve the optional hyphen as U+00AD just like
                             // the normal self-closing form handled below.
-                            if Self::keeps_field_result_in_run_text(
+                            if self.keeps_field_result_in_run_text(
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
@@ -2473,7 +2503,7 @@ impl DocumentParser {
                         if let (Some(ref mut run), Some(character)) =
                             (current_run.as_mut(), character)
                         {
-                            if Self::keeps_field_result_in_run_text(
+                            if self.keeps_field_result_in_run_text(
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
@@ -2501,7 +2531,7 @@ impl DocumentParser {
                         // carriage return with the same line-ending behavior as
                         // an untyped break. Keep it visible in the logical text
                         // so edit/export round trips can preserve the boundary.
-                        if Self::keeps_field_result_in_run_text(
+                        if self.keeps_field_result_in_run_text(
                             current_run_field.as_ref(),
                             current_run_is_instruction_operand,
                         ) {
@@ -2910,8 +2940,20 @@ impl DocumentParser {
                         }
                     }
                     b"w:tab" => {
-                        if let Some(ref mut run) = current_run {
-                            if Self::keeps_field_result_in_run_text(
+                        // Word writes a tab inside an instruction (`INDEX \e`)
+                        // as an element: it is the operand, not text.
+                        let instruction = active_fields
+                            .last_mut()
+                            .filter(|field| field.instruction.is_some());
+                        if let Some(field) = instruction {
+                            for buffer in [&mut field.instruction, &mut field.saved_instruction]
+                                .into_iter()
+                                .flatten()
+                            {
+                                buffer.push('\t');
+                            }
+                        } else if let Some(ref mut run) = current_run {
+                            if self.keeps_field_result_in_run_text(
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
@@ -2926,7 +2968,7 @@ impl DocumentParser {
                         // Absolute position tab (ECMA-376 Part 1 §17.3.3.16): a
                         // tab character of the text, laid out from its own
                         // alignment, base and leader (`positional_tabs`).
-                        if Self::keeps_field_result_in_run_text(
+                        if self.keeps_field_result_in_run_text(
                             current_run_field.as_ref(),
                             current_run_is_instruction_operand,
                         ) {
@@ -2956,7 +2998,7 @@ impl DocumentParser {
                         // dropped the hyphen character goes missing from the run
                         // text. Emit U+2011 (NON-BREAKING HYPHEN) so it renders
                         // as "-" and the wrap engine never breaks at it.
-                        if Self::keeps_field_result_in_run_text(
+                        if self.keeps_field_result_in_run_text(
                             current_run_field.as_ref(),
                             current_run_is_instruction_operand,
                         ) {
@@ -2972,7 +3014,7 @@ impl DocumentParser {
                         // ECMA-376 Part 1 §17.3.3.29: optional hyphen. U+00AD
                         // carries the same discretionary-break semantics while
                         // keeping selection/comment offsets aligned.
-                        if Self::keeps_field_result_in_run_text(
+                        if self.keeps_field_result_in_run_text(
                             current_run_field.as_ref(),
                             current_run_is_instruction_operand,
                         ) {
@@ -3008,7 +3050,7 @@ impl DocumentParser {
                             }
                         }
                         if let (Some(ref mut run), Some(ch)) = (current_run.as_mut(), sym_char) {
-                            if Self::keeps_field_result_in_run_text(
+                            if self.keeps_field_result_in_run_text(
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
@@ -3973,7 +4015,7 @@ impl DocumentParser {
                         });
                         current_text_preserve = false;
                         if let Some(ref mut run) = current_run {
-                            if Self::keeps_field_result_in_run_text(
+                            if self.keeps_field_result_in_run_text(
                                 current_run_field.as_ref(),
                                 current_run_is_instruction_operand,
                             ) {
@@ -3982,7 +4024,7 @@ impl DocumentParser {
                                 // remain ordinary user-visible, editable text.
                                 // Keep them in `run.text` while the field object
                                 // supplies semantic metadata. Computed dynamic
-                                // fields remain suppressed into `cached_text`
+                                // fields remain suppressed into `saved_aside`
                                 // for renderer-time resolution. Keeping these
                                 // editable top-level results out of the cache
                                 // also avoids appending the same display string
@@ -4090,18 +4132,21 @@ impl DocumentParser {
                                 };
                                 if matches!(kind, RunFieldKind::Seq { .. })
                                     && current_run_sequence_result.is_some()
+                                    && !self.holds_field_results
                                 {
                                     // One source SEQ may have several formatted result runs.
                                     // Keep one semantic field and combine its cached fragments.
-                                    if let Some(field) = current_run_sequence_result
+                                    if let Some((first, text)) = current_run_sequence_result
                                         .and_then(|index| paragraph.runs.get_mut(index))
-                                        .and_then(|run| run.field.as_mut())
+                                        .zip(cached_text)
                                     {
-                                        if let Some(text) = cached_text {
-                                            field
-                                                .cached_text
-                                                .get_or_insert_with(String::new)
-                                                .push_str(&text);
+                                        match first.field.as_mut() {
+                                            Some(_) if !first.text.is_empty() => {
+                                                first.text.push_str(&text);
+                                                paragraph_text_len += text.len();
+                                            }
+                                            Some(field) => field.push_saved_aside(&text),
+                                            None => {}
                                         }
                                     }
                                 } else if current_run_is_instruction_operand {
@@ -4124,16 +4169,40 @@ impl DocumentParser {
                                     // the same semantic kind as the preceding result
                                     // run. Do not materialize that empty boundary as
                                     // a second PAGE/REF/etc. field.
-                                    let duplicates_previous_result = current_run_has_field_end
-                                        && run.text.is_empty()
-                                        && cached_text.is_none()
-                                        && current_run_field_has_result;
+                                    let is_empty =
+                                        cached_text.is_none() && Self::shows_nothing(&run);
+                                    let own = (active_fields.iter())
+                                        .rposition(|field| field.kind.as_ref() == Some(&kind));
+                                    // Nor the code of a nested field, or a
+                                    // mark, once there is a result to show.
+                                    let is_boundary = own.is_some_and(|own| {
+                                        let field = &active_fields[own];
+                                        // Each run of a simple field names it.
+                                        matches!(field.source, FieldSource::Complex)
+                                            && field.has_result
+                                            && field.works_out_its_result()
+                                    });
+                                    let duplicates_previous_result = is_empty
+                                        && (is_boundary
+                                            || current_run_has_field_end
+                                                && current_run_field_has_result);
                                     if !duplicates_previous_result {
-                                        if let Some(field) = active_fields
-                                            .iter_mut()
-                                            .rev()
-                                            .find(|field| field.kind.as_ref() == Some(&kind))
-                                        {
+                                        if !is_empty || own.is_none() {
+                                            Self::show_saved_results(
+                                                &mut active_fields,
+                                                &mut paragraph.runs,
+                                            );
+                                        }
+                                        // An empty run behind some of the
+                                        // result is not where that is shown.
+                                        let field = (own
+                                            .and_then(|own| active_fields.get_mut(own)))
+                                        .filter(|field| {
+                                            !(is_empty
+                                                && field.has_result
+                                                && field.works_out_its_result())
+                                        });
+                                        if let Some(field) = field {
                                             if let Some(format) = &field.counter_format {
                                                 if kind.is_page_counter()
                                                     && (!kind.is_locked()
@@ -4143,7 +4212,11 @@ impl DocumentParser {
                                                     run.properties = Some((**format).clone());
                                                 }
                                             }
+                                            current_run_field_has_result &= field.has_result_run;
                                             field.has_result_run = true;
+                                            if is_empty {
+                                                field.placeholder_runs.push(paragraph.runs.len());
+                                            }
                                         }
                                         // A HYPERLINK field carries interaction
                                         // metadata in its instruction rather than a
@@ -4173,13 +4246,13 @@ impl DocumentParser {
                                             .rev()
                                             .find(|field| field.kind.as_ref() == Some(&kind))
                                             .and_then(|field| field.word_mac_body_result.clone());
-                                        run.field = Some(RunField {
-                                            word_mac_body_result,
-                                            kind,
-                                            cached_text,
-                                            source_field_id: current_simple_wrapper_id,
-                                            resolved_value: None,
-                                        });
+                                        run.field = Some(
+                                            RunField::new(kind)
+                                                .with_saved_aside(cached_text)
+                                                .with_source(current_simple_wrapper_id)
+                                                .with_continuation(current_run_field_has_result)
+                                                .with_word_mac_body_result(word_mac_body_result),
+                                        );
                                     }
                                 }
                             }
@@ -4254,6 +4327,9 @@ impl DocumentParser {
                         }
                     }
                     b"w:p" => {
+                        for field in &mut active_fields {
+                            field.placeholder_runs.clear();
+                        }
                         if let Some(paragraph) = current_paragraph.take() {
                             // Any comment range still open at the end of the
                             // paragraph spans into the next one. Close it here at
@@ -7639,6 +7715,7 @@ impl DocumentParser {
         let parser = DocumentParser {
             text_box_depth: self.text_box_depth + 1,
             marks_field_results: self.marks_field_results,
+            holds_field_results: self.holds_field_results,
             windows_counter_format: self.windows_counter_format,
         };
         let document = parser.parse_document_xml(&xml)?;
@@ -10362,10 +10439,18 @@ impl DocumentParser {
     /// Editable top-level field results use the same text/control-character
     /// path as ordinary runs. Computed fields and nested operands keep results
     /// in their cache instead of contributing to paragraph text offsets.
-    fn keeps_field_result_in_run_text(kind: Option<&RunFieldKind>, is_operand: bool) -> bool {
+    fn keeps_field_result_in_run_text(
+        &self,
+        kind: Option<&RunFieldKind>,
+        is_operand: bool,
+    ) -> bool {
         match kind {
             None => true,
-            Some(kind) => !is_operand && kind.keeps_result_in_run_text(),
+            Some(kind) => {
+                !is_operand
+                    && (kind.keeps_result_in_run_text()
+                        || self.holds_field_results && kind.shows_saved_result())
+            }
         }
     }
 
@@ -10409,6 +10494,8 @@ impl DocumentParser {
                     paragraph_run_start: None,
                     sequence_result_run: None,
                     has_result_run: false,
+                    placeholder_runs: Vec::new(),
+                    has_result: false,
                 });
             }
             Some("separate") => {
@@ -10552,11 +10639,50 @@ impl DocumentParser {
                         paragraph_run_start: Some(paragraph_run_start),
                         sequence_result_run: None,
                         has_result_run: false,
+                        placeholder_runs: Vec::new(),
+                        has_result: false,
                     });
                 } else if field_instruction_is_toc(&instr) {
                     toc_fields.push(parse_toc_switches(&instr));
                 }
                 break;
+            }
+        }
+    }
+
+    fn shows_nothing(run: &Run) -> bool {
+        run.text.is_empty()
+            && run.image.is_none()
+            && run.text_box.is_none()
+            && run.math.is_none()
+            && run.footnote_reference_ids.is_empty()
+            && run.endnote_reference_ids.is_empty()
+    }
+
+    /// Something of the result of every field in `active_fields` was read:
+    /// the runs that stood for all of it are the code and marks they are in
+    /// the file. Left standing, they would show a worked-out value beside the
+    /// saved one.
+    fn show_saved_results(active_fields: &mut [ActiveField], runs: &mut [Run]) {
+        for field in active_fields {
+            if field.instruction.is_some() || field.kind.is_none() {
+                continue;
+            }
+            field.has_result = true;
+            let placeholders = std::mem::take(&mut field.placeholder_runs);
+            if !field.works_out_its_result() {
+                continue;
+            }
+            for index in placeholders {
+                field.has_result_run = false;
+                let Some(run) = runs.get_mut(index) else {
+                    continue;
+                };
+                match (&field.source, run.field.as_mut()) {
+                    // Each run of a simple field names it.
+                    (FieldSource::Simple, Some(own)) => own.continues = true,
+                    _ => run.field = None,
+                }
             }
         }
     }
@@ -10601,13 +10727,7 @@ impl DocumentParser {
                         image: None,
                         text_box: None,
                         math: None,
-                        field: Some(RunField {
-                            word_mac_body_result: None,
-                            kind,
-                            cached_text: None,
-                            source_field_id: field.simple_wrapper_id,
-                            resolved_value: None,
-                        }),
+                        field: Some(RunField::new(kind).with_source(field.simple_wrapper_id)),
                         hyperlink,
                         node_id: None,
                         text_node_id: None,
@@ -20517,9 +20637,9 @@ mod tests {
 
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].kind, RunFieldKind::NumWords);
-        assert_eq!(fields[0].cached_text.as_deref(), Some("999"));
+        assert_eq!(fields[0].saved_aside(), Some("999"));
         assert_eq!(fields[1].kind, RunFieldKind::NumChars);
-        assert_eq!(fields[1].cached_text.as_deref(), Some("888"));
+        assert_eq!(fields[1].saved_aside(), Some("888"));
     }
 
     #[test]
@@ -20547,7 +20667,7 @@ mod tests {
             .expect("EDITTIME field");
 
         assert_eq!(field.kind, RunFieldKind::EditTime);
-        assert_eq!(field.cached_text.as_deref(), Some("999"));
+        assert_eq!(field.saved_aside(), Some("999"));
     }
 
     #[test]
@@ -20605,7 +20725,7 @@ mod tests {
                 unit: crate::document::FileSizeUnit::Megabytes,
             }
         );
-        assert_eq!(fields[2].cached_text.as_deref(), Some("3"));
+        assert_eq!(fields[2].saved_aside(), Some("3"));
     }
 
     #[test]
@@ -20638,7 +20758,7 @@ mod tests {
                 case_format: None,
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("StaleTemplate.dotm"));
+        assert_eq!(field.saved_aside(), Some("StaleTemplate.dotm"));
     }
 
     #[test]
@@ -20671,10 +20791,7 @@ mod tests {
                 instruction: "TEMPLATE \\p".to_string(),
             }
         );
-        assert_eq!(
-            field.cached_text.as_deref(),
-            Some("C:\\Templates\\Corporate.dotm")
-        );
+        assert_eq!(field.saved_aside(), Some("C:\\Templates\\Corporate.dotm"));
         assert!(run.text.is_empty());
     }
 
@@ -20711,7 +20828,7 @@ mod tests {
                 case_format: None,
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("Stale Info Title"));
+        assert_eq!(field.saved_aside(), Some("Stale Info Title"));
     }
 
     #[test]
@@ -20743,7 +20860,7 @@ mod tests {
                 instruction: "INFO Title \"Replacement Title\"".to_string(),
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("Replacement Title"));
+        assert_eq!(field.saved_aside(), Some("Replacement Title"));
         assert!(run.text.is_empty());
     }
 
@@ -20764,7 +20881,7 @@ mod tests {
             let cached: String = paragraph
                 .runs
                 .iter()
-                .filter_map(|run| run.field.as_ref()?.cached_text.as_deref())
+                .filter_map(|run| run.field.as_ref()?.saved_aside())
                 .collect();
             assert_eq!(
                 cached,
@@ -20776,7 +20893,7 @@ mod tests {
                 .find(|run| {
                     run.field
                         .as_ref()
-                        .and_then(|field| field.cached_text.as_deref())
+                        .and_then(|field| field.saved_aside())
                         .is_some_and(|text| text.contains('\u{f0fc}'))
                 })
                 .unwrap();
@@ -20813,7 +20930,7 @@ mod tests {
             .expect("fragmented SECTIONPAGES field");
 
         assert_eq!(field.kind, RunFieldKind::SectionPages);
-        assert_eq!(field.cached_text.as_deref(), Some("3"));
+        assert_eq!(field.saved_aside(), Some("3"));
     }
 
     #[test]
@@ -20841,7 +20958,7 @@ mod tests {
         // removed. Preserve a semantic kind so the renderer can substitute the
         // active 1-based section number instead of displaying this cache.
         assert_eq!(field.kind, RunFieldKind::SectionNumber);
-        assert_eq!(field.cached_text.as_deref(), Some("99"));
+        assert_eq!(field.saved_aside(), Some("99"));
     }
 
     #[test]
@@ -20880,7 +20997,7 @@ mod tests {
                 case_format: None,
             }
         );
-        assert_eq!(if_field.cached_text.as_deref(), Some("Stale IF result"));
+        assert_eq!(if_field.saved_aside(), Some("Stale IF result"));
         assert_eq!(
             if_field.resolved_value.as_deref(),
             Some(crate::document::WORD_IF_SYNTAX_ERROR)
@@ -20952,8 +21069,7 @@ mod tests {
             assert!(matches!(field.kind.base_kind(), RunFieldKind::If { .. }));
             assert_ne!(field.resolved_value.as_deref(), Some("live"));
             assert!(field
-                .cached_text
-                .as_deref()
+                .saved_aside()
                 .is_some_and(|text| text.starts_with("saved")));
         }
     }
@@ -21007,7 +21123,7 @@ mod tests {
             .find_map(|run| run.field.as_ref())
             .unwrap();
         assert!(field.kind.is_locked());
-        assert_eq!(field.cached_text, None);
+        assert_eq!(field.saved_aside(), None);
         assert_eq!(field.resolved_value, None);
         assert_eq!(
             paragraph
@@ -21072,7 +21188,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].resolved_value.as_deref(), Some("live"));
-        assert_eq!(fields[0].cached_text.as_deref(), Some("saved"));
+        assert_eq!(fields[0].saved_aside(), Some("saved"));
         assert_eq!(doc.toc_entry_fields.len(), 1);
     }
 
@@ -21261,7 +21377,7 @@ mod tests {
                 false_text: Some("Nested false".to_string()),
             }
         );
-        assert_eq!(fields[0].cached_text.as_deref(), Some("Stale outer result"));
+        assert_eq!(fields[0].saved_aside(), Some("Stale outer result"));
         assert_eq!(fields[0].resolved_value.as_deref(), Some("Nested true"));
     }
 
@@ -22042,7 +22158,7 @@ mod tests {
                 case_format: None,
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("Stale cached title"));
+        assert_eq!(field.saved_aside(), Some("Stale cached title"));
     }
 
     #[test]
@@ -22076,7 +22192,7 @@ mod tests {
                 case_format: None,
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("Stale cached channel"));
+        assert_eq!(field.saved_aside(), Some("Stale cached channel"));
     }
 
     #[test]
@@ -22159,9 +22275,7 @@ mod tests {
         );
         assert_eq!(run.text, "Example link");
         assert_eq!(
-            run.field
-                .as_ref()
-                .and_then(|field| field.cached_text.as_deref()),
+            run.field.as_ref().and_then(|field| field.saved_aside()),
             None,
             "HYPERLINK result text remains ordinary editable run text"
         );
@@ -22274,7 +22388,7 @@ mod tests {
             }
         );
         assert_eq!(fields[0].resolved_value.as_deref(), Some("Print envelope"));
-        assert_eq!(fields[0].cached_text.as_deref(), Some("stale simple label"));
+        assert_eq!(fields[0].saved_aside(), Some("stale simple label"));
         assert_eq!(
             fields[1].kind,
             RunFieldKind::MacroButton {
@@ -22283,10 +22397,7 @@ mod tests {
             }
         );
         assert_eq!(fields[1].resolved_value.as_deref(), Some("Run report now"));
-        assert_eq!(
-            fields[1].cached_text.as_deref(),
-            Some("stale complex label")
-        );
+        assert_eq!(fields[1].saved_aside(), Some("stale complex label"));
     }
 
     #[test]
@@ -22394,7 +22505,7 @@ mod tests {
             malformed_run
                 .field
                 .as_ref()
-                .and_then(|field| field.cached_text.as_deref()),
+                .and_then(|field| field.saved_aside()),
             Some("saved malformed label")
         );
         assert_eq!(malformed_run.hyperlink, None);
@@ -22625,11 +22736,11 @@ mod tests {
             .runs
             .iter()
             .filter_map(|run| run.field.as_ref())
-            .find(|field| field.cached_text.as_deref() == Some("7"))
+            .find(|field| field.saved_aside() == Some("7"))
             .expect("outer page field result");
 
         assert_eq!(page_field.kind, RunFieldKind::PageNumber);
-        assert_eq!(page_field.cached_text.as_deref(), Some("7"));
+        assert_eq!(page_field.saved_aside(), Some("7"));
         assert_eq!(
             paragraph.runs.last().map(|run| run.text.as_str()),
             Some("after field")
@@ -22764,7 +22875,7 @@ mod tests {
                 instruction: "INCLUDETEXT \"appendix.docx\"".to_string(),
             }
         );
-        assert_eq!(unsupported.cached_text, None);
+        assert_eq!(unsupported.saved_aside(), None);
 
         let hyperlink_run = semantic_run(paragraphs[3]);
         assert!(matches!(
@@ -22808,9 +22919,7 @@ mod tests {
             })
         );
         assert_eq!(
-            run.field
-                .as_ref()
-                .and_then(|field| field.cached_text.as_deref()),
+            run.field.as_ref().and_then(|field| field.saved_aside()),
             None
         );
     }
@@ -22882,9 +22991,7 @@ mod tests {
             })
         );
         assert_eq!(
-            run.field
-                .as_ref()
-                .and_then(|field| field.cached_text.as_deref()),
+            run.field.as_ref().and_then(|field| field.saved_aside()),
             None
         );
     }
@@ -22963,7 +23070,7 @@ mod tests {
                 ask_once: true,
             }
         );
-        assert_eq!(ask.cached_text.as_deref(), Some("Hidden ASK result"));
+        assert_eq!(ask.saved_aside(), Some("Hidden ASK result"));
         assert_eq!(
             paragraph
                 .runs
@@ -23009,7 +23116,7 @@ mod tests {
                 ask_once: true,
             }
         );
-        assert_eq!(ask.cached_text.as_deref(), Some("Hidden response"));
+        assert_eq!(ask.saved_aside(), Some("Hidden response"));
     }
 
     #[test]
@@ -23066,7 +23173,7 @@ mod tests {
                 ask_once: true,
             }
         );
-        assert_eq!(fields[0].cached_text, None);
+        assert_eq!(fields[0].saved_aside(), None);
         assert_eq!(
             fields[1].kind,
             RunFieldKind::Ask {
@@ -23076,7 +23183,7 @@ mod tests {
                 ask_once: false,
             }
         );
-        assert_eq!(fields[1].cached_text, None);
+        assert_eq!(fields[1].saved_aside(), None);
     }
 
     #[test]
@@ -23113,7 +23220,7 @@ mod tests {
                 case_format: Some(FieldTextCase::Upper),
             }
         );
-        assert_eq!(quote.cached_text.as_deref(), Some("Stale term"));
+        assert_eq!(quote.saved_aside(), Some("Stale term"));
         assert_eq!(
             quote.resolved_value.as_deref(),
             Some("CURRENT CONTRACTUAL TERM")
@@ -23196,7 +23303,7 @@ mod tests {
                 preserve_line_height: false,
             }
         );
-        assert_eq!(symbol.cached_text.as_deref(), Some("?"));
+        assert_eq!(symbol.saved_aside(), Some("?"));
         assert_eq!(symbol.resolved_value.as_deref(), Some("€"));
     }
 
@@ -23288,7 +23395,7 @@ mod tests {
         // Word's saved field result is safer than emitting U+FFFD or dropping
         // the field, both of which would visibly corrupt the document.
         assert_eq!(fields[1].resolved_value, None);
-        assert_eq!(fields[1].cached_text.as_deref(), Some("saved surrogate"));
+        assert_eq!(fields[1].saved_aside(), Some("saved surrogate"));
         // Office documents the desktop Word deviation from ECMA-376 here:
         // SYMBOL \u values outside the BMP are truncated to 16 bits rather
         // than interpreted as supplementary-plane Unicode scalar values.
@@ -23334,7 +23441,7 @@ mod tests {
         // A lone lead byte has no character. Keep Word's saved result instead
         // of exposing a replacement glyph or silently dropping the field.
         assert_eq!(fields[2].resolved_value, None);
-        assert_eq!(fields[2].cached_text.as_deref(), Some("saved invalid lead"));
+        assert_eq!(fields[2].saved_aside(), Some("saved invalid lead"));
     }
 
     #[test]
@@ -23436,10 +23543,7 @@ mod tests {
                 value: "Ada Lovelace".to_string(),
             }
         );
-        assert_eq!(
-            field(0).cached_text.as_deref(),
-            Some("SET must stay hidden")
-        );
+        assert_eq!(field(0).saved_aside(), Some("SET must stay hidden"));
         assert_eq!(field(0).resolved_value, None);
         assert_eq!(field(1).resolved_value.as_deref(), Some("Ada Lovelace"));
         assert_eq!(field(3).resolved_value.as_deref(), Some("Grace Hopper"));
@@ -23534,7 +23638,7 @@ mod tests {
                 value: "Ada Lovelace".to_string(),
             }
         );
-        assert_eq!(assignment.cached_text, None);
+        assert_eq!(assignment.saved_aside(), None);
         assert_eq!(assignment.resolved_value, None);
         assert!(paragraphs[0].runs.iter().all(|run| run.text.is_empty()));
         assert_eq!(reference.resolved_value.as_deref(), Some("Ada Lovelace"));
@@ -23611,7 +23715,7 @@ mod tests {
                 instruction: "INCLUDETEXT \"appendix.docx\" \\c DOCX".to_string(),
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("Saved appendix text"));
+        assert_eq!(field.saved_aside(), Some("Saved appendix text"));
         // A modeled field owns its display value. Leaving a duplicate in the
         // editable run text would render the cached result twice.
         assert!(run.text.is_empty());
@@ -23658,7 +23762,7 @@ mod tests {
             .as_ref()
             .expect("empty PAGE field");
         assert_eq!(page.kind, RunFieldKind::PageNumber);
-        assert_eq!(page.cached_text, None);
+        assert_eq!(page.saved_aside(), None);
 
         let quote = paragraphs[1]
             .runs
@@ -23676,7 +23780,7 @@ mod tests {
             quote.resolved_value.as_deref(),
             Some("Generated without cache")
         );
-        assert_eq!(quote.cached_text, None);
+        assert_eq!(quote.saved_aside(), None);
 
         let unsupported = paragraphs[2]
             .runs
@@ -23689,7 +23793,7 @@ mod tests {
                 instruction: "INCLUDETEXT \"appendix.docx\"".to_string(),
             }
         );
-        assert_eq!(unsupported.cached_text, None);
+        assert_eq!(unsupported.saved_aside(), None);
 
         let hyperlink_run = paragraphs[3]
             .runs
@@ -23746,7 +23850,7 @@ mod tests {
                 instruction: "INCLUDETEXT \"chapter one.docx\"".to_string(),
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("Saved chapter text"));
+        assert_eq!(field.saved_aside(), Some("Saved chapter text"));
     }
 
     #[test]
@@ -23787,17 +23891,41 @@ mod tests {
                 instruction: "PRIVATE vendor-payload".to_string(),
             }
         );
-        assert_eq!(
-            fields[0].cached_text.as_deref(),
-            Some("Leaked private cache")
-        );
+        assert_eq!(fields[0].saved_aside(), Some("Leaked private cache"));
         assert_eq!(
             fields[1].kind,
             RunFieldKind::Unsupported {
                 instruction: "ADDIN vendor-payload".to_string(),
             }
         );
-        assert_eq!(fields[1].cached_text.as_deref(), Some("(Smith, 2020)"));
+        assert_eq!(fields[1].saved_aside(), Some("(Smith, 2020)"));
+    }
+
+    #[test]
+    fn a_tab_in_an_instruction_is_not_text() {
+        let document = parse_document_from_body(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> INDEX \e "</w:instrText></w:r><w:r><w:tab/></w:r><w:r><w:instrText>"</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Term</w:t></w:r><w:r><w:tab/><w:t>2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        let paragraph = document.body.as_ref().unwrap().elements[0]
+            .as_paragraph()
+            .unwrap();
+        assert!(paragraph.runs.iter().all(|run| run.text.is_empty()));
+        let fields: Vec<&RunField> = paragraph
+            .runs
+            .iter()
+            .filter_map(|run| run.field.as_ref())
+            .collect();
+        let results: String = fields
+            .iter()
+            .filter_map(|field| field.saved_aside())
+            .collect();
+        assert_eq!(results, "Term\t2");
+        assert_eq!(
+            fields[0].kind,
+            RunFieldKind::Unsupported {
+                instruction: "INDEX \\e \"\t\"".to_string()
+            }
+        );
     }
 
     #[test]
@@ -23871,7 +23999,7 @@ mod tests {
                     .field
                     .as_ref()
                     .expect("result-less Word field");
-                assert_eq!(field.cached_text, None);
+                assert_eq!(field.saved_aside(), None);
                 field
             })
             .collect::<Vec<_>>();
@@ -24028,7 +24156,7 @@ mod tests {
         );
         // REF/PAGEREF results remain in the editable run text so selection
         // coordinates match what the renderer displays around the atomic field.
-        assert_eq!(field.cached_text, None);
+        assert_eq!(field.saved_aside(), None);
         assert_eq!(run.text, "7");
     }
 
@@ -24057,7 +24185,7 @@ mod tests {
                 relative_position: false,
             }
         );
-        assert_eq!(field.cached_text, None);
+        assert_eq!(field.saved_aside(), None);
         assert_eq!(run.text, "3");
     }
 
@@ -24159,7 +24287,7 @@ mod tests {
                 relative_position: false,
             }
         );
-        assert_eq!(field.cached_text, None);
+        assert_eq!(field.saved_aside(), None);
         assert_eq!(run.text, "5");
     }
 
@@ -24179,7 +24307,7 @@ mod tests {
                 .filter_map(|run| run.field.as_ref())
                 .collect::<Vec<_>>();
             assert_eq!(fields.len(), 2, "{field}");
-            assert_eq!(fields[0].cached_text.as_deref(), Some("stale"));
+            assert_eq!(fields[0].saved_aside(), Some("stale"));
             assert_eq!(fields[0].resolved_value.as_deref(), Some("1"));
             assert_eq!(fields[1].resolved_value.as_deref(), Some("2"));
         }
@@ -24217,7 +24345,7 @@ mod tests {
                 guide: "　　".to_string(),
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("契約"));
+        assert_eq!(field.saved_aside(), Some("契約"));
     }
 
     #[test]
@@ -24477,7 +24605,7 @@ mod tests {
                 relative_position: false,
             }
         );
-        assert_eq!(pageref.cached_text, None);
+        assert_eq!(pageref.saved_aside(), None);
         assert_eq!(run.text, "1");
     }
 
@@ -24745,12 +24873,11 @@ mod tests {
         "#;
         let doc = parse_document_from_body(body);
 
-        // SEQ is resolved structurally to 1 even when Word's stale cached
-        // result says 7. A regenerated TOC must copy the visible resolved field
-        // value rather than silently dropping the field run from its heading.
+        // The heading shows its saved 7 until the SEQ is updated, and its
+        // entry reads the same.
         let outline = doc.outline();
         assert_eq!(outline.len(), 1);
-        assert_eq!(outline[0].text, "Figure 1: Architecture");
+        assert_eq!(outline[0].text, "Figure 7: Architecture");
     }
 
     #[test]
@@ -24790,7 +24917,7 @@ mod tests {
             .collect();
         assert_eq!(
             summary,
-            vec![("Figure 1: Architecture", 1), ("FIGURE 2: Deployment", 1)]
+            vec![("Figure 9: Architecture", 1), ("FIGURE 10: Deployment", 1)]
         );
     }
 
@@ -24857,7 +24984,7 @@ mod tests {
         // resolve_structural_fields ran during parse and filled resolved_value
         // with the bookmark's text.
         assert_eq!(field.resolved_value.as_deref(), Some("World"));
-        assert_eq!(field.cached_text, None);
+        assert_eq!(field.saved_aside(), None);
         assert_eq!(run.text, "World");
     }
 
@@ -24901,7 +25028,7 @@ mod tests {
             }
         );
         assert_eq!(field.resolved_value, None);
-        assert_eq!(field.cached_text.as_deref(), Some("7"));
+        assert_eq!(field.saved_aside(), Some("7"));
     }
 
     #[test]
@@ -24975,7 +25102,7 @@ mod tests {
         // No matching bookmark => resolved_value stays None; the renderer falls
         // back to the editable saved result.
         assert_eq!(field.resolved_value, None);
-        assert_eq!(field.cached_text, None);
+        assert_eq!(field.saved_aside(), None);
         assert_eq!(run.text, "stale");
     }
 
@@ -25122,7 +25249,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].resolved_value, None);
-        assert_eq!(fields[0].cached_text.as_deref(), Some("IV."));
+        assert_eq!(fields[0].saved_aside(), Some("IV."));
         assert_eq!(fields[1].resolved_value.as_deref(), Some("1."));
     }
 
@@ -25190,7 +25317,7 @@ mod tests {
             .filter_map(BodyElement::as_paragraph)
             .flat_map(|paragraph| &paragraph.runs)
             .filter_map(|run| run.field.as_ref())
-            .all(|field| field.cached_text.is_none()));
+            .all(|field| field.saved_aside().is_none()));
     }
 
     #[test]
@@ -25880,7 +26007,7 @@ mod tests {
                 instruction: "PAGEREF".to_string(),
             }
         );
-        assert_eq!(field.cached_text.as_deref(), Some("1"));
+        assert_eq!(field.saved_aside(), Some("1"));
         assert!(run.text.is_empty());
     }
 
@@ -25915,7 +26042,7 @@ mod tests {
                 format: Some("yyyy/MM/dd".to_string()),
             },
         );
-        assert_eq!(field.cached_text.as_deref(), Some("2026/05/30"));
+        assert_eq!(field.saved_aside(), Some("2026/05/30"));
     }
 
     #[test]

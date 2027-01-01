@@ -28,7 +28,7 @@ fn linear_format(name: &str) -> Result<LinearFormat, JsValue> {
 fn equation_zone_at_position(
     zones: &[MathZone],
     paragraph: usize,
-    offset: usize,
+    offset: LayoutOffset,
 ) -> Option<&MathZone> {
     zones
         .iter()
@@ -36,11 +36,9 @@ fn equation_zone_at_position(
         .filter(|zone| {
             // Inline equations occupy one object replacement character in
             // rendered text, whose positions are UTF-8 byte offsets.
-            zone.display
-                || (zone.offset..=zone.offset.saturating_add('\u{fffc}'.len_utf8()))
-                    .contains(&offset)
+            zone.display || (zone.offset..=zone.offset + '\u{fffc}'.len_utf8()).contains(&offset)
         })
-        .min_by_key(|zone| zone.offset.abs_diff(offset))
+        .min_by_key(|zone| zone.offset.get().abs_diff(offset.get()))
 }
 
 impl OffscreenDocumentView {
@@ -49,7 +47,9 @@ impl OffscreenDocumentView {
     fn equation_zone_at_selection(&self) -> Option<MathZone> {
         let caret = self.current_selection().focus;
         let renderer = self.renderer.borrow();
-        equation_zone_at_position(renderer.math_zones(), caret.paragraph, caret.offset).cloned()
+        let paragraph = renderer.selection_manager().laid_out(caret.paragraph)?;
+        let offset = paragraph.layout_offset(caret.offset);
+        equation_zone_at_position(renderer.math_zones(), caret.paragraph, offset).cloned()
     }
 }
 
@@ -288,7 +288,7 @@ mod tests {
     fn zone(paragraph: usize, offset: usize, display: bool) -> MathZone {
         MathZone {
             paragraph,
-            offset,
+            offset: LayoutOffset::new(offset),
             display,
             run_index: (!display).then_some(0),
             page: 1,
@@ -316,24 +316,29 @@ mod tests {
         let zones = [zone(2, start, false)];
         for offset in [start, start + '\u{fffc}'.len_utf8()] {
             assert!(
-                equation_zone_at_position(&zones, 2, offset).is_some(),
+                equation_zone_at_position(&zones, 2, LayoutOffset::new(offset)).is_some(),
                 "offset {offset}"
             );
         }
-        assert!(equation_zone_at_position(&zones, 1, start).is_none());
-        assert!(equation_zone_at_position(&zones, 2, start - 1).is_none());
-        assert!(equation_zone_at_position(&zones, 2, start + 4).is_none());
+        assert!(equation_zone_at_position(&zones, 1, LayoutOffset::new(start)).is_none());
+        assert!(equation_zone_at_position(&zones, 2, LayoutOffset::new(start - 1)).is_none());
+        assert!(equation_zone_at_position(&zones, 2, LayoutOffset::new(start + 4)).is_none());
     }
 
     #[test]
     fn adjacent_equations_prefer_the_one_starting_at_the_caret() {
         let zones = [zone(0, 0, false), zone(0, 3, false)];
-        let selected = equation_zone_at_position(&zones, 0, 3).unwrap();
-        assert_eq!(selected.offset, 3);
-        assert_eq!(equation_zone_at_position(&zones, 0, 6).unwrap().offset, 3);
-        assert!(equation_zone_at_position(&zones, 0, 7).is_none());
+        let selected = equation_zone_at_position(&zones, 0, LayoutOffset::new(3)).unwrap();
+        assert_eq!(selected.offset, LayoutOffset::new(3));
+        assert_eq!(
+            equation_zone_at_position(&zones, 0, LayoutOffset::new(6))
+                .unwrap()
+                .offset,
+            LayoutOffset::new(3)
+        );
+        assert!(equation_zone_at_position(&zones, 0, LayoutOffset::new(7)).is_none());
         let display = [zone(4, 0, true)];
-        assert!(equation_zone_at_position(&display, 4, 12).is_some());
-        assert!(equation_zone_at_position(&display, 0, 0).is_none());
+        assert!(equation_zone_at_position(&display, 4, LayoutOffset::new(12)).is_some());
+        assert!(equation_zone_at_position(&display, 0, LayoutOffset::new(0)).is_none());
     }
 }

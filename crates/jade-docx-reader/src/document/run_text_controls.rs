@@ -461,6 +461,9 @@ impl Run {
     pub fn replace_text_range(&mut self, range: Range<usize>, replacement: &str) {
         assert!(range.start <= range.end && range.end <= self.text.len());
         assert!(self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end));
+        if !range.is_empty() || !replacement.is_empty() {
+            self.forget_worked_out_result();
+        }
         if let Some(controls) = self.text_controls.as_mut() {
             let rebase = |offset: &mut usize| {
                 if *offset < range.start {
@@ -567,7 +570,8 @@ impl Run {
             || text_controls
                 .as_ref()
                 .is_some_and(|controls| !controls.object_offsets.is_empty());
-        Self {
+        let cut = text.len() != self.text.len();
+        let mut slice = Self {
             text,
             text_controls,
             properties: self.properties.clone(),
@@ -586,7 +590,11 @@ impl Run {
             has_footnote_ref: self.has_footnote_ref,
             has_endnote_ref: self.has_endnote_ref,
             revision: self.revision.clone(),
+        };
+        if cut {
+            slice.forget_worked_out_result();
         }
+        slice
     }
 }
 

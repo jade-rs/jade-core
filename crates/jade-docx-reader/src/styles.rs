@@ -1,9 +1,9 @@
 use crate::document::{
     BorderEdge, EastAsianLayout, EastAsianLineBreakingSettings, FontHint, Indent, Numbering,
     ParagraphBorders, ParagraphProperties, RunFitText, RunFonts, RunProperties, Spacing, TabStop,
-    TableBorders, TableCellMargins, TableStyleCondition, TableStyleConditionalFormat,
-    TableStyleDisplay, TableStyleFirstRow, TableStyleIndentation, TableStyleIndentationType,
-    TableStyleTextFormat,
+    TableBorders, TableCellMargins, TableStyleCellFormat, TableStyleCondition,
+    TableStyleConditionalFormat, TableStyleDisplay, TableStyleFirstRow, TableStyleIndentation,
+    TableStyleIndentationType, TableStyleTextFormat,
 };
 use crate::numbering::NumberingPart;
 use crate::parser::{parse_character_spacing_points, parse_text_position_points, DocumentParser};
@@ -52,6 +52,8 @@ pub struct StylesPart {
     default_paragraph_style_id_cache: std::sync::OnceLock<Option<String>>,
     #[serde(skip)]
     default_cell_runs_are_plain_cache: std::sync::OnceLock<bool>,
+    #[serde(skip)]
+    hides_text_cache: std::sync::OnceLock<bool>,
     character_styles: HashMap<String, StyleDefinition>,
     /// Table styles, for the paragraph properties they give cell paragraphs.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -135,6 +137,7 @@ impl PartialEq for StylesPart {
             paragraph_style_order,
             default_paragraph_style_id_cache: _,
             default_cell_runs_are_plain_cache: _,
+            hides_text_cache: _,
             character_styles,
             table_paragraph_styles,
             table_cell_margin_styles,
@@ -279,6 +282,7 @@ impl StylesPart {
     pub fn parse(&mut self, xml: &str) -> ParseResult<()> {
         self.default_paragraph_style_id_cache.take();
         self.default_cell_runs_are_plain_cache.take();
+        self.hides_text_cache.take();
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(true);
 
@@ -966,6 +970,35 @@ impl StylesPart {
                     .doc_default_run_properties()
                     .is_none_or(run_formatting_is_plain)
         })
+    }
+
+    /// Whether the document defaults or any style hide text. Few documents
+    /// do, and in the others only a run's own setting hides it.
+    pub fn hides_text(&self) -> bool {
+        *self.hides_text_cache.get_or_init(|| {
+            let says = |properties: Option<&RunProperties>| {
+                properties.is_some_and(|it| it.vanish == Some(true) || it.spec_vanish == Some(true))
+            };
+            says(self.doc_default_run_properties())
+                || (self.paragraph_styles.values())
+                    .chain(self.character_styles.values())
+                    .any(|style| says(style.run_properties.as_ref()))
+                || self.table_styles.values().any(|style| {
+                    let display = &style.display;
+                    display.text.vanish == Some(true)
+                        || (display.conditional.values()).any(|it| it.text.vanish == Some(true))
+                })
+        })
+    }
+
+    /// Whether the table style that gives a cell `format` switches the text
+    /// that the other styles hide there to shown, and the other way round. As
+    /// for them, repeating the document default switches nothing.
+    pub fn table_switches_hidden_text(&self, format: &TableStyleCellFormat) -> bool {
+        let default = (self.doc_default_run_properties())
+            .and_then(|defaults| defaults.vanish)
+            .unwrap_or(false);
+        (format.text.vanish).is_some_and(|vanish| vanish != default)
     }
 
     fn resolve_style_run_properties(
@@ -2632,7 +2665,7 @@ fn handle_table_style_start(element: &BytesStart, state: &mut TableStyleParseSta
                 format.italic = Some(italic);
             }
         }
-        b"w:caps" | b"w:smallCaps" | b"w:strike" | b"w:spacing"
+        b"w:caps" | b"w:smallCaps" | b"w:strike" | b"w:vanish" | b"w:spacing"
             if state.path.last() == Some(&TableStyleAncestor::RunProperties) =>
         {
             let mut text = TableStyleTextFormat::default();
@@ -2641,6 +2674,7 @@ fn handle_table_style_start(element: &BytesStart, state: &mut TableStyleParseSta
                 b"w:caps" => text.caps = on(),
                 b"w:smallCaps" => text.small_caps = on(),
                 b"w:strike" => text.strike = on(),
+                b"w:vanish" => text.vanish = on(),
                 _ => {
                     text.char_spacing = parse_character_spacing_points(element.attributes());
                 }

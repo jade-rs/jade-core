@@ -561,10 +561,21 @@ proptest! {
         for operation in operations {
             match operation {
                 0 | 1 => {
-                    undo.push((model.clone(), session.document.export_docx().unwrap()));
-                    redo.clear();
+                    let before = session.document.export_docx().unwrap();
                     update_formula(&mut session, input.len(), operation == 1);
+                    let after = session.document.export_docx().unwrap();
+                    // An update that changes nothing is no step. One that leaves
+                    // the sum can still renew a hidden cache.
+                    prop_assert!(model == sum || after != before);
+                    if after != before {
+                        undo.push((model.clone(), before));
+                        redo.clear();
+                    }
                     model = sum.clone();
+                    let depth = session.executor.undo_depth();
+                    prop_assert_eq!(depth, undo.len());
+                    update_formula(&mut session, input.len(), operation == 1);
+                    prop_assert_eq!(session.executor.undo_depth(), depth);
                 }
                 2 if !undo.is_empty() => {
                     let (expected, bytes) = undo.pop().unwrap();

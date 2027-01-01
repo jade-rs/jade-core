@@ -32,21 +32,21 @@ where
             (end, start)
         };
         let page_of = |top: f64| self.page_for_y(top);
-        let paragraphs = self.selection.paragraphs();
         let mut regions = Vec::new();
         for paragraph_index in start.paragraph..=end.paragraph {
-            let Some(layout) = paragraphs.get(paragraph_index) else {
+            let Some(layout) = self.selection.laid_out(paragraph_index) else {
                 continue;
             };
             let from = if paragraph_index == start.paragraph {
-                start.offset
+                layout.layout_offset(start.offset)
             } else {
-                0
+                LayoutOffset::ZERO
             };
-            let to = if paragraph_index == end.paragraph {
-                end.offset
+            let to_end = paragraph_index != end.paragraph;
+            let to = if to_end {
+                LayoutOffset::MAX
             } else {
-                usize::MAX
+                layout.layout_offset(end.offset)
             };
             for line in &layout.lines {
                 if line.vertical {
@@ -70,7 +70,8 @@ where
                 }
                 // An empty line inside the range (an empty paragraph of a
                 // block control) still shows where it is.
-                let empty_inside = line.fragments.is_empty() && from == 0 && to == usize::MAX;
+                let empty_inside =
+                    line.fragments.is_empty() && from == LayoutOffset::ZERO && to_end;
                 let (left, right) = match (left, right) {
                     (Some(left), Some(right)) => (left, right),
                     _ if empty_inside || (line.fragments.is_empty() && from == to) => {

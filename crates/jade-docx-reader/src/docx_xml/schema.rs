@@ -245,12 +245,16 @@ pub(super) enum SchemaOrder {
 }
 
 impl SchemaOrder {
-    pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        let indices = match self {
+    /// Which child goes in place `at`.
+    pub(super) fn child_at(&self, at: usize) -> usize {
+        self.indices()[at]
+    }
+
+    fn indices(&self) -> &[usize] {
+        match self {
             Self::Inline { indices, len } => &indices[..*len],
             Self::Heap(indices) => indices.as_slice(),
-        };
-        indices.iter().copied()
+        }
     }
 }
 
@@ -738,7 +742,7 @@ mod tests {
             }
             let actual = order.map_or_else(
                 || (0..keys.len()).collect::<Vec<_>>(),
-                |order| order.iter().collect(),
+                |order| order.indices().to_vec(),
             );
             prop_assert_eq!(actual, expected);
         }

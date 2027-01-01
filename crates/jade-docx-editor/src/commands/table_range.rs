@@ -116,7 +116,23 @@ impl ReplaceTableCellContentsCommand {
         if cell == 0 {
             // Deleting a nested table can remove the original first paragraph.
             // Removing a note can also shift the first cell's surface index.
-            let (start, _) = cell_range(ctx.document, &self.rectangle)?.normalized();
+            let (mut start, _) = cell_range(ctx.document, &self.rectangle)?.normalized();
+            // With changes tracked the nested table is still there. The text
+            // goes beside it: accepting the change takes what is in it.
+            if nested {
+                let own = self
+                    .rectangle
+                    .cell(ctx.document, cell)
+                    .into_iter()
+                    .flat_map(|cell| &cell.blocks)
+                    .find_map(|block| match block {
+                        BodyElement::Paragraph(paragraph) => paragraph.node_id,
+                        _ => None,
+                    });
+                if let Some(index) = own.and_then(|id| index_of(ctx.document, id)) {
+                    start = TextPosition::new(index, 0);
+                }
+            }
             let offset = ctx
                 .selection
                 .filter(|_| !nested)
@@ -137,6 +153,16 @@ impl ReplaceTableCellContentsCommand {
 impl Command for ReplaceTableCellContentsCommand {
     fn name(&self) -> &'static str {
         "insert_text"
+    }
+
+    fn is_deletion(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn records_by_comparison(&self, document: &crate::word_document::WordDocument) -> bool {
+        (0..self.rectangle.len())
+            .filter_map(|cell| self.rectangle.cell_range(document, cell))
+            .any(|range| document.selects_an_equation(range))
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -352,6 +378,7 @@ pub(super) fn delete_range_with_tables(
     // A table taken whole up to the range's end joins the text before it
     // to the paragraph after it.
     let following = end_table_last.and_then(|last| ctx.document.paragraph(last + 1)?.node_id);
+    let start_node = (ctx.document.paragraph(start.paragraph)).and_then(|p| p.node_id);
     let tracking = ctx.document.revision_session().is_some();
     let selected_tables = tables.iter().copied().collect();
     let table_boundaries: HashMap<_, _> = outside
@@ -443,11 +470,16 @@ pub(super) fn delete_range_with_tables(
                     }
                 }
             }
+            // What stands at the start of a later paragraph without text goes
+            // with it.
+            let from_start = first.1 == 0 && Some(first.0) != start_node;
             let range = SelectionRange {
                 anchor: ctx.document.model_to_rendered_text_position(from),
                 focus: ctx.document.model_to_rendered_text_position(to),
             };
-            InsertTextCommand::new(range, String::new(), None).apply(ctx)?;
+            InsertTextCommand::new(range, String::new(), None)
+                .starting_at_paragraph_start(from_start)
+                .apply(ctx)?;
             if tracking {
                 if let Some(index) = group
                     .iter()

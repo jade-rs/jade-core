@@ -1,20 +1,29 @@
+use super::cut_field::{cut_by, outside_struck_start, typed_beside_field, CrossingCode, CutFields};
 use super::delete_text::{
     capture_paragraph_range, join_changes_following_section, join_tail_metadata,
     paragraph_mark_is_removable, range_tail_inline_xml, remove_whole_paragraphs,
     restore_multi_paragraph_edit, DeleteDirection, DeleteTextCommand, FoldedSelection,
 };
-use super::paragraph_undo::{commented_body_paragraph, needs_inline_xml_undo, ParagraphRangeUndo};
+use super::paragraph_undo::ParagraphRangeUndo;
 use super::raw_xml_undo::RawXmlUndo;
+use super::shown_result::{
+    join_pieces, place_in_result, replace_in_result, take_into_joined_result, text_in_result,
+    write_into,
+};
 use super::table_range::{delete_range_with_tables, TableDeletion};
 use super::text_edit::{
-    append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
-    insert_after_inline_objects, insert_after_note_references, insert_before_leading_inline_object,
-    joined_spans, normalize_break_runs, range_contains_deleted_revision,
-    rebase_comment_anchors_for_edit, record_cross_paragraph_deletion,
-    split_runs_at_preserving_source, unprotected_spans, CommentAnchors,
+    append_rebased_tail_comment_anchors, apply_text_edit, apply_typed_properties, format_like,
+    insert_after_inline_objects, insert_after_note_references, insert_at_end,
+    insert_before_leading_inline_object, insert_behind_deleted, joined_spans, normalize_break_runs,
+    range_contains_protected_text, rebase_comment_anchors_for_edit,
+    record_cross_paragraph_deletion, replace_behind_kept, run_at, run_carries_content,
+    split_off_kept_runs, template_run_for_edit, unprotected_spans, CommentAnchors, ZeroWidthRuns,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
-use crate::document::{Paragraph, RevisionKind, Run, RunProperties};
+use crate::document::{Paragraph, Run, RunProperties};
+use crate::word_document::WordDocument;
+use std::collections::HashSet;
+
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Command that inserts plain text at the current caret position. When the
@@ -23,10 +32,13 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 /// CRLF and lone CR inputs become LF model soft breaks, matching browser paste.
 pub struct InsertTextCommand {
     range: SelectionRange,
+    selected: SelectionRange,
     text: String,
     table_deletion: Option<TableDeletion>,
+    from_paragraph_start: bool,
     retained_suffix_len: usize,
     inline_properties: Option<RunProperties>,
+    replaced_format: Option<Option<RunProperties>>,
     previous_runs: Option<Vec<Run>>,
     previous_anchors: Option<CommentAnchors>,
     previous_paragraphs: Option<Vec<Paragraph>>,
@@ -43,6 +55,46 @@ pub struct InsertTextCommand {
     in_place: Option<ParagraphRangeUndo>,
     note_range_deletion: Option<Box<DeleteTextCommand>>,
     paragraph_index: usize,
+    /// Text follows this deletion, in the first paragraph, which stays.
+    makes_room: bool,
+}
+
+/// Whether `start..end` holds characters of the document that take no offset
+/// in the model, all of them ones an edit leaves as they are.
+fn only_protected_objects(document: &WordDocument, start: TextPosition, end: TextPosition) -> bool {
+    let model = |at| document.rendered_to_model_text_position(at);
+    start < end
+        && start.paragraph == end.paragraph
+        && model(start) == model(end)
+        && (document
+            .rendered_run_ranges(start.paragraph)
+            .iter()
+            .enumerate())
+        .filter(|(_, range)| range.start < end.offset && start.offset < range.end)
+        .all(|(run, _)| document.protects_run(start.paragraph, run))
+}
+
+/// Whether `start..end` is the first part of a field's result, and leaves the
+/// rest of it.
+fn begins_a_result(runs: &[Run], start: usize, end: usize) -> bool {
+    let field_of = |run: &Run| run.field.as_ref()?.source_field_id;
+    let mut at = 0;
+    let mut own = None;
+    for run in runs.iter().filter(|run| !run.text.is_empty()) {
+        if at == start {
+            own = field_of(run);
+        } else if at < start && at + run.text.len() == start {
+            own = None;
+        }
+        at += run.text.len();
+        if at > start && (own.is_none() || field_of(run) != own) {
+            return false;
+        }
+        if at > end {
+            return true;
+        }
+    }
+    false
 }
 
 impl InsertTextCommand {
@@ -61,10 +113,13 @@ impl InsertTextCommand {
         };
         Self {
             range,
+            selected: range,
             text,
             table_deletion: None,
+            from_paragraph_start: false,
             retained_suffix_len: 0,
             inline_properties,
+            replaced_format: None,
             previous_runs: None,
             previous_anchors: None,
             previous_paragraphs: None,
@@ -75,6 +130,7 @@ impl InsertTextCommand {
             in_place: None,
             note_range_deletion: None,
             paragraph_index,
+            makes_room: false,
         }
     }
 
@@ -89,11 +145,32 @@ impl InsertTextCommand {
         self
     }
 
+    /// Takes what stands at the start of the range without text (a page
+    /// number, a picture) with it, not only what comes behind that.
+    pub(super) fn starting_at_paragraph_start(mut self, from_start: bool) -> Self {
+        self.from_paragraph_start = from_start;
+        self
+    }
+
+    /// The selection the text replaces, when `range` is only the part of it
+    /// that differs. What replaces all a field shows is what it shows then.
+    pub(crate) fn replacing(mut self, selected: SelectionRange) -> Self {
+        self.selected = selected;
+        self
+    }
+
     /// A headless replacement may leave an identical suffix untouched to
     /// preserve its formatting and revision history. The caret still belongs
     /// after that suffix, including when this command is redone.
     pub(crate) fn with_retained_suffix_len(mut self, len: usize) -> Self {
         self.retained_suffix_len = len;
+        self
+    }
+
+    /// Gives the text the format of what it replaces, which another command took
+    /// out, instead of the format beside the caret.
+    pub(crate) fn formatted_as(mut self, properties: Option<RunProperties>) -> Self {
+        self.replaced_format = Some(properties);
         self
     }
 
@@ -108,7 +185,38 @@ impl InsertTextCommand {
         if let Some(joins) = joins_across_hosted_stories(ctx.document, start, end) {
             return self.apply_across_hosted_stories(ctx, start, end, joins);
         }
+        // A range of nothing but notes, fields and pictures already deleted,
+        // which stay, is a caret after them.
+        let start = if !self.text.is_empty() && only_protected_objects(ctx.document, start, end) {
+            end
+        } else {
+            start
+        };
+        let (start, end) = if !self.text.is_empty() && start == end {
+            let start = outside_struck_start(ctx.document, start);
+            (start, start)
+        } else {
+            (start, end)
+        };
+        if !self.text.is_empty() && start != end {
+            let paragraphs = sibling_story_paragraphs(ctx.document, start.paragraph, end.paragraph)
+                .unwrap_or_else(|| {
+                    range_story_paragraphs(ctx.document, start.paragraph, end.paragraph)
+                });
+            let held_more = self.selected.is_collapsed();
+            if let Some(cut) = cut_by(ctx.document, &paragraphs, self.range, held_more) {
+                return self.replace_beside_cut_fields(ctx, &paragraphs, &cut);
+            }
+        }
         let rendered_span = start != end;
+        let passed_at_start = if start.paragraph < end.paragraph && !self.from_paragraph_start {
+            ctx.document.runs_without_text_before_caret(start)
+        } else {
+            0
+        };
+        let ends_without_text = rendered_span
+            && (ctx.document.rendered_position_follows_reference_mark(end)
+                || ctx.document.rendered_position_follows_object(end));
         let plain_len = if start.paragraph == end.paragraph
             && start.offset <= isize::MAX as usize
             && end.offset <= isize::MAX as usize
@@ -117,15 +225,19 @@ impl InsertTextCommand {
         } else {
             None
         };
-        let (start, end, after_mark, after_objects) = if plain_len.is_some() {
-            (start, end, false, 0)
+        let rendered_start = start;
+        let rendered_end = end;
+        let (start, end, after_mark, passed, after_objects) = if plain_len.is_some() {
+            (start, end, false, 0, 0)
         } else {
             // A collapsed caret after a reference mark or inline picture
             // inserts behind it even when both sides share one model offset.
-            let typing_at_caret = start == end && !self.text.is_empty();
-            let after_mark =
-                typing_at_caret && ctx.document.rendered_position_follows_reference_mark(start);
-            let after_objects = if typing_at_caret {
+            let typing = !self.text.is_empty();
+            let after_mark = typing && ctx.document.rendered_position_follows_reference_mark(start);
+            // Behind an object and then a mark ("🖼¹|"), `passed` runs are.
+            let after_objects = if typing
+                && (!after_mark || ctx.document.rendered_position_follows_object(start))
+            {
                 ctx.document.rendered_objects_before_caret(start)
             } else {
                 0
@@ -134,6 +246,11 @@ impl InsertTextCommand {
                 ctx.document.rendered_to_model_text_position(start),
                 ctx.document.rendered_to_model_text_position(end),
                 after_mark,
+                if (after_mark || rendered_span) && !self.from_paragraph_start {
+                    ctx.document.runs_without_text_before_caret(start)
+                } else {
+                    0
+                },
                 after_objects,
             )
         };
@@ -162,6 +279,13 @@ impl InsertTextCommand {
 
         let start_offset = start.offset.min(start_len);
         let end_offset = end.offset.min(end_len);
+
+        let selected = ctx
+            .document
+            .paragraph(start.paragraph)
+            .filter(|_| start != end)
+            .and_then(|paragraph| run_at(&paragraph.runs, start_offset))
+            .cloned();
 
         if let Some(scope) = self.table_deletion.filter(|_| self.text.is_empty()) {
             if let Some(snapshot) = delete_range_with_tables(ctx, start, end, scope)? {
@@ -209,8 +333,9 @@ impl InsertTextCommand {
                 };
             let result = (|| -> Result<usize, String> {
                 let mut insert_offset = start_len;
-                let field_code = ctx.document.cross_paragraph_field_code(
-                    story_paragraphs.iter().copied(),
+                let field_code = CrossingCode::new(
+                    ctx.document,
+                    &story_paragraphs,
                     TextPosition::new(start.paragraph, start_offset),
                     TextPosition::new(end.paragraph, end_offset),
                 );
@@ -240,16 +365,16 @@ impl InsertTextCommand {
                     ctx.document.mark_deleted_paragraph_break(index)?;
                 }
                 if !self.text.is_empty() {
-                    let zero_width = ctx.document.zero_width_runs(start.paragraph);
+                    let zero_width = ctx.document.begin_run_edit(start.paragraph);
                     let paragraph = ctx
                         .document
                         .paragraph_mut(start.paragraph)
                         .ok_or("first selected paragraph is unavailable")?;
-                    apply_text_edit(
+                    insert_behind_deleted(
                         &mut paragraph.runs,
                         insert_offset,
-                        insert_offset,
                         &self.text,
+                        selected.as_ref(),
                         &zero_width,
                     );
                     rebase_comment_anchors_for_edit(
@@ -259,7 +384,7 @@ impl InsertTextCommand {
                         self.text.len(),
                     );
                     if let Some(props) = &self.inline_properties {
-                        apply_run_properties(
+                        apply_typed_properties(
                             &mut paragraph.runs,
                             insert_offset,
                             insert_offset + self.text.len(),
@@ -298,13 +423,11 @@ impl InsertTextCommand {
             }
             self.in_place = tracked_range;
             self.previous_snapshot = snapshot.map(Box::new);
-            *ctx.selection = Some(SelectionRange::collapsed(
-                ctx.document
-                    .model_to_rendered_text_position(TextPosition::new(
-                        start.paragraph,
-                        insert_offset + self.text.len(),
-                    )),
-            ));
+            *ctx.selection = Some(SelectionRange::collapsed(self.caret_after_replacing(
+                ctx.document,
+                insert_offset,
+                rendered_start,
+            )));
             return Ok(());
         }
 
@@ -323,8 +446,10 @@ impl InsertTextCommand {
         // after them keeps its own formatting instead of taking the first
         // selected paragraph's.
         if self.text.is_empty()
+            && !self.makes_room
             && start.paragraph < end.paragraph
-            && start_offset == 0
+            // Not behind a picture or field that opens the paragraph.
+            && rendered_start.offset == 0
             && end_offset == 0
             && (start.paragraph + 1..=end.paragraph).all(|index| {
                 ctx.document
@@ -334,6 +459,7 @@ impl InsertTextCommand {
                 ctx.document
                     .paragraph(index)
                     .is_some_and(paragraph_mark_is_removable)
+                    && !holds_protected_content(ctx.document, index)
             })
         {
             if ctx.document.is_note_paragraph_surface(start.paragraph) {
@@ -341,7 +467,8 @@ impl InsertTextCommand {
                     .document
                     .snapshot_including_package()
                     .ok_or(CommandError::DocumentUnavailable)?;
-                if let Err(error) = remove_whole_paragraphs(ctx, start.paragraph, end.paragraph - 1)
+                if let Err(error) =
+                    remove_whole_paragraphs(ctx, start.paragraph, end.paragraph - 1, false)
                 {
                     ctx.document.restore_snapshot(snapshot);
                     return Err(error);
@@ -353,7 +480,8 @@ impl InsertTextCommand {
                 // the whole document here cost ~100 ms on yokohama.
                 let backups = capture_paragraph_range(ctx, start.paragraph, end.paragraph)?;
                 self.raw_xml_undo.begin(ctx);
-                if let Err(error) = remove_whole_paragraphs(ctx, start.paragraph, end.paragraph - 1)
+                if let Err(error) =
+                    remove_whole_paragraphs(ctx, start.paragraph, end.paragraph - 1, false)
                 {
                     self.raw_xml_undo.abort(ctx);
                     return Err(error);
@@ -431,14 +559,20 @@ impl InsertTextCommand {
                         (0, len)
                     };
                     if from >= to && (index != start.paragraph || self.text.is_empty()) {
+                        // A cell of only pictures has no text to go through.
+                        if recording && ctx.document.mark_covered_objects_deleted(index) {
+                            ctx.document.sync_paragraph_text_preserving_drawings(index);
+                        }
                         continue;
                     }
+                    let zero_width = ctx.document.zero_width_runs(index);
                     let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
                         .map(|paragraph| {
-                            let spans = unprotected_spans(&paragraph.runs, from, to);
-                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            let spans = unprotected_spans(&paragraph.runs, from, to, &zero_width);
+                            let stretch =
+                                joined_spans(&paragraph.runs, &spans, from, to, &zero_width);
                             (spans, stretch)
                         })
                         .ok_or(CommandError::ParagraphUnavailable)?;
@@ -458,7 +592,7 @@ impl InsertTextCommand {
                         // there.
                         ctx.document.mark_covered_objects_deleted(index);
                     } else {
-                        let zero_width = ctx.document.zero_width_runs(index);
+                        let zero_width = ctx.document.begin_run_edit(index);
                         for (span_start, span_end) in spans.iter().rev() {
                             let paragraph = ctx
                                 .document
@@ -485,17 +619,17 @@ impl InsertTextCommand {
                         } else {
                             to - spans.iter().map(|(a, b)| b - a).sum::<usize>()
                         };
-                        let zero_width = ctx.document.zero_width_runs(index);
+                        let zero_width = ctx.document.begin_run_edit(index);
                         let paragraph = ctx
                             .document
                             .paragraph_mut(index)
                             .ok_or(CommandError::ParagraphUnavailable)?;
                         if !self.text.is_empty() {
-                            apply_text_edit(
+                            insert_behind_deleted(
                                 &mut paragraph.runs,
                                 insert_offset,
-                                insert_offset,
                                 &self.text,
+                                selected.as_ref(),
                                 &zero_width,
                             );
                             rebase_comment_anchors_for_edit(
@@ -507,7 +641,7 @@ impl InsertTextCommand {
                         }
                         if let Some(props) = &self.inline_properties {
                             if !self.text.is_empty() {
-                                apply_run_properties(
+                                apply_typed_properties(
                                     &mut paragraph.runs,
                                     insert_offset,
                                     insert_offset + self.text.len(),
@@ -547,12 +681,7 @@ impl InsertTextCommand {
             }
             self.in_place = range_undo;
             self.previous_snapshot = snapshot.map(Box::new);
-            let new_focus = ctx
-                .document
-                .model_to_rendered_text_position(TextPosition::new(
-                    start.paragraph,
-                    insert_offset + self.text.len(),
-                ));
+            let new_focus = self.caret_after_replacing(ctx.document, insert_offset, rendered_start);
             self.previous_selection = previous_selection;
             *ctx.selection = Some(SelectionRange::collapsed(new_focus));
             return Ok(());
@@ -567,17 +696,20 @@ impl InsertTextCommand {
             // rewrite: Word keeps the old text struck through next to the new
             // one. Removing it outright would hand the reviewer a document that
             // no longer says what was taken out.
+            let zero_width = ctx.document.zero_width_runs(start.paragraph);
             let selected_deleted_revision = start_offset < end_offset
                 && ctx
                     .document
                     .paragraph(start.paragraph)
                     .is_some_and(|paragraph| {
-                        range_is_deleted_revision(&paragraph.runs, start_offset, end_offset)
+                        range_is_protected(&paragraph.runs, start_offset, end_offset, &zero_width)
                     });
             let unprotected_spans = ctx
                 .document
                 .paragraph(start.paragraph)
-                .map(|paragraph| unprotected_spans(&paragraph.runs, start_offset, end_offset))
+                .map(|paragraph| {
+                    unprotected_spans(&paragraph.runs, start_offset, end_offset, &zero_width)
+                })
                 .ok_or(CommandError::ParagraphUnavailable)?;
             let mixed_deleted_revision = start_offset < end_offset
                 && !selected_deleted_revision
@@ -585,8 +717,22 @@ impl InsertTextCommand {
                     .document
                     .paragraph(start.paragraph)
                     .is_some_and(|paragraph| {
-                        range_contains_deleted_revision(&paragraph.runs, start_offset, end_offset)
+                        range_contains_protected_text(
+                            &paragraph.runs,
+                            start_offset,
+                            end_offset,
+                            &zero_width,
+                        )
                     });
+            let recording = ctx.document.revision_session().is_some();
+            let selected_text =
+                text_in_result(ctx.document, self.selected).filter(|_| !self.text.is_empty());
+            let place = |document: &crate::word_document::WordDocument| {
+                let runs = &document.paragraph(start.paragraph)?.runs;
+                let changed = (start_offset, end_offset);
+                place_in_result(runs, selected_text?, changed, recording)
+            };
+            let goes_in_result = place(ctx.document).is_some();
             // A selection of only pictures, shapes or text boxes has no text
             // in the model; tracked, they are marked deleted all the same.
             let objects_only = rendered_span
@@ -603,29 +749,11 @@ impl InsertTextCommand {
                 .document
                 .paragraph(start.paragraph)
                 .map(CommentAnchors::of);
-            // Comment markers sit between runs in the XML. Once an edit has
-            // pushed some together, re-syncing the restored runs cannot tell
-            // which side of a marker the text goes back on, and the comment
-            // lost or gained text after an undo; journal this paragraph's XML.
-            // A replaced selection is journaled too: it can empty a simple
-            // field or a link down to one run, and re-syncing the restored runs
-            // into it left the replacement in the field and wrote the old text
-            // again after it. An empty paragraph needs its original XML too:
-            // re-syncing its restored empty run prunes <w:t> and the run's
-            // inherited font metrics. Other caret typing keeps the cheaper
-            // re-sync.
-            let needs_original_xml = !ctx.document.is_note_paragraph_surface(start.paragraph)
-                && (start_offset < end_offset
-                    || objects_only
-                    || needs_inline_xml_undo(ctx, start.paragraph)
-                    || (start_offset == 0
-                        && ctx
-                            .document
-                            .paragraph(start.paragraph)
-                            .is_some_and(|paragraph| {
-                                paragraph.runs.iter().all(|run| run.text.is_empty())
-                            })));
-            let anchored = if needs_original_xml || commented_body_paragraph(ctx, start.paragraph) {
+            // Undo puts the paragraph's XML back as it was instead of writing
+            // it anew from the restored runs, which drops what the model does
+            // not hold and leaves the elements with other ids than the older
+            // history entries know. A note keeps its XML in its own part.
+            let in_place = if !ctx.document.is_note_paragraph_surface(start.paragraph) {
                 Some(ParagraphRangeUndo::begin(
                     ctx,
                     Some((start.paragraph, start.paragraph)),
@@ -633,20 +761,66 @@ impl InsertTextCommand {
             } else {
                 None
             };
-            let previous_runs = if selected_deleted_revision {
+            // Once its edit is open, a note's field has its code runs too.
+            let result_edit = goes_in_result
+                .then(|| ctx.document.begin_run_edit(start.paragraph))
+                .and_then(|zero_width| Some((zero_width, selected_text?, place(ctx.document)?)));
+            let previous_runs = if let Some((zero_width, selected, (run, at))) = result_edit {
                 let previous_runs = ctx
                     .document
-                    .paragraph(start.paragraph)
-                    .map(|paragraph| paragraph.runs.clone())
+                    .runs_for_undo(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
+                let len = self.text.len();
+                let paragraph = ctx
+                    .document
+                    .paragraph_mut(start.paragraph)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                insert_offset = at;
+                if recording {
+                    // With the new text in it, the field is not struck whole
+                    // and keeps its code.
+                    write_into(&mut paragraph.runs, run, at, &self.text, &zero_width);
+                    rebase_comment_anchors_for_edit(paragraph, at, at, len);
+                    let written = paragraph_len(paragraph);
+                    let runs = &paragraph.runs;
+                    let spans = &unprotected_spans;
+                    let stretch = joined_spans(runs, spans, start_offset, at, &zero_width);
+                    for &(from, to) in stretch.iter().rev() {
+                        ctx.document
+                            .apply_deletion_revision(start.paragraph, from, to - from);
+                    }
+                    let left = ctx
+                        .document
+                        .paragraph(start.paragraph)
+                        .map_or(0, paragraph_len);
+                    insert_offset -= written - left;
+                } else {
+                    let changed = (start_offset, end_offset);
+                    replace_in_result(
+                        &mut paragraph.runs,
+                        selected,
+                        changed,
+                        &self.text,
+                        &zero_width,
+                    );
+                    rebase_comment_anchors_for_edit(paragraph, start_offset, end_offset, len);
+                }
+                previous_runs
+            } else if selected_deleted_revision {
+                let previous_runs = ctx
+                    .document
+                    .runs_for_undo(start.paragraph)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
+                ctx.document.begin_run_edit(start.paragraph);
+                ctx.document.mark_covered_objects_deleted(start.paragraph);
                 if !self.text.is_empty() {
-                    let zero_width = ctx.document.zero_width_runs(start.paragraph);
+                    let zero_width = ctx.document.begin_run_edit(start.paragraph);
                     if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
-                        apply_text_edit(
+                        insert_behind_deleted(
                             &mut paragraph.runs,
                             end_offset,
-                            end_offset,
                             &self.text,
+                            selected.as_ref(),
                             &zero_width,
                         );
                         rebase_comment_anchors_for_edit(
@@ -659,18 +833,23 @@ impl InsertTextCommand {
                 }
                 previous_runs
             } else if mixed_deleted_revision {
+                let mut typed = false;
                 let previous_runs = ctx
                     .document
-                    .paragraph(start.paragraph)
-                    .map(|paragraph| paragraph.runs.clone())
+                    .runs_for_undo(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
                 if ctx.document.revision_session().is_some() {
                     let previous_len = previous_runs
                         .iter()
                         .map(|run| run.text.len())
                         .sum::<usize>();
-                    let stretch =
-                        joined_spans(&previous_runs, &unprotected_spans, start_offset, end_offset);
+                    let stretch = joined_spans(
+                        &previous_runs,
+                        &unprotected_spans,
+                        start_offset,
+                        end_offset,
+                        &zero_width,
+                    );
                     for (from, to) in stretch.iter().rev() {
                         ctx.document
                             .apply_deletion_revision(start.paragraph, *from, to - from);
@@ -682,12 +861,33 @@ impl InsertTextCommand {
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     insert_offset =
                         end_offset.saturating_sub(previous_len.saturating_sub(current_len));
+                    if !self.text.is_empty() {
+                        insert_offset = keep_replaced_comments(
+                            ctx.document,
+                            start.paragraph,
+                            (start_offset, insert_offset),
+                            &previous_runs,
+                        );
+                    }
                 } else {
-                    let zero_width = ctx.document.zero_width_runs(start.paragraph);
+                    let zero_width = ctx.document.begin_run_edit(start.paragraph);
                     for (from, to) in unprotected_spans.iter().rev() {
                         if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
-                            apply_text_edit(&mut paragraph.runs, *from, *to, "", &zero_width);
-                            rebase_comment_anchors_for_edit(paragraph, *from, *to, 0);
+                            // What the range ends with is replaced in its place,
+                            // or before the field whose result it runs into.
+                            let insert = if *to == end_offset { &self.text } else { "" };
+                            let runs = &mut paragraph.runs;
+                            if start_offset < *from && begins_a_result(runs, *from, *to) {
+                                apply_text_edit(runs, *from, *to, "", &zero_width);
+                                apply_text_edit(runs, *from, *from, insert, &zero_width);
+                            } else {
+                                apply_text_edit(runs, *from, *to, insert, &zero_width);
+                            }
+                            if let Some(selected) = selected.as_ref() {
+                                format_like(runs, *from, insert.len(), selected, &zero_width);
+                            }
+                            rebase_comment_anchors_for_edit(paragraph, *from, *to, insert.len());
+                            typed |= !insert.is_empty();
                         }
                     }
                     insert_offset = end_offset
@@ -696,14 +896,14 @@ impl InsertTextCommand {
                             .map(|(from, to)| to - from)
                             .sum::<usize>();
                 }
-                if !self.text.is_empty() {
-                    let zero_width = ctx.document.zero_width_runs(start.paragraph);
+                if !self.text.is_empty() && !typed {
+                    let zero_width = ctx.document.begin_run_edit(start.paragraph);
                     if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
-                        apply_text_edit(
+                        insert_behind_deleted(
                             &mut paragraph.runs,
                             insert_offset,
-                            insert_offset,
                             &self.text,
+                            selected.as_ref(),
                             &zero_width,
                         );
                         rebase_comment_anchors_for_edit(
@@ -718,13 +918,19 @@ impl InsertTextCommand {
             } else if tracked_replacement {
                 let previous_runs = ctx
                     .document
-                    .paragraph(start.paragraph)
-                    .map(|paragraph| paragraph.runs.clone())
+                    .runs_for_undo(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
+                let shown_len = ctx.document.rendered_paragraph_len(start.paragraph);
                 ctx.document.apply_deletion_revision(
                     start.paragraph,
                     start_offset,
                     end_offset - start_offset,
+                );
+                // Where the range ends now, without the text of the author's own.
+                let removed = shown_len - ctx.document.rendered_paragraph_len(start.paragraph);
+                let caret = TextPosition::new(
+                    start.paragraph,
+                    rendered_end.offset.min(shown_len).saturating_sub(removed),
                 );
                 let previous_len = previous_runs
                     .iter()
@@ -738,13 +944,39 @@ impl InsertTextCommand {
                 insert_offset = end_offset.saturating_sub(previous_len.saturating_sub(current_len));
                 // Insert after retained deletions, accounting for canceled insertions.
                 if !self.text.is_empty() {
-                    let zero_width = ctx.document.zero_width_runs(start.paragraph);
+                    let selection_end = insert_offset;
+                    insert_offset = keep_replaced_comments(
+                        ctx.document,
+                        start.paragraph,
+                        (start_offset, insert_offset),
+                        &previous_runs,
+                    );
+                    // A mark, picture or page number deleted at the end of the
+                    // range is at the offset of what is before it.
+                    let kept = if ends_without_text && insert_offset == selection_end {
+                        let kept = ctx.document.runs_without_text_before_caret(caret);
+                        // Those behind the end of the comment are not in it.
+                        (ctx.document).runs_without_text_in_comment(
+                            start.paragraph,
+                            insert_offset,
+                            kept,
+                        )
+                    } else {
+                        0
+                    };
+                    let zero_width = ctx
+                        .document
+                        .begin_run_edit(start.paragraph)
+                        .keeping_before_split(kept);
+                    let anchors = (ctx.document.paragraph(start.paragraph))
+                        .filter(|_| kept > 0)
+                        .map(CommentAnchors::of);
                     if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
-                        apply_text_edit(
+                        insert_behind_deleted(
                             &mut paragraph.runs,
                             insert_offset,
-                            insert_offset,
                             &self.text,
+                            selected.as_ref(),
                             &zero_width,
                         );
                         rebase_comment_anchors_for_edit(
@@ -754,24 +986,58 @@ impl InsertTextCommand {
                             self.text.len(),
                         );
                     }
+                    if let Some(anchors) = anchors {
+                        ctx.document.keep_comment_anchors_before_typed_text(
+                            start.paragraph,
+                            insert_offset,
+                            &anchors,
+                        );
+                    }
                 }
                 previous_runs
             } else {
-                let zero_width = ctx.document.zero_width_runs(start.paragraph);
+                // The marks and objects a selection at the start of the
+                // paragraph is all of: the text goes where they were, not in
+                // front of a comment on them or behind an object that stays.
+                let over_objects = (rendered_span && !after_mark && end_offset == 0)
+                    .then(|| ctx.document.runs_without_text_before_caret(rendered_end))
+                    .filter(|_| passed == 0 && !self.text.is_empty())
+                    .unwrap_or(0);
+                let zero_width = ctx.document.begin_run_edit(start.paragraph);
                 let equations_are_objects = ctx.document.equations_are_objects(start.paragraph).0;
+                let previous_runs = ctx
+                    .document
+                    .runs_for_undo(start.paragraph)
+                    .ok_or(CommandError::ParagraphUnavailable)?;
                 let paragraph = ctx
                     .document
                     .paragraph_mut(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let previous_runs = paragraph.runs.clone();
-                let typed_behind_object = insert_after_inline_objects(
-                    &mut paragraph.runs,
-                    start_offset,
-                    after_objects,
-                    equations_are_objects,
-                    &self.text,
-                    &zero_width,
-                );
+                let runs = if after_mark || over_objects > 0 {
+                    paragraph.runs.clone()
+                } else {
+                    Vec::new()
+                };
+                let replaces_behind_object =
+                    start_offset < end_offset && passed > 0 && !self.text.is_empty();
+                if replaces_behind_object {
+                    replace_behind_kept(
+                        &mut paragraph.runs,
+                        start_offset,
+                        end_offset,
+                        &self.text,
+                        &zero_width.clone().keeping_before_split(passed),
+                    );
+                }
+                let typed_behind_object = !replaces_behind_object
+                    && insert_after_inline_objects(
+                        &mut paragraph.runs,
+                        start_offset,
+                        after_objects,
+                        equations_are_objects,
+                        &self.text,
+                        &zero_width,
+                    );
                 let typed_before_object = !typed_behind_object
                     && !after_mark
                     && start_offset == 0
@@ -784,16 +1050,21 @@ impl InsertTextCommand {
                         &zero_width,
                     );
                 let typed_behind_mark = !typed_behind_object
-                    && after_mark
+                    && (after_mark || over_objects > 0)
+                    && !replaces_behind_object
                     && insert_after_note_references(
                         &mut paragraph.runs,
                         start_offset,
                         &self.text,
-                        &zero_width,
+                        &(zero_width.clone()).keeping_before_split(passed.max(over_objects)),
                     );
-                if !typed_behind_mark && !typed_behind_object && !typed_before_object {
-                    if after_mark {
-                        paragraph.runs = previous_runs.clone();
+                if !typed_behind_mark
+                    && !replaces_behind_object
+                    && !typed_behind_object
+                    && !typed_before_object
+                {
+                    if after_mark || over_objects > 0 {
+                        paragraph.runs.clone_from(&runs);
                     }
                     apply_text_edit(
                         &mut paragraph.runs,
@@ -803,12 +1074,20 @@ impl InsertTextCommand {
                         &zero_width,
                     );
                 }
+                let before = CommentAnchors::of(paragraph);
                 rebase_comment_anchors_for_edit(
                     paragraph,
                     start_offset,
                     end_offset,
                     self.text.len(),
                 );
+                if typed_behind_object || typed_behind_mark {
+                    ctx.document.keep_comment_anchors_before_typed_text(
+                        start.paragraph,
+                        start_offset,
+                        &before,
+                    );
+                }
                 previous_runs
             };
             if !self.text.is_empty() {
@@ -822,11 +1101,25 @@ impl InsertTextCommand {
                 .inline_properties
                 .as_ref()
                 .filter(|_| !self.text.is_empty())
-                .map(|props| (props, ctx.document.zero_width_runs(start.paragraph)));
+                .map(|props| (props, ctx.document.begin_run_edit(start.paragraph)));
             if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
+                if goes_in_result {
+                    join_pieces(&mut paragraph.runs);
+                }
+                if let Some(format) = &self.replaced_format {
+                    let typed = insert_offset..insert_offset + self.text.len();
+                    let mut offset = 0;
+                    for run in &mut paragraph.runs {
+                        if typed.contains(&offset) && !run.text.is_empty() {
+                            run.properties.clone_from(format);
+                            zero_width.show_if_hidden(run);
+                        }
+                        offset += run.text.len();
+                    }
+                }
                 if let Some((props, ref zero_width)) = inline_format {
                     let insert_end = insert_offset + self.text.len();
-                    apply_run_properties(
+                    apply_typed_properties(
                         &mut paragraph.runs,
                         insert_offset,
                         insert_end,
@@ -838,11 +1131,12 @@ impl InsertTextCommand {
             }
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
-            self.previous_runs = Some(previous_runs);
-            self.previous_anchors = previous_anchors;
-            if let Some(mut undo) = anchored {
+            if let Some(mut undo) = in_place {
                 undo.finish(ctx);
                 self.in_place = Some(undo);
+            } else {
+                self.previous_runs = Some(previous_runs);
+                self.previous_anchors = previous_anchors;
             }
         } else {
             let note_story = ctx.document.is_note_paragraph_surface(start.paragraph);
@@ -869,6 +1163,7 @@ impl InsertTextCommand {
                 }
                 self.previous_paragraphs = Some(previous_paragraphs);
             }
+            (ctx.document).gather_markers_between(start.paragraph, end.paragraph);
             // The last paragraph's remainder moves into the first as authored
             // XML, not rebuilt from the run model: the model does not carry a
             // drawing's custom geometry or every inline anchor, so a rebuild
@@ -904,12 +1199,13 @@ impl InsertTextCommand {
                         }
                         continue;
                     }
+                    let zero_width = ctx.document.zero_width_runs(paragraph_index);
                     let stretch = ctx
                         .document
                         .paragraph(paragraph_index)
                         .map(|paragraph| {
-                            let spans = unprotected_spans(&paragraph.runs, from, to);
-                            joined_spans(&paragraph.runs, &spans, from, to)
+                            let spans = unprotected_spans(&paragraph.runs, from, to, &zero_width);
+                            joined_spans(&paragraph.runs, &spans, from, to, &zero_width)
                         })
                         .ok_or(CommandError::ParagraphUnavailable)?;
                     for (span_start, span_end) in stretch.iter().rev() {
@@ -929,7 +1225,7 @@ impl InsertTextCommand {
             // recorded one leaves the selected text, so every field stays.
             let mut folded = FoldedSelection::new(
                 ctx,
-                (start.paragraph, start_offset),
+                (start.paragraph, start_offset, passed_at_start),
                 (end.paragraph, end_offset),
                 recording,
             )?;
@@ -961,20 +1257,25 @@ impl InsertTextCommand {
                 start.paragraph,
                 retained_first,
             );
+            let typed_behind = retained_len == 0 && passed_at_start > 0;
             {
                 let paragraph = ctx
                     .document
                     .paragraph_mut(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                apply_text_edit(
-                    &mut paragraph.runs,
-                    insert_offset,
-                    insert_offset,
-                    &self.text,
-                    &folded.zero_width,
-                );
+                // Behind the objects and fields that end what stays, which
+                // share its last offset.
+                insert_at_end(&mut paragraph.runs, &self.text, &folded.zero_width);
+                if let Some(selected) = selected.as_ref() {
+                    format_like(
+                        &mut paragraph.runs,
+                        insert_offset,
+                        self.text.len(),
+                        selected,
+                        &folded.zero_width,
+                    );
+                }
             }
-
             let (tail_style, tail_anchors) = ctx
                 .document
                 .paragraph(end.paragraph)
@@ -985,11 +1286,8 @@ impl InsertTextCommand {
                     .document
                     .paragraph_mut(end.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let mut tail = split_runs_at_preserving_source(
-                    &mut paragraph.runs,
-                    end_offset,
-                    &folded.zero_width,
-                );
+                let mut tail =
+                    split_off_kept_runs(&mut paragraph.runs, end_offset, &folded.zero_width);
                 tail.retain(|run| !folded.drops(run));
                 paragraph.runs.clear();
                 tail
@@ -1018,6 +1316,9 @@ impl InsertTextCommand {
                 // The raw tail nodes moved as well, so retain their source IDs.
                 let moved = paragraph.runs.len()..paragraph.runs.len() + suffix_runs.len();
                 paragraph.runs.extend(suffix_runs);
+                if !self.text.is_empty() {
+                    take_into_joined_result(&mut paragraph.runs, insert_offset);
+                }
                 ctx.document.restyle_joined_runs_from(
                     start.paragraph,
                     moved,
@@ -1037,7 +1338,11 @@ impl InsertTextCommand {
                 .inline_properties
                 .as_ref()
                 .filter(|_| !self.text.is_empty())
-                .map(|props| (props, ctx.document.zero_width_runs(start.paragraph)));
+                .map(|props| (props, ctx.document.begin_run_edit(start.paragraph)));
+            let anchors = ctx
+                .document
+                .paragraph(start.paragraph)
+                .map(CommentAnchors::of);
             if let Some(paragraph) = ctx.document.paragraph_mut(start.paragraph) {
                 rebase_comment_anchors_for_edit(
                     paragraph,
@@ -1047,7 +1352,7 @@ impl InsertTextCommand {
                 );
                 if let Some((props, ref zero_width)) = inline_format {
                     let insert_end = insert_offset + self.text.len();
-                    apply_run_properties(
+                    apply_typed_properties(
                         &mut paragraph.runs,
                         insert_offset,
                         insert_end,
@@ -1063,12 +1368,37 @@ impl InsertTextCommand {
                     insert_offset + self.text.len(),
                 );
             }
+            if let Some(anchors) = anchors.filter(|_| typed_behind) {
+                ctx.document.keep_comment_anchors_before_typed_text(
+                    start.paragraph,
+                    start_offset,
+                    &anchors,
+                );
+            }
 
             ctx.document
                 .sync_paragraph_text_preserving_drawings(start.paragraph);
             ctx.document.rebuild_paragraph_surfaces();
         }
 
+        self.resolve_typed_fonts(ctx);
+
+        let caret_offset = insert_offset + self.text.len() + self.retained_suffix_len;
+        let caret = TextPosition::new(self.paragraph_index, caret_offset);
+        let new_focus = if caret == start {
+            self.caret_after_replacing(ctx.document, insert_offset, rendered_start)
+        } else {
+            ctx.document.model_to_rendered_text_position(caret)
+        };
+        let new_selection = SelectionRange::collapsed(new_focus);
+
+        self.previous_selection = previous_selection;
+        *ctx.selection = Some(new_selection);
+
+        Ok(())
+    }
+
+    fn resolve_typed_fonts(&self, ctx: &mut CommandContext<'_>) {
         // A run created in a paragraph that had none carries no font: nothing
         // resolved the document's defaults onto it, and only a file read does
         // that. Left alone it is drawn in the renderer's fallback font, a
@@ -1094,16 +1424,104 @@ impl InsertTextCommand {
                     .apply_theme_fonts_at(self.paragraph_index, &theme);
             }
         }
+    }
 
-        let caret_offset = insert_offset + self.text.len() + self.retained_suffix_len;
-        let new_focus = ctx
-            .document
-            .model_to_rendered_text_position(TextPosition::new(self.paragraph_index, caret_offset));
-        let new_selection = SelectionRange::collapsed(new_focus);
+    /// Replaces a selection that cuts fields: it is deleted, and the text
+    /// goes beside them as a run of its own.
+    fn replace_beside_cut_fields(
+        &mut self,
+        ctx: &mut CommandContext<'_>,
+        paragraphs: &[usize],
+        cut: &CutFields,
+    ) -> CommandResult<()> {
+        let previous_selection = *ctx.selection;
+        let (start, end) = self.range.normalized();
+        let first = ctx.document.rendered_to_model_text_position(start);
+        let format = (ctx.document.paragraph(first.paragraph))
+            .ok_or(CommandError::ParagraphUnavailable)
+            .map(|paragraph| {
+                (run_at(&paragraph.runs, first.offset).cloned())
+                    .or_else(|| template_run_for_edit(&paragraph.runs, first.offset))
+            })?;
+        let behind = ctx.document.rendered_paragraph_len(end.paragraph) - end.offset;
+        let recording = ctx.document.revision_session().is_some();
+        // As where no field is cut, the text is in front of a bookmark that
+        // the selection held the start of.
+        let bookmarks = match recording {
+            true => HashSet::new(),
+            false => {
+                let last = ctx.document.rendered_to_model_text_position(end);
+                ctx.document.bookmarks_started_in(first, last)
+            }
+        };
+        self.previous_snapshot = Some(
+            (ctx.document.snapshot_including_package())
+                .map(Box::new)
+                .ok_or(CommandError::DocumentUnavailable)?,
+        );
+
+        let mut deletion = Self::new(self.range, String::new(), None);
+        deletion.makes_room = true;
+        let deleted = deletion.apply_edit(ctx);
+        deletion.raw_xml_undo.discard(ctx);
+        deleted?;
+
+        // Recorded, the text goes behind what is struck in the first
+        // paragraph, and that stays apart from the ones after it.
+        let (paragraphs, at) = if recording {
+            let len = ctx.document.rendered_paragraph_len(start.paragraph);
+            let is_split = start.paragraph != end.paragraph;
+            let offset = if is_split { len } else { len - behind.min(len) };
+            (paragraphs, TextPosition::new(start.paragraph, offset))
+        } else {
+            (&paragraphs[..1], start)
+        };
+        let (index, run) = cut.place(ctx.document, paragraphs, self.range, at);
+
+        let zero_width = ctx.document.begin_run_edit(index);
+        let paragraph =
+            (ctx.document.paragraph_mut(index)).ok_or(CommandError::ParagraphUnavailable)?;
+        let mut typed = typed_beside_field(format.as_ref(), &self.text);
+        if let Some(properties) = &self.replaced_format {
+            typed.properties.clone_from(properties);
+        }
+        zero_width.show_if_hidden(&mut typed);
+        let offset = (paragraph.runs[..run].iter())
+            .map(|run| run.text.len())
+            .sum();
+        let len = self.text.len();
+        // Text in the same format right in front takes it in.
+        let in_front = (paragraph.runs[..run].last_mut()).filter(|before| {
+            !before.text.is_empty()
+                && before.properties == typed.properties
+                && before.field.is_none()
+                && before.hyperlink == typed.hyperlink
+                && before.revision.is_none()
+        });
+        match in_front {
+            Some(before) => {
+                let end = before.text.len();
+                before.replace_text_range(end..end, &self.text);
+            }
+            None => paragraph.runs.insert(run, typed),
+        }
+        rebase_comment_anchors_for_edit(paragraph, offset, offset, len);
+        if let Some(properties) = &self.inline_properties {
+            let runs = &mut paragraph.runs;
+            apply_typed_properties(runs, offset, offset + len, properties, &zero_width);
+        }
+        normalize_break_runs(&mut paragraph.runs);
+        ctx.document.apply_insertion_revision(index, offset, len);
+        ctx.document.sync_paragraph_text_preserving_drawings(index);
+        (ctx.document).start_bookmarks_behind_run(index, offset, &bookmarks);
 
         self.previous_selection = previous_selection;
-        *ctx.selection = Some(new_selection);
-
+        self.paragraph_index = index;
+        self.resolve_typed_fonts(ctx);
+        let caret = TextPosition::new(index, offset + len);
+        *ctx.selection = Some(SelectionRange::collapsed(
+            ctx.document.model_to_rendered_text_position(caret),
+        ));
         Ok(())
     }
 }
@@ -1111,7 +1529,7 @@ impl InsertTextCommand {
 /// The paragraphs of the story from `start` to the later sibling `end`, in
 /// order, skipping the paragraphs of other stories listed between them.
 /// `None` when `end` is not a sibling that `start`'s story reaches.
-fn sibling_story_paragraphs(
+pub(crate) fn sibling_story_paragraphs(
     document: &crate::word_document::WordDocument,
     start: usize,
     end: usize,
@@ -1218,6 +1636,23 @@ fn joins_across_hosted_stories(
 }
 
 impl InsertTextCommand {
+    /// The caret after the range from `rendered_start` became the typed text,
+    /// at `offset` in the model. With nothing typed it stays after the objects
+    /// and note marks it was after, which have that offset on both sides.
+    fn caret_after_replacing(
+        &self,
+        document: &WordDocument,
+        offset: usize,
+        rendered_start: TextPosition,
+    ) -> TextPosition {
+        let caret = TextPosition::new(rendered_start.paragraph, offset + self.text.len());
+        if self.text.is_empty() {
+            document.model_to_rendered_text_position_beside_objects(caret, rendered_start.offset)
+        } else {
+            document.model_to_rendered_text_position(caret)
+        }
+    }
+
     /// Replaces a range whose paragraphs have other stories listed between
     /// them ([`joins_across_hosted_stories`]): the paragraph marks go one by
     /// one, as Delete at the end of the first paragraph removes them, and the
@@ -1277,9 +1712,59 @@ impl InsertTextCommand {
     }
 }
 
+/// Keeps the comments on text that a recorded replacement took out: their
+/// marks stay, as they do with nothing recorded, and the new text goes to the
+/// end of the last of them, so that it has its comment once the old text is
+/// gone. `range` is the replaced text, as deleted now. Returns where the new
+/// text goes.
+fn keep_replaced_comments(
+    document: &mut WordDocument,
+    paragraph: usize,
+    range: (usize, usize),
+    previous_runs: &[Run],
+) -> usize {
+    let (start, end) = range;
+    let Some(paragraph) = document.paragraph_mut(paragraph) else {
+        return end;
+    };
+    for run in &mut paragraph.runs {
+        let was = previous_runs
+            .iter()
+            .find(|was| was.comment_reference_ids == run.comment_reference_ids);
+        if run.text.is_empty()
+            && !run.comment_reference_ids.is_empty()
+            && was.is_some_and(|was| was.revision.is_none())
+        {
+            run.revision = None;
+        }
+    }
+    paragraph
+        .comment_ranges
+        .iter()
+        .filter(|comment| {
+            start <= comment.start && comment.start < comment.end && comment.end <= end
+        })
+        .map(|comment| comment.end)
+        .max()
+        .unwrap_or(end)
+}
+
 impl Command for InsertTextCommand {
     fn name(&self) -> &'static str {
         "insert_text"
+    }
+
+    fn is_deletion(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn takes_out_content(&self) -> bool {
+        let (start, end) = self.range.normalized();
+        start != end
+    }
+
+    fn records_by_comparison(&self, document: &crate::word_document::WordDocument) -> bool {
+        document.selects_an_equation(self.range)
     }
 
     #[cfg_attr(feature = "otel", tracing::instrument(skip_all, fields(text_len = self.text.len(), paragraph = self.paragraph_index)))]
@@ -1288,6 +1773,10 @@ impl Command for InsertTextCommand {
         // As for a deletion: the objects in a tracked replacement's range are
         // marked deleted with its text.
         ctx.document.cover_objects_in_tracked_deletion(self.range);
+        if self.from_paragraph_start {
+            let first = self.range.normalized().0.paragraph;
+            ctx.document.cover_fields_not_laid_out(first);
+        }
         let result = self.apply_edit(ctx);
         ctx.document.clear_objects_in_tracked_deletion();
         self.raw_xml_undo.finish(ctx, result.is_ok());
@@ -1424,16 +1913,25 @@ fn paragraph_len(paragraph: &Paragraph) -> usize {
     paragraph.runs.iter().map(|run| run.text.len()).sum()
 }
 
-fn range_is_deleted_revision(runs: &[Run], start: usize, end: usize) -> bool {
+/// Whether paragraph `index` holds something an edit of it keeps: text or an
+/// object already deleted with changes tracked, or hidden.
+fn holds_protected_content(document: &WordDocument, index: usize) -> bool {
+    let zero_width = document.zero_width_runs(index);
+    document.paragraph(index).is_some_and(|paragraph| {
+        (paragraph.runs.iter()).any(|run| {
+            (run_carries_content(run) || run.field.is_some()) && zero_width.protects(run)
+        })
+    })
+}
+
+fn range_is_protected(runs: &[Run], start: usize, end: usize, zero_width: &ZeroWidthRuns) -> bool {
     let mut position = 0;
     let mut covered = 0;
     for run in runs {
         let run_end = position + run.text.len();
         let overlap = end.min(run_end).saturating_sub(start.max(position));
         if overlap > 0 {
-            if !run.revision.as_ref().is_some_and(|mark| {
-                matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
-            }) {
+            if !zero_width.protects(run) {
                 return false;
             }
             covered += overlap;
@@ -1919,7 +2417,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_into_editable_field_only_paragraph_edits_field_result() {
+    fn typing_beside_a_reference_without_a_result_leaves_it_whole() {
         let data = build_docx_with_body(
             r#"<w:p><w:bookmarkStart w:id="0" w:name="target"/><w:r><w:t>Target</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF target </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t></w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
         );
@@ -1937,18 +2435,16 @@ mod tests {
             reference.field.as_ref().map(|field| &field.kind),
             Some(RunFieldKind::Ref { .. })
         ));
-        assert_eq!(reference.text, "xTarget");
-        assert!(
-            runs.iter()
-                .filter(|run| run.field.is_none())
-                .all(|run| run.text.is_empty()),
-            "typing must not split off a run outside the REF result: {runs:?}"
-        );
+        assert_eq!(reference.text, "");
+        let typed: String = (runs.iter().filter(|run| run.field.is_none()))
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(typed, "x", "{runs:?}");
 
         let xml = exported_document_xml(&mut word_doc);
         assert!(
-            xml.contains(r#"<w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>xTarget</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/>"#),
-            "typed text must edit the REF result: {xml}"
+            xml.contains(r#"<w:p><w:r><w:t>x</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/>"#),
+            "typed text goes before the field: {xml}"
         );
     }
 
@@ -4318,9 +4814,9 @@ mod tests {
     #[test]
     fn replacing_across_paragraphs_never_leaves_half_a_field() {
         let cut = 2 + "«Na".len();
-        // The code the selection took stays at the cut. Typing goes before it
-        // when text is left there, as it does in a single paragraph, and
-        // otherwise into its result, never into the code itself.
+        // The code the selection took stays at the cut. Typing goes before it,
+        // as it does in a single paragraph, whether or not text is left there:
+        // in the result, the next update would take it away.
         for (label, start, text, order) in [
             (
                 "text before the cut",
@@ -4341,10 +4837,10 @@ mod tests {
                 (0, 0),
                 "Xme»EF",
                 vec![
+                    "X",
                     "w:fldCharType=\"begin\"",
                     " MERGEFIELD Name ",
                     "w:fldCharType=\"separate\"",
-                    "X",
                     "me»",
                     "w:fldCharType=\"end\"",
                     "EF",

@@ -2,8 +2,8 @@
 //! whose mark has no paragraph after it to join (it sits directly above a
 //! table), takes the paragraph out, as Word does: accepting a deleted
 //! paragraph, rejecting an inserted one. A cell's last paragraph and the
-//! body's last stay, as do a paragraph that holds a section break or a
-//! bookmark, and one between two tables, which Word would otherwise have
+//! body's last stay, as do a deleted paragraph that holds a section break, one
+//! that holds a bookmark, and one between two tables, which Word would otherwise have
 //! to merge.
 
 use jade_docx_editor::commands::{CommandContext, CommandExecutor};
@@ -325,11 +325,15 @@ fn a_paragraph_holding_a_bookmark_stays() {
     }
 }
 
-/// A paragraph that ends a section keeps the section break.
+/// A deleted paragraph that ends a section keeps the section break. One that
+/// was put in takes it along: the document is the one before it.
 #[test]
-fn a_paragraph_holding_a_section_break_stays() {
+fn a_paragraph_holding_a_section_break_stays_when_it_was_there() {
     let section = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#;
-    for change in ["del", "ins"] {
+    for (change, left, sections) in [
+        ("del", &["Keep", "", "Cell", "End"][..], 2),
+        ("ins", &["Keep", "Cell", "End"][..], 1),
+    ] {
         let body = [
             plain("Keep"),
             whole(change, "Gone", section, ""),
@@ -338,8 +342,8 @@ fn a_paragraph_holding_a_section_break_stays() {
         ]
         .concat();
         for command in emptying(change) {
-            decide(&body, command, &["Keep", "", "Cell", "End"], |xml| {
-                assert_eq!(xml.matches("<w:sectPr>").count(), 2, "{xml}");
+            decide(&body, command, left, |xml| {
+                assert_eq!(xml.matches("<w:sectPr>").count(), sections, "{xml}");
             });
         }
     }
@@ -392,7 +396,8 @@ fn a_paragraph_after_a_table_and_a_bookmarks_end_stays() {
 }
 
 /// A bookmark's end between the paragraph and the table after it: the
-/// paragraph is still directly above the table, and goes.
+/// paragraph is still directly above the table, and goes. So does the
+/// bookmark, as in Word when all the text it marked is gone.
 #[test]
 fn a_paragraph_above_a_bookmarks_end_and_a_table_goes() {
     for change in ["del", "ins"] {
@@ -407,7 +412,7 @@ fn a_paragraph_above_a_bookmarks_end_and_a_table_goes() {
         .concat();
         for command in emptying(change) {
             decide(&body, command, &["Keep", "Cell", "End"], |xml| {
-                assert!(xml.contains(r#"w:name="Around""#), "{xml}");
+                assert!(!xml.contains("<w:bookmark"), "{xml}");
             });
         }
     }

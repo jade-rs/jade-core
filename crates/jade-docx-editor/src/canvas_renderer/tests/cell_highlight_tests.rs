@@ -144,7 +144,7 @@ fn assert_full_and_frozen_passes_agree(
 
 fn select_everything(renderer: &mut CanvasRenderer<RecordingPainter>) {
     let last = renderer.selection.paragraphs().len() - 1;
-    let end = renderer.selection.paragraph_text_len(last);
+    let end = renderer.selection.paragraph_end(last).get();
     renderer.set_selection_range(Some(SelectionRange::new(
         TextPosition::new(0, 0),
         TextPosition::new(last, end),
@@ -594,13 +594,13 @@ fn nested_cells_inside_a_filled_cell_are_not_filled_again() {
         .selection
         .paragraphs()
         .iter()
-        .position(|paragraph| paragraph.text.starts_with("outer before"))
+        .position(|paragraph| paragraph.text.as_str().starts_with("outer before"))
         .unwrap();
     let outer_end = renderer
         .selection
         .paragraphs()
         .iter()
-        .position(|paragraph| paragraph.text.starts_with("outer after"))
+        .position(|paragraph| paragraph.text.as_str().starts_with("outer after"))
         .unwrap();
     let selections = [
         // Past the cell: decided before its content.
@@ -608,7 +608,7 @@ fn nested_cells_inside_a_filled_cell_are_not_filled_again() {
         // Ending at the cell's end: decided after its content.
         Some(SelectionRange::new(
             TextPosition::new(outer_paragraph, 0),
-            TextPosition::new(outer_end, renderer.selection.paragraph_text_len(outer_end)),
+            TextPosition::new(outer_end, renderer.selection.paragraph_end(outer_end).get()),
         )),
     ];
     for (case, selection) in selections.into_iter().enumerate() {

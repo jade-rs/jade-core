@@ -747,6 +747,7 @@ impl WordDocument {
         let session = self
             .recording_revision_session()
             .ok_or("changes are not tracked")?;
+        self.begin_run_edit(target.paragraph_index);
         let runs = &self
             .paragraph(target.paragraph_index)
             .ok_or("the object's paragraph is missing")?
@@ -833,6 +834,7 @@ impl WordDocument {
             return Err("copy requires a single drawing in the selected run".into());
         }
         let mut drawing = containers[0].clone();
+        super::old_places::drop_places(&mut drawing, &|_, _| true);
         for attr in &raw.root().attributes {
             if attr.name.starts_with("xmlns")
                 && !drawing.attributes.iter().any(|a| a.name == attr.name)
@@ -1312,7 +1314,10 @@ impl WordDocument {
             .paragraph(target.paragraph_index)
             .and_then(|paragraph| paragraph.runs.get(target.run_index))
             .and_then(|run| run.node_id);
-        if let Some(run) = id.and_then(|id| self.raw_document.as_mut()?.element_mut(id)) {
+        if let Some(run) = id.and_then(|id| {
+            self.paragraph_tree_mut(target.paragraph_index)?
+                .element_mut(id)
+        }) {
             run.children.retain(|child| {
                 !matches!(child,
                     XmlNode::Element(element) if matches!(element.name.as_str(),
@@ -1321,6 +1326,21 @@ impl WordDocument {
                             == (target.kind == FloatingObjectKind::TextBox))
                 )
             });
+        }
+    }
+
+    /// Takes the `w:r` with `id` out of paragraph `index` when all it has left
+    /// is its formatting.
+    pub(crate) fn remove_emptied_run(&mut self, index: usize, id: XmlNodeId) {
+        let Some(raw) = self.paragraph_tree_mut(index) else {
+            return;
+        };
+        let emptied = raw.element(id).is_some_and(|run| {
+            (run.children.iter())
+                .all(|child| matches!(child, XmlNode::Element(child) if child.name == "w:rPr"))
+        });
+        if let Some(path) = raw.path(id).filter(|_| emptied) {
+            let _ = raw.remove_node(&path);
         }
     }
 
@@ -1581,7 +1601,7 @@ impl WordDocument {
                     .or_else(|| {
                         self.parts
                             .get(&path)
-                            .map(|part| part.content.clone().into_bytes())
+                            .map(|part| part.content.as_bytes().to_vec())
                     })
                     .or_else(|| {
                         self.package
@@ -1693,7 +1713,7 @@ impl WordDocument {
             .or_else(|| {
                 self.parts
                     .get(&path)
-                    .map(|part| part.content.clone().into_bytes())
+                    .map(|part| part.content.as_bytes().to_vec())
             })
             .or_else(|| {
                 self.package

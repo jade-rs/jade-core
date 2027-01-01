@@ -808,6 +808,30 @@ pub struct HeadlessRevisionTarget {
     /// `sectionFormat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_change: Option<String>,
+    /// What else the `revisions` query reports of the change. With it, the
+    /// target is that change alone, also in a file that gives several changes
+    /// at one place the same `w:id`; without it, the target is every change
+    /// its other fields fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<HeadlessRevisionChange>,
+}
+
+/// See [`HeadlessRevisionTarget::change`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct HeadlessRevisionChange {
+    /// The kind of the `revisions` query (`inserted`, `insertedRow`, ...).
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_utc: Option<String>,
+    /// Its place among the table changes, or the equation changes, of that
+    /// kind and `w:id` listed at the same paragraph; without it, all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nth: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

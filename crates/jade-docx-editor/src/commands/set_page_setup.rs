@@ -3,8 +3,11 @@
 //! Edits the default section's `<w:sectPr>/<w:pgSz>` (ECMA-376 Part 1
 //! §17.6.13). Currently exposes orientation (portrait ⇄ landscape); the same
 //! `WordDocument::apply_page_setup` plumbing is reused for future size/margin
-//! commands. Undo restores the previous page dimensions captured at apply time.
+//! commands. Undo restores the previous page dimensions captured at apply time,
+//! and the XML as it was written: a page without an orientation says so by
+//! having no attribute.
 
+use super::raw_xml_undo::RawXmlUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::{PageMarginSpec, PageMarginsBackup, PageSetupBackup};
 
@@ -15,6 +18,7 @@ pub struct SetPageOrientationCommand {
     /// Section the edit applies to; `None` is the final/default section.
     section: Option<usize>,
     backup: Option<PageSetupBackup>,
+    raw_xml: RawXmlUndo,
 }
 
 impl SetPageOrientationCommand {
@@ -29,6 +33,7 @@ impl SetPageOrientationCommand {
             landscape,
             section,
             backup: None,
+            raw_xml: RawXmlUndo::default(),
         }
     }
 }
@@ -39,11 +44,13 @@ impl Command for SetPageOrientationCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let backup = ctx
+        self.raw_xml.begin(ctx);
+        let result = ctx
             .document
             .set_page_orientation_in_section(self.section, self.landscape)
-            .map_err(CommandError::Custom)?;
-        self.backup = Some(backup);
+            .map_err(CommandError::Custom);
+        self.raw_xml.finish(ctx, result.is_ok());
+        self.backup = Some(result?);
         Ok(())
     }
 
@@ -52,10 +59,12 @@ impl Command for SetPageOrientationCommand {
             .backup
             .take()
             .ok_or_else(|| CommandError::Custom("missing page setup backup for undo".into()))?;
-        ctx.document
-            .restore_page_setup_in_section(self.section, backup)
-            .map_err(CommandError::Custom)?;
-        Ok(())
+        let section = self.section;
+        std::mem::take(&mut self.raw_xml).undo(ctx, |ctx| {
+            ctx.document
+                .restore_page_setup_in_section(section, backup)
+                .map_err(CommandError::Custom)
+        })
     }
 }
 
@@ -65,6 +74,7 @@ pub struct SetPageSizeCommand {
     portrait_height: f32,
     section: Option<usize>,
     backup: Option<PageSetupBackup>,
+    raw_xml: RawXmlUndo,
 }
 
 impl SetPageSizeCommand {
@@ -78,6 +88,7 @@ impl SetPageSizeCommand {
             portrait_height,
             section,
             backup: None,
+            raw_xml: RawXmlUndo::default(),
         }
     }
 }
@@ -88,11 +99,13 @@ impl Command for SetPageSizeCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let backup = ctx
+        self.raw_xml.begin(ctx);
+        let result = ctx
             .document
             .set_page_size_in_section(self.section, self.portrait_width, self.portrait_height)
-            .map_err(CommandError::Custom)?;
-        self.backup = Some(backup);
+            .map_err(CommandError::Custom);
+        self.raw_xml.finish(ctx, result.is_ok());
+        self.backup = Some(result?);
         Ok(())
     }
 
@@ -101,10 +114,12 @@ impl Command for SetPageSizeCommand {
             .backup
             .take()
             .ok_or_else(|| CommandError::Custom("missing page size backup for undo".into()))?;
-        ctx.document
-            .restore_page_setup_in_section(self.section, backup)
-            .map_err(CommandError::Custom)?;
-        Ok(())
+        let section = self.section;
+        std::mem::take(&mut self.raw_xml).undo(ctx, |ctx| {
+            ctx.document
+                .restore_page_setup_in_section(section, backup)
+                .map_err(CommandError::Custom)
+        })
     }
 }
 
@@ -113,6 +128,7 @@ pub struct SetPageMarginsCommand {
     spec: PageMarginSpec,
     section: Option<usize>,
     backup: Option<PageMarginsBackup>,
+    raw_xml: RawXmlUndo,
 }
 
 impl SetPageMarginsCommand {
@@ -138,6 +154,7 @@ impl SetPageMarginsCommand {
             spec,
             section,
             backup: None,
+            raw_xml: RawXmlUndo::default(),
         }
     }
 }
@@ -148,11 +165,13 @@ impl Command for SetPageMarginsCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let backup = ctx
+        self.raw_xml.begin(ctx);
+        let result = ctx
             .document
             .set_page_margin_values_in_section(self.section, self.spec)
-            .map_err(CommandError::Custom)?;
-        self.backup = Some(backup);
+            .map_err(CommandError::Custom);
+        self.raw_xml.finish(ctx, result.is_ok());
+        self.backup = Some(result?);
         Ok(())
     }
 
@@ -161,10 +180,12 @@ impl Command for SetPageMarginsCommand {
             .backup
             .take()
             .ok_or_else(|| CommandError::Custom("missing page margins backup for undo".into()))?;
-        ctx.document
-            .restore_page_margins_in_section(self.section, backup)
-            .map_err(CommandError::Custom)?;
-        Ok(())
+        let section = self.section;
+        std::mem::take(&mut self.raw_xml).undo(ctx, |ctx| {
+            ctx.document
+                .restore_page_margins_in_section(section, backup)
+                .map_err(CommandError::Custom)
+        })
     }
 }
 
@@ -173,6 +194,7 @@ impl Command for SetPageMarginsCommand {
 pub struct SetPageBackgroundColorCommand {
     color: Option<String>,
     backup: Option<Option<String>>,
+    raw_xml: RawXmlUndo,
 }
 
 impl SetPageBackgroundColorCommand {
@@ -180,6 +202,7 @@ impl SetPageBackgroundColorCommand {
         Self {
             color,
             backup: None,
+            raw_xml: RawXmlUndo::default(),
         }
     }
 }
@@ -190,11 +213,13 @@ impl Command for SetPageBackgroundColorCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let previous = ctx
+        self.raw_xml.begin(ctx);
+        let result = ctx
             .document
             .set_page_background_color(self.color.clone())
-            .map_err(CommandError::Custom)?;
-        self.backup = Some(previous);
+            .map_err(CommandError::Custom);
+        self.raw_xml.finish(ctx, result.is_ok());
+        self.backup = Some(result?);
         Ok(())
     }
 
@@ -203,10 +228,11 @@ impl Command for SetPageBackgroundColorCommand {
             .backup
             .take()
             .ok_or_else(|| CommandError::Custom("missing background backup for undo".into()))?;
-        ctx.document
-            .restore_page_background_color(previous)
-            .map_err(CommandError::Custom)?;
-        Ok(())
+        std::mem::take(&mut self.raw_xml).undo(ctx, |ctx| {
+            ctx.document
+                .restore_page_background_color(previous)
+                .map_err(CommandError::Custom)
+        })
     }
 }
 

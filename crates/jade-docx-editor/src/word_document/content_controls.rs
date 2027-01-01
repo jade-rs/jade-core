@@ -14,7 +14,7 @@
 //! cannot be edited, one that cannot be deleted, a group's fixed text, and a
 //! document protected for filling in forms.
 
-use super::rewrite::{xml_escape, xml_fragment, CaretAfter, RewriteCommand};
+use super::rewrite::{cut_fields, xml_escape, xml_fragment, CaretAfter, RewriteCommand};
 use super::*;
 
 #[path = "content_controls/edit.rs"]
@@ -922,6 +922,24 @@ fn symbol(element: Option<&XmlElement>) -> Option<CheckSymbol> {
             .unwrap_or_default()
             .to_string(),
     })
+}
+
+/// Whether an inline content control's text can become paragraphs: only a
+/// rich-text one's that may be edited. `true` for what is no control.
+pub(super) fn holds_paragraphs(control: &XmlElement) -> bool {
+    if control.name != "w:sdt" {
+        return true;
+    }
+    let properties = child(Some(control), "w:sdtPr");
+    let control = read_properties(properties, 0);
+    let rich = matches!(
+        control.kind,
+        ContentControlKind::RichText | ContentControlKind::BuildingBlockGallery
+    ) || control.kind == ContentControlKind::Other("bibliography".into());
+    let bound = ["w:dataBinding", "w15:dataBinding"]
+        .iter()
+        .any(|name| child(properties, name).is_some());
+    rich && !control.cannot_edit && !bound
 }
 
 fn read_properties(properties: Option<&XmlElement>, index: usize) -> ContentControl {

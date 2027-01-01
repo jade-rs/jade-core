@@ -6,7 +6,7 @@
 
 use jade_docx_headless_api::HeadlessCommand;
 
-use super::{Helpers, Position, WordSession};
+use super::{Position, WordSession};
 
 /// One sense of a word and its synonyms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -334,16 +334,17 @@ pub trait WordThesaurus: WordSession {
     fn word_for_thesaurus(&self) -> Option<(Position, Position, String)> {
         let range = self.selection_range()?;
         let (start, end) = range.normalized();
-        let text = self.text_of(start.paragraph)?;
+        let shown = self.shown_text(start.paragraph);
+        let text = shown.as_str();
         if start != end && start.paragraph == end.paragraph {
-            let word = text.get(start.offset..end.offset)?.trim().to_string();
+            let word = shown.text_in(start.offset..end.offset).trim().to_string();
             return (!word.is_empty()).then_some((
                 (start.paragraph, start.offset),
                 (end.paragraph, end.offset),
                 word,
             ));
         }
-        let at = start.offset.min(text.len());
+        let at = shown.shown_before(start.offset);
         let is_word = |ch: char| ch.is_alphanumeric() || ch == '\'' || ch == '-';
         let from = text[..at]
             .char_indices()
@@ -356,7 +357,12 @@ pub trait WordThesaurus: WordSession {
             .find(|(_, ch)| !is_word(*ch))
             .map_or(text.len(), |(index, _)| at + index);
         let word = text[from..to].trim_matches(['\'', '-']).to_string();
-        (!word.is_empty()).then_some(((start.paragraph, from), (start.paragraph, to), word))
+        let range = shown.document_range(from..to);
+        (!word.is_empty()).then_some((
+            (start.paragraph, range.start),
+            (start.paragraph, range.end),
+            word,
+        ))
     }
 
     /// 挿入: `synonym` in the word's place, with its capitals.

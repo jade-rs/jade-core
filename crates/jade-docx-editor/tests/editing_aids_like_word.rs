@@ -23,6 +23,8 @@ struct Session {
     document: WordDocument,
     selection: Option<SelectionRange>,
     executor: CommandExecutor,
+    /// The text the view hides in every paragraph.
+    hidden: Vec<std::ops::Range<usize>>,
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -44,6 +46,9 @@ impl WordSession for Session {
     }
     fn set_selection_range(&mut self, range: Option<SelectionRange>) {
         self.selection = range;
+    }
+    fn hidden_text(&self, _paragraph: usize) -> Vec<std::ops::Range<usize>> {
+        self.hidden.clone()
     }
     fn apply_command(&mut self, command: HeadlessCommand, keep: bool) -> Result<(), String> {
         self.apply_commands(vec![command], keep)
@@ -108,6 +113,7 @@ impl Session {
             document,
             selection: Some(SelectionRange::collapsed(TextPosition::new(0, 0))),
             executor: CommandExecutor::new(),
+            hidden: Vec::new(),
         };
         for (index, text) in paragraphs.iter().enumerate() {
             if index > 0 {
@@ -378,6 +384,32 @@ fn a_drop_moves_text_in_one_step() {
         .unwrap();
     assert_eq!(session.text(0), "def abc ghi");
     assert_eq!(end, (0, 8));
+}
+
+/// Dragging or copying what No Markup shows does not bring back the deleted
+/// text it hides.
+#[test]
+fn a_copy_leaves_out_the_text_the_view_hides() {
+    let mut session = Session::with(&["甲乙消去丙丁", "消去"]);
+    session.hidden = vec![6..9, 9..12];
+    for (from, to, text) in [
+        (0, 18, "甲乙丙丁"),
+        (3, 15, "乙丙"),
+        (3, 6, "乙"),
+        (12, 18, "丙丁"),
+    ] {
+        session.selection = Some(SelectionRange::new(
+            TextPosition::new(0, from),
+            TextPosition::new(0, to),
+        ));
+        assert_eq!(session.copy_rich().unwrap().plain_text(), text);
+    }
+    session.hidden = vec![0..3, 3..6];
+    session.selection = Some(SelectionRange::new(
+        TextPosition::new(1, 0),
+        TextPosition::new(1, 6),
+    ));
+    assert_eq!(session.copy_rich().unwrap().plain_text(), "");
 }
 
 #[test]

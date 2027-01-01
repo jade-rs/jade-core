@@ -1,28 +1,45 @@
 use crate::line_geometry::{logical_source_range, LineHorizontalMetrics};
-use jade_docx_reader::document::PAGE_BREAK_STR;
 pub use jade_selection::{CellRectSelection, GridCell, SelectionRange, TextPosition};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "selection/caret_line.rs"]
+mod caret_line;
+#[path = "selection/hidden_text.rs"]
+mod hidden_text;
 #[path = "selection/paragraph_registry.rs"]
 mod paragraph_registry;
+pub use caret_line::CaretPlace;
+use caret_line::LayoutPlace;
+pub use hidden_text::{
+    HiddenEdge, HiddenText, LaidOutParagraph, LayoutOffset, LayoutPosition, LayoutRange, LayoutText,
+};
 use paragraph_registry::ParagraphRegistry;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GlyphBox {
-    pub start: usize,
-    pub end: usize,
+    pub start: LayoutOffset,
+    pub end: LayoutOffset,
     pub x: f64,
     pub width: f64,
 }
 
+impl GlyphBox {
+    /// Its bytes in the drawn text.
+    pub fn text_range(&self) -> Range<usize> {
+        self.start.get()..self.end.get()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FragmentLayout {
-    pub start: usize,
-    pub end: usize,
+    pub start: LayoutOffset,
+    pub end: LayoutOffset,
     pub x: f64,
     pub width: f64,
     /// Painted baseline relative to the line baseline (super/subscript and w:position).
@@ -31,7 +48,7 @@ pub struct FragmentLayout {
 }
 
 impl FragmentLayout {
-    pub fn relative_x_for_start(&self, offset: usize) -> f64 {
+    pub fn relative_x_for_start(&self, offset: LayoutOffset) -> f64 {
         if self.glyphs.is_empty() || offset <= self.start {
             return 0.0;
         }
@@ -52,7 +69,7 @@ impl FragmentLayout {
         0.0
     }
 
-    pub fn relative_x_for_end(&self, offset: usize) -> f64 {
+    pub fn relative_x_for_end(&self, offset: LayoutOffset) -> f64 {
         if self.glyphs.is_empty() {
             return 0.0;
         }
@@ -100,10 +117,10 @@ pub struct TabLeaderLayout {
     pub leader: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabStopLayout {
-    pub start_offset: usize,
-    pub end_offset: usize,
+    pub start_offset: LayoutOffset,
+    pub end_offset: LayoutOffset,
     pub start_x: f64,
     pub end_x: f64,
 }
@@ -125,7 +142,7 @@ pub struct LineLayout {
     pub absolute_content_top: f64,
     pub content_height: f64,
     pub fragments: Rc<[FragmentLayout]>,
-    pub break_range: Option<(usize, usize)>,
+    pub break_range: Option<(LayoutOffset, LayoutOffset)>,
     pub tab_leaders: Rc<[TabLeaderLayout]>,
     pub tab_stops: Rc<[TabStopLayout]>,
     /// True when this line is part of vertically-stacked text (OOXML
@@ -139,6 +156,15 @@ pub struct LineLayout {
 
 #[cfg(target_arch = "wasm32")]
 const _: () = assert!(std::mem::size_of::<LineLayout>() == 128);
+
+/// A [`TabStopLayout`] in document offsets, for hosts.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct TabStopDebug {
+    pub start_offset: usize,
+    pub end_offset: usize,
+    pub start_x: f64,
+    pub end_x: f64,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SelectedLineDebug {
@@ -156,7 +182,7 @@ pub struct SelectedLineDebug {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tab_leaders: Vec<TabLeaderLayout>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub tab_stops: Vec<TabStopLayout>,
+    pub tab_stops: Vec<TabStopDebug>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -215,13 +241,19 @@ pub struct LayoutLineDebug {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tab_leaders: Vec<TabLeaderLayout>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub tab_stops: Vec<TabStopLayout>,
+    pub tab_stops: Vec<TabStopDebug>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ParagraphLayout {
-    pub text: String,
+    /// The text as laid out; `lines` holds offsets into it.
+    pub text: LayoutText,
     pub lines: Vec<LineLayout>,
+    /// Where `text` differs from the document's, by layout offset.
+    hidden: Vec<HiddenText>,
+    /// The view hides this paragraph's mark: the next one is drawn on from
+    /// where it ends.
+    joined_to_next: bool,
     /// Cached bounding box for fast hit testing (min_y, max_y, min_x, max_x)
     /// Uses Cell for interior mutability so hit_test can use &self
     bounding_box: Cell<Option<(f64, f64, f64, f64)>>,
@@ -233,7 +265,7 @@ pub struct ParagraphLayout {
 impl LineLayout {
     /// Logical source extent; fragment order describes physical placement.
     #[inline]
-    pub fn logical_source_range(&self) -> Option<(usize, usize)> {
+    pub fn logical_source_range(&self) -> Option<(LayoutOffset, LayoutOffset)> {
         logical_source_range(self.fragments.iter().map(|f| (f.start, f.end))).or_else(|| {
             self.break_range
                 .map(|(start, end)| (start.min(end), start.max(end)))
@@ -242,7 +274,11 @@ impl LineLayout {
 
     /// A floating picture uses the preceding grapheme's start when it is on
     /// the same line as its anchor.
-    pub fn floating_character_x(&self, offset: usize, preceding_offset: usize) -> f64 {
+    pub fn floating_character_x(
+        &self,
+        offset: LayoutOffset,
+        preceding_offset: LayoutOffset,
+    ) -> f64 {
         let x_offset = match self.logical_source_range() {
             Some((start, _)) if preceding_offset >= start => preceding_offset,
             _ => offset,
@@ -373,14 +409,15 @@ struct CellSelectionState {
     focus_cell: usize,
 }
 
-/// Which line a caret on a soft wrap is drawn on: the offset that ends one
-/// line also starts the next.
+/// Which line a caret on a soft wrap is on: the offset that ends one line
+/// also starts the next.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaretAffinity {
-    /// At the end of the line above — a click past a line's end, or End.
-    #[default]
+    /// At the end of the line above, where End, a click past the line's text
+    /// and a step to it from another line put the caret.
     Upstream,
-    /// At the start of the line below — a click at a line's start, Home.
+    /// At the start of the line below, as Word has any other caret.
+    #[default]
     Downstream,
 }
 
@@ -478,8 +515,10 @@ impl CellRegistry {
 pub struct SelectionManager {
     paragraphs: ParagraphRegistry,
     selection: Option<SelectionRange>,
-    /// The line a collapsed caret on a soft wrap is drawn on.
-    caret_affinity: CaretAffinity,
+    /// The place at the end of a wrapped line that the selection's focus was
+    /// put at (see [`CaretAffinity::Upstream`]). At any other place, and when
+    /// the focus came here in another way, it is on the line that starts here.
+    line_end_focus: Option<TextPosition>,
     /// Per-line caret origins that differ from the interactive line bounds.
     /// Empty table cells use the full cell for hit testing, while insertion
     /// starts after the resolved cell padding/alignment.
@@ -492,6 +531,8 @@ pub struct SelectionManager {
     /// record_line, etc.) are no-ops. This is used during page-bitmap
     /// re-renders to prevent selection data from being cleared/corrupted.
     frozen: bool,
+    /// The document changed since the layouts were registered.
+    out_of_date: bool,
     paragraph_bounds_index: RefCell<Option<Vec<(usize, f64, f64)>>>,
     /// How many leading paragraphs the current render pass kept from the
     /// previous one (`begin_render_incremental`). Cached replays of those
@@ -551,6 +592,11 @@ pub enum CaretMovement {
     DocumentEnd,
 }
 
+/// Whether the caret, moving by itself, can go to a paragraph.
+pub type InStory<'a> = &'a dyn Fn(usize) -> bool;
+
+const ANY_STORY: InStory<'static> = &|_| true;
+
 impl SelectionManager {
     pub fn new() -> Self {
         Self::default()
@@ -581,6 +627,7 @@ impl SelectionManager {
             return;
         }
         let selection = self.selection;
+        self.out_of_date = false;
         self.render_pass = self.render_pass.wrapping_add(1);
         self.paragraphs.clear();
         self.caret_x_overrides.clear();
@@ -600,7 +647,7 @@ impl SelectionManager {
     pub fn take_registry(&mut self) -> SelectionManager {
         let mut kept = SelectionManager {
             selection: self.selection,
-            caret_affinity: self.caret_affinity,
+            line_end_focus: self.line_end_focus,
             cell_selection: self.cell_selection.clone(),
             frozen: self.frozen,
             render_pass: self.render_pass,
@@ -614,7 +661,7 @@ impl SelectionManager {
     /// state set since.
     pub fn restore_registry(&mut self, mut registry: SelectionManager) {
         registry.selection = self.selection;
-        registry.caret_affinity = self.caret_affinity;
+        registry.line_end_focus = self.line_end_focus;
         registry.cell_selection = std::mem::take(&mut self.cell_selection);
         registry.frozen = self.frozen;
         // Later than any pass the restored entries were registered in.
@@ -775,6 +822,7 @@ impl SelectionManager {
             return;
         }
         let selection = self.selection;
+        self.out_of_date = false;
         self.render_pass = self.render_pass.wrapping_add(1);
 
         match dirty_from {
@@ -926,6 +974,8 @@ impl SelectionManager {
             // one: it is being registered afresh, so drop the old copy.
             paragraph.text.clear();
             paragraph.lines.clear();
+            paragraph.hidden.clear();
+            paragraph.joined_to_next = false;
             paragraph.invalidate_bounding_box();
             paragraph.render_pass = render_pass;
         }
@@ -952,12 +1002,19 @@ impl SelectionManager {
         let paragraph = self.ensure_paragraph_internal(index);
         paragraph.text.clear();
         paragraph.lines.clear();
+        paragraph.hidden.clear();
+        paragraph.joined_to_next = false;
         paragraph.invalidate_bounding_box();
     }
 
     /// Continue a logical paragraph on another page without dropping its
     /// earlier lines. Re-entering the same tail replaces only that tail.
-    pub fn continue_paragraph_registration(&mut self, index: usize, text: &str, start: usize) {
+    pub fn continue_paragraph_registration(
+        &mut self,
+        index: usize,
+        text: &str,
+        start: LayoutOffset,
+    ) {
         if self.frozen {
             return;
         }
@@ -968,7 +1025,7 @@ impl SelectionManager {
             let first = line
                 .logical_source_range()
                 .map(|range| range.0)
-                .unwrap_or(0);
+                .unwrap_or_default();
             first < start
         });
         let keep = paragraph.lines.len();
@@ -1029,21 +1086,24 @@ impl SelectionManager {
     /// `index`'s text where its text starts, in order. A line both paragraphs
     /// share is registered for each, clipped to its own glyphs. A paragraph
     /// with no visible text gets an empty line at the join and is not
-    /// selectable.
-    pub fn split_joined_paragraph(&mut self, index: usize, pieces: &[(usize, usize)]) {
+    /// selectable. The caller records each paragraph's hidden text after.
+    pub fn split_joined_paragraph(&mut self, index: usize, pieces: &[(usize, LayoutOffset)]) {
         if self.frozen || pieces.is_empty() {
             return;
         }
         let head = self.ensure_paragraph_internal(index);
         let text = std::mem::take(&mut head.text);
         let lines = std::mem::take(&mut head.lines);
+        head.hidden.clear();
         head.invalidate_bounding_box();
         let mut bounds = Vec::with_capacity(pieces.len() + 1);
-        bounds.push((index, 0));
+        bounds.push((index, LayoutOffset::ZERO));
         for &(target, start) in pieces {
-            let previous = bounds.last().map_or(0, |&(_, start)| start);
-            let mut start = start.clamp(previous, text.len());
-            while !text.is_char_boundary(start) {
+            let previous = bounds
+                .last()
+                .map_or(LayoutOffset::ZERO, |&(_, start)| start);
+            let mut start = start.clamp(previous, text.end());
+            while !text.as_str().is_char_boundary(start.get()) {
                 start += 1;
             }
             bounds.push((target, start));
@@ -1053,7 +1113,7 @@ impl SelectionManager {
             .retain(|&(paragraph, _), _| paragraph != index);
         for (piece, &(target, start)) in bounds.iter().enumerate() {
             let last_piece = piece + 1 == bounds.len();
-            let end = bounds.get(piece + 1).map_or(text.len(), |&(_, end)| end);
+            let end = bounds.get(piece + 1).map_or(text.end(), |&(_, end)| end);
             let mut piece_lines: Vec<LineLayout> = lines
                 .iter()
                 .filter_map(|line| clip_joined_line(line, start, end, piece == 0, last_piece))
@@ -1064,8 +1124,12 @@ impl SelectionManager {
             }
             let paragraph = self.ensure_paragraph_internal(target);
             paragraph.text.clear();
-            paragraph.text.push_str(&text[start..end]);
+            paragraph
+                .text
+                .push_str(text.get(start..end).unwrap_or_default());
             paragraph.lines = piece_lines;
+            paragraph.hidden.clear();
+            paragraph.joined_to_next = !last_piece;
             paragraph.invalidate_bounding_box();
             if hidden {
                 self.non_selectable_paragraphs.insert(target);
@@ -1365,7 +1429,7 @@ impl SelectionManager {
         let Some(cell_end) = self.cell_end_position(cell_id) else {
             return false;
         };
-        let (start, end) = range.normalized();
+        let (start, end) = self.layout_range(*range).normalized();
 
         start <= cell_start && end >= cell_end
     }
@@ -1496,7 +1560,7 @@ impl SelectionManager {
                 if idx > 0 {
                     text.push('\n');
                 }
-                text.push_str(&paragraph.text);
+                text.push_str(paragraph.text.as_str());
             }
         }
         text
@@ -1745,21 +1809,18 @@ impl SelectionManager {
         }
     }
 
-    fn cell_start_position(&self, cell_id: usize) -> Option<TextPosition> {
+    /// The start of the cell's text, in layout offsets.
+    fn cell_start_position(&self, cell_id: usize) -> Option<LayoutPosition> {
         let cell = self.cells.get(cell_id)?;
         let first = *cell.paragraphs.first()?;
-        Some(TextPosition::new(first, 0))
+        Some(LayoutPosition::start(first))
     }
 
-    fn cell_end_position(&self, cell_id: usize) -> Option<TextPosition> {
+    /// The end of the cell's text, in layout offsets.
+    fn cell_end_position(&self, cell_id: usize) -> Option<LayoutPosition> {
         let cell = self.cells.get(cell_id)?;
         let last = *cell.paragraphs.last()?;
-        let len = self
-            .paragraphs
-            .get(last)
-            .map(|paragraph| paragraph.text.len())
-            .unwrap_or(0);
-        Some(TextPosition::new(last, len))
+        Some(LayoutPosition::new(last, self.paragraph_end(last)))
     }
 
     /// Return a linear text range that fully covers the anchor and focus
@@ -1775,30 +1836,31 @@ impl SelectionManager {
             return None;
         }
 
-        if anchor.order <= focus.order {
-            Some(SelectionRange::new(
+        let range = if anchor.order <= focus.order {
+            LayoutRange::new(
                 self.cell_start_position(anchor_cell)?,
                 self.cell_end_position(focus_cell)?,
-            ))
+            )
         } else {
-            Some(SelectionRange::new(
+            LayoutRange::new(
                 self.cell_end_position(anchor_cell)?,
                 self.cell_start_position(focus_cell)?,
-            ))
-        }
+            )
+        };
+        Some(self.document_range(range))
     }
 
-    fn is_at_cell_start(&self, position: TextPosition, cell_id: usize) -> bool {
+    fn is_at_cell_start(&self, position: LayoutPosition, cell_id: usize) -> bool {
         let Some(cell) = self.cells.get(cell_id) else {
             return false;
         };
         let Some(&first_paragraph) = cell.paragraphs.first() else {
             return true;
         };
-        position.paragraph == first_paragraph && position.offset == 0
+        position == LayoutPosition::start(first_paragraph)
     }
 
-    fn is_at_cell_end(&self, position: TextPosition, cell_id: usize) -> bool {
+    fn is_at_cell_end(&self, position: LayoutPosition, cell_id: usize) -> bool {
         let Some(cell) = self.cells.get(cell_id) else {
             return false;
         };
@@ -1821,12 +1883,7 @@ impl SelectionManager {
         if position.paragraph != paragraph_index {
             return false;
         }
-        let len = self
-            .paragraphs
-            .get(paragraph_index)
-            .map(|paragraph| paragraph.text.len())
-            .unwrap_or(0);
-        position.offset >= len
+        position.offset >= self.paragraph_end(paragraph_index)
     }
 
     fn next_cell_in_same_table(&self, cell_id: usize) -> Option<usize> {
@@ -1849,7 +1906,7 @@ impl SelectionManager {
             .map(|(id, _)| id)
     }
 
-    fn cell_focus_boundary_forward(&self, focus_cell: usize) -> Option<TextPosition> {
+    fn cell_focus_boundary_forward(&self, focus_cell: usize) -> Option<LayoutPosition> {
         self.next_cell_in_same_table(focus_cell)
             .and_then(|after| self.cell_start_position(after))
             .or_else(|| self.cell_end_position(focus_cell))
@@ -1857,9 +1914,9 @@ impl SelectionManager {
 
     fn navigate_cell_selection_forward(
         &mut self,
-        anchor: TextPosition,
-        focus: TextPosition,
-    ) -> Option<SelectionRange> {
+        anchor: LayoutPosition,
+        focus: LayoutPosition,
+    ) -> Option<LayoutRange> {
         if let Some((anchor_cell, focus_cell)) = self
             .cell_selection
             .as_ref()
@@ -1874,11 +1931,11 @@ impl SelectionManager {
                 }
                 let anchor_pos = self.cell_start_position(anchor_cell).unwrap_or(anchor);
                 let focus_pos = self.cell_focus_boundary_forward(next_cell).unwrap_or(focus);
-                return Some(SelectionRange::new(anchor_pos, focus_pos));
+                return Some(LayoutRange::new(anchor_pos, focus_pos));
             } else {
                 let anchor_pos = self.cell_start_position(anchor_cell).unwrap_or(anchor);
                 let focus_pos = self.cell_end_position(focus_cell).unwrap_or(focus);
-                return Some(SelectionRange::new(anchor_pos, focus_pos));
+                return Some(LayoutRange::new(anchor_pos, focus_pos));
             }
         }
 
@@ -1894,14 +1951,14 @@ impl SelectionManager {
         let focus_pos = self
             .cell_focus_boundary_forward(current_cell)
             .unwrap_or(focus);
-        Some(SelectionRange::new(anchor_pos, focus_pos))
+        Some(LayoutRange::new(anchor_pos, focus_pos))
     }
 
     fn navigate_cell_selection_backward(
         &mut self,
-        anchor: TextPosition,
-        focus: TextPosition,
-    ) -> Option<SelectionRange> {
+        anchor: LayoutPosition,
+        focus: LayoutPosition,
+    ) -> Option<LayoutRange> {
         if let Some((anchor_cell, focus_cell)) = self
             .cell_selection
             .as_ref()
@@ -1913,7 +1970,7 @@ impl SelectionManager {
                 // Forward selection shrinking backwards
                 if focus_order == anchor_order {
                     self.clear_cell_selection();
-                    return Some(SelectionRange::new(
+                    return Some(LayoutRange::new(
                         self.cell_start_position(anchor_cell).unwrap_or(anchor),
                         self.cell_start_position(anchor_cell).unwrap_or(focus),
                     ));
@@ -1924,7 +1981,7 @@ impl SelectionManager {
                 }
                 let anchor_pos = self.cell_start_position(anchor_cell).unwrap_or(anchor);
                 let focus_pos = self.cell_focus_boundary_forward(previous).unwrap_or(focus);
-                return Some(SelectionRange::new(anchor_pos, focus_pos));
+                return Some(LayoutRange::new(anchor_pos, focus_pos));
             } else {
                 // Backward selection extending further left
                 let previous = self.previous_cell_in_same_table(focus_cell)?;
@@ -1933,7 +1990,7 @@ impl SelectionManager {
                 }
                 let anchor_pos = self.cell_end_position(anchor_cell).unwrap_or(anchor);
                 let focus_pos = self.cell_start_position(previous).unwrap_or(focus);
-                return Some(SelectionRange::new(anchor_pos, focus_pos));
+                return Some(LayoutRange::new(anchor_pos, focus_pos));
             }
         }
 
@@ -1947,7 +2004,7 @@ impl SelectionManager {
         self.start_cell_selection(anchor_cell, current_cell);
         let anchor_pos = self.cell_end_position(anchor_cell).unwrap_or(anchor);
         let focus_pos = self.cell_start_position(current_cell).unwrap_or(focus);
-        Some(SelectionRange::new(anchor_pos, focus_pos))
+        Some(LayoutRange::new(anchor_pos, focus_pos))
     }
 
     pub fn record_line(&mut self, index: usize, line: LineLayout) {
@@ -2080,14 +2137,23 @@ impl SelectionManager {
     }
 
     pub fn set_selection(&mut self, range: Option<SelectionRange>) -> bool {
-        let clamped = range.map(|r| self.clamp_range(r));
-        self.set_selection_for_render(clamped)
+        // Out of date, the layouts would cut a position in new text short and
+        // move one past what the text no longer hides.
+        let range = if self.out_of_date {
+            range
+        } else {
+            range.map(|range| self.clamp_range(range))
+        };
+        self.set_selection_for_render(range)
     }
 
     /// Installs a selection validated against the document about to be rendered.
     /// The registered paragraph layouts may still describe the previous edit,
     /// so clamping against them would truncate positions in newly inserted text.
     pub fn set_selection_for_render(&mut self, range: Option<SelectionRange>) -> bool {
+        if self.line_end_focus != range.map(|range| range.focus) {
+            self.line_end_focus = None;
+        }
         if self.selection == range {
             return false;
         }
@@ -2117,7 +2183,7 @@ impl SelectionManager {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        let range = self.selection?;
+        let range = self.layout_selection()?;
         if range.is_collapsed() {
             return None;
         }
@@ -2133,11 +2199,11 @@ impl SelectionManager {
                 Some(p) => p,
                 None => break,
             };
-            let text_len = paragraph.text.len();
+            let text_len = paragraph.text.end();
             let from = if paragraph_index == start.paragraph {
                 start.offset.min(text_len)
             } else {
-                0
+                LayoutOffset::ZERO
             };
             let mut to = if paragraph_index == end.paragraph {
                 end.offset.min(text_len)
@@ -2151,18 +2217,18 @@ impl SelectionManager {
                 if !result.is_empty() {
                     result.push('\n');
                 }
-                // Defensive: offsets are expected to be byte indices aligned to UTF-8 boundaries,
-                // but some documents/paths can produce non-boundary indices. Avoid panicking.
-                let from = from.min(paragraph.text.len());
-                let mut to = to.min(paragraph.text.len());
-                while to > from && !paragraph.text.is_char_boundary(to) {
-                    to = to.saturating_sub(1);
+                // Defensive: offsets are expected to be at character boundaries, but
+                // some documents/paths can produce others.
+                let text = &paragraph.text;
+                let mut to = to;
+                while to > from && !text.as_str().is_char_boundary(to.get()) {
+                    to -= 1;
                 }
                 let mut from_aligned = from;
-                while from_aligned > 0 && !paragraph.text.is_char_boundary(from_aligned) {
-                    from_aligned = from_aligned.saturating_sub(1);
+                while !text.as_str().is_char_boundary(from_aligned.get()) {
+                    from_aligned -= 1;
                 }
-                if let Some(slice) = paragraph.text.get(from_aligned..to) {
+                if let Some(slice) = text.get(from_aligned..to) {
                     result.push_str(slice);
                 }
             } else if paragraph_index > start.paragraph
@@ -2187,7 +2253,7 @@ impl SelectionManager {
     pub fn paragraph_debug_texts(&self) -> Vec<String> {
         self.paragraphs
             .iter()
-            .map(|paragraph| paragraph.text.clone())
+            .map(|paragraph| paragraph.text.to_string())
             .collect()
     }
 
@@ -2338,7 +2404,167 @@ impl SelectionManager {
     /// Resolves a text position while restricting candidates to paragraphs
     /// accepted by `include`. The layout manager remains the source of truth
     /// for line geometry; callers only provide document-surface eligibility.
-    pub fn hit_test_matching<F>(&self, x: f64, y: f64, mut include: F) -> Option<TextPosition>
+    pub fn hit_test_matching<F>(&self, x: f64, y: f64, include: F) -> Option<TextPosition>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.caret_at_point(x, y, include)
+            .map(|place| place.position)
+    }
+
+    /// [`Self::hit_test_matching`], with the line that was hit: past the text
+    /// of a wrapped line the caret goes to that line's end.
+    pub fn caret_at_point<F>(&self, x: f64, y: f64, include: F) -> Option<CaretPlace>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.hit_test_in_layout(x, y, include)
+            .map(|place| CaretPlace {
+                position: self.caret_position(place.at),
+                affinity: place.affinity,
+            })
+    }
+
+    /// The caret at `position`, on the line the focus was put on if it is it.
+    fn place(&self, position: TextPosition) -> LayoutPlace {
+        LayoutPlace {
+            at: self.layout_position(position),
+            affinity: if self.line_end_focus == Some(position) {
+                CaretAffinity::Upstream
+            } else {
+                CaretAffinity::Downstream
+            },
+        }
+    }
+
+    fn clamp_place(&self, place: LayoutPlace) -> LayoutPlace {
+        let at = self.clamp_in_layout(place.at);
+        if at == place.at {
+            place
+        } else {
+            at.into()
+        }
+    }
+
+    /// The document position a caret at layout `position` is at.
+    fn caret_position(&self, position: LayoutPosition) -> TextPosition {
+        self.document_position(position, HiddenEdge::After)
+    }
+
+    pub fn move_left(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(self.move_left_in_layout(self.layout_position(position), ANY_STORY))
+    }
+
+    pub fn move_right(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(self.move_right_in_layout(self.layout_position(position), ANY_STORY))
+    }
+
+    /// Returns a position pointing at byte offset 0 of the paragraph that
+    /// `position` resolves to. Empty document collapses to the default
+    /// position.
+    pub fn move_paragraph_start(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(self.move_paragraph_start_in_layout(self.layout_position(position)))
+    }
+
+    /// Returns a position pointing at the end-of-text byte offset of the
+    /// paragraph that `position` resolves to.
+    pub fn move_paragraph_end(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(self.move_paragraph_end_in_layout(self.layout_position(position)))
+    }
+
+    /// Word for Mac's Cmd+Up target: the current paragraph's start, or the
+    /// previous paragraph's start from offset zero.
+    pub fn move_previous_paragraph(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(
+            self.move_previous_paragraph_in_layout(self.layout_position(position), ANY_STORY),
+        )
+    }
+
+    /// Word for Mac's Cmd+Down target: the next paragraph's start, or the end
+    /// of the last paragraph.
+    pub fn move_next_paragraph(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(
+            self.move_next_paragraph_in_layout(self.layout_position(position), ANY_STORY),
+        )
+    }
+
+    /// Word's Ctrl+Left: the start of the word before `position`, or the end
+    /// of the previous paragraph from a paragraph start.
+    pub fn move_word_left(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(
+            self.move_word_left_in_layout(self.layout_position(position), ANY_STORY),
+        )
+    }
+
+    /// Word's Ctrl+Right: the start of the word after `position` (skipping
+    /// the spaces behind the current word), or the next paragraph's start
+    /// from a paragraph end.
+    pub fn move_word_right(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(
+            self.move_word_right_in_layout(self.layout_position(position), ANY_STORY),
+        )
+    }
+
+    /// The word under `position` for a double-click: Word selects the word
+    /// plus the spaces that follow it; on whitespace it selects that run of
+    /// spaces. Returns the paragraph's byte range.
+    pub fn word_range_at(&self, position: TextPosition) -> Option<(usize, usize)> {
+        let (start, end) = self.word_range_at_in_layout(self.layout_position(position))?;
+        let at = |offset| LayoutPosition::new(position.paragraph, offset);
+        let (start, end) = self
+            .document_range(LayoutRange::new(at(start), at(end)))
+            .normalized();
+        Some((start.offset, end.offset))
+    }
+
+    /// The first offset of the line `position` sits on. Without layout the
+    /// paragraph start is the best answer.
+    pub fn move_line_start(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(self.move_line_start_in_layout(self.place(position)).at)
+    }
+
+    /// The offset after the last character of the line `position` sits on.
+    /// On a wrapped line that is the wrap point itself, as in Word; the last
+    /// line ends at the paragraph's end of text.
+    pub fn move_line_end(&self, position: TextPosition) -> TextPosition {
+        self.caret_position(self.move_line_end_in_layout(self.place(position)).at)
+    }
+
+    /// The end of the last paragraph.
+    pub fn move_document_end(&self) -> TextPosition {
+        self.caret_position(self.move_document_end_in_layout(ANY_STORY))
+    }
+
+    pub fn move_up(&self, position: TextPosition, preferred_x: Option<f64>) -> (TextPosition, f64) {
+        let (moved, x) = self.move_vertical(
+            self.place(position),
+            preferred_x,
+            VerticalDirection::Up,
+            ANY_STORY,
+        );
+        (self.caret_position(moved.at), x)
+    }
+
+    pub fn move_down(
+        &self,
+        position: TextPosition,
+        preferred_x: Option<f64>,
+    ) -> (TextPosition, f64) {
+        let (moved, x) = self.move_vertical(
+            self.place(position),
+            preferred_x,
+            VerticalDirection::Down,
+            ANY_STORY,
+        );
+        (self.caret_position(moved.at), x)
+    }
+
+    pub fn caret_x_for_position(&self, position: TextPosition) -> Option<f64> {
+        let place = self.clamp_place(self.place(position));
+        self.along_line(self.line_of(place)?, place.at.offset)
+    }
+
+    fn hit_test_in_layout<F>(&self, x: f64, y: f64, mut include: F) -> Option<LayoutPlace>
     where
         F: FnMut(usize) -> bool,
     {
@@ -2453,109 +2679,9 @@ impl SelectionManager {
         }
 
         let (paragraph_index, line_index, _, _, _, _) = best?;
-        let paragraph = self.paragraphs.get(paragraph_index)?;
-        let line = paragraph.lines.get(line_index)?;
-
-        if line.vertical {
-            if let Some((start, end)) = line.break_range.or_else(|| line.logical_source_range()) {
-                let mid = line.absolute_top + line.height.max(1.0) / 2.0;
-                let before = if line.vertical_reversed {
-                    y >= mid
-                } else {
-                    y <= mid
-                };
-                return Some(TextPosition::new(
-                    paragraph_index,
-                    if before { start } else { end },
-                ));
-            }
-            return Some(TextPosition::new(paragraph_index, 0));
-        }
-
-        if line.fragments.is_empty() {
-            for tab in line.tab_stops.iter() {
-                let tab_start = tab.start_x.min(tab.end_x);
-                let tab_end = tab.end_x.max(tab.start_x);
-                if x < tab_start {
-                    break;
-                }
-                if x <= tab_end {
-                    let mid = tab_start + (tab_end - tab_start) / 2.0;
-                    let offset = if x <= mid {
-                        tab.start_offset
-                    } else {
-                        tab.end_offset
-                    };
-                    return Some(TextPosition::new(paragraph_index, offset));
-                }
-            }
-
-            if let Some((start, end)) = line.break_range {
-                let min_x = line.start_x;
-                let width = line.cursor_width().max(SOFT_BREAK_MIN_HIT_WIDTH);
-                let max_x = min_x + width;
-                let mid = min_x + width / 2.0;
-                let clamped_x = x.clamp(min_x, max_x);
-                let offset = if clamped_x <= mid { start } else { end };
-                return Some(TextPosition::new(paragraph_index, offset));
-            }
-            return Some(TextPosition::new(paragraph_index, 0));
-        }
-
-        let mut last_position =
-            TextPosition::new(paragraph_index, line.fragments.last().unwrap().end);
-
-        for tab in line.tab_stops.iter() {
-            let tab_start = tab.start_x.min(tab.end_x);
-            let tab_end = tab.end_x.max(tab.start_x);
-            if x < tab_start {
-                break;
-            }
-            if x <= tab_end {
-                let mid = tab_start + (tab_end - tab_start) / 2.0;
-                let offset = if x <= mid {
-                    tab.start_offset
-                } else {
-                    tab.end_offset
-                };
-                return Some(TextPosition::new(paragraph_index, offset));
-            }
-        }
-
-        for fragment in line.fragments.iter() {
-            let frag_start_x = fragment.x;
-            let frag_end_x = fragment.x + fragment.width;
-
-            if x < frag_start_x {
-                return Some(TextPosition::new(paragraph_index, fragment.start));
-            }
-
-            if x <= frag_end_x {
-                return Some(TextPosition::new(
-                    paragraph_index,
-                    self.resolve_position_in_fragment(fragment, x),
-                ));
-            }
-
-            last_position = TextPosition::new(paragraph_index, fragment.end);
-        }
-
-        if let Some((start, end)) = line.break_range {
-            // Word places a click after the visible text before its page break.
-            // The end offset belongs to the next page, whose placeholder line
-            // can be hit independently. Do not move input to an invisible page.
-            let offset = if paragraph.text.get(start..end) == Some(PAGE_BREAK_STR)
-                || paragraph.text.get(start..end)
-                    == Some(jade_docx_reader::document::COLUMN_BREAK_STR)
-            {
-                start
-            } else {
-                end
-            };
-            return Some(TextPosition::new(paragraph_index, offset));
-        }
-
-        Some(last_position)
+        let at = (paragraph_index, line_index);
+        let along = if self.is_vertical(at) { y } else { x };
+        Some(self.place_nearest(at, along, |line| line.absolute_top))
     }
 
     /// Resolves the paragraph that should own a dragged floating-object anchor.
@@ -2637,7 +2763,7 @@ impl SelectionManager {
         best.map(|(paragraph_index, _, _, _)| paragraph_index)
     }
 
-    fn resolve_position_in_fragment(&self, fragment: &FragmentLayout, x: f64) -> usize {
+    fn resolve_position_in_fragment(&self, fragment: &FragmentLayout, x: f64) -> LayoutOffset {
         if fragment.glyphs.is_empty() {
             return fragment.start;
         }
@@ -2668,226 +2794,251 @@ impl SelectionManager {
         last
     }
 
-    pub fn move_left(&self, position: TextPosition) -> TextPosition {
+    fn move_left_in_layout(&self, position: LayoutPosition, in_story: InStory) -> LayoutPosition {
         if self.paragraphs.is_empty() {
-            return TextPosition::default();
+            return LayoutPosition::default();
         }
 
-        let Some(mut paragraph_index) = self.nearest_selectable_paragraph(position.paragraph)
-        else {
-            return TextPosition::default();
-        };
-
-        if position.offset > 0 {
+        let position = self.clamp_in_layout(position);
+        let mut paragraph_index = position.paragraph;
+        if position.offset > LayoutOffset::ZERO {
             let paragraph = &self.paragraphs[paragraph_index];
-            let offset = position.offset.min(paragraph.text.len());
-            let new_offset = previous_grapheme_boundary(&paragraph.text, offset);
-            return TextPosition::new(paragraph_index, new_offset);
+            let offset = position.offset.min(paragraph.text.end());
+            let new_offset = paragraph.text.previous_boundary(offset);
+            return LayoutPosition::new(paragraph_index, new_offset);
         }
 
+        // Over a hidden paragraph mark the text goes on: the step is over the
+        // character before it.
+        if let Some(previous) = self.joined_neighbor(paragraph_index, true) {
+            let text = &self.paragraphs[previous].text;
+            return LayoutPosition::new(previous, text.previous_boundary(text.end()));
+        }
+        // Nothing is before it on the line: over the mark before the line.
+        let start = paragraph_index;
+        while paragraph_index > 0 && self.drawn_together(paragraph_index - 1, paragraph_index) {
+            paragraph_index -= 1;
+        }
         while paragraph_index > 0 {
             paragraph_index -= 1;
-            if !self.is_paragraph_selectable(paragraph_index) {
+            if !self.is_paragraph_selectable(paragraph_index) || !in_story(paragraph_index) {
                 continue;
             }
-            let text_len = self.paragraphs[paragraph_index].text.len();
-            return TextPosition::new(paragraph_index, text_len);
+            let text_len = self.paragraphs[paragraph_index].text.end();
+            return LayoutPosition::new(paragraph_index, text_len);
         }
 
-        TextPosition::new(0, 0)
+        LayoutPosition::start(start)
     }
 
-    pub fn move_right(&self, position: TextPosition) -> TextPosition {
+    fn move_right_in_layout(&self, position: LayoutPosition, in_story: InStory) -> LayoutPosition {
         if self.paragraphs.is_empty() {
-            return TextPosition::default();
+            return LayoutPosition::default();
         }
-
-        let Some(mut paragraph_index) = self.nearest_selectable_paragraph(position.paragraph)
-        else {
-            return TextPosition::default();
-        };
-        let mut offset = position.offset;
-
-        loop {
-            let paragraph = &self.paragraphs[paragraph_index];
-            let text_len = paragraph.text.len();
-            if offset < text_len {
-                let new_offset = next_grapheme_boundary(&paragraph.text, offset);
-                return TextPosition::new(paragraph_index, new_offset);
-            }
-
-            if paragraph_index + 1 >= self.paragraphs.len() {
-                return TextPosition::new(paragraph_index, text_len);
-            }
-
-            paragraph_index += 1;
-            if !self.is_paragraph_selectable(paragraph_index) {
-                offset = 0;
-                continue;
-            }
-            return TextPosition::new(paragraph_index, 0);
+        let position = self.clamp_in_layout(position);
+        let index = position.paragraph;
+        let text = &self.paragraphs[index].text;
+        if position.offset < text.end() {
+            return LayoutPosition::new(index, text.next_boundary(position.offset));
         }
+        // Over a hidden paragraph mark the text goes on: the step is over the
+        // character after it. A shown mark is a step of its own.
+        if let Some(next) = self.joined_neighbor(index, false) {
+            let text = &self.paragraphs[next].text;
+            return LayoutPosition::new(next, text.next_boundary(LayoutOffset::ZERO));
+        }
+        let mut last = index;
+        while self.drawn_together(last, last + 1) {
+            last += 1;
+        }
+        (last + 1..self.paragraphs.len())
+            .find(|&next| self.is_paragraph_selectable(next) && in_story(next))
+            .map_or(LayoutPosition::new(index, text.end()), |next| {
+                LayoutPosition::start(next)
+            })
     }
 
-    /// Returns a position pointing at byte offset 0 of the paragraph that
-    /// `position` resolves to. Empty document collapses to the default
-    /// position.
-    pub fn move_paragraph_start(&self, position: TextPosition) -> TextPosition {
+    fn move_paragraph_start_in_layout(&self, position: LayoutPosition) -> LayoutPosition {
         if self.paragraphs.is_empty() {
-            return TextPosition::default();
+            return LayoutPosition::default();
         }
-        let clamped = self.clamp_position(position);
-        TextPosition::new(clamped.paragraph, 0)
+        let mut paragraph = self.clamp_in_layout(position).paragraph;
+        while let Some(previous) = self.joined_neighbor(paragraph, true) {
+            paragraph = previous;
+        }
+        LayoutPosition::start(paragraph)
     }
 
-    /// Returns a position pointing at the end-of-text byte offset of the
-    /// paragraph that `position` resolves to.
-    pub fn move_paragraph_end(&self, position: TextPosition) -> TextPosition {
+    fn move_paragraph_end_in_layout(&self, position: LayoutPosition) -> LayoutPosition {
         if self.paragraphs.is_empty() {
-            return TextPosition::default();
+            return LayoutPosition::default();
         }
-        let clamped = self.clamp_position(position);
-        let text_len = self
-            .paragraphs
-            .get(clamped.paragraph)
-            .map(|p| p.text.len())
-            .unwrap_or(0);
-        TextPosition::new(clamped.paragraph, text_len)
+        let mut paragraph = self.clamp_in_layout(position).paragraph;
+        while let Some(next) = self.joined_neighbor(paragraph, false) {
+            paragraph = next;
+        }
+        LayoutPosition::new(paragraph, self.paragraph_end(paragraph))
     }
 
-    /// Word for Mac's Cmd+Up target: the current paragraph's start, or the
-    /// previous paragraph's start from offset zero.
-    pub fn move_previous_paragraph(&self, position: TextPosition) -> TextPosition {
-        if self.paragraphs.is_empty() {
-            return TextPosition::default();
-        }
-        let clamped = self.clamp_position(position);
-        if clamped.offset > 0 {
-            return self.move_paragraph_start(clamped);
-        }
-        self.move_paragraph_start(self.move_left(clamped))
-    }
-
-    /// Word for Mac's Cmd+Down target: the next paragraph's start, or the end
-    /// of the last paragraph.
-    pub fn move_next_paragraph(&self, position: TextPosition) -> TextPosition {
-        if self.paragraphs.is_empty() {
-            return TextPosition::default();
-        }
-        self.move_right(self.move_paragraph_end(position))
-    }
-
-    /// Word's Ctrl+Left: the start of the word before `position`, or the end
-    /// of the previous paragraph from a paragraph start.
-    pub fn move_word_left(&self, position: TextPosition) -> TextPosition {
-        if self.paragraphs.is_empty() {
-            return TextPosition::default();
-        }
-        let clamped = self.clamp_position(position);
-        if clamped.offset == 0 {
-            return self.move_left(clamped);
-        }
-        let text = &self.paragraphs[clamped.paragraph].text;
-        TextPosition::new(
-            clamped.paragraph,
-            previous_word_boundary(text, clamped.offset),
-        )
-    }
-
-    /// Word's Ctrl+Right: the start of the word after `position` (skipping
-    /// the spaces behind the current word), or the next paragraph's start
-    /// from a paragraph end.
-    pub fn move_word_right(&self, position: TextPosition) -> TextPosition {
-        if self.paragraphs.is_empty() {
-            return TextPosition::default();
-        }
-        let clamped = self.clamp_position(position);
-        let text = &self.paragraphs[clamped.paragraph].text;
-        if clamped.offset >= text.len() {
-            return self.move_right(clamped);
-        }
-        TextPosition::new(clamped.paragraph, next_word_boundary(text, clamped.offset))
-    }
-
-    /// The word under `position` for a double-click: Word selects the word
-    /// plus the spaces that follow it; on whitespace it selects that run of
-    /// spaces. Returns the paragraph's byte range.
-    pub fn word_range_at(&self, position: TextPosition) -> Option<(usize, usize)> {
-        if self.paragraphs.is_empty() {
-            return None;
-        }
-        let clamped = self.clamp_position(position);
-        let text = &self.paragraphs[clamped.paragraph].text;
-        if text.is_empty() {
-            return None;
-        }
-        Some(word_range_in(text, clamped.offset))
-    }
-
-    /// The first offset of the line `position` sits on. Without layout the
-    /// paragraph start is the best answer.
-    pub fn move_line_start(&self, position: TextPosition) -> TextPosition {
-        if self.paragraphs.is_empty() {
-            return TextPosition::default();
-        }
-        let clamped = self.clamp_position(position);
-        let Some(line_index) = self.find_line_index_for_position(clamped.paragraph, clamped.offset)
-        else {
-            return TextPosition::new(clamped.paragraph, 0);
-        };
-        let start = self
-            .paragraphs
-            .get(clamped.paragraph)
-            .and_then(|paragraph| paragraph.lines.get(line_index))
-            .and_then(|line| line.logical_source_range().map(|range| range.0))
-            .unwrap_or(0);
-        TextPosition::new(clamped.paragraph, start)
-    }
-
-    /// The offset after the last character of the line `position` sits on.
-    /// On a wrapped line that is the wrap point itself, as in Word; the last
-    /// line ends at the paragraph's end of text.
-    pub fn move_line_end(&self, position: TextPosition) -> TextPosition {
-        if self.paragraphs.is_empty() {
-            return TextPosition::default();
-        }
-        let clamped = self.clamp_position(position);
-        let paragraph_end = self.move_paragraph_end(clamped);
-        let Some(paragraph) = self.paragraphs.get(clamped.paragraph) else {
-            return paragraph_end;
-        };
-        let Some(line_index) = self.find_line_index_for_position(clamped.paragraph, clamped.offset)
-        else {
-            return paragraph_end;
-        };
-        if line_index + 1 >= paragraph.lines.len() {
-            return paragraph_end;
-        }
-        let end = paragraph
-            .lines
-            .get(line_index)
-            .and_then(|line| line.logical_source_range().map(|range| range.1))
-            .unwrap_or(paragraph_end.offset)
-            .min(paragraph_end.offset);
-        TextPosition::new(clamped.paragraph, end)
-    }
-
-    /// The end of the last paragraph.
-    pub fn move_document_end(&self) -> TextPosition {
-        let last = self.paragraphs.len().saturating_sub(1);
-        self.move_paragraph_end(TextPosition::new(last, usize::MAX))
-    }
-
-    pub fn move_up(&self, position: TextPosition, preferred_x: Option<f64>) -> (TextPosition, f64) {
-        self.move_vertical(position, preferred_x, VerticalDirection::Up)
-    }
-
-    pub fn move_down(
+    fn move_previous_paragraph_in_layout(
         &self,
-        position: TextPosition,
-        preferred_x: Option<f64>,
-    ) -> (TextPosition, f64) {
-        self.move_vertical(position, preferred_x, VerticalDirection::Down)
+        position: LayoutPosition,
+        in_story: InStory,
+    ) -> LayoutPosition {
+        if self.paragraphs.is_empty() {
+            return LayoutPosition::default();
+        }
+        let clamped = self.clamp_in_layout(position);
+        if clamped.offset > LayoutOffset::ZERO {
+            return self.move_paragraph_start_in_layout(clamped);
+        }
+        self.move_paragraph_start_in_layout(self.move_left_in_layout(clamped, in_story))
+    }
+
+    fn move_next_paragraph_in_layout(
+        &self,
+        position: LayoutPosition,
+        in_story: InStory,
+    ) -> LayoutPosition {
+        if self.paragraphs.is_empty() {
+            return LayoutPosition::default();
+        }
+        self.move_right_in_layout(self.move_paragraph_end_in_layout(position), in_story)
+    }
+
+    /// The text of the paragraphs drawn as one with `paragraph`, and where
+    /// each of them starts in it.
+    fn joined_text(&self, paragraph: usize) -> (Cow<'_, str>, Vec<(usize, usize)>) {
+        let mut first = paragraph;
+        while let Some(previous) = self.joined_neighbor(first, true) {
+            first = previous;
+        }
+        let mut text = Cow::Borrowed(self.paragraphs[first].text.as_str());
+        let mut starts = vec![(first, 0)];
+        let mut last = first;
+        while let Some(next) = self.joined_neighbor(last, false) {
+            starts.push((next, text.len()));
+            text.to_mut().push_str(self.paragraphs[next].text.as_str());
+            last = next;
+        }
+        // One without text, at the end or the start of the others.
+        if let Err(at) = starts.binary_search_by_key(&paragraph, |&(index, _)| index) {
+            let start = starts.get(at).map_or(text.len(), |&(_, start)| start);
+            starts.insert(at, (paragraph, start));
+        }
+        (text, starts)
+    }
+
+    fn move_word_left_in_layout(
+        &self,
+        position: LayoutPosition,
+        in_story: InStory,
+    ) -> LayoutPosition {
+        if self.paragraphs.is_empty() {
+            return LayoutPosition::default();
+        }
+        let clamped = self.clamp_in_layout(position);
+        let (text, starts) = self.joined_text(clamped.paragraph);
+        let offset = start_of(&starts, clamped.paragraph) + clamped.offset.get();
+        if offset == 0 {
+            return self.move_left_in_layout(clamped, in_story);
+        }
+        let target = previous_word_boundary(&text, offset);
+        let (paragraph, start) = starts
+            .into_iter()
+            .rfind(|&(_, start)| start <= target)
+            .unwrap_or((clamped.paragraph, 0));
+        LayoutPosition::new(paragraph, LayoutOffset::new(target - start))
+    }
+
+    fn move_word_right_in_layout(
+        &self,
+        position: LayoutPosition,
+        in_story: InStory,
+    ) -> LayoutPosition {
+        if self.paragraphs.is_empty() {
+            return LayoutPosition::default();
+        }
+        let clamped = self.clamp_in_layout(position);
+        let (text, starts) = self.joined_text(clamped.paragraph);
+        let offset = start_of(&starts, clamped.paragraph) + clamped.offset.get();
+        if offset >= text.len() {
+            return self.move_right_in_layout(clamped, in_story);
+        }
+        let target = next_word_boundary(&text, offset);
+        let (paragraph, start) = starts
+            .into_iter()
+            .rfind(|&(_, start)| start < target)
+            .unwrap_or((clamped.paragraph, 0));
+        LayoutPosition::new(paragraph, LayoutOffset::new(target - start))
+    }
+
+    fn word_range_at_in_layout(
+        &self,
+        position: LayoutPosition,
+    ) -> Option<(LayoutOffset, LayoutOffset)> {
+        if self.paragraphs.is_empty() {
+            return None;
+        }
+        let clamped = self.clamp_in_layout(position);
+        let len = self.paragraph_end(clamped.paragraph);
+        if len == LayoutOffset::ZERO {
+            return None;
+        }
+        let (text, starts) = self.joined_text(clamped.paragraph);
+        let own_start = start_of(&starts, clamped.paragraph);
+        let (start, end) = word_range_in(&text, own_start + clamped.offset.get());
+        let own = |offset: usize| LayoutOffset::new(offset.saturating_sub(own_start)).min(len);
+        Some((own(start), own(end)))
+            .filter(|(start, end)| start < end)
+            .or_else(|| {
+                let text = self.paragraphs[clamped.paragraph].text.as_str();
+                let (start, end) = word_range_in(text, clamped.offset.get());
+                Some((LayoutOffset::new(start), LayoutOffset::new(end)))
+            })
+    }
+
+    fn move_line_start_in_layout(&self, place: LayoutPlace) -> LayoutPlace {
+        let place = self.clamp_place(place);
+        let Some(line) = self.line_of(place) else {
+            return LayoutPosition::start(place.at.paragraph).into();
+        };
+        if self.text_line(line).start == 0 {
+            if let Some(previous) = self
+                .joined_neighbor(line.0, true)
+                .filter(|&previous| self.shares_line(previous, line.0))
+            {
+                let end = LayoutPosition::new(previous, self.paragraph_end(previous));
+                return self.move_line_start_in_layout(end.into());
+            }
+        }
+        self.text_line_edge(line, true)
+    }
+
+    fn move_line_end_in_layout(&self, place: LayoutPlace) -> LayoutPlace {
+        let place = self.clamp_place(place);
+        let paragraph = place.at.paragraph;
+        let end = LayoutPosition::new(paragraph, self.paragraph_end(paragraph));
+        let Some(line) = self.line_of(place) else {
+            return end.into();
+        };
+        if self.text_line(line).end < self.paragraphs[paragraph].lines.len() {
+            return self.text_line_edge(line, false);
+        }
+        match self
+            .joined_neighbor(paragraph, false)
+            .filter(|&next| self.shares_line(paragraph, next))
+        {
+            Some(next) => self.move_line_end_in_layout(LayoutPosition::start(next).into()),
+            None => end.into(),
+        }
+    }
+
+    fn move_document_end_in_layout(&self, in_story: InStory) -> LayoutPosition {
+        let last = (0..self.paragraphs.len())
+            .rfind(|&index| in_story(index))
+            .unwrap_or_default();
+        self.move_paragraph_end_in_layout(LayoutPosition::new(last, self.paragraph_end(last)))
     }
 
     /// Returns the preceding character's X and the line at the drawing run.
@@ -2896,20 +3047,21 @@ impl SelectionManager {
         &self,
         position: TextPosition,
     ) -> Option<(f64, &LineLayout)> {
-        let paragraph = self.paragraphs.get(position.paragraph)?;
-        let index = self.find_line_index_for_position(position.paragraph, position.offset)?;
-        let line = paragraph.lines.get(index)?;
-        let preceding = previous_grapheme_boundary(&paragraph.text, position.offset);
-        Some((line.floating_character_x(position.offset, preceding), line))
+        self.floating_anchor_in_layout(self.layout_position(position))
     }
 
-    pub fn caret_x_for_position(&self, position: TextPosition) -> Option<f64> {
-        if self.paragraphs.is_empty() {
-            return None;
-        }
-        let clamped = self.clamp_position(position);
-        let line_index = self.find_line_index_for_position(clamped.paragraph, clamped.offset)?;
-        self.caret_x_on_line(clamped.paragraph, line_index, clamped.offset)
+    /// [`Self::floating_anchor_at_position`] for a layout position, as a
+    /// paragraph being painted has it.
+    pub fn floating_anchor_in_layout(
+        &self,
+        position: LayoutPosition,
+    ) -> Option<(f64, &LineLayout)> {
+        let paragraph = self.paragraphs.get(position.paragraph)?;
+        // An anchor on a wrap is behind the character before it.
+        let index = self.line_at(position.paragraph, position.offset, CaretAffinity::Upstream)?;
+        let line = paragraph.lines.get(index)?;
+        let preceding = paragraph.text.previous_boundary(position.offset);
+        Some((line.floating_character_x(position.offset, preceding), line))
     }
 
     /// Computes the next selection range for caret navigation.
@@ -2924,8 +3076,108 @@ impl SelectionManager {
         extend: bool,
         preferred_x: Option<f64>,
     ) -> (SelectionRange, Option<f64>) {
-        let fallback = self.clamp_position(TextPosition::default());
+        self.navigate_within(current_range, movement, extend, preferred_x, ANY_STORY)
+    }
+
+    /// [`Self::navigate`] over the paragraphs `in_story` accepts. The layouts
+    /// of a document's stories are registered in one row, a note's behind the
+    /// paragraph that references it, and only the document knows which
+    /// paragraphs follow one another for the caret.
+    pub fn navigate_within(
+        &mut self,
+        current_range: Option<SelectionRange>,
+        movement: CaretMovement,
+        extend: bool,
+        preferred_x: Option<f64>,
+        in_story: InStory,
+    ) -> (SelectionRange, Option<f64>) {
+        // An end in a paragraph the view hides whole is where that is on the
+        // line, so that a selection of nothing shown is a caret.
+        let shown = |position: LayoutPosition| {
+            if self.is_shown_by_neighbor(position.paragraph) {
+                self.clamp_in_layout(position)
+            } else {
+                position
+            }
+        };
+        let affinity = current_range
+            .map(|range| self.place(range.focus).affinity)
+            .unwrap_or_default();
+        let current_range = current_range.map(|range| {
+            let range = self.layout_range(range);
+            LayoutRange::new(shown(range.anchor), shown(range.focus))
+        });
+        let (range, affinity, goal) = self.navigate_in_layout(
+            current_range,
+            affinity,
+            movement,
+            extend,
+            preferred_x,
+            in_story,
+        );
+        let range = self.document_range(range);
+        self.line_end_focus = (affinity == CaretAffinity::Upstream).then_some(range.focus);
+        (range, goal)
+    }
+
+    /// Moves the caret to the line at (`x`, `y`), a screen away from it, as
+    /// Page Up and Page Down do: to the nearest one `in_story` accepts, and by
+    /// a line where that is no further on. `preferred_x`, kept from the key
+    /// before, goes before `x`.
+    pub fn navigate_to_point(
+        &mut self,
+        current: SelectionRange,
+        (x, y): (f64, f64),
+        extend: bool,
+        preferred_x: Option<f64>,
+        in_story: InStory,
+    ) -> (SelectionRange, Option<f64>) {
+        let from = current.focus;
+        let vertical = (self.line_of(self.place(from))).is_some_and(|line| self.is_vertical(line));
+        let goal = preferred_x.filter(|_| !vertical).unwrap_or(x);
+        let up = (self.caret_metrics_at_position(from)).is_some_and(|caret| y < caret.absolute_top);
+        let target = (self.caret_at_point(goal, y, in_story)).filter(|place| {
+            if up {
+                place.position < from
+            } else {
+                place.position > from
+            }
+        });
+        let Some(target) = target else {
+            let movement = if up {
+                CaretMovement::Up
+            } else {
+                CaretMovement::Down
+            };
+            let preferred = (!vertical).then_some(goal);
+            return self.navigate_within(Some(current), movement, extend, preferred, in_story);
+        };
+        self.clear_cell_selection();
+        let focus = target.position;
+        self.line_end_focus = (target.affinity == CaretAffinity::Upstream).then_some(focus);
+        let anchor = if extend { current.anchor } else { focus };
+        (
+            SelectionRange::new(anchor, focus),
+            (!vertical).then_some(goal),
+        )
+    }
+
+    fn navigate_in_layout(
+        &mut self,
+        current_range: Option<LayoutRange>,
+        affinity: CaretAffinity,
+        movement: CaretMovement,
+        extend: bool,
+        preferred_x: Option<f64>,
+        in_story: InStory,
+    ) -> (LayoutRange, CaretAffinity, Option<f64>) {
+        let fallback = self.clamp_in_layout(LayoutPosition::default());
         let current_focus = current_range.map(|range| range.focus).unwrap_or(fallback);
+        let current = self.clamp_place(LayoutPlace {
+            at: current_focus,
+            affinity,
+        });
+        let step = self.caret_step(current, movement);
 
         let anchor = if extend {
             current_range
@@ -2936,18 +3188,18 @@ impl SelectionManager {
         };
 
         if extend {
-            match movement {
-                CaretMovement::Right => {
+            match step {
+                CaretStep::Next => {
                     if let Some(range) = self.navigate_cell_selection_forward(anchor, current_focus)
                     {
-                        return (range, None);
+                        return (range, CaretAffinity::Downstream, None);
                     }
                 }
-                CaretMovement::Left => {
+                CaretStep::Previous => {
                     if let Some(range) =
                         self.navigate_cell_selection_backward(anchor, current_focus)
                     {
-                        return (range, None);
+                        return (range, CaretAffinity::Downstream, None);
                     }
                 }
                 _ => {
@@ -2961,371 +3213,323 @@ impl SelectionManager {
         if !extend {
             if let Some(range) = current_range.filter(|range| !range.is_collapsed()) {
                 let (start, end) = range.normalized();
-                let edge = match movement {
-                    CaretMovement::Left => Some(start),
-                    CaretMovement::Right => Some(end),
+                let edge = match step {
+                    CaretStep::Previous => Some(start),
+                    CaretStep::Next => Some(end),
                     _ => None,
                 };
                 if let Some(edge) = edge {
-                    return (SelectionRange::collapsed(self.clamp_position(edge)), None);
+                    // The end that is the focus is on the line it was on.
+                    let affinity = if edge == current.at {
+                        current.affinity
+                    } else {
+                        CaretAffinity::Downstream
+                    };
+                    return (
+                        LayoutRange::collapsed(self.clamp_in_layout(edge)),
+                        affinity,
+                        None,
+                    );
                 }
             }
         }
 
-        let (new_focus, next_goal) = match movement {
-            CaretMovement::Left => (self.move_left(current_focus), None),
-            CaretMovement::Right => (self.move_right(current_focus), None),
-            CaretMovement::Up | CaretMovement::Down => {
-                let desired = preferred_x
-                    .or_else(|| self.caret_x_for_position(current_focus))
-                    .unwrap_or(0.0);
-                let (position, _) = match movement {
-                    CaretMovement::Up => self.move_up(current_focus, Some(desired)),
-                    CaretMovement::Down => self.move_down(current_focus, Some(desired)),
-                    _ => unreachable!(),
+        let (new_focus, next_goal): (LayoutPlace, _) = match step {
+            CaretStep::Previous => (
+                self.move_left_in_layout(current_focus, in_story).into(),
+                None,
+            ),
+            CaretStep::Next => (
+                self.move_right_in_layout(current_focus, in_story).into(),
+                None,
+            ),
+            CaretStep::Line(direction) => {
+                let along = |place| {
+                    self.line_of(place)
+                        .and_then(|line| self.along_line(line, place.at.offset))
                 };
-                (position, Some(desired))
+                let goal = preferred_x.or_else(|| along(current));
+                let (mut place, _) = self.move_vertical(current, goal, direction, in_story);
+                // Below the last line there is only its rest left to select.
+                if extend
+                    && matches!(direction, VerticalDirection::Down)
+                    && self.line_of(place) == self.line_of(current)
+                {
+                    place = self.move_line_end_in_layout(current);
+                }
+                // What is kept is along the lines: x between horizontal ones,
+                // y between vertical ones.
+                let vertical = |place| self.line_of(place).is_some_and(|it| self.is_vertical(it));
+                let same_axis = vertical(current) == vertical(place);
+                (place, goal.or(Some(0.0)).filter(|_| same_axis))
             }
-            CaretMovement::ParagraphStart => (self.move_paragraph_start(current_focus), None),
-            CaretMovement::ParagraphEnd => (self.move_paragraph_end(current_focus), None),
-            CaretMovement::ParagraphPrevious => (self.move_previous_paragraph(current_focus), None),
-            CaretMovement::ParagraphNext => (self.move_next_paragraph(current_focus), None),
-            CaretMovement::WordLeft => (self.move_word_left(current_focus), None),
-            CaretMovement::WordRight => (self.move_word_right(current_focus), None),
-            CaretMovement::LineStart => (self.move_line_start(current_focus), None),
-            CaretMovement::LineEnd => (self.move_line_end(current_focus), None),
-            CaretMovement::DocumentStart => (TextPosition::default(), None),
-            CaretMovement::DocumentEnd => (self.move_document_end(), None),
+            CaretStep::To(movement) => (
+                match movement {
+                    CaretMovement::LineStart => self.move_line_start_in_layout(current),
+                    CaretMovement::LineEnd => self.move_line_end_in_layout(current),
+                    CaretMovement::ParagraphStart => {
+                        self.move_paragraph_start_in_layout(current_focus).into()
+                    }
+                    CaretMovement::ParagraphEnd => {
+                        self.move_paragraph_end_in_layout(current_focus).into()
+                    }
+                    CaretMovement::ParagraphPrevious => self
+                        .move_previous_paragraph_in_layout(current_focus, in_story)
+                        .into(),
+                    CaretMovement::ParagraphNext => self
+                        .move_next_paragraph_in_layout(current_focus, in_story)
+                        .into(),
+                    CaretMovement::WordLeft => self
+                        .move_word_left_in_layout(current_focus, in_story)
+                        .into(),
+                    CaretMovement::WordRight => self
+                        .move_word_right_in_layout(current_focus, in_story)
+                        .into(),
+                    CaretMovement::DocumentStart => {
+                        let first = (0..self.paragraphs.len()).find(|&index| in_story(index));
+                        LayoutPosition::start(first.unwrap_or_default()).into()
+                    }
+                    CaretMovement::DocumentEnd => self.move_document_end_in_layout(in_story).into(),
+                    CaretMovement::Left
+                    | CaretMovement::Right
+                    | CaretMovement::Up
+                    | CaretMovement::Down => unreachable!("an arrow is a step"),
+                },
+                None,
+            ),
         };
 
         let selection = if extend {
-            SelectionRange::new(anchor, new_focus)
+            LayoutRange::new(anchor, new_focus.at)
         } else {
-            SelectionRange::collapsed(new_focus)
+            LayoutRange::collapsed(new_focus.at)
         };
 
-        (selection, next_goal)
+        (selection, new_focus.affinity, next_goal)
     }
 
+    /// What `movement` does from `place`: the arrows go where they point, so
+    /// that in vertical text, whose lines are columns, Up and Down go along
+    /// the text and Left and Right from line to line.
+    fn caret_step(&self, place: LayoutPlace, movement: CaretMovement) -> CaretStep {
+        use VerticalDirection::{Down, Up};
+        let vertical = (self.line_of(place))
+            .and_then(|(paragraph, line)| self.paragraphs[paragraph].lines.get(line))
+            .filter(|line| line.vertical)
+            // Bottom-to-top text goes up, its columns from left to right.
+            .map(|line| line.vertical_reversed);
+        match (movement, vertical) {
+            (CaretMovement::Left, None)
+            | (CaretMovement::Up, Some(false))
+            | (CaretMovement::Down, Some(true)) => CaretStep::Previous,
+            (CaretMovement::Right, None)
+            | (CaretMovement::Down, Some(false))
+            | (CaretMovement::Up, Some(true)) => CaretStep::Next,
+            (CaretMovement::Up, None)
+            | (CaretMovement::Right, Some(false))
+            | (CaretMovement::Left, Some(true)) => CaretStep::Line(Up),
+            (CaretMovement::Down, None)
+            | (CaretMovement::Left, Some(false))
+            | (CaretMovement::Right, Some(true)) => CaretStep::Line(Down),
+            _ => CaretStep::To(movement),
+        }
+    }
+
+    /// The caret one line of text up or down, nearest to `preferred` along it,
+    /// and where along it that is.
     fn move_vertical(
         &self,
-        position: TextPosition,
-        preferred_x: Option<f64>,
+        from: LayoutPlace,
+        preferred: Option<f64>,
         direction: VerticalDirection,
-    ) -> (TextPosition, f64) {
-        if self.paragraphs.is_empty() {
-            return (TextPosition::default(), preferred_x.unwrap_or(0.0));
-        }
-
-        let clamped = self.clamp_position(position);
-        if self.paragraphs.get(clamped.paragraph).is_none() {
-            return (clamped, preferred_x.unwrap_or(0.0));
-        }
-
-        let current_line_idx = self.find_line_index_for_position(clamped.paragraph, clamped.offset);
-
-        let desired_x = preferred_x.unwrap_or_else(|| {
-            current_line_idx
-                .and_then(|line_index| {
-                    self.caret_x_on_line(clamped.paragraph, line_index, clamped.offset)
-                })
-                .unwrap_or(0.0)
-        });
-
-        let document_target_line = match direction {
-            VerticalDirection::Up => self.previous_line(clamped.paragraph, current_line_idx),
-            VerticalDirection::Down => self.next_line(clamped.paragraph, current_line_idx),
+        in_story: InStory,
+    ) -> (LayoutPlace, f64) {
+        let from = self.clamp_place(from);
+        let along = |place: LayoutPlace| {
+            self.line_of(place)
+                .and_then(|line| self.along_line(line, place.at.offset))
         };
-
-        let target_line = self
-            .vertical_line_in_adjacent_table_cell(
-                clamped.paragraph,
-                document_target_line,
-                desired_x,
-                direction,
-            )
-            .or(document_target_line);
-
-        let Some((target_paragraph_index, target_line_index)) = target_line else {
-            let fallback_x = current_line_idx
-                .and_then(|line_index| {
-                    self.caret_x_on_line(clamped.paragraph, line_index, clamped.offset)
-                })
-                .unwrap_or(desired_x);
-            return (clamped, fallback_x);
+        let goal = preferred.or_else(|| along(from)).unwrap_or(0.0);
+        let current = self.line_of(from);
+        let vertical = current.is_some_and(|line| self.is_vertical(line));
+        let target = self
+            .line_beyond(from.at.paragraph, current, goal, direction, in_story)
+            .map(|line| {
+                if vertical {
+                    line
+                } else {
+                    self.line_part_at_x(line, goal)
+                }
+            });
+        let Some(target) = target else {
+            return (from, along(from).unwrap_or(goal));
         };
-
-        let target_paragraph = match self.paragraphs.get(target_paragraph_index) {
-            Some(paragraph) => paragraph,
-            None => return (clamped, desired_x),
+        let place = if self.is_vertical(target) != vertical {
+            // Nothing is kept from a line in the other direction.
+            self.text_line_edge(target, matches!(direction, VerticalDirection::Down))
+        } else if vertical {
+            let lines = &self.paragraphs[target.0].lines;
+            let distance = |line: usize| {
+                let (top, bottom) = (lines[line].top, lines[line].top + lines[line].height);
+                (top - goal).max(goal - bottom).max(0.0)
+            };
+            let nearest = self
+                .text_line(target)
+                .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+                .unwrap_or(target.1);
+            self.place_nearest((target.0, nearest), goal, |line| line.top)
+        } else {
+            self.place_nearest(target, goal, |line| line.top)
         };
-
-        if target_paragraph.lines.is_empty() {
-            return (clamped, desired_x);
-        }
-
-        let target_line = &target_paragraph.lines[target_line_index];
-        let mut new_offset = self.offset_for_x_in_line(target_line, desired_x);
-        let paragraph_len = target_paragraph.text.len();
-        if new_offset > paragraph_len {
-            new_offset = paragraph_len;
-        }
-
-        let new_position = TextPosition::new(target_paragraph_index, new_offset);
-        if new_position == clamped {
-            let actual_x = self
-                .caret_x_on_line(
-                    clamped.paragraph,
-                    current_line_idx.unwrap_or(0),
-                    clamped.offset,
-                )
-                .unwrap_or(desired_x);
-            return (new_position, actual_x);
-        }
-
-        let actual_x = self
-            .caret_x_on_line(target_paragraph_index, target_line_index, new_offset)
-            .unwrap_or(desired_x);
-
-        (new_position, actual_x)
+        (place, along(place).unwrap_or(goal))
     }
 
-    fn vertical_line_in_adjacent_table_cell(
+    /// The line of text next to `current`, a line of `paragraph`. In a table
+    /// that is in the row above or below, in the cell at `x`, and beyond the
+    /// first and last rows it is out of the table.
+    fn line_beyond(
         &self,
-        paragraph_index: usize,
-        document_target_line: Option<(usize, usize)>,
-        desired_x: f64,
+        paragraph: usize,
+        current: Option<(usize, usize)>,
+        x: f64,
         direction: VerticalDirection,
+        in_story: InStory,
     ) -> Option<(usize, usize)> {
-        let current_cell_id = self.cell_id_for_paragraph(paragraph_index)?;
-        if document_target_line
-            .and_then(|(target_paragraph, _)| self.cell_id_for_paragraph(target_paragraph))
-            == Some(current_cell_id)
-        {
-            return None;
+        let beyond = |paragraph: usize, line: Option<usize>| match direction {
+            VerticalDirection::Up => self.previous_line(paragraph, line, in_story),
+            VerticalDirection::Down => self.next_line(paragraph, line, in_story),
+        };
+        let edge = current.map(|line| {
+            let lines = self.text_line(line);
+            match direction {
+                VerticalDirection::Up => lines.start,
+                VerticalDirection::Down => lines.end - 1,
+            }
+        });
+        let mut target = beyond(paragraph, edge);
+        let cell_of = |paragraph: usize| {
+            let id = self.cell_id_for_paragraph(paragraph)?;
+            Some((id, self.cells.get(id)?))
+        };
+        let own = cell_of(paragraph);
+        if let Some((id, cell)) = own {
+            let is_own = |line: (usize, usize)| cell_of(line.0).is_some_and(|it| it.0 == id);
+            if target.is_some_and(is_own) {
+                return target;
+            }
+            let table = || (self.cells.iter()).filter(|other| other.table_id == cell.table_id);
+            let rows = table().map(|other| other.row);
+            let row = match direction {
+                VerticalDirection::Up => rows.filter(|&row| row < cell.row).max(),
+                VerticalDirection::Down => rows.filter(|&row| row > cell.row).min(),
+            };
+            if let Some(line) =
+                row.and_then(|row| self.line_in_row(cell.table_id, row, x, direction, in_story))
+            {
+                return Some(line);
+            }
+            let paragraphs = table().flat_map(|cell| cell.paragraphs.iter().copied());
+            target = match direction {
+                VerticalDirection::Up => paragraphs.min(),
+                VerticalDirection::Down => paragraphs.max(),
+            }
+            .and_then(|edge| beyond(edge, None));
         }
+        // Into another table, by its cell at x, not by the one its text ends
+        // or begins with.
+        let entered = target.and_then(|line| Some((line, cell_of(line.0)?.1)));
+        if let Some((line, cell)) = entered {
+            let at_edge = match direction {
+                VerticalDirection::Up => cell.paragraphs.iter().max(),
+                VerticalDirection::Down => cell.paragraphs.iter().min(),
+            };
+            let is_own = own.is_some_and(|(_, own)| own.table_id == cell.table_id);
+            if at_edge == Some(&line.0) && !is_own {
+                return self
+                    .line_in_row(cell.table_id, cell.row, x, direction, in_story)
+                    .or(target);
+            }
+        }
+        target
+    }
 
-        let current_cell = self.cells.get(current_cell_id)?;
-        let target_row = self
+    /// The first line from above, or the last from below, of the cell at `x`
+    /// in a table's row.
+    fn line_in_row(
+        &self,
+        table_id: usize,
+        row: usize,
+        x: f64,
+        direction: VerticalDirection,
+        in_story: InStory,
+    ) -> Option<(usize, usize)> {
+        let cell = self
             .cells
             .iter()
-            .filter(|cell| {
-                cell.table_id == current_cell.table_id
-                    && match direction {
-                        VerticalDirection::Up => cell.row < current_cell.row,
-                        VerticalDirection::Down => cell.row > current_cell.row,
-                    }
-            })
-            .map(|cell| cell.row)
-            .reduce(|best, row| match direction {
-                VerticalDirection::Up => best.max(row),
-                VerticalDirection::Down => best.min(row),
-            })?;
-
-        let target_cell = self
-            .cells
-            .iter()
-            .filter(|cell| cell.table_id == current_cell.table_id && cell.row == target_row)
+            .filter(|cell| cell.table_id == table_id && cell.row == row)
             .min_by(|left, right| {
-                let horizontal_distance = |cell: &CellLayout| {
-                    if desired_x < cell.left {
-                        cell.left - desired_x
-                    } else if desired_x > cell.right {
-                        desired_x - cell.right
-                    } else {
-                        0.0
-                    }
-                };
-                horizontal_distance(left)
-                    .total_cmp(&horizontal_distance(right))
-                    .then_with(|| {
-                        let left_center = (left.left + left.right) / 2.0;
-                        let right_center = (right.left + right.right) / 2.0;
-                        (desired_x - left_center)
-                            .abs()
-                            .total_cmp(&(desired_x - right_center).abs())
-                    })
+                let distance = |cell: &CellLayout| (cell.left - x).max(x - cell.right).max(0.0);
+                let from_center = |cell: &CellLayout| (x - (cell.left + cell.right) / 2.0).abs();
+                distance(left)
+                    .total_cmp(&distance(right))
+                    .then_with(|| from_center(left).total_cmp(&from_center(right)))
                     .then_with(|| left.order.cmp(&right.order))
             })?;
-
-        target_cell
-            .paragraphs
-            .iter()
-            .filter(|&&paragraph| self.is_paragraph_selectable(paragraph))
-            .flat_map(|&paragraph| {
-                self.paragraphs
-                    .get(paragraph)
-                    .into_iter()
-                    .flat_map(move |layout| {
-                        layout
-                            .lines
-                            .iter()
-                            .enumerate()
-                            .map(move |(line, layout)| (paragraph, line, layout.absolute_top))
-                    })
-            })
-            .reduce(|best, candidate| match direction {
-                VerticalDirection::Up => {
-                    if candidate.2 > best.2 {
-                        candidate
-                    } else {
-                        best
-                    }
-                }
-                VerticalDirection::Down => {
-                    if candidate.2 < best.2 {
-                        candidate
-                    } else {
-                        best
-                    }
-                }
-            })
-            .map(|(paragraph, line, _)| (paragraph, line))
+        let paragraphs = (cell.paragraphs.iter().copied()).filter(|&paragraph| {
+            self.is_paragraph_selectable(paragraph)
+                && in_story(paragraph)
+                && (self.paragraphs.get(paragraph)).is_some_and(|it| !it.lines.is_empty())
+        });
+        match direction {
+            VerticalDirection::Up => paragraphs
+                .max()
+                .map(|paragraph| (paragraph, self.paragraphs[paragraph].lines.len() - 1)),
+            VerticalDirection::Down => paragraphs.min().map(|paragraph| (paragraph, 0)),
+        }
     }
 
-    fn find_line_index_for_position(&self, paragraph_index: usize, offset: usize) -> Option<usize> {
-        let paragraph = self.paragraphs.get(paragraph_index)?;
-        if paragraph.lines.is_empty() {
-            return None;
+    /// The part of the drawn line `(paragraph, line)` is on that is at `x`:
+    /// paragraphs whose mark the view hides share lines.
+    fn line_part_at_x(&self, line: (usize, usize), x: f64) -> (usize, usize) {
+        let (mut paragraph, mut line) = line;
+        while line + 1 == self.paragraphs[paragraph].lines.len() {
+            let Some(next) = self
+                .joined_neighbor(paragraph, false)
+                .filter(|&next| self.shares_line(paragraph, next))
+                .filter(|&next| x >= self.paragraphs[next].lines[0].start_x)
+            else {
+                break;
+            };
+            (paragraph, line) = (next, 0);
         }
-
-        if let Some((idx, _)) = paragraph.lines.iter().enumerate().find(|(_, line)| {
-            line.fragments.is_empty()
-                && line
-                    .break_range
-                    .map(|(start, end)| offset >= start && offset < end)
-                    .unwrap_or(false)
-        }) {
-            return Some(idx);
+        while line == 0 && x < self.paragraphs[paragraph].lines[0].start_x {
+            let Some(previous) = self
+                .joined_neighbor(paragraph, true)
+                .filter(|&previous| self.shares_line(previous, paragraph))
+            else {
+                break;
+            };
+            (paragraph, line) = (previous, self.paragraphs[previous].lines.len() - 1);
         }
-
-        let mut chosen_idx = paragraph.lines.len().saturating_sub(1);
-        for (idx, line) in paragraph.lines.iter().enumerate() {
-            if let Some((start, end)) = line.break_range {
-                if offset >= start && offset < end {
-                    return Some(idx);
-                }
-            }
-
-            if line.fragments.is_empty() {
-                chosen_idx = idx;
-                continue;
-            }
-
-            if line
-                .logical_source_range()
-                .is_some_and(|(_, end)| offset <= end)
-            {
-                return Some(idx);
-            }
-
-            chosen_idx = idx;
-        }
-
-        Some(chosen_idx)
-    }
-
-    fn caret_x_on_line(
-        &self,
-        paragraph_index: usize,
-        line_index: usize,
-        offset: usize,
-    ) -> Option<f64> {
-        let paragraph = self.paragraphs.get(paragraph_index)?;
-        let line = paragraph.lines.get(line_index)?;
-        Some(
-            self.caret_x_overrides
-                .get(&(paragraph_index, line_index))
-                .copied()
-                .unwrap_or_else(|| caret_x_for_line(line, offset)),
-        )
-    }
-
-    fn offset_for_x_in_line(&self, line: &LineLayout, target_x: f64) -> usize {
-        if line.fragments.is_empty() {
-            for tab in line.tab_stops.iter() {
-                let tab_start = tab.start_x.min(tab.end_x);
-                let tab_end = tab.end_x.max(tab.start_x);
-                if target_x < tab_start {
-                    break;
-                }
-                if target_x <= tab_end {
-                    let mid = tab_start + (tab_end - tab_start) / 2.0;
-                    return if target_x <= mid {
-                        tab.start_offset
-                    } else {
-                        tab.end_offset
-                    };
-                }
-            }
-
-            if let Some((start, end)) = line.break_range {
-                let min_x = line.start_x;
-                let width = line.cursor_width().max(SOFT_BREAK_MIN_HIT_WIDTH);
-                let max_x = min_x + width;
-                let clamped_x = target_x.clamp(min_x, max_x);
-                let mid = min_x + width / 2.0;
-                if clamped_x <= mid {
-                    start
-                } else {
-                    end
-                }
-            } else {
-                0
-            }
-        } else {
-            for tab in line.tab_stops.iter() {
-                let tab_start = tab.start_x.min(tab.end_x);
-                let tab_end = tab.end_x.max(tab.start_x);
-                if target_x < tab_start {
-                    break;
-                }
-                if target_x <= tab_end {
-                    let mid = tab_start + (tab_end - tab_start) / 2.0;
-                    return if target_x <= mid {
-                        tab.start_offset
-                    } else {
-                        tab.end_offset
-                    };
-                }
-            }
-
-            let mut last_offset = line
-                .fragments
-                .last()
-                .map(|fragment| fragment.end)
-                .unwrap_or(0);
-            for fragment in line.fragments.iter() {
-                let frag_start_x = fragment.x;
-                let frag_end_x = fragment.x + fragment.width;
-
-                if target_x <= frag_start_x {
-                    return fragment.start;
-                }
-
-                if target_x <= frag_end_x {
-                    return self.resolve_position_in_fragment(fragment, target_x);
-                }
-
-                last_offset = fragment.end;
-            }
-
-            if let Some((_, end)) = line.break_range {
-                end
-            } else {
-                last_offset
-            }
-        }
+        (paragraph, line)
     }
 
     fn previous_line(
         &self,
         paragraph_index: usize,
         current_line_index: Option<usize>,
+        in_story: InStory,
     ) -> Option<(usize, usize)> {
         if let Some(line_index) = current_line_index {
             if line_index > 0 {
                 return Some((paragraph_index, line_index - 1));
+            }
+            if let Some(previous) = self
+                .joined_neighbor(paragraph_index, true)
+                .filter(|&previous| self.shares_line(previous, paragraph_index))
+            {
+                let last = self.paragraphs[previous].lines.len() - 1;
+                return self.previous_line(previous, Some(last), in_story);
             }
         }
 
@@ -3333,7 +3537,10 @@ impl SelectionManager {
         while paragraph_idx > 0 {
             paragraph_idx -= 1;
             let paragraph = &self.paragraphs[paragraph_idx];
-            if paragraph.lines.is_empty() {
+            if paragraph.lines.is_empty()
+                || self.is_shown_by_neighbor(paragraph_idx)
+                || !in_story(paragraph_idx)
+            {
                 continue;
             }
             return Some((paragraph_idx, paragraph.lines.len() - 1));
@@ -3346,6 +3553,7 @@ impl SelectionManager {
         &self,
         paragraph_index: usize,
         current_line_index: Option<usize>,
+        in_story: InStory,
     ) -> Option<(usize, usize)> {
         if let Some(line_index) = current_line_index {
             if let Some(paragraph) = self.paragraphs.get(paragraph_index) {
@@ -3353,12 +3561,25 @@ impl SelectionManager {
                     return Some((paragraph_index, line_index + 1));
                 }
             }
+            if let Some(next) = self
+                .joined_neighbor(paragraph_index, false)
+                .filter(|&next| self.shares_line(paragraph_index, next))
+            {
+                return self.next_line(next, Some(0), in_story);
+            }
         }
 
         let mut paragraph_idx = paragraph_index + 1;
         while paragraph_idx < self.paragraphs.len() {
             let paragraph = &self.paragraphs[paragraph_idx];
-            if paragraph.lines.is_empty() {
+            // A paragraph end alone can be the rest of this line.
+            let same_line = self.drawn_together(paragraph_index, paragraph_idx)
+                && self.shares_line(paragraph_index, paragraph_idx);
+            if paragraph.lines.is_empty()
+                || same_line
+                || self.is_shown_by_neighbor(paragraph_idx)
+                || !in_story(paragraph_idx)
+            {
                 paragraph_idx += 1;
                 continue;
             }
@@ -3368,14 +3589,19 @@ impl SelectionManager {
         None
     }
 
-    /// Sets which line a caret on a soft wrap is drawn on; see
-    /// [`CaretAffinity`].
+    /// Sets which line the selection's focus is on where it is on a soft wrap,
+    /// for as long as it stays there; see [`CaretAffinity`].
     pub fn set_caret_affinity(&mut self, affinity: CaretAffinity) {
-        self.caret_affinity = affinity;
+        self.line_end_focus = self
+            .selection
+            .map(|range| range.focus)
+            .filter(|_| affinity == CaretAffinity::Upstream);
     }
 
     pub fn caret_affinity(&self) -> CaretAffinity {
-        self.caret_affinity
+        self.selection
+            .map(|range| self.place(range.focus).affinity)
+            .unwrap_or_default()
     }
 
     pub fn caret_metrics(&self) -> Option<CaretMetrics> {
@@ -3389,146 +3615,79 @@ impl SelectionManager {
 
     /// Reads layout geometry without changing the active selection.
     pub fn caret_metrics_at_position(&self, position: TextPosition) -> Option<CaretMetrics> {
-        let paragraph = self.paragraphs.get(position.paragraph)?;
-        if paragraph.lines.is_empty() {
-            return None;
-        }
+        let place = self.place(position);
+        let line = self.line_of(place)?;
+        let along = self.along_line(line, place.at.offset)?;
+        let line = &self.paragraphs[line.0].lines[line.1];
 
-        let mut chosen_line_index = paragraph.lines.len().saturating_sub(1);
-
-        if let Some((line_index, _)) = paragraph.lines.iter().enumerate().find(|(_, line)| {
-            line.fragments.is_empty()
-                && line
-                    .break_range
-                    .map(|(start, end)| position.offset >= start && position.offset < end)
-                    .unwrap_or(false)
-        }) {
-            chosen_line_index = line_index;
-        } else {
-            for (line_index, line) in paragraph.lines.iter().enumerate() {
-                if let Some((start, end)) = line.break_range {
-                    if position.offset >= start && position.offset < end {
-                        chosen_line_index = line_index;
-                        if line.fragments.is_empty() {
-                            break;
-                        }
-                    }
-                }
-
-                if line.fragments.is_empty() {
-                    chosen_line_index = line_index;
-                    continue;
-                }
-
-                if line
-                    .logical_source_range()
-                    .is_some_and(|(_, end)| position.offset <= end)
-                {
-                    chosen_line_index = line_index;
-                    break;
-                }
-
-                chosen_line_index = line_index;
-            }
-        }
-        // On a soft wrap — the offset that ends this line starts the next,
-        // with no break character between — downstream means the next line.
-        if self.caret_affinity == CaretAffinity::Downstream {
-            let chosen = &paragraph.lines[chosen_line_index];
-            let wraps_here = !chosen.fragments.is_empty()
-                && chosen.break_range.is_none()
-                && chosen
-                    .logical_source_range()
-                    .is_some_and(|(_, end)| end == position.offset);
-            if wraps_here {
-                if let Some(next) = paragraph.lines.get(chosen_line_index + 1) {
-                    if !next.fragments.is_empty()
-                        && next
-                            .logical_source_range()
-                            .is_some_and(|(start, _)| start == position.offset)
-                    {
-                        chosen_line_index += 1;
-                    }
-                }
-            }
-        }
-        let chosen_line = &paragraph.lines[chosen_line_index];
-
-        // Keep the caret on the source edge of each vertical grapheme,
-        // including the reversed start/end edges of bottom-to-top cells.
-        if chosen_line.vertical {
-            let past_end = chosen_line
-                .break_range
-                .or_else(|| chosen_line.logical_source_range())
-                .map(|(_, end)| position.offset >= end)
-                .unwrap_or(false);
-            let after_top = past_end != chosen_line.vertical_reversed;
-            let top = if after_top {
-                chosen_line.content_top + chosen_line.content_height
-            } else {
-                chosen_line.content_top
-            };
-            let absolute_top = if after_top {
-                chosen_line.absolute_content_top + chosen_line.content_height
-            } else {
-                chosen_line.absolute_content_top
-            };
+        if line.vertical {
             return Some(CaretMetrics {
-                x: chosen_line.start_x,
-                top,
-                absolute_top,
-                width: (chosen_line.cursor_end_x - chosen_line.start_x)
-                    .abs()
-                    .max(1.0),
+                x: line.start_x,
+                top: along,
+                absolute_top: line.absolute_content_top + (along - line.content_top),
+                width: (line.cursor_end_x - line.start_x).abs().max(1.0),
                 height: CARET_THICKNESS,
             });
         }
 
         Some(CaretMetrics {
-            x: self
-                .caret_x_overrides
-                .get(&(position.paragraph, chosen_line_index))
-                .copied()
-                .unwrap_or_else(|| caret_x_for_line(chosen_line, position.offset)),
-            top: chosen_line.content_top,
-            absolute_top: chosen_line.absolute_content_top,
+            x: along,
+            top: line.content_top,
+            absolute_top: line.absolute_content_top,
             width: CARET_THICKNESS,
-            height: chosen_line.content_height.max(1.0),
+            height: line.content_height.max(1.0),
         })
     }
 
-    pub fn paragraph_text_len(&self, index: usize) -> usize {
+    pub fn paragraph_end(&self, index: usize) -> LayoutOffset {
         self.paragraphs
             .get(index)
-            .map(|p| p.text.len())
-            .unwrap_or(0)
+            .map(|p| p.text.end())
+            .unwrap_or_default()
     }
 
-    fn clamp_range(&self, range: SelectionRange) -> SelectionRange {
-        SelectionRange {
-            anchor: self.clamp_position(range.anchor),
-            focus: self.clamp_position(range.focus),
+    /// `position` inside a paragraph the caret can be in. One inside hidden
+    /// text goes after it.
+    pub fn clamp_position(&self, position: TextPosition) -> TextPosition {
+        let layout = self.clamp_in_layout(self.layout_position(position));
+        let after = self.document_position(layout, HiddenEdge::After);
+        if position == self.document_position(layout, HiddenEdge::Before) {
+            position
+        } else {
+            after
         }
     }
 
-    pub fn clamp_position(&self, position: TextPosition) -> TextPosition {
+    fn clamp_in_layout(&self, position: LayoutPosition) -> LayoutPosition {
         if self.paragraphs.is_empty() {
-            return TextPosition::default();
+            return LayoutPosition::default();
+        }
+        if !self.is_paragraph_selectable(position.paragraph) {
+            // In a paragraph the view hides whole: where it would be on the
+            // line it is part of.
+            if let Some(next) = self.joined_neighbor(position.paragraph, false) {
+                return LayoutPosition::start(next);
+            }
+            if let Some(previous) = self.joined_neighbor(position.paragraph, true) {
+                return LayoutPosition::new(previous, self.paragraph_end(previous));
+            }
         }
         let Some(paragraph_index) = self.nearest_selectable_paragraph(position.paragraph) else {
-            return TextPosition::default();
+            return LayoutPosition::default();
         };
         let paragraph = &self.paragraphs[paragraph_index];
-        let offset = position.offset.min(paragraph.text.len());
-        TextPosition::new(paragraph_index, offset)
+        let offset = position.offset.min(paragraph.text.end());
+        LayoutPosition::new(paragraph_index, offset)
     }
 
     pub fn paragraphs(&self) -> &[ParagraphLayout] {
         &self.paragraphs
     }
 
+    /// The lines the selection touches; `start` and `end` are document
+    /// offsets.
     pub fn selected_lines(&self) -> Vec<SelectedLineDebug> {
-        let Some(range) = self.selection else {
+        let Some(range) = self.layout_selection() else {
             return Vec::new();
         };
 
@@ -3565,19 +3724,19 @@ impl SelectionManager {
             // focus cells.
             let force_full = cell_rect_filter.is_some();
             let range_start = if !force_full && paragraph_index == start.paragraph {
-                start.offset.min(paragraph.text.len())
+                start.offset.min(paragraph.text.end())
             } else {
-                0
+                LayoutOffset::ZERO
             };
             let range_end = if !force_full && paragraph_index == end.paragraph {
-                end.offset.min(paragraph.text.len())
+                end.offset.min(paragraph.text.end())
             } else {
-                paragraph.text.len()
+                paragraph.text.end()
             };
 
             for line in &paragraph.lines {
                 if line.fragments.is_empty() {
-                    let paragraph_len = paragraph.text.len();
+                    let paragraph_len = paragraph.text.end();
                     if line.break_range.is_none() && range_end < paragraph_len {
                         continue;
                     }
@@ -3590,6 +3749,7 @@ impl SelectionManager {
                     if !overlaps {
                         continue;
                     }
+                    let range = paragraph.document_span(start, end);
                     lines.push(SelectedLineDebug {
                         paragraph: paragraph_index,
                         top: line.content_top,
@@ -3599,11 +3759,12 @@ impl SelectionManager {
                         end_x: line.visual_end_x(),
                         cursor_end_x: line.cursor_end_x,
                         visual_end_x: line.visual_end_x(),
-                        start,
-                        end,
+                        start: range.start,
+                        end: range.end,
                         has_fragments: false,
                         tab_leaders: line.tab_leaders.to_vec(),
-                        tab_stops: line.tab_stops.to_vec(),
+                        tab_stops: LaidOutParagraph(paragraph)
+                            .tab_stops_in_document(&line.tab_stops),
                     });
                     continue;
                 }
@@ -3615,7 +3776,8 @@ impl SelectionManager {
                 }));
 
                 if overlaps {
-                    let (start, end) = bounds.unwrap_or((0, 0));
+                    let (start, end) = bounds.unwrap_or_default();
+                    let range = paragraph.document_span(start, end);
                     lines.push(SelectedLineDebug {
                         paragraph: paragraph_index,
                         top: line.content_top,
@@ -3625,11 +3787,12 @@ impl SelectionManager {
                         end_x: line.visual_end_x(),
                         cursor_end_x: line.cursor_end_x,
                         visual_end_x: line.visual_end_x(),
-                        start,
-                        end,
+                        start: range.start,
+                        end: range.end,
                         has_fragments: true,
                         tab_leaders: line.tab_leaders.to_vec(),
-                        tab_stops: line.tab_stops.to_vec(),
+                        tab_stops: LaidOutParagraph(paragraph)
+                            .tab_stops_in_document(&line.tab_stops),
                     });
                 }
             }
@@ -3679,6 +3842,14 @@ enum WordClass {
     Alphanumeric,
     Ideograph,
     Kana,
+}
+
+/// Where `paragraph` starts in the text of [`SelectionManager::joined_text`].
+fn start_of(starts: &[(usize, usize)], paragraph: usize) -> usize {
+    starts
+        .iter()
+        .find(|&&(index, _)| index == paragraph)
+        .map_or(0, |&(_, start)| start)
 }
 
 fn word_class(grapheme: &str) -> WordClass {
@@ -3770,7 +3941,7 @@ fn word_range_in(text: &str, offset: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn caret_x_for_line(line: &LineLayout, offset: usize) -> f64 {
+fn caret_x_for_line(line: &LineLayout, offset: LayoutOffset) -> f64 {
     let mut caret_x = line.start_x;
     let min_x = line.start_x;
     let mut max_x = line.interactive_max_x();
@@ -3849,12 +4020,13 @@ fn caret_x_for_line(line: &LineLayout, offset: usize) -> f64 {
 /// and break between `start` and `end`, in that paragraph's own offsets.
 fn clip_joined_line(
     line: &LineLayout,
-    start: usize,
-    end: usize,
+    start: LayoutOffset,
+    end: LayoutOffset,
     first_piece: bool,
     last_piece: bool,
 ) -> Option<LineLayout> {
-    let owns = |offset: usize| offset >= start && (offset < end || (last_piece && offset == end));
+    let owns =
+        |offset: LayoutOffset| offset >= start && (offset < end || (last_piece && offset == end));
     let fragments: Vec<FragmentLayout> = line
         .fragments
         .iter()
@@ -3865,15 +4037,15 @@ fn clip_joined_line(
         .iter()
         .filter(|tab| owns(tab.start_offset.min(tab.end_offset)))
         .map(|tab| TabStopLayout {
-            start_offset: tab.start_offset.saturating_sub(start),
-            end_offset: tab.end_offset.saturating_sub(start),
+            start_offset: tab.start_offset.from_start(start),
+            end_offset: tab.end_offset.from_start(start),
             ..tab.clone()
         })
         .collect();
     let break_range = line
         .break_range
         .filter(|&(from, to)| owns(from.min(to)))
-        .map(|(from, to)| (from.saturating_sub(start), to.saturating_sub(start)));
+        .map(|(from, to)| (from.from_start(start), to.from_start(start)));
     if fragments.is_empty() && tab_stops.is_empty() && break_range.is_none() {
         // A line with no content at all (an empty paragraph's) stays with
         // the first paragraph.
@@ -3907,8 +4079,13 @@ fn clip_joined_line(
         .chain(tab_stops.iter().map(|tab| tab.start_x.max(tab.end_x)))
         .fold(f64::NEG_INFINITY, f64::max);
     let mut clipped = line.clone();
-    if shared_before && left.is_finite() {
-        clipped.start_x = left;
+    if shared_before {
+        // Its part can be the paragraph's end alone, after all the text.
+        clipped.start_x = if left.is_finite() {
+            left
+        } else {
+            line.cursor_end_x
+        };
     }
     if shared_after && right.is_finite() {
         clipped.cursor_end_x = right;
@@ -3932,13 +4109,13 @@ fn clip_joined_line(
 
 fn clip_joined_fragment(
     fragment: &FragmentLayout,
-    start: usize,
-    end: usize,
-    owns: impl Fn(usize) -> bool,
+    start: LayoutOffset,
+    end: LayoutOffset,
+    owns: impl Fn(LayoutOffset) -> bool,
 ) -> Option<FragmentLayout> {
     let shift = |glyph: &GlyphBox, origin: f64| GlyphBox {
-        start: glyph.start.saturating_sub(start),
-        end: glyph.end.min(end.max(glyph.start)).saturating_sub(start),
+        start: glyph.start.from_start(start),
+        end: glyph.end.min(end.max(glyph.start)).from_start(start),
         x: glyph.x - origin,
         width: glyph.width,
     };
@@ -3951,8 +4128,8 @@ fn clip_joined_fragment(
     }
     if fragment.start >= start && fragment.end <= end.max(fragment.start) {
         return Some(FragmentLayout {
-            start: fragment.start - start,
-            end: fragment.end - start,
+            start: fragment.start.from_start(start),
+            end: fragment.end.from_start(start),
             glyphs: fragment
                 .glyphs
                 .iter()
@@ -3979,8 +4156,8 @@ fn clip_joined_fragment(
         return None;
     }
     Some(FragmentLayout {
-        start: fragment.start.max(start) - start,
-        end: fragment.end.min(end) - start,
+        start: fragment.start.from_start(start),
+        end: fragment.end.min(end).from_start(start),
         x: fragment.x + left,
         width: right - left,
         baseline_shift_px: fragment.baseline_shift_px,
@@ -3990,7 +4167,7 @@ fn clip_joined_fragment(
 
 /// The empty line a joined paragraph with no visible text keeps where its
 /// text would start.
-fn joined_placeholder_line(lines: &[LineLayout], offset: usize) -> Option<LineLayout> {
+fn joined_placeholder_line(lines: &[LineLayout], offset: LayoutOffset) -> Option<LineLayout> {
     let line = lines
         .iter()
         .rev()
@@ -4029,6 +4206,19 @@ enum VerticalDirection {
     Down,
 }
 
+/// A [`CaretMovement`] in terms of the text it goes through.
+#[derive(Clone, Copy)]
+enum CaretStep {
+    /// To the character before.
+    Previous,
+    /// To the character after.
+    Next,
+    /// To the line of text above or below.
+    Line(VerticalDirection),
+    /// To where a movement other than an arrow's goes.
+    To(CaretMovement),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4040,8 +4230,8 @@ mod tests {
         let mut glyphs = Vec::new();
         let mut fragment = FragmentLayout {
             baseline_shift_px: 0.0,
-            start: 0,
-            end: text.len(),
+            start: LayoutOffset::ZERO,
+            end: LayoutOffset::new(text.len()),
             x: base_x,
             width: 0.0,
             glyphs: Rc::from([]),
@@ -4052,8 +4242,8 @@ mod tests {
         for grapheme in text.graphemes(true) {
             let width = 10.0;
             glyphs.push(GlyphBox {
-                start: offset,
-                end: offset + grapheme.len(),
+                start: LayoutOffset::new(offset),
+                end: LayoutOffset::new(offset + grapheme.len()),
                 x: cursor,
                 width,
             });
@@ -4092,7 +4282,14 @@ mod tests {
         manager.append_paragraph_text(0, "Helloorld more");
         manager.record_line(0, make_line("Helloorld ", 100.0, 0.0, 0.0));
         manager.record_line(0, make_line_with_offset(10, "more", 100.0, 20.0, 20.0));
-        manager.split_joined_paragraph(0, &[(1, 5), (2, 5), (3, 5)]);
+        manager.split_joined_paragraph(
+            0,
+            &[
+                (1, LayoutOffset::new(5)),
+                (2, LayoutOffset::new(5)),
+                (3, LayoutOffset::new(5)),
+            ],
+        );
 
         let paragraphs = manager.paragraphs();
         let texts: Vec<&str> = paragraphs.iter().map(|p| p.text.as_str()).collect();
@@ -4101,20 +4298,23 @@ mod tests {
         assert_eq!(hello.len(), 1);
         assert_eq!(
             (hello[0].fragments[0].start, hello[0].fragments[0].end),
-            (0, 5)
+            (LayoutOffset::ZERO, LayoutOffset::new(5))
         );
         assert_eq!(hello[0].fragments[0].width, 50.0);
         assert_eq!(hello[0].cursor_end_x, 150.0);
         let world = &paragraphs[3].lines;
         assert_eq!(world.len(), 2);
         let first = &world[0].fragments[0];
-        assert_eq!((first.start, first.end, first.x), (0, 5, 150.0));
+        assert_eq!((first.start.get(), first.end.get(), first.x), (0, 5, 150.0));
         assert_eq!(first.glyphs[0].x, 0.0);
-        assert_eq!((first.glyphs[0].start, first.glyphs[0].end), (0, 1));
+        assert_eq!(
+            (first.glyphs[0].start, first.glyphs[0].end),
+            (LayoutOffset::ZERO, LayoutOffset::new(1))
+        );
         assert_eq!(world[0].start_x, 150.0);
         assert_eq!(
             (world[1].fragments[0].start, world[1].fragments[0].end),
-            (5, 9)
+            (LayoutOffset::new(5), LayoutOffset::new(9))
         );
         // The paragraphs with no text sit at the join and take no clicks.
         for hidden in &paragraphs[1..3] {
@@ -4136,8 +4336,8 @@ mod tests {
         let mut glyphs = Vec::new();
         let mut fragment = FragmentLayout {
             baseline_shift_px: 0.0,
-            start,
-            end: start + text.len(),
+            start: LayoutOffset::new(start),
+            end: LayoutOffset::new(start + text.len()),
             x: base_x,
             width: 0.0,
             glyphs: Rc::from([]),
@@ -4148,8 +4348,8 @@ mod tests {
         for grapheme in text.graphemes(true) {
             let width = 10.0;
             glyphs.push(GlyphBox {
-                start: offset,
-                end: offset + grapheme.len(),
+                start: LayoutOffset::new(offset),
+                end: LayoutOffset::new(offset + grapheme.len()),
                 x: cursor,
                 width,
             });
@@ -4205,7 +4405,10 @@ mod tests {
             absolute_content_top: top,
             content_height: height,
             fragments: Rc::from([]),
-            break_range: Some((start, start + grapheme.len())),
+            break_range: Some((
+                LayoutOffset::new(start),
+                LayoutOffset::new(start + grapheme.len()),
+            )),
             tab_leaders: Rc::from([]),
             tab_stops: Rc::from([]),
             vertical: true,
@@ -4264,14 +4467,14 @@ mod tests {
             manager.append_paragraph_text(0, "あ");
             let mut line = make_vertical_line(0, "あ", 100.0, 20.0, 20.0, 20.0);
             line.fragments = Rc::from([FragmentLayout {
-                start: 0,
-                end: 3,
+                start: LayoutOffset::ZERO,
+                end: LayoutOffset::new(3),
                 x: 100.0,
                 width: 20.0,
                 baseline_shift_px: 0.0,
                 glyphs: Rc::from([GlyphBox {
-                    start: 0,
-                    end: 3,
+                    start: LayoutOffset::ZERO,
+                    end: LayoutOffset::new(3),
                     x: 0.0,
                     width: 20.0,
                 }]),
@@ -4300,14 +4503,14 @@ mod tests {
                 line.vertical_reversed = true;
                 if painted_fragments {
                     line.fragments = Rc::from([FragmentLayout {
-                        start,
-                        end: start + 3,
+                        start: LayoutOffset::new(start),
+                        end: LayoutOffset::new(start + 3),
                         x: 100.0,
                         width: 20.0,
                         baseline_shift_px: 0.0,
                         glyphs: Rc::from([GlyphBox {
-                            start,
-                            end: start + 3,
+                            start: LayoutOffset::new(start),
+                            end: LayoutOffset::new(start + 3),
                             x: 0.0,
                             width: 20.0,
                         }]),
@@ -4698,7 +4901,7 @@ mod tests {
                 absolute_content_top: 0.0,
                 content_height: 20.0,
                 fragments: Rc::from([]),
-                break_range: Some((0, 1)),
+                break_range: Some((LayoutOffset::ZERO, LayoutOffset::new(1))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -4722,9 +4925,9 @@ mod tests {
             .map(|fragment| fragment.x + fragment.width)
             .unwrap_or(line.start_x);
         line.cursor_end_x = text_end_x + 12.0;
-        line.break_range = Some((4, 4));
+        line.break_range = Some((LayoutOffset::new(4), LayoutOffset::new(4)));
 
-        let caret = caret_x_for_line(&line, 4);
+        let caret = caret_x_for_line(&line, LayoutOffset::new(4));
         assert!((caret - text_end_x).abs() < f64::EPSILON);
     }
 
@@ -4732,32 +4935,32 @@ mod tests {
     fn caret_x_after_text_following_zero_length_inline_object_uses_document_offsets() {
         let fragment = FragmentLayout {
             baseline_shift_px: 0.0,
-            start: 0,
-            end: 10,
+            start: LayoutOffset::ZERO,
+            end: LayoutOffset::new(10),
             x: 10.0,
             width: 200.0,
             glyphs: vec![
                 GlyphBox {
-                    start: 0,
-                    end: 5,
+                    start: LayoutOffset::ZERO,
+                    end: LayoutOffset::new(5),
                     x: 0.0,
                     width: 50.0,
                 },
                 GlyphBox {
-                    start: 5,
-                    end: 6,
+                    start: LayoutOffset::new(5),
+                    end: LayoutOffset::new(6),
                     x: 50.0,
                     width: 10.0,
                 },
                 GlyphBox {
-                    start: 6,
-                    end: 6,
+                    start: LayoutOffset::new(6),
+                    end: LayoutOffset::new(6),
                     x: 60.0,
                     width: 100.0,
                 },
                 GlyphBox {
-                    start: 6,
-                    end: 10,
+                    start: LayoutOffset::new(6),
+                    end: LayoutOffset::new(10),
                     x: 160.0,
                     width: 40.0,
                 },
@@ -4784,10 +4987,10 @@ mod tests {
             vertical_reversed: false,
         };
 
-        let before_following_text = caret_x_for_line(&line, 6);
+        let before_following_text = caret_x_for_line(&line, LayoutOffset::new(6));
         assert!((before_following_text - 170.0).abs() < f64::EPSILON);
 
-        let after_following_text = caret_x_for_line(&line, 10);
+        let after_following_text = caret_x_for_line(&line, LayoutOffset::new(10));
         assert!((after_following_text - 210.0).abs() < f64::EPSILON);
     }
 
@@ -4795,13 +4998,13 @@ mod tests {
     fn caret_x_at_zero_length_inline_object_fragment_uses_object_trailing_edge() {
         let text_fragment = FragmentLayout {
             baseline_shift_px: 0.0,
-            start: 0,
-            end: 6,
+            start: LayoutOffset::ZERO,
+            end: LayoutOffset::new(6),
             x: 10.0,
             width: 60.0,
             glyphs: vec![GlyphBox {
-                start: 0,
-                end: 6,
+                start: LayoutOffset::ZERO,
+                end: LayoutOffset::new(6),
                 x: 0.0,
                 width: 60.0,
             }]
@@ -4809,13 +5012,13 @@ mod tests {
         };
         let image_fragment = FragmentLayout {
             baseline_shift_px: 0.0,
-            start: 6,
-            end: 6,
+            start: LayoutOffset::new(6),
+            end: LayoutOffset::new(6),
             x: 70.0,
             width: 100.0,
             glyphs: vec![GlyphBox {
-                start: 6,
-                end: 6,
+                start: LayoutOffset::new(6),
+                end: LayoutOffset::new(6),
                 x: 0.0,
                 width: 100.0,
             }]
@@ -4841,7 +5044,7 @@ mod tests {
             vertical_reversed: false,
         };
 
-        let caret = caret_x_for_line(&line, 6);
+        let caret = caret_x_for_line(&line, LayoutOffset::new(6));
         assert!((caret - 170.0).abs() < f64::EPSILON);
     }
 
@@ -4860,14 +5063,14 @@ mod tests {
             absolute_content_top: 0.0,
             content_height: 20.0,
             fragments: Rc::from([]),
-            break_range: Some((0, 0)),
+            break_range: Some((LayoutOffset::ZERO, LayoutOffset::ZERO)),
             tab_leaders: Rc::from([]),
             tab_stops: Rc::from([]),
             vertical: false,
             vertical_reversed: false,
         };
 
-        let caret = caret_x_for_line(&line, 0);
+        let caret = caret_x_for_line(&line, LayoutOffset::ZERO);
         assert!((caret - 32.0).abs() < f64::EPSILON);
     }
 
@@ -4891,7 +5094,7 @@ mod tests {
                 absolute_content_top: 10.0,
                 content_height: 20.0,
                 fragments: Rc::from([]),
-                break_range: Some((0, 0)),
+                break_range: Some((LayoutOffset::ZERO, LayoutOffset::ZERO)),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -4919,7 +5122,10 @@ mod tests {
             .map(|fragment| fragment.x + fragment.width)
             .unwrap_or(8.0);
         line.cursor_end_x = text_end + 10.0;
-        line.break_range = Some(("hello".len(), "hello".len()));
+        line.break_range = Some((
+            LayoutOffset::new("hello".len()),
+            LayoutOffset::new("hello".len()),
+        ));
         manager.record_line(0, line);
 
         manager.set_selection(Some(SelectionRange::collapsed(TextPosition::new(
@@ -4946,10 +5152,11 @@ mod tests {
         manager.record_line(0, make_line_with_offset(3, "def", 0.0, 20.0, 20.0));
         manager.set_selection(Some(SelectionRange::collapsed(TextPosition::new(0, 3))));
 
-        // Upstream, the default: the end of the first line, as before.
+        // Upstream: the end of the first line.
+        manager.set_caret_affinity(CaretAffinity::Upstream);
         let upstream = manager.caret_metrics().expect("caret");
         assert_eq!((upstream.x, upstream.absolute_top), (30.0, 0.0));
-        // Downstream: the start of the second.
+        // Downstream, the default: the start of the second.
         manager.set_caret_affinity(CaretAffinity::Downstream);
         let downstream = manager.caret_metrics().expect("caret");
         assert_eq!((downstream.x, downstream.absolute_top), (0.0, 20.0));
@@ -4967,7 +5174,7 @@ mod tests {
         manager.begin_render();
         manager.append_paragraph_text(0, "abc\ndef");
         let mut first = make_line_with_offset(0, "abc", 0.0, 0.0, 0.0);
-        first.break_range = Some((3, 4));
+        first.break_range = Some((LayoutOffset::new(3), LayoutOffset::new(4)));
         manager.record_line(0, first);
         manager.record_line(0, make_line_with_offset(4, "def", 0.0, 20.0, 20.0));
         manager.set_caret_affinity(CaretAffinity::Downstream);
@@ -5025,26 +5232,26 @@ mod tests {
                 content_height: 20.0,
                 fragments: vec![FragmentLayout {
                     baseline_shift_px: 0.0,
-                    start: 0,
-                    end: 3,
+                    start: LayoutOffset::ZERO,
+                    end: LayoutOffset::new(3),
                     x: 10.0,
                     width: 30.0,
                     glyphs: vec![
                         GlyphBox {
-                            start: 0,
-                            end: 1,
+                            start: LayoutOffset::ZERO,
+                            end: LayoutOffset::new(1),
                             x: 0.0,
                             width: 10.0,
                         },
                         GlyphBox {
-                            start: 1,
-                            end: 2,
+                            start: LayoutOffset::new(1),
+                            end: LayoutOffset::new(2),
                             x: 10.0,
                             width: 10.0,
                         },
                         GlyphBox {
-                            start: 2,
-                            end: 3,
+                            start: LayoutOffset::new(2),
+                            end: LayoutOffset::new(3),
                             x: 20.0,
                             width: 10.0,
                         },
@@ -5052,7 +5259,7 @@ mod tests {
                     .into(),
                 }]
                 .into(),
-                break_range: Some((3, 4)),
+                break_range: Some((LayoutOffset::new(3), LayoutOffset::new(4))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -5075,7 +5282,7 @@ mod tests {
                 absolute_content_top: 20.0,
                 content_height: 20.0,
                 fragments: Rc::from([]),
-                break_range: Some((4, 5)),
+                break_range: Some((LayoutOffset::new(4), LayoutOffset::new(5))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -5115,14 +5322,14 @@ mod tests {
                 content_height: 16.0,
                 fragments: vec![FragmentLayout {
                     baseline_shift_px: 0.0,
-                    start: 0,
-                    end: 5,
+                    start: LayoutOffset::ZERO,
+                    end: LayoutOffset::new(5),
                     x: 10.0,
                     width: 40.0,
                     glyphs: Rc::from([]),
                 }]
                 .into(),
-                break_range: Some((5, 6)),
+                break_range: Some((LayoutOffset::new(5), LayoutOffset::new(6))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -5145,7 +5352,7 @@ mod tests {
                 absolute_content_top: 16.0,
                 content_height: 16.0,
                 fragments: Rc::from([]),
-                break_range: Some((6, 7)),
+                break_range: Some((LayoutOffset::new(6), LayoutOffset::new(7))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -5168,7 +5375,7 @@ mod tests {
                 absolute_content_top: 32.0,
                 content_height: 16.0,
                 fragments: Rc::from([]),
-                break_range: Some((7, 8)),
+                break_range: Some((LayoutOffset::new(7), LayoutOffset::new(8))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,
@@ -5208,8 +5415,8 @@ mod tests {
                 content_height: 14.0,
                 fragments: vec![FragmentLayout {
                     baseline_shift_px: 0.0,
-                    start: 0,
-                    end: 3,
+                    start: LayoutOffset::ZERO,
+                    end: LayoutOffset::new(3),
                     x: 24.0,
                     width: 30.0,
                     glyphs: Rc::from([]),
@@ -5264,16 +5471,16 @@ mod tests {
             fragments: vec![
                 FragmentLayout {
                     baseline_shift_px: 0.0,
-                    start: 0,
-                    end: 5,
+                    start: LayoutOffset::ZERO,
+                    end: LayoutOffset::new(5),
                     x: 10.0,
                     width: 50.0,
                     glyphs: Rc::from([]),
                 },
                 FragmentLayout {
                     baseline_shift_px: 0.0,
-                    start: 6,
-                    end: 11,
+                    start: LayoutOffset::new(6),
+                    end: LayoutOffset::new(11),
                     x: 160.0,
                     width: 60.0,
                     glyphs: Rc::from([]),
@@ -5283,8 +5490,8 @@ mod tests {
             break_range: None,
             tab_leaders: Rc::from([]),
             tab_stops: vec![TabStopLayout {
-                start_offset: 5,
-                end_offset: 6,
+                start_offset: LayoutOffset::new(5),
+                end_offset: LayoutOffset::new(6),
                 start_x: 60.0,
                 end_x: 150.0,
             }]
@@ -5547,14 +5754,14 @@ mod tests {
             manager.move_line_end(TextPosition::new(0, 12)),
             TextPosition::new(0, 16)
         );
-        assert_eq!(
-            manager
-                .caret_metrics_at_position(TextPosition::new(0, 8))
-                .unwrap()
-                .top,
-            0.0,
-            "preserve existing previous-line affinity at a wrap boundary"
-        );
+        manager.set_selection(Some(SelectionRange::collapsed(TextPosition::new(0, 8))));
+        for (affinity, top) in [
+            (CaretAffinity::Upstream, 0.0),
+            (CaretAffinity::Downstream, 20.0),
+        ] {
+            manager.set_caret_affinity(affinity);
+            assert_eq!(manager.caret_metrics().unwrap().top, top, "{affinity:?}");
+        }
         manager.set_selection(Some(SelectionRange {
             anchor: TextPosition::new(0, 0),
             focus: TextPosition::new(0, 8),
@@ -5562,7 +5769,7 @@ mod tests {
         let selected = manager.selected_lines();
         assert_eq!(selected.len(), 1);
         assert_eq!((selected[0].start, selected[0].end), (0, 8));
-        manager.continue_paragraph_registration(0, "אבגדאבגד", 12);
+        manager.continue_paragraph_registration(0, "אבגדאבגד", LayoutOffset::new(12));
         assert_eq!(
             manager.paragraphs()[0].lines.len(),
             2,
@@ -5999,7 +6206,7 @@ mod tests {
                         absolute_content_top: row_top,
                         content_height: 20.0,
                         fragments: Rc::from([]),
-                        break_range: Some((0, 0)),
+                        break_range: Some((LayoutOffset::ZERO, LayoutOffset::ZERO)),
                         tab_leaders: Rc::from([]),
                         tab_stops: Rc::from([]),
                         vertical: false,
@@ -6122,13 +6329,13 @@ mod tests {
         manager.begin_render();
         manager.append_paragraph_text(0, &format!("Hello{PAGE_BREAK_STR}"));
         let mut line = make_line_with_offset(0, "Hello", 0.0, 0.0, 100.0);
-        line.break_range = Some((5, 6));
+        line.break_range = Some((LayoutOffset::new(5), LayoutOffset::new(6)));
         manager.record_line(0, line);
         let placeholder = LineLayout {
             column_index: 0,
             absolute_top: 1200.0,
             height: 20.0,
-            break_range: Some((6, 6)),
+            break_range: Some((LayoutOffset::new(6), LayoutOffset::new(6))),
             ..Default::default()
         };
         manager.record_line(0, placeholder);
@@ -6142,6 +6349,22 @@ mod tests {
         );
     }
 
+    /// The paragraph after the break has the next page to itself, so the break
+    /// is the last thing on the last line of its paragraph.
+    #[test]
+    fn a_click_past_a_page_break_that_ends_its_paragraph_is_before_the_break() {
+        let mut manager = SelectionManager::new();
+        manager.begin_render();
+        manager.append_paragraph_text(0, &format!("Hello{PAGE_BREAK_STR}"));
+        let mut line = make_line_with_offset(0, "Hello", 0.0, 0.0, 100.0);
+        line.break_range = Some((LayoutOffset::new(5), LayoutOffset::new(6)));
+        manager.record_line(0, line);
+        assert_eq!(
+            manager.hit_test(100.0, 110.0),
+            Some(TextPosition::new(0, 5))
+        );
+    }
+
     #[test]
     fn selected_lines_skip_page_break_placeholder_when_outside_range() {
         let mut manager = SelectionManager::new();
@@ -6149,7 +6372,7 @@ mod tests {
         manager.append_paragraph_text(0, &format!("Hello{PAGE_BREAK_STR}"));
 
         let mut line = make_line_with_offset(0, "Hello", 0.0, 0.0, 100.0);
-        line.break_range = Some((5, 6));
+        line.break_range = Some((LayoutOffset::new(5), LayoutOffset::new(6)));
         manager.record_line(0, line);
 
         let placeholder = LineLayout {
@@ -6165,7 +6388,7 @@ mod tests {
             absolute_content_top: 1200.0,
             content_height: 20.0,
             fragments: Rc::from([]),
-            break_range: Some((6, 6)),
+            break_range: Some((LayoutOffset::new(6), LayoutOffset::new(6))),
             tab_leaders: Rc::from([]),
             tab_stops: Rc::from([]),
             vertical: false,
@@ -6190,7 +6413,7 @@ mod tests {
         manager.append_paragraph_text(0, &format!("Hello{PAGE_BREAK_STR}"));
 
         let mut line = make_line_with_offset(0, "Hello", 0.0, 0.0, 100.0);
-        line.break_range = Some((5, 6));
+        line.break_range = Some((LayoutOffset::new(5), LayoutOffset::new(6)));
         manager.record_line(0, line);
 
         let placeholder = LineLayout {
@@ -6206,7 +6429,7 @@ mod tests {
             absolute_content_top: 1200.0,
             content_height: 20.0,
             fragments: Rc::from([]),
-            break_range: Some((6, 6)),
+            break_range: Some((LayoutOffset::new(6), LayoutOffset::new(6))),
             tab_leaders: Rc::from([]),
             tab_stops: Rc::from([]),
             vertical: false,
@@ -6457,8 +6680,8 @@ mod tests {
             manager.paragraph_debug_texts(),
             vec!["edited", "unchanged", "tail"]
         );
-        assert_eq!(manager.caret_x_on_line(0, 0, 0), Some(64.0));
-        assert_eq!(manager.caret_x_on_line(1, 0, 0), Some(112.0));
+        assert_eq!(manager.along_line((0, 0), LayoutOffset::ZERO), Some(64.0));
+        assert_eq!(manager.along_line((1, 0), LayoutOffset::ZERO), Some(112.0));
         assert!(!manager.is_paragraph_selectable(0));
         assert!(manager.is_paragraph_selectable(1));
         assert!(!manager.is_paragraph_selectable(2));
@@ -6495,7 +6718,7 @@ mod tests {
             }
         }
         for _ in 0..2 {
-            manager.continue_paragraph_registration(0, "abcdef1", 3);
+            manager.continue_paragraph_registration(0, "abcdef1", LayoutOffset::new(3));
             manager.record_line(0, tail.clone());
         }
         assert_eq!(manager.paragraph_debug_texts(), vec!["abcdef1"]);
@@ -6877,13 +7100,19 @@ mod tests {
         assert_eq!(manager.selected_logical_cell_layouts().unwrap().len(), 2);
         assert_eq!(manager.cell_selection_span(), Some((1, 2)));
         assert!(manager
-            .navigate_cell_selection_forward(TextPosition::new(0, 0), TextPosition::new(1, 5))
+            .navigate_cell_selection_forward(
+                LayoutPosition::start(0),
+                LayoutPosition::new(1, LayoutOffset::new(5))
+            )
             .is_some());
         assert!(manager
-            .navigate_cell_selection_backward(TextPosition::new(0, 0), TextPosition::new(1, 5))
+            .navigate_cell_selection_backward(
+                LayoutPosition::start(0),
+                LayoutPosition::new(1, LayoutOffset::new(5))
+            )
             .is_some());
         assert!(manager
-            .navigate_cell_selection_backward(TextPosition::new(0, 0), TextPosition::new(1, 0))
+            .navigate_cell_selection_backward(LayoutPosition::start(0), LayoutPosition::start(1))
             .is_some());
         assert!(manager.cell_selection.is_none());
         manager.clear_cell_selection();
@@ -6992,10 +7221,9 @@ mod tests {
     #[test]
     fn paragraph_bounding_box_uses_visual_end_x() {
         let mut paragraph = ParagraphLayout {
-            text: "hello".to_string(),
+            text: "hello".to_string().into(),
             lines: vec![make_line("hello", 8.0, 0.0, 0.0)],
-            bounding_box: Cell::new(None),
-            render_pass: 0,
+            ..ParagraphLayout::default()
         };
         let text_end = paragraph.lines[0]
             .fragments

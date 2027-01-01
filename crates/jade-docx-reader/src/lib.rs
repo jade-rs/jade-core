@@ -9,6 +9,7 @@ pub mod field_datetime;
 pub mod field_format;
 pub mod field_runs;
 pub mod font_table;
+pub mod kept;
 pub use jade_ink::inkml;
 pub mod numbering;
 pub mod package_limits;
@@ -24,8 +25,8 @@ pub use comments::CommentsPart;
 pub use common::{OpenXmlPackage, Relationship, RelationshipTypes};
 pub use document::*;
 pub use docx_xml::{
-    DocxXmlDocument, DocxXmlError, DocxXmlTreeBuilder, XmlAttribute, XmlEditJournal, XmlElement,
-    XmlNode, XmlNodeId, XmlNodePath,
+    DocxXmlDocument, DocxXmlError, DocxXmlTreeBuilder, KeptXml, XmlAttribute, XmlEditJournal,
+    XmlElement, XmlNode, XmlNodeId, XmlNodePath,
 };
 pub use embedded_font::{docx_embedded_fonts, package_embedded_fonts, EmbeddedFont};
 pub use font_table::{EmbeddedFontReference, EmbeddedFontStyle, FontTablePart};

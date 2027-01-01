@@ -23,6 +23,8 @@ use jade_docx_editor::headless_api::{
     apply_headless_commands_with_resize_measurement, execute_headless_queries_on_document,
     paragraph_text as model_paragraph_text, ResizeMeasurement,
 };
+use jade_docx_editor::word::find::{matches_in, FindOptions};
+use jade_docx_editor::word::ShownText;
 use jade_docx_editor::word_document::{
     FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform, WordDocument,
 };
@@ -1603,6 +1605,7 @@ impl NativeDocument {
             })
             .flatten();
         self.renderer.clear_cell_selection();
+        let range = self.renderer.shown_selection_range(range);
         self.selection = Some(range);
         self.renderer.set_selection_range(Some(range));
         let visible_end = visible_end_page_1idx.max(1);
@@ -2582,11 +2585,17 @@ impl NativeDocument {
             .unwrap_or(0)
     }
 
-    /// Finds `query` in the document.
+    /// Finds `query` in the text the view shows. A match that hidden text
+    /// lies inside covers it.
     ///
-    /// Byte offsets into the paragraph text, so a hit can be selected directly.
+    /// Document offsets, so a hit can be selected directly.
     pub fn find(&self, query: &str, case_insensitive: bool) -> Vec<SearchHit> {
         self.find_with_limit(query, case_insensitive, 500)
+    }
+
+    fn searchable_text(&self, paragraph: usize) -> ShownText {
+        self.renderer
+            .shown_text(&self.word_document, paragraph, &self.options)
     }
 
     fn find_with_limit(
@@ -2598,35 +2607,25 @@ impl NativeDocument {
         if query.is_empty() {
             return Vec::new();
         }
-        let Ok(response) = execute_headless_queries_on_document(
-            &self.word_document,
-            &HeadlessQueryRequest {
-                queries: vec![HeadlessQuery::SearchText {
-                    query: query.to_string(),
-                    start_paragraph: 0,
-                    max_results,
-                    context_before_chars: 0,
-                    context_after_chars: 0,
-                    case_insensitive,
-                }],
-            },
-        ) else {
-            return Vec::new();
+        let options = FindOptions {
+            match_case: !case_insensitive,
+            whole_word: false,
         };
-        response
-            .results
-            .into_iter()
-            .find_map(|result| match result {
-                HeadlessQueryResult::SearchText { matches, .. } => Some(matches),
-                _ => None,
+        (0..self.word_document.paragraph_count())
+            .flat_map(|paragraph| {
+                let text = self.searchable_text(paragraph);
+                matches_in(text.as_str(), query, options)
+                    .into_iter()
+                    .map(move |(start, end)| {
+                        let found = text.document_range(start..end);
+                        SearchHit {
+                            paragraph,
+                            start_offset: found.start,
+                            end_offset: found.end,
+                        }
+                    })
             })
-            .unwrap_or_default()
-            .into_iter()
-            .map(|hit| SearchHit {
-                paragraph: hit.paragraph,
-                start_offset: hit.start_offset,
-                end_offset: hit.end_offset,
-            })
+            .take(max_results)
             .collect()
     }
 
@@ -2665,29 +2664,32 @@ impl NativeDocument {
         if query.is_empty() {
             return Ok(0);
         }
-        // Counted before the edit: afterwards the old text is gone, and if the
-        // replacement contains the query, counting after would find the new
-        // occurrences instead.
-        // Every replacement leaves an executor entry. The interactive search
-        // limit must not truncate either the count or this undo group's size.
-        let hits = self.find_with_limit(query, false, usize::MAX);
-        if hits.is_empty() {
+        let mut hits = self.find_with_limit(query, false, usize::MAX);
+        // Text struck out as deleted is found, and stays deleted.
+        hits.retain(|hit| {
+            self.word_document
+                .has_text_to_edit(hit.paragraph, hit.start_offset..hit.end_offset)
+        });
+        let Some(first) = hits.iter().map(|hit| hit.paragraph).min() else {
             return Ok(0);
-        }
-        let first = hits.iter().map(|hit| hit.paragraph).min().unwrap_or(0);
-        self.apply_and_repaint_grouped(
-            first,
-            HeadlessCommand::ReplacePlaceholder {
-                placeholder: query.to_string(),
+        };
+        // Last first, so each replacement leaves the offsets of the ones
+        // before it as they were found.
+        let commands = hits
+            .iter()
+            .rev()
+            .map(|hit| HeadlessCommand::ReplaceRange {
+                start_paragraph: hit.paragraph,
+                start_offset: hit.start_offset,
+                end_paragraph: hit.paragraph,
+                end_offset: hit.end_offset,
                 text: replacement.to_string(),
-                max_replacements: None,
-            },
-            visible_end_page_1idx,
-            hits.len(),
-        )?;
-        // The edit can move text onto later pages, and the bounded repaint above
-        // only redraws as far as the caller can see. Everything after that is
-        // redrawn when it scrolls into view.
+            })
+            .collect();
+        // The edit can move text onto later pages, and this only redraws as
+        // far as the caller can see. Everything after that is redrawn when it
+        // scrolls into view.
+        self.apply_all_and_repaint(first, commands, visible_end_page_1idx)?;
         Ok(hits.len())
     }
 
@@ -3119,8 +3121,7 @@ impl NativeDocument {
         }
         let (start, end) = range.normalized();
         if start.paragraph == end.paragraph {
-            let text = self.paragraph_text(start.paragraph)?;
-            return Some(text.get(start.offset..end.offset)?.to_string());
+            return self.shown_text(start.paragraph, start.offset..end.offset);
         }
         let model_range = SelectionRange::new(
             self.word_document.rendered_to_model_text_position(start),
@@ -3145,20 +3146,22 @@ impl NativeDocument {
             return Some(parts.join("\n"));
         }
         let mut parts = Vec::new();
-        parts.push(
-            self.paragraph_text(start.paragraph)?
-                .get(start.offset..)?
-                .to_string(),
-        );
+        parts.push(self.shown_text(start.paragraph, start.offset..usize::MAX)?);
         for paragraph in (start.paragraph + 1)..end.paragraph {
-            parts.push(self.paragraph_text(paragraph).unwrap_or_default());
+            parts.push(
+                self.shown_text(paragraph, 0..usize::MAX)
+                    .unwrap_or_default(),
+            );
         }
-        parts.push(
-            self.paragraph_text(end.paragraph)?
-                .get(..end.offset)?
-                .to_string(),
-        );
+        parts.push(self.shown_text(end.paragraph, 0..end.offset)?);
         Some(parts.join("\n"))
+    }
+
+    /// The part of `paragraph`'s text at `range` that the view shows; an end
+    /// of `usize::MAX` is the paragraph's.
+    fn shown_text(&self, paragraph: usize, range: std::ops::Range<usize>) -> Option<String> {
+        self.word_document.paragraph(paragraph)?;
+        Some(self.searchable_text(paragraph).text_in(range))
     }
 
     /// The current selection as `(anchor, focus)`, or `None` when it is
@@ -3228,11 +3231,11 @@ impl NativeDocument {
         // A query has no error to report; on failure it answers from the
         // layout there is.
         let _ = self.ensure_layout_reaches(paragraph);
-        self.renderer.set_caret_affinity(affinity);
         let range = SelectionRange::collapsed(TextPosition::new(paragraph, offset));
         self.renderer.clear_cell_selection();
         self.selection = Some(range);
         self.renderer.set_selection_range(Some(range));
+        self.renderer.set_caret_affinity(affinity);
         self.renderer.caret_metrics().map(|metrics| CaretRect {
             x: metrics.x,
             document_y: metrics.absolute_top,
@@ -3247,10 +3250,13 @@ impl NativeDocument {
     pub fn position_rect(&mut self, paragraph: usize, offset: usize) -> Option<CaretRect> {
         let _ = self.ensure_layout_reaches(paragraph);
         let selection = self.renderer.selection_range();
+        let affinity = self.renderer.caret_affinity();
         self.renderer
             .set_selection_range(Some(SelectionRange::collapsed(TextPosition::new(
                 paragraph, offset,
             ))));
+        // A wrap is answered for the line it ends.
+        self.renderer.set_caret_affinity(CaretAffinity::Upstream);
         let rect = self.renderer.caret_metrics().map(|metrics| CaretRect {
             x: metrics.x,
             document_y: metrics.absolute_top,
@@ -3261,6 +3267,7 @@ impl NativeDocument {
         // paragraph contents. A geometry query must restore it exactly, not
         // clamp it and make the renderer disagree with the shell's selection.
         self.renderer.set_selection_range_for_render(selection);
+        self.renderer.set_caret_affinity(affinity);
         rect
     }
 
@@ -3445,6 +3452,13 @@ impl NativeDocument {
         count: usize,
         visible_end_page_1idx: usize,
     ) -> Result<Duration, String> {
+        // Past what the view hides beside the caret, to what it shows.
+        let TextPosition { paragraph, offset } = self.renderer.delete_origin(
+            &self.word_document,
+            TextPosition::new(paragraph, offset),
+            backwards,
+            &self.options,
+        );
         self.apply_and_repaint(
             paragraph,
             HeadlessCommand::DeleteText {
@@ -3635,7 +3649,11 @@ impl NativeDocument {
     /// the document is changed where it is, as `canvas_view` does. Letting go
     /// also forgets the paragraph hashes the renderer keys by address, which
     /// an edit in place would otherwise leave stale; the copy forgot them too.
-    fn edit_in_place<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
+    /// A failed edit leaves the document as the renderer laid it out.
+    fn edit_in_place<R, E>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
         debug_assert!(
             self.word_document.raw_document.is_some(),
             "an edit ran before ensure_roundtrip_xml"
@@ -3644,7 +3662,12 @@ impl NativeDocument {
         self.renderer.note_style_reference_edit();
         let result = edit(self);
         if let Some(document) = &self.word_document.document {
-            self.renderer.restore_document_cache(Rc::clone(document));
+            let document = Rc::clone(document);
+            if result.is_ok() {
+                self.renderer.restore_document_cache(document);
+            } else {
+                self.renderer.restore_document_cache_unchanged(document);
+            }
         }
         result
     }
@@ -3694,7 +3717,9 @@ impl NativeDocument {
         self.renderer.drop_document_cache();
         let built = self.word_document.ensure_roundtrip_xml();
         if let Some(document) = &self.word_document.document {
-            self.renderer.restore_document_cache(Rc::clone(document));
+            // Its text is as it was.
+            self.renderer
+                .restore_document_cache_unchanged(Rc::clone(document));
         }
         match built {
             Ok(true) => {
@@ -3880,35 +3905,33 @@ impl NativeDocument {
         command: HeadlessCommand,
         visible_end_page_1idx: usize,
     ) -> Result<Duration, String> {
-        self.apply_and_repaint_grouped(paragraph, command, visible_end_page_1idx, 1)
+        self.apply_all_and_repaint(paragraph, vec![command], visible_end_page_1idx)
     }
 
-    /// As [`Self::apply_and_repaint`], grouping a command's multiple executor
-    /// edits before they can evict older undo entries.
-    fn apply_and_repaint_grouped(
+    /// As [`Self::apply_and_repaint`], for commands that are one undo step.
+    fn apply_all_and_repaint(
         &mut self,
         paragraph: usize,
-        command: HeadlessCommand,
+        commands: Vec<HeadlessCommand>,
         visible_end_page_1idx: usize,
-        executor_steps: usize,
     ) -> Result<Duration, String> {
         self.ensure_roundtrip_xml()?;
         // IME updates replace the previous marked text in the same paragraph.
         // Capture the same reuse candidates as typing; the recorded command's
         // footprint below must still prove that no other paragraph/part changed.
-        let local_text_edit = match &command {
-            HeadlessCommand::InsertText { .. } => true,
+        let local_text_edit = match commands.as_slice() {
+            [HeadlessCommand::InsertText { .. }] => true,
             // Backspace and Delete within the paragraph; one that joins two
             // paragraphs fails the footprint check below.
-            HeadlessCommand::DeleteText {
+            [HeadlessCommand::DeleteText {
                 paragraph: deleted_in,
                 ..
-            } => *deleted_in == paragraph,
-            HeadlessCommand::ReplaceRange {
+            }] => *deleted_in == paragraph,
+            [HeadlessCommand::ReplaceRange {
                 start_paragraph,
                 end_paragraph,
                 ..
-            } => *start_paragraph == paragraph && *end_paragraph == paragraph,
+            }] => *start_paragraph == paragraph && *end_paragraph == paragraph,
             _ => false,
         };
         let old_height = local_text_edit
@@ -3924,7 +3947,7 @@ impl NativeDocument {
         });
         let recorded = self.executor.history_revision();
         let before = self.selection;
-        let group_commands = executor_steps > 1;
+        let group_commands = commands.len() > 1;
         // Through the executor so the edit lands on the undo stack. The plain
         // apply does the same edit without recording anything.
         let after = self.edit_in_place(|this| {
@@ -3935,9 +3958,7 @@ impl NativeDocument {
                 &mut this.word_document,
                 &mut this.executor,
                 this.selection.take(),
-                &HeadlessEditRequest {
-                    commands: vec![command],
-                },
+                &HeadlessEditRequest { commands },
             );
             if group_commands {
                 match result {
@@ -4001,7 +4022,7 @@ impl NativeDocument {
         // Use the same geometry-checked reuse as browser typing. The recorded
         // command must prove it only touched this paragraph: InsertText can
         // instead invoke a content-control or form-field action.
-        let single_paragraph_edit = executor_steps == 1
+        let single_paragraph_edit = !group_commands
             && self.executor.history_revision() != recorded
             && self.executor.next_undo_render_footprint()
                 == Some(HistoryRenderFootprint::SingleParagraph { index: paragraph });

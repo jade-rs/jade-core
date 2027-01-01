@@ -328,6 +328,22 @@ impl WordDocument {
             .collect()
     }
 
+    /// Runs `edit`, a formatting change that is part of another edit, and
+    /// records what it changes while changes are recorded.
+    // The renderer-free document crate has no caller.
+    #[allow(dead_code)]
+    pub(crate) fn recording_paragraph_formats(&mut self, edit: impl FnOnce(&mut Self)) {
+        let before = self.revision_session().map(|_| self.paragraph_formats());
+        edit(self);
+        if let Some((before, session)) = before.zip(self.recording_revision_session()) {
+            self.track_paragraph_format_changes(
+                before,
+                session.author.as_deref(),
+                session.date.as_deref(),
+            );
+        }
+    }
+
     /// After a formatting command with changes tracked: each paragraph whose
     /// `w:pPr` it changed keeps what it was in a `w:pPrChange` (one already
     /// there keeps the first). Returns the records put in, for undo.

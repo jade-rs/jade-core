@@ -4,6 +4,7 @@
 
 use super::word_models::{from_js, to_js};
 use super::*;
+use crate::document::SeqNumberFormat;
 use crate::word::references::captions::{WordCaptions, CHAPTER_SEPARATORS};
 use crate::word::references::navigation::WordNavigation;
 use crate::word::references::notes::WordNotes;
@@ -25,6 +26,9 @@ struct CaptionJs {
     chapter_level: Option<u8>,
     /// 区切り文字: `-`, `.`, `:`, `—` or `–`.
     separator: Option<String>,
+    /// 番号書式: `decimal`, `lowerLetter`, `upperLetter`, `lowerRoman` or
+    /// `upperRoman`.
+    number_format: Option<String>,
 }
 
 /// 表スタイルのオプション; a field left out stays.
@@ -203,6 +207,18 @@ impl OffscreenDocumentView {
                     .ok_or_else(|| JsValue::from_str(&format!("unknown separator {value}")))?,
             ),
         };
+        let format = match caption.number_format.as_deref() {
+            None | Some("decimal") => SeqNumberFormat::Arabic,
+            Some("lowerLetter") => SeqNumberFormat::LowerAlphabetic,
+            Some("upperLetter") => SeqNumberFormat::UpperAlphabetic,
+            Some("lowerRoman") => SeqNumberFormat::LowerRoman,
+            Some("upperRoman") => SeqNumberFormat::UpperRoman,
+            Some(other) => {
+                return Err(JsValue::from_str(&format!(
+                    "unknown caption number format {other}"
+                )))
+            }
+        };
         let anchor = self.current_selection().focus.paragraph;
         self.run_word_session("word_insert_caption", move |session| {
             let mut dialog = session.caption_dialog(&[]);
@@ -213,6 +229,7 @@ impl OffscreenDocumentView {
             if let Some(exclude) = caption.exclude_label {
                 dialog.exclude_label = exclude;
             }
+            dialog.format = format;
             dialog.chapter = caption.chapter;
             if let Some(level) = caption.chapter_level {
                 dialog.chapter_level = level.clamp(1, 9);
@@ -227,7 +244,8 @@ impl OffscreenDocumentView {
     }
 
     /// 脚注と文末脚注 ▸ 境界線 and 継続境界線 for `kind` (`footnote` or
-    /// `endnote`): whether their separator rules are drawn.
+    /// `endnote`): whether their separator rules are drawn. A document has
+    /// one of each; no section has its own.
     #[wasm_bindgen(js_name = setNoteSeparators)]
     pub fn set_note_separators(
         &self,
@@ -241,27 +259,27 @@ impl OffscreenDocumentView {
             other => return Err(JsValue::from_str(&format!("unknown note kind {other}"))),
         };
         self.run_word_session("word_note_separators", move |session| {
-            let mut dialog = session.note_dialog(kind);
-            dialog.separator = separator;
-            dialog.continuation_separator = continuation;
-            session.apply_note_dialog(&dialog)
+            WordNotes::set_note_separators(session, kind, separator, continuation)
         })
     }
 
-    /// 脚注の配置: the caret's section's footnotes at the bottom of the page
-    /// (`false`, ページの最後) or right after the text (`true`, 文字列の直後),
-    /// one undo step.
+    /// 脚注の配置: the footnotes of `section` (from 0; the caret's when left
+    /// out) at the bottom of the page (`false`, ページの最後) or right after
+    /// the text (`true`, 文字列の直後), one undo step.
     #[wasm_bindgen(js_name = setFootnoteBeneathText)]
-    pub fn set_footnote_beneath_text(&self, beneath: bool) -> Result<JsValue, JsValue> {
+    pub fn set_footnote_beneath_text(
+        &self,
+        beneath: bool,
+        section: Option<usize>,
+    ) -> Result<JsValue, JsValue> {
         use crate::word::references::notes::FootnotePlace;
         self.run_word_session("word_footnote_place", move |session| {
-            let mut dialog = session.note_dialog(NoteKind::Footnote);
-            dialog.footnote_place = if beneath {
+            let place = if beneath {
                 FootnotePlace::BeneathText
             } else {
                 FootnotePlace::PageBottom
             };
-            session.apply_note_dialog(&dialog)
+            session.set_footnote_place(place, section)
         })
     }
 
@@ -325,45 +343,32 @@ impl OffscreenDocumentView {
     /// selection, the selection is replaced as usual. One undo step.
     #[wasm_bindgen(js_name = insertTextOvertype)]
     pub fn insert_text_overtype(&self, text: String) -> Result<JsValue, JsValue> {
+        if self.edits_header_footer() {
+            return self.run_hf_session("insert_text_overtype", |session| {
+                let selection = session.selection_range().ok_or("no caret")?;
+                let shown = session.shown_text(selection.normalized().0.paragraph);
+                let command = overtype_command(&shown, selection, text);
+                session.apply_command(command, false)
+            });
+        }
         let selection = self.current_selection();
-        let (start, end) = selection.normalized();
-        let end_offset = if selection.is_collapsed() {
+        let start = selection.normalized().0;
+        let command = {
             let state = self.state.borrow();
-            let paragraph_text: String = state
+            let document = state
                 .word_doc
                 .as_ref()
-                .and_then(|document| document.paragraph(start.paragraph))
-                .map(|paragraph| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
-                .unwrap_or_default();
-            let rest = paragraph_text.get(start.offset..).unwrap_or("");
-            start.offset
-                + rest
-                    .char_indices()
-                    .nth(text.chars().count())
-                    .map_or(rest.len(), |(at, _)| at)
-        } else {
-            end.offset
+                .ok_or_else(|| JsValue::from_str("No document loaded"))?;
+            let renderer = self.renderer.borrow();
+            let shown = renderer.shown_text(document, start.paragraph, &state.options);
+            overtype_command(&shown, selection, text)
         };
-        let end_paragraph = if selection.is_collapsed() {
-            start.paragraph
-        } else {
-            end.paragraph
-        };
-        let caret = TextPosition::new(start.paragraph, start.offset + text.len());
         self.apply_paragraph_style_headless_many_with(
-            move |_, _| {
-                vec![HeadlessCommand::ReplaceRange {
-                    start_paragraph: start.paragraph,
-                    start_offset: start.offset,
-                    end_paragraph,
-                    end_offset,
-                    text,
-                }]
-            },
+            move |_, _| vec![command],
             HeadlessApplyOverrides {
                 dirty_from: Some(start.paragraph),
                 dirty_to: None,
-                selection_after: Some(Box::new(move |_| Some(SelectionRange::collapsed(caret)))),
+                selection_after: Some(Box::new(|_| None)),
             },
         )
     }
@@ -595,5 +600,32 @@ impl OffscreenDocumentView {
         self.run_word_session("word_update_authorities", move |session| {
             session.update_tables_of_authorities()
         })
+    }
+}
+
+/// Types `text` over as many characters after the caret, or over the
+/// selection.
+fn overtype_command(
+    shown: &crate::word::ShownText,
+    selection: SelectionRange,
+    text: String,
+) -> HeadlessCommand {
+    let (start, end) = selection.normalized();
+    let end = if selection.is_collapsed() {
+        // The characters after the caret that the view shows: hidden text
+        // between them stays, and none count for one typed.
+        TextPosition::new(
+            start.paragraph,
+            shown.after(start.offset, text.chars().count()),
+        )
+    } else {
+        end
+    };
+    HeadlessCommand::ReplaceRange {
+        start_paragraph: start.paragraph,
+        start_offset: start.offset,
+        end_paragraph: end.paragraph,
+        end_offset: end.offset,
+        text,
     }
 }

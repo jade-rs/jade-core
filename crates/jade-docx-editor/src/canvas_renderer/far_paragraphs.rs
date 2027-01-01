@@ -44,6 +44,8 @@ pub(super) struct FarParagraph {
     pub(super) numbering_region: Option<Box<NumberingDebugInfo>>,
     pub(super) text: String,
     pub(super) lines: Vec<SelectionLineLayout>,
+    /// What the view leaves out of the text.
+    pub(super) hidden: Vec<HiddenText>,
 }
 
 /// The last two placements of each paragraph, the latest first.
@@ -224,6 +226,7 @@ where
                 &far.lines,
                 0.0,
             );
+        self.selection.set_hidden_text(paragraph_index, &far.hidden);
         if !far.lines.is_empty() {
             self.note_mid_page_section_line(self.active_section_index);
         }
@@ -320,8 +323,9 @@ where
                 .filter(|region| region.paragraph == paragraph_index)
                 .cloned()
                 .map(Box::new),
-            text: placed.text.clone(),
+            text: placed.text.to_string(),
             lines: placed.lines.clone(),
+            hidden: placed.hidden_text().to_vec(),
         };
         self.far_paragraphs.insert(paragraph_index, far);
     }

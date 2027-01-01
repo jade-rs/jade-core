@@ -89,7 +89,7 @@ pub struct MathElement {
 }
 
 /// ブロック数式 (`m:oMathPara`) を表す。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MathParagraph {
     /// `m:oMathPara` 全体の生 XML。
     pub raw_omml: String,

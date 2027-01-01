@@ -9,7 +9,7 @@
 
 use crate::commands::snapshot_edit::{EditScope, SnapshotEditCommand};
 pub use crate::word_document::AltText;
-use crate::word_document::{FloatingObjectKind, FloatingObjectTarget, WordDocument};
+use crate::word_document::{FloatingObjectKind, FloatingObjectTarget};
 use jade_docx_headless_api::{HeadlessCommand, HeadlessQuery, HeadlessQueryResult};
 
 use crate::commands::format_image::ImageLayoutPreset;
@@ -199,11 +199,6 @@ fn highlight_color(name: &str) -> Option<&'static str> {
     })
 }
 
-fn paragraph_text(document: &WordDocument, index: usize) -> Option<String> {
-    let paragraph = document.paragraph(index)?;
-    Some(paragraph.runs.iter().map(|run| run.text.as_str()).collect())
-}
-
 /// The accessibility checker and the 代替テキスト edit, for every session.
 pub trait WordAccessibility: WordSession {
     /// The 代替テキスト of a picture or shape.
@@ -244,7 +239,7 @@ pub trait WordAccessibility: WordSession {
             let Some(paragraph) = document.paragraph(index) else {
                 continue;
             };
-            let text = paragraph_text(document, index).unwrap_or_default();
+            let text = document.rendered_paragraph_text(index);
             if let Some(&level) = headings.get(&index) {
                 if let Some(from) = previous_heading.filter(|&from| level > from + 1) {
                     issues.push(A11yIssue {
@@ -262,12 +257,11 @@ pub trait WordAccessibility: WordSession {
                 .as_ref()
                 .and_then(|properties| properties.shading.as_ref())
                 .and_then(|shading| shading.resolved_background_color());
-            let mut offset = 0usize;
+            let ranges = document.rendered_run_ranges(index);
             let mut link: Option<(usize, usize, Option<String>)> = None;
             let mut contrast_reported = false;
             for (run_index, run) in paragraph.runs.iter().enumerate() {
-                let (start, end) = (offset, offset + run.text.len());
-                offset = end;
+                let (start, end) = (ranges[run_index].start, ranges[run_index].end);
                 let object = |kind| FloatingObjectTarget {
                     paragraph_index: index,
                     run_index,

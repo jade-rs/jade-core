@@ -3,12 +3,18 @@
 //! links — the 図表目次 for a caption label, the 手動作成目次 to type over,
 //! and 目次の更新 of the whole table or its page numbers only.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use crate::document::{RunFieldKind, TocOptions};
+use jade_selection::{SelectionRange, TextPosition};
 
 use super::edit_document;
+use crate::commands::document_edit::DocumentEditCommand;
+use crate::commands::Command;
+use crate::document::{RunFieldKind, TocOptions};
 use crate::word::{WordFormatting, WordSession};
+use crate::word_document::{BuiltInToc, FieldBlock, WordDocument};
 
 /// タブ リーダー.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,15 +187,21 @@ pub fn is_table_of_figures(instruction: &str) -> bool {
 pub trait WordToc: WordSession {
     /// The table of contents (or figures) a paragraph is in, by its order.
     fn toc_at(&self, paragraph: usize) -> Option<usize> {
-        self.word_document()
-            .tables_of_contents()
-            .iter()
-            .position(|block| (block.start..=block.end).contains(&paragraph))
+        self.word_document().table_of_contents_at(paragraph)
     }
 
-    /// The table 目次の更新 updates: the one at the caret, else the first.
+    /// The table 目次の更新 updates: the one at the caret, else the first. A
+    /// 手動作成目次 has nothing to update, and the caret in one names no
+    /// other table.
     fn toc_to_update(&self) -> Option<usize> {
         let caret = self.selection_range().map(|range| range.focus.paragraph);
+        if caret.is_some_and(|paragraph| {
+            self.word_document()
+                .manual_table_of_contents_at(paragraph)
+                .is_some()
+        }) {
+            return None;
+        }
         caret
             .and_then(|paragraph| self.toc_at(paragraph))
             .or_else(|| (!self.word_document().tables_of_contents().is_empty()).then_some(0))
@@ -271,89 +283,86 @@ pub trait WordToc: WordSession {
         dialog
     }
 
-    /// OK: the table built as the dialog says, after the caret's paragraph
-    /// or over the table it was opened on — one undo step.
-    ///
-    /// As 目次の更新 does, the session lays the document out through its
-    /// end first and the entries get the number their heading's page
-    /// displays at that layout (with its known limit: the pages are those
-    /// from before the table went in). A session without page labels keeps
-    /// the generated placeholders.
+    /// OK: the table built as the dialog says, at the caret or over the
+    /// table it was opened on — one undo step ([`Self::build_toc`]).
     fn apply_toc_dialog(&mut self, dialog: &TocDialog) -> Result<(), String> {
-        let after = self
-            .selection_range()
-            .map(|range| range.normalized().0.paragraph)
-            .unwrap_or(0);
         self.build_toc(
             "table_of_contents",
             dialog.replacing,
-            after,
             dialog.options(),
             dialog.leader.token().to_string(),
         )
+        .map(|_| ())
     }
 
-    /// A table of contents built from `options` with `leader`'s tabs:
-    /// over the `replacing`-th table, or after paragraph `after` — one undo
-    /// step named `name`. The session lays the document out through its end
-    /// first, and the entries get the number their heading's page displays
-    /// at that layout; one whose page it did not reach keeps the number it
-    /// had (a new table's, the generated placeholder). A session without
-    /// page labels keeps the generated placeholders.
+    /// Where 参考資料 puts what it inserts: the start of the selection.
+    fn toc_insertion_point(&self) -> TextPosition {
+        self.selection_range()
+            .map_or(TextPosition::new(0, 0), |range| range.normalized().0)
+    }
+
+    /// A table of contents built from `options` with `leader`'s tabs: over
+    /// the `replacing`-th table, or at the caret, which then goes after it
+    /// — one undo step named `name`. Returns the table's order.
     ///
-    /// Known limit, as [`Self::update_toc`]'s: the pages are those from
-    /// before the table went in.
+    /// The entries get the number their heading's page displays with the
+    /// table in, as Word writes it: the session lays the document out
+    /// through its end, and again with the table
+    /// ([`Self::settle_toc_page_numbers`]). An entry whose page the layout
+    /// did not reach keeps the number it had (a new table's, the generated
+    /// placeholder), as do all in a session without page labels.
     fn build_toc(
         &mut self,
         name: &'static str,
         replacing: Option<usize>,
-        after: usize,
         options: TocOptions,
         leader: String,
-    ) -> Result<(), String> {
-        let after = after.min(self.word_document().paragraph_count().saturating_sub(1));
-        self.complete_layout();
-        let labels = self.has_page_labels().then(|| self.paragraph_page_labels());
-        let removed = replacing
-            .and_then(|index| {
-                self.word_document()
-                    .tables_of_contents()
-                    .into_iter()
-                    .nth(index)
-            })
-            .map_or(0, |block| block.end + 1 - block.start);
-        edit_document(self, name, true, move |document, _| {
-            let (index, previous) = match replacing {
-                Some(index) => {
-                    let previous = if labels.is_some() {
-                        toc_page_results_at(document, index)
-                    } else {
-                        HashMap::new()
-                    };
-                    document.replace_table_of_contents(index, &options, &leader)?;
-                    (Some(index), previous)
-                }
-                None => {
-                    let count = document.tables_of_contents().len();
-                    document.insert_table_of_contents_with_leader(after, &options, &leader)?;
-                    // The new table, when it is a block of its own right
-                    // after the caret's paragraph. Inserted inside another
-                    // table (the caret in a table of figures), it is nested
-                    // in that one's field, and no table is relabelled.
-                    let tables = document.tables_of_contents();
-                    let index = (tables.len() == count + 1)
-                        .then(|| tables.iter().position(|block| block.start == after + 1))
-                        .flatten();
-                    (index, HashMap::new())
-                }
-            };
-            if let (Some(labels), Some(index)) = (&labels, index) {
-                label_rebuilt_toc(document, index, removed, &previous, |paragraph| {
-                    labels.get(&paragraph).cloned()
+    ) -> Result<Option<usize>, String> {
+        let at = self.toc_insertion_point();
+        self.edit_toc(name, move |document, selection| match replacing {
+            Some(index) => {
+                keep_selection_beside(document, selection, index, |document| {
+                    document.replace_table_of_contents(index, &options, &leader)
                 })?;
+                Ok(Some(index))
             }
-            Ok(())
+            None => {
+                let (_, caret) = document.insert_table_of_contents_at(at, &options, &leader)?;
+                *selection = Some(caret);
+                Ok(inserted_before(document, caret))
+            }
         })
+    }
+
+    /// The 目次 gallery: 自動作成の目次 or 手動作成目次 at the caret, or in
+    /// the place of the gallery table the document has. One undo step, with
+    /// the page numbers [`Self::build_toc`] gives. Returns the table's
+    /// order; `None` for a 手動作成目次, which is no field.
+    fn insert_built_in_toc(&mut self, kind: BuiltInToc) -> Result<Option<usize>, String> {
+        let at = self.toc_insertion_point();
+        self.edit_toc("insert_table_of_contents", move |document, selection| {
+            let caret = document.insert_built_in_table_of_contents(at, kind)?;
+            *selection = Some(caret);
+            Ok(match kind {
+                BuiltInToc::Manual => None,
+                BuiltInToc::Automatic1 | BuiltInToc::Automatic2 => inserted_before(document, caret),
+            })
+        })
+    }
+
+    /// 目次の削除: the `index`-th table, or the one at the caret, else the
+    /// first, with its content control and heading. One undo step.
+    fn remove_toc(&mut self, index: Option<usize>) -> Result<(), String> {
+        let at = self.toc_insertion_point();
+        edit_document(
+            self,
+            "remove_table_of_contents",
+            false,
+            move |document, selection| {
+                *selection = Some(document.remove_table_of_contents(index, at)?);
+                Ok(())
+            },
+        )
     }
 
     /// 目次の更新: the table at the caret (or the first) made again, or —
@@ -361,80 +370,149 @@ pub trait WordToc: WordSession {
     /// entries left as they are. One undo step.
     ///
     /// The session lays the document out through its end first
-    /// ([`WordSession::complete_layout`]). Returns how many entries were
+    /// ([`WordSession::complete_layout`]), and again with the table made
+    /// ([`Self::settle_toc_page_numbers`]). Returns how many entries were
     /// left without a page number because their page was still not laid
     /// out (a session that cannot complete its layout): an update that
     /// wrote every number returns 0.
     fn update_toc(&mut self, page_numbers_only: bool) -> Result<usize, String> {
         let index = self
             .toc_to_update()
-            .ok_or_else(|| "更新する目次がありません".to_string())?;
+            .ok_or_else(|| nothing_to_update(self.word_document()).to_string())?;
         self.update_toc_at(index, page_numbers_only)
     }
 
     /// [`Self::update_toc`] of the `index`-th table of contents (tables of
-    /// figures among them).
+    /// figures among them). A locked one is an error either way.
     fn update_toc_at(&mut self, index: usize, page_numbers_only: bool) -> Result<usize, String> {
-        if index >= self.word_document().tables_of_contents().len() {
-            return Err("更新する目次がありません".to_string());
+        let document = self.word_document();
+        let block = document
+            .tables_of_contents()
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| nothing_to_update(document).to_string())?;
+        if document.is_field_block_locked(&block) {
+            return Err("the table of contents is locked".to_string());
+        }
+        if !page_numbers_only {
+            let (_, left) =
+                self.edit_toc_counting("update_table_of_contents", move |document, selection| {
+                    keep_selection_beside(document, selection, index, |document| {
+                        document.update_table_of_contents_at(index)
+                    })?;
+                    Ok(Some(index))
+                })?;
+            return Ok(left);
         }
         self.complete_layout();
-        let labelled = self.has_page_labels();
-        if !page_numbers_only {
-            // The rebuilt entries' PAGEREFs get the number their heading's
-            // page displays at the last layout, as Word writes it. A
-            // session without that layout keeps the generated "1"
-            // placeholders, which the renderer resolves on screen.
-            //
-            // Known limit: the session cannot lay the rebuilt document out
-            // again inside this edit, so these are the pages from before
-            // the rebuild. When the table's new length moves headings to
-            // other pages, the numbers are stale until the next update of
-            // page numbers (Word lays out again first).
-            let labels = if labelled {
-                self.paragraph_page_labels()
-            } else {
-                HashMap::new()
+        let (pages, skipped) = self.toc_page_numbers(index);
+        edit_document(self, "update_page_numbers", true, move |document, _| {
+            document.refresh_toc_page_numbers(index, &pages).map(|_| ())
+        })?;
+        Ok(skipped)
+    }
+
+    /// Runs an edit that makes a table of contents, and returns the table's
+    /// order as the edit gives it. Its entries are numbered from the layout
+    /// as it was, then settled.
+    fn edit_toc(
+        &mut self,
+        name: &'static str,
+        edit: impl Fn(&mut WordDocument, &mut Option<SelectionRange>) -> Result<Option<usize>, String>
+            + 'static,
+    ) -> Result<Option<usize>, String> {
+        self.edit_toc_counting(name, edit).map(|(index, _)| index)
+    }
+
+    /// [`Self::edit_toc`], with how many entries no layout gave a number.
+    fn edit_toc_counting(
+        &mut self,
+        name: &'static str,
+        edit: impl Fn(&mut WordDocument, &mut Option<SelectionRange>) -> Result<Option<usize>, String>
+            + 'static,
+    ) -> Result<(Option<usize>, usize), String> {
+        self.complete_layout();
+        let labels = self.has_page_labels().then(|| self.paragraph_page_labels());
+        let made = Rc::new(Cell::new((None, 0)));
+        let sink = Rc::clone(&made);
+        edit_document(self, name, false, move |document, selection| {
+            let paragraphs = document.paragraph_count();
+            let previous: Vec<_> = match &labels {
+                Some(_) => (0..document.tables_of_contents().len())
+                    .map(|index| toc_page_results_at(document, index))
+                    .collect(),
+                None => Vec::new(),
             };
-            let before = self.word_document().tables_of_contents()[index].clone();
-            let skipped = std::rc::Rc::new(std::cell::Cell::new(0));
-            let counted = std::rc::Rc::clone(&skipped);
-            edit_document(
-                self,
-                "update_table_of_contents",
-                true,
-                move |document, _| {
-                    let previous = if labelled {
-                        toc_page_results_at(document, index)
-                    } else {
-                        HashMap::new()
-                    };
-                    document.update_table_of_contents_at(index)?;
-                    counted.set(0);
-                    if !labelled {
-                        return Ok(());
-                    }
-                    let (left, _) = label_rebuilt_toc(
-                        document,
-                        index,
-                        before.end + 1 - before.start,
-                        &previous,
-                        |paragraph| labels.get(&paragraph).cloned(),
-                    )?;
-                    counted.set(left);
-                    Ok(())
-                },
-            )?;
-            return Ok(skipped.get());
+            let index = edit(document, selection)?;
+            sink.set((index, 0));
+            if let (Some(labels), Some(index)) = (&labels, index) {
+                let previous = previous.into_iter().nth(index).unwrap_or_default();
+                let added = document.paragraph_count() as isize - paragraphs as isize;
+                let (left, _) =
+                    label_rebuilt_toc(document, index, added, &previous, |paragraph| {
+                        labels.get(&paragraph).cloned()
+                    })?;
+                sink.set((Some(index), left));
+            }
+            Ok(())
+        })?;
+        let (index, mut left) = made.get();
+        if let Some(index) = index {
+            if self.settle_toc_page_numbers(&[index])? {
+                left = self.toc_page_numbers(index).1;
+            }
         }
-        // Each entry's bookmark, and the number the page its paragraph is on
-        // now displays (its section's restart and format, as Word writes;
-        // the physical page without a layout's labels). An entry on a page
-        // the layout did not reach is left as it is.
+        Ok((index, left))
+    }
+
+    /// Brings tables' page numbers to the layout the document has with the
+    /// tables in it: their own length can move the headings to other pages.
+    /// Part of the undo step before it. Returns whether the session could:
+    /// one that cannot lay out after an edit
+    /// ([`WordSession::lay_out_edit`]) leaves them.
+    fn settle_toc_page_numbers(&mut self, tables: &[usize]) -> Result<bool, String> {
+        // New numbers can only move lines when one gets wider, so the
+        // second layout is nearly always the last.
+        for _ in 0..MAX_TOC_PASSES {
+            if !self.lay_out_edit() {
+                return Ok(false);
+            }
+            let stale: Vec<_> = tables
+                .iter()
+                .map(|&index| (index, self.stale_toc_page_numbers(index)))
+                .filter(|(_, pages)| !pages.is_empty())
+                .collect();
+            if stale.is_empty() {
+                break;
+            }
+            self.extend_last_edit(refresh_page_numbers(stale))?;
+        }
+        Ok(true)
+    }
+
+    /// The numbers of a table that differ from what the last layout shows.
+    fn stale_toc_page_numbers(&self, index: usize) -> HashMap<String, String> {
+        if !self.has_page_labels() {
+            return HashMap::new();
+        }
+        let shown = toc_page_results_at(self.word_document(), index);
+        let mut pages = self.toc_page_numbers(index).0;
+        pages.retain(|name, page| shown.get(name) != Some(page));
+        pages
+    }
+
+    /// The number each entry of a table refers to, by its bookmark: what
+    /// the page its paragraph is on now displays (its section's restart and
+    /// format, as Word writes; the physical page without a layout's labels).
+    /// With it, how many entries are on a page the layout did not reach.
+    fn toc_page_numbers(&self, index: usize) -> (HashMap<String, String>, usize) {
         let document = self.word_document();
-        let block = document.tables_of_contents()[index].clone();
+        let labelled = self.has_page_labels();
         let mut skipped = 0;
         let mut pages = HashMap::new();
+        let Some(block) = document.tables_of_contents().into_iter().nth(index) else {
+            return (pages, skipped);
+        };
         for (name, paragraph) in toc_page_references(document, &block) {
             let label = match self.paragraph_page(paragraph) {
                 Some(page) => match self.page_label(page) {
@@ -452,10 +530,7 @@ pub trait WordToc: WordSession {
                 None => {}
             }
         }
-        edit_document(self, "update_page_numbers", true, move |document, _| {
-            document.refresh_toc_page_numbers(index, &pages).map(|_| ())
-        })?;
-        Ok(skipped)
+        (pages, skipped)
     }
 
     /// The label of the page each laid-out paragraph starts on, by
@@ -474,73 +549,113 @@ pub trait WordToc: WordSession {
             .collect()
     }
 
-    /// 手動作成目次: a 目次 heading and a line per level to type over.
+    /// 手動作成目次: a 目次 heading and lines to type over.
     fn insert_manual_toc(&mut self) -> Result<(), String> {
-        let after = self
-            .selection_range()
-            .map(|range| range.normalized().0.paragraph)
-            .unwrap_or(0);
-        let lines = vec![
-            (
-                1,
-                "章のタイトルを入力してください (レベル 1)".to_string(),
-                "1".to_string(),
-            ),
-            (
-                2,
-                "章のタイトルを入力してください (レベル 2)".to_string(),
-                "2".to_string(),
-            ),
-            (
-                3,
-                "章のタイトルを入力してください (レベル 3)".to_string(),
-                "3".to_string(),
-            ),
-        ];
-        edit_document(
-            self,
-            "manual_table_of_contents",
-            false,
-            move |document, selection| {
-                *selection =
-                    Some(document.insert_manual_table_of_contents(after, "目次", &lines, "dot")?);
-                Ok(())
-            },
-        )
+        self.insert_built_in_toc(BuiltInToc::Manual).map(|_| ())
     }
 }
 
 impl<T: WordSession + ?Sized> WordToc for T {}
 
-/// Where a paragraph of the document after a table of contents was
-/// rebuilt (or inserted) as `after` was at the last layout: the table's
-/// own paragraphs are new (`None`), those after it moved by the change in
-/// its length (`removed` paragraphs it had before; 0 for a new table).
+/// Layouts a table's page numbers may take to settle.
+pub(crate) const MAX_TOC_PASSES: usize = 3;
+
+/// Writes page numbers (bookmark → page) into tables of contents, by their
+/// order.
+pub(crate) fn refresh_page_numbers(
+    tables: Vec<(usize, HashMap<String, String>)>,
+) -> Box<dyn Command> {
+    Box::new(DocumentEditCommand::new(
+        "update_page_numbers",
+        Box::new(move |document, _| {
+            for (index, pages) in &tables {
+                document.refresh_toc_page_numbers(*index, pages)?;
+            }
+            Ok(())
+        }),
+    ))
+}
+
+/// Why there is no table to update.
+pub(crate) fn nothing_to_update(document: &WordDocument) -> &'static str {
+    if document.manual_tables_of_contents().is_empty() {
+        "更新する目次がありません"
+    } else {
+        "手動作成目次は更新できません"
+    }
+}
+
+/// The table just inserted before `caret`: the last one that ends above it.
+fn inserted_before(document: &WordDocument, caret: SelectionRange) -> Option<usize> {
+    let caret = caret.focus.paragraph;
+    document
+        .tables_of_contents()
+        .iter()
+        .rposition(|block| block.end < caret || block.end == caret && block.start < caret)
+}
+
+/// Keeps a selection where it was around the `index`-th table while `make`
+/// makes it again with another number of lines: one after the table moves
+/// along, one in its lines goes to its start.
+fn keep_selection_beside(
+    document: &mut WordDocument,
+    selection: &mut Option<SelectionRange>,
+    index: usize,
+    make: impl FnOnce(&mut WordDocument) -> Result<usize, String>,
+) -> Result<(), String> {
+    let block = |document: &WordDocument| document.tables_of_contents().into_iter().nth(index);
+    let before = block(document);
+    let inside = |position: TextPosition| {
+        before
+            .as_ref()
+            .is_some_and(|block| position.paragraph >= block.start)
+            && document.table_of_contents_at(position.paragraph) == Some(index)
+    };
+    let moved = selection.map(|range| (inside(range.anchor), inside(range.focus)));
+    make(document)?;
+    if let (Some(range), Some((anchor, focus)), Some(before), Some(after)) =
+        (selection, moved, before, block(document))
+    {
+        for (position, inside) in [(&mut range.anchor, anchor), (&mut range.focus, focus)] {
+            if inside {
+                *position = TextPosition::new(after.start, 0);
+            } else if position.paragraph >= before.end {
+                position.paragraph = position.paragraph - before.end + after.end;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where a paragraph after a table of contents was made or put in was at the
+/// last layout: the table's own lines are new (`None`), and what follows
+/// them moved by the paragraphs the edit `added`. The table's last
+/// paragraph can be the document's own, holding the field's end alone.
 pub(crate) fn paragraph_before_rebuild(
     paragraph: usize,
-    after: &crate::word_document::FieldBlock,
-    removed: usize,
+    after: &FieldBlock,
+    added: isize,
 ) -> Option<usize> {
     if paragraph < after.start {
         Some(paragraph)
-    } else if paragraph > after.end {
-        Some(paragraph - (after.end + 1 - after.start) + removed)
+    } else if paragraph >= after.end {
+        paragraph.checked_add_signed(-added)
     } else {
         None
     }
 }
 
-/// Writes the page numbers of the `index`-th table of contents, just
-/// rebuilt or inserted over `removed` paragraphs, from `label_of`: the
+/// Writes the page numbers of the `index`-th table of contents, just made
+/// or put in by an edit that `added` paragraphs, from `label_of`: the
 /// label, at the last layout, of the page a paragraph (in that layout's
 /// numbering) starts on. An entry without a label (a page the layout did
 /// not reach) gets its number from `previous` (bookmark → the result the
 /// table had, [`toc_page_results_at`]), or stays as generated. Returns
 /// how many entries had no label, and how many numbers it changed.
 pub(crate) fn label_rebuilt_toc(
-    document: &mut crate::word_document::WordDocument,
+    document: &mut WordDocument,
     index: usize,
-    removed: usize,
+    added: isize,
     previous: &HashMap<String, String>,
     label_of: impl Fn(usize) -> Option<String>,
 ) -> Result<(usize, usize), String> {
@@ -552,7 +667,7 @@ pub(crate) fn label_rebuilt_toc(
     let mut left = 0;
     let mut pages = HashMap::new();
     for (name, paragraph) in toc_page_references(document, &after) {
-        match paragraph_before_rebuild(paragraph, &after, removed).and_then(&label_of) {
+        match paragraph_before_rebuild(paragraph, &after, added).and_then(&label_of) {
             Some(label) => {
                 pages.insert(name, label);
             }
@@ -571,7 +686,7 @@ pub(crate) fn label_rebuilt_toc(
 /// The page numbers the `index`-th table of contents shows now, by its
 /// entries' bookmarks: each page-number PAGEREF's result (not `\p`'s).
 pub(crate) fn toc_page_results_at(
-    document: &crate::word_document::WordDocument,
+    document: &WordDocument,
     index: usize,
 ) -> HashMap<String, String> {
     let mut results: HashMap<String, String> = HashMap::new();
@@ -600,11 +715,7 @@ pub(crate) fn toc_page_results_at(
                 continue;
             };
             let key = (name.clone(), field.source_field_id);
-            let text = if run.text.is_empty() {
-                field.cached_text.clone().unwrap_or_default()
-            } else {
-                run.text.clone()
-            };
+            let text = run.saved_result().to_string();
             if current.as_ref() == Some(&key) {
                 if let Some(result) = results.get_mut(name) {
                     result.push_str(&text);
@@ -620,11 +731,12 @@ pub(crate) fn toc_page_results_at(
 
 /// The table's page-number PAGEREFs (not `\p`, which keeps its saved
 /// relative text) and the paragraph each one's bookmark starts in.
-fn toc_page_references(
-    document: &crate::word_document::WordDocument,
-    block: &crate::word_document::FieldBlock,
-) -> Vec<(String, usize)> {
-    let model = document.document.as_ref();
+fn toc_page_references(document: &WordDocument, block: &FieldBlock) -> Vec<(String, usize)> {
+    let mut bookmarks = HashMap::new();
+    for bookmark in document.document.iter().flat_map(|model| &model.bookmarks) {
+        bookmarks.entry(bookmark.name.as_str()).or_insert(bookmark);
+    }
+    let live = document.live_bookmark_markers();
     let mut references = Vec::new();
     for paragraph in block.start..=block.end {
         let Some(entry) = document.paragraph(paragraph) else {
@@ -639,14 +751,9 @@ fn toc_page_references(
             else {
                 continue;
             };
-            let target = model
-                .filter(|model| {
-                    model
-                        .bookmarks
-                        .iter()
-                        .any(|bookmark| &bookmark.name == name)
-                })
-                .and_then(|_| document.bookmark_position(name));
+            let target = bookmarks
+                .get(name.as_str())
+                .and_then(|bookmark| document.bookmark_start(bookmark, live.as_ref()));
             if let Some(position) = target {
                 references.push((name.clone(), position.paragraph));
             }

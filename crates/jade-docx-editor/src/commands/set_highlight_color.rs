@@ -38,7 +38,7 @@ impl Command for SetHighlightColorCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if self.range.is_collapsed() {
+        if ctx.document.formats_nothing(self.range) {
             return Err(CommandError::InvalidSelection);
         }
 
@@ -63,7 +63,7 @@ impl Command for SetHighlightColorCommand {
             ctx.document,
             start.paragraph..=end.paragraph,
             |document, paragraph_index, notes| {
-                let zero_width = document.zero_width_runs(paragraph_index);
+                let zero_width = document.begin_run_format(paragraph_index, notes);
                 let paragraph = document
                     .paragraph_mut(paragraph_index)
                     .ok_or(CommandError::ParagraphUnavailable)?;
@@ -91,7 +91,7 @@ impl Command for SetHighlightColorCommand {
                         .get_or_insert_with(Default::default);
                     super::text_edit::merge_run_properties(properties, &highlight_props);
                 }
-                if range_start >= range_end {
+                if range_start >= range_end && !zero_width.formats_a_unit() {
                     document.flush_note_run_batch(notes.take());
                     if selects_mark {
                         super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(

@@ -378,7 +378,7 @@ pub fn annotate_form_check_boxes(document: &mut Document, xml: &DocxXmlDocument)
                         );
                         if is_check_box {
                             if let Some(state) = states.next() {
-                                field.cached_text = Some(check_box_glyph(state).to_string());
+                                field.show_check_box(check_box_glyph(state));
                             }
                         }
                     }

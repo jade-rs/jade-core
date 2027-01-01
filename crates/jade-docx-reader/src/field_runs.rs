@@ -489,8 +489,7 @@ mod tests {
                 .iter()
                 .find_map(|run| run.field.as_ref())
                 .unwrap()
-                .cached_text
-                .as_deref(),
+                .saved_aside(),
             Some("old")
         );
         for run in &paragraph.runs {

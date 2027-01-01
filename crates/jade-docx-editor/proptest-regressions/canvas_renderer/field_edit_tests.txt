@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d07e38d442e73c6903a9a49525099dcfd1a1fc27749b989a8a9efe035ed9e281 # shrinks to story = Footnote, pieces = [Text("甲"), Field(Field { code: "PAGE", simple: true, result: "", worked_out: Some("100"), updated: true }), Field(Field { code: "REF Q", simple: false, result: "𠮷野", worked_out: None, updated: true })], pick = Index(16358433423855640113), recording = true, inside = 0
+cc b1d111d15df5bd891eed9ba36e456d53908b50088830dffb2d923d0141a8002c # shrinks to story = Body, pieces = [Text("†"), Text("▢"), Text("甲")], pick = Index(3586866903221301704), recording = false, inside = 0

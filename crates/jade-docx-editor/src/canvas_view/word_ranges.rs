@@ -113,11 +113,21 @@ impl OffscreenDocumentView {
             .word_doc
             .as_ref()
             .ok_or_else(|| JsValue::from_str("No document loaded"))?;
+        let renderer = self.renderer.borrow();
         Ok(ranges_text(
-            |index| {
-                document
-                    .paragraph(index)
-                    .map(|paragraph| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
+            |index, range| {
+                if let Some(layout) = renderer.selection_manager().laid_out(index) {
+                    return layout.shown_text(range).map(str::to_string);
+                }
+                let shown = document.shown_paragraph_text(
+                    index,
+                    &renderer.hidden_text(document, index, &state.options),
+                );
+                let (start, end) = (
+                    shown.shown_before(range.start),
+                    shown.shown_before(range.end),
+                );
+                shown.as_str().get(start..end).map(str::to_string)
             },
             &ranges,
         ))

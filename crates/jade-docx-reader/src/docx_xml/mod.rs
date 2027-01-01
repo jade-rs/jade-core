@@ -24,7 +24,10 @@ pub use mapping::{
     is_transparent_run_container, normalized_legacy_horizontal_merge_cell, DocxMappingError,
 };
 
+pub use kept::KeptXml;
+
 pub(crate) mod alternate;
+mod kept;
 mod mapping;
 mod schema;
 
@@ -184,14 +187,32 @@ enum JournalEntry {
     },
 }
 
-/// The journal being recorded, if any. A copy of the document (an undo
-/// snapshot, say) does not inherit it.
+/// The journals being recorded, outermost first: an edit made of others that
+/// keep one each has its own around theirs. A copy of the document (an undo
+/// snapshot, say) does not inherit them.
 #[derive(Debug, Default)]
-struct JournalSlot(Option<XmlEditJournal>);
+struct JournalSlot(Vec<XmlEditJournal>);
+
+impl XmlEditJournal {
+    /// Whether the contents of the element `id`, or of one around it, were
+    /// kept, which restores everything below.
+    fn kept(&self, index: &NodeIndex, id: XmlNodeId) -> bool {
+        std::iter::successors(Some(id), |node| {
+            index.get(node).and_then(|entry| entry.parent)
+        })
+        .any(|node| self.modified.contains(&node))
+    }
+
+    /// Keeps the contents that the element `id` had.
+    fn keep(&mut self, id: XmlNodeId, before: XmlElement) {
+        self.modified.insert(id);
+        self.entries.push(JournalEntry::Modified { id, before });
+    }
+}
 
 impl Clone for JournalSlot {
     fn clone(&self) -> Self {
-        Self(None)
+        Self(Vec::new())
     }
 }
 
@@ -438,7 +459,8 @@ impl DocxXmlDocument {
     /// Edits existing subtrees in the supplied order and updates each index
     /// before the next edit. The callback must keep the edited root's id.
     /// Missing roots are skipped. A later edit can see children restored by
-    /// an earlier edit in the batch.
+    /// an earlier edit in the batch. Elements the edit brings in keep their
+    /// ids, except one that another element has taken since: it gets a new id.
     pub fn edit_subtrees<T>(
         &mut self,
         edits: Vec<(XmlNodeId, T)>,
@@ -473,11 +495,70 @@ impl DocxXmlDocument {
             });
             let Some(path) = path else { continue };
             self.record_modification(id, path.as_slice());
+            let mut own = HashSet::default();
             if let Some(element) = Self::element_by_path_mut(&mut self.root, path.as_slice()) {
+                Self::collect_descendant_ids(element, &mut own);
                 edit(element, change);
                 debug_assert_eq!(element.id, id);
             }
+            self.renumber_taken_ids(path.as_slice(), &own);
             self.rebuild_index_at_path(path.as_slice());
+        }
+    }
+
+    fn collect_descendant_ids(
+        element: &XmlElement,
+        ids: &mut HashSet<XmlNodeId, BuildHasherDefault<NodeIdHasher>>,
+    ) {
+        for child in &element.children {
+            if let XmlNode::Element(child) = child {
+                ids.insert(child.id);
+                Self::collect_descendant_ids(child, ids);
+            }
+        }
+    }
+
+    /// Gives the descendants of the element at `path` that were not among its
+    /// `own` new ids where an element elsewhere in the tree uses theirs.
+    fn renumber_taken_ids(
+        &mut self,
+        path: &[usize],
+        own: &HashSet<XmlNodeId, BuildHasherDefault<NodeIdHasher>>,
+    ) {
+        fn renumber(
+            element: &mut XmlElement,
+            taken: &HashSet<XmlNodeId, BuildHasherDefault<NodeIdHasher>>,
+            next_id: &mut u32,
+        ) {
+            for child in &mut element.children {
+                if let XmlNode::Element(child) = child {
+                    if taken.contains(&child.id) {
+                        child.id = XmlNodeId::new(*next_id);
+                        *next_id += 1;
+                    }
+                    renumber(child, taken, next_id);
+                }
+            }
+        }
+        let Some(element) = Self::element_by_path(&self.root, path) else {
+            return;
+        };
+        let mut taken = HashSet::default();
+        Self::collect_descendant_ids(element, &mut taken);
+        let maximum = taken.iter().map(XmlNodeId::raw).max();
+        taken.retain(|id| {
+            !own.contains(id)
+                && self
+                    .validated_indexed_path(*id)
+                    .is_some_and(|other| !other.as_slice().starts_with(path))
+        });
+        if taken.is_empty() {
+            return;
+        }
+        let Self { root, next_id, .. } = self;
+        *next_id = (*next_id).max(maximum.map_or(0, |id| id.saturating_add(1)));
+        if let Some(element) = Self::element_by_path_mut(root, path) {
+            renumber(element, &taken, next_id);
         }
     }
 
@@ -513,24 +594,30 @@ impl DocxXmlDocument {
         }
     }
 
-    /// Starts recording how the tree changes, replacing any journal already
-    /// being recorded. Finish with [`Self::finish_edit_journal`].
+    /// Starts recording how the tree changes, inside any journal already being
+    /// recorded. Finish with [`Self::finish_edit_journal`].
     pub fn begin_edit_journal(&mut self) {
-        self.journal.0 = Some(XmlEditJournal::default());
+        self.journal.0.push(XmlEditJournal::default());
     }
 
-    /// Stops recording and returns what was recorded, or `None` when no
-    /// journal was being recorded.
+    /// Stops recording the innermost journal and returns what it recorded, or
+    /// `None` when no journal was being recorded.
     pub fn finish_edit_journal(&mut self) -> Option<XmlEditJournal> {
-        self.journal.0.take()
+        self.journal.0.pop()
+    }
+
+    /// Stops recording altogether and returns what the outermost journal
+    /// recorded, which holds what those within it did.
+    pub fn finish_edit_journals(&mut self) -> Option<XmlEditJournal> {
+        std::mem::take(&mut self.journal.0).into_iter().next()
     }
 
     /// Undoes a recorded edit: the tree goes back to what it was when the
     /// journal began, provided it is in the state the edit left it in. Node
-    /// ids are restored with it; `next_id` keeps counting up.
+    /// ids are restored with it; `next_id` keeps counting up. A journal being
+    /// recorded has this as one more edit.
     pub fn roll_back(&mut self, journal: XmlEditJournal) -> Result<(), DocxXmlError> {
-        let recording = self.journal.0.take();
-        let result = journal
+        journal
             .entries
             .into_iter()
             .rev()
@@ -548,54 +635,62 @@ impl DocxXmlDocument {
                     index,
                     node,
                 } => self.restore_child(parent, index, node),
-            });
-        self.journal.0 = recording;
-        result
+            })
     }
 
-    /// Keeps the contents of the element at `path` in the journal being
+    /// Keeps the contents of the element at `path` in the journals being
     /// recorded, unless it or an ancestor was kept already: restoring an
     /// ancestor restores everything below it.
     fn record_modification(&mut self, id: XmlNodeId, path: &[usize]) {
         self.mark_changed(id);
-        let Some(journal) = self.journal.0.as_mut() else {
-            return;
-        };
-        let mut current = Some(id);
-        while let Some(node) = current {
-            if journal.modified.contains(&node) {
-                return;
+        for journal in &mut self.journal.0 {
+            if journal.kept(&self.index, id) {
+                continue;
             }
-            current = self.index.get(&node).and_then(|entry| entry.parent);
+            let Some(element) = Self::element_by_path(&self.root, path) else {
+                return;
+            };
+            journal.keep(id, element.clone());
         }
-        let Some(element) = Self::element_by_path(&self.root, path) else {
-            return;
-        };
-        journal.modified.insert(id);
-        journal.entries.push(JournalEntry::Modified {
-            id,
-            before: element.clone(),
-        });
     }
 
-    fn record(&mut self, entry: impl FnOnce() -> JournalEntry) {
-        if let Some(journal) = self.journal.0.as_mut() {
-            journal.entries.push(entry());
+    /// Keeps a change to the children of `parent`, unless its contents were
+    /// kept already. What a later edit makes of them then goes unrecorded, and
+    /// the entry would be rolled back on other children than it is about.
+    fn record(&mut self, parent: XmlNodeId, entry: impl Fn() -> JournalEntry) {
+        for journal in &mut self.journal.0 {
+            if !journal.kept(&self.index, parent) {
+                journal.entries.push(entry());
+            }
         }
     }
 
     fn restore_element(&mut self, id: XmlNodeId, before: XmlElement) -> Result<(), DocxXmlError> {
-        self.mark_changed(id);
         let mut positions = [0; 8];
         let path = self
             .validated_path_with_scratch(id, &mut positions)
             .ok_or(DocxXmlError::UnknownNode(id))?;
+        self.mark_changed(id);
+        // `kept` reads the index, which is about to lose what `before` does
+        // not have.
+        let recording: Vec<usize> = (self.journal.0.iter().enumerate())
+            .filter(|(_, journal)| !journal.kept(&self.index, id))
+            .map(|(position, _)| position)
+            .collect();
         let Self { root, index, .. } = self;
         let element =
             Self::element_by_path_mut(root, path.as_ref()).ok_or(DocxXmlError::UnknownNode(id))?;
         let current = std::mem::replace(element, before);
         Self::remove_subtree_from_index_recursive(&current, index);
         Self::index_descendants(element, index);
+        // Undoing an edit of many paragraphs restores each of them, so the
+        // last journal takes what was there and only the others a copy.
+        if let Some((&last, others)) = recording.split_last() {
+            for &position in others {
+                self.journal.0[position].keep(id, current.clone());
+            }
+            self.journal.0[last].keep(id, current);
+        }
         Ok(())
     }
 
@@ -629,12 +724,12 @@ impl DocxXmlDocument {
         );
         Self::index_descendants(place, index);
         self.mark_changed(parent);
-        self.record(|| JournalEntry::Removed {
+        self.record(parent, || JournalEntry::Removed {
             parent,
             index: position,
-            node: XmlNode::Element(replaced),
+            node: XmlNode::Element(replaced.clone()),
         });
-        self.record(|| JournalEntry::Inserted {
+        self.record(parent, || JournalEntry::Inserted {
             parent,
             index: position,
         });
@@ -661,6 +756,10 @@ impl DocxXmlDocument {
             )));
         }
         parent.children.insert(index, node);
+        self.record(parent_id, || JournalEntry::Inserted {
+            parent: parent_id,
+            index,
+        });
         self.mark_changed(parent_id);
         self.reindex_children_from(parent_path.as_ref(), index);
         Ok(())
@@ -904,7 +1003,7 @@ impl DocxXmlDocument {
         parent.children.insert(index, node);
         self.mark_changed(parent_id);
         self.reindex_children_from(parent_path.as_ref(), index);
-        self.record(|| JournalEntry::Inserted {
+        self.record(parent_id, || JournalEntry::Inserted {
             parent: parent_id,
             index,
         });
@@ -986,7 +1085,7 @@ impl DocxXmlDocument {
         self.mark_changed(parent_id);
         self.reindex_children_from(parent_path.as_slice(), index);
         for offset in 0..count {
-            self.record(|| JournalEntry::Inserted {
+            self.record(parent_id, || JournalEntry::Inserted {
                 parent: parent_id,
                 index: index + offset,
             });
@@ -1039,7 +1138,7 @@ impl DocxXmlDocument {
         // 2) 同じ親の下で、削除位置より後ろにあった兄弟の位置を 1 つ前へ詰める
         //    （子孫は親からの相対位置で持つので触らない）。
         self.reindex_children_from(parent_path, index);
-        self.record(|| JournalEntry::Removed {
+        self.record(parent_id, || JournalEntry::Removed {
             parent: parent_id,
             index,
             node: removed.clone(),
@@ -1122,14 +1221,12 @@ impl DocxXmlDocument {
             }
         }
         // Record original indices back to front so rollback restores them in order.
-        if let Some(journal) = self.journal.0.as_mut() {
-            for (index, node) in indices.iter().zip(&removed).rev() {
-                journal.entries.push(JournalEntry::Removed {
-                    parent: parent_id,
-                    index: *index,
-                    node: node.clone(),
-                });
-            }
+        for (index, node) in indices.iter().zip(&removed).rev() {
+            self.record(parent_id, || JournalEntry::Removed {
+                parent: parent_id,
+                index: *index,
+                node: node.clone(),
+            });
         }
 
         self.mark_changed(parent_id);
@@ -1659,7 +1756,7 @@ impl DocxXmlTreeBuilder {
 }
 
 /// XML ノード。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum XmlNode {
     Element(XmlElement),
     Text(String),
@@ -1729,12 +1826,22 @@ impl std::fmt::Display for XmlDeclaration {
 }
 
 /// 汎用 XML 要素。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct XmlElement {
     pub id: XmlNodeId,
     pub name: String,
     pub attributes: Vec<XmlAttribute>,
     pub children: Vec<XmlNode>,
+}
+
+/// An order of an element's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildOrder {
+    /// As the tree holds them: as they were read, or as an edit left them.
+    Held,
+    /// As [`DocxXmlDocument::to_string`] writes them, which puts the ones the
+    /// schema has an order for in it: a paragraph's `w:pPr` first.
+    Written,
 }
 
 impl XmlElement {
@@ -1745,6 +1852,21 @@ impl XmlElement {
                 XmlNode::Element(element) => element.contains_revision_elements(),
                 _ => false,
             })
+    }
+
+    /// This element's children in `order`. `parent` is the name of the element
+    /// it is in, which the schema's order of some depends on.
+    pub fn children_in<'a>(
+        &'a self,
+        order: ChildOrder,
+        parent: Option<&str>,
+    ) -> impl Iterator<Item = &'a XmlNode> + 'a {
+        let moved = match order {
+            ChildOrder::Held => None,
+            ChildOrder::Written => schema::schema_order(self, parent),
+        };
+        (0..self.children.len())
+            .map(move |at| &self.children[moved.as_ref().map_or(at, |moved| moved.child_at(at))])
     }
 
     /// Whether the serializer writes this element's immediate children in
@@ -1851,12 +1973,8 @@ impl XmlElement {
         };
         if let [only] = self.children.as_slice() {
             write_child(only)?;
-        } else if let Some(order) = schema::schema_order(self, parent) {
-            for index in order.iter() {
-                write_child(&self.children[index])?;
-            }
         } else {
-            for child in &self.children {
+            for child in self.children_in(ChildOrder::Written, parent) {
                 write_child(child)?;
             }
         }
@@ -1883,7 +2001,7 @@ impl XmlElement {
 }
 
 /// 汎用 XML 属性。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XmlAttribute {
     pub name: String,
     pub value: String,
@@ -3345,16 +3463,25 @@ pub(crate) mod tests {
     enum JournalOp {
         Index(IndexOp),
         /// Borrows an element mutably and rewrites it the way edits do:
-        /// adds an attribute, appends a placeholder child and re-indexes.
+        /// adds an attribute, takes the first children out, drops those left
+        /// from `keeps` on, appends a placeholder child and re-indexes.
         Rewrite {
             element: usize,
+            removed: usize,
+            keeps: usize,
         },
     }
 
     fn journal_op() -> impl Strategy<Value = JournalOp> {
         prop_oneof![
             index_op().prop_map(JournalOp::Index),
-            any::<usize>().prop_map(|element| JournalOp::Rewrite { element }),
+            (any::<usize>(), 0usize..3, 0..4usize).prop_map(|(element, removed, keeps)| {
+                JournalOp::Rewrite {
+                    element,
+                    removed,
+                    keeps,
+                }
+            }),
         ]
     }
 
@@ -3461,7 +3588,11 @@ pub(crate) mod tests {
             for op in ops {
                 match op {
                     JournalOp::Index(op) => apply_index_op(&mut document, op),
-                    JournalOp::Rewrite { element } => {
+                    JournalOp::Rewrite {
+                        element,
+                        removed,
+                        keeps,
+                    } => {
                         let mut ids = Vec::new();
                         element_ids(document.root(), &mut ids);
                         let id = ids[element % ids.len()];
@@ -3470,13 +3601,16 @@ pub(crate) mod tests {
                             name: "w:edited".into(),
                             value: "1".into(),
                         });
+                        let removed = removed.min(element.children.len());
+                        element.children.drain(..removed);
+                        element.children.truncate(keeps);
                         element.children.push(XmlNode::Element(XmlElement {
                             id: XmlNodeId::new(0),
                             name: "w:new".into(),
                             attributes: Vec::new(),
                             children: Vec::new(),
                         }));
-                        document.rebuild_index_for_subtree(id);
+                        document.rebuild_index();
                     }
                 }
             }
@@ -4068,6 +4202,106 @@ pub(crate) mod tests {
         assert_eq!(document.to_string().unwrap(), original);
         assert_index_matches_tree(&document);
         assert_eq!(document.allocate_node_id().raw(), 5004);
+    }
+
+    #[test]
+    fn a_journal_holds_the_edits_of_the_journals_inside_it() {
+        let mut document = DocxXmlDocument::parse("<a><b/><c><d/></c></a>").unwrap();
+        let child =
+            |document: &DocxXmlDocument, index: usize| match &document.root().children[index] {
+                XmlNode::Element(element) => element.id,
+                _ => unreachable!(),
+            };
+        let states = |document: &DocxXmlDocument| {
+            (
+                document.to_string().unwrap(),
+                format!("{:?}", document.root()),
+            )
+        };
+        let (root, b, c) = (document.root().id, child(&document, 0), child(&document, 1));
+        let original = states(&document);
+
+        document.begin_edit_journal();
+        document.element_mut(b).unwrap().name = "outer".into();
+        let between = states(&document);
+        document.begin_edit_journal();
+        document.element_mut(c).unwrap().children.clear();
+        let new = document.allocate_node_id();
+        document
+            .insert_node(
+                root,
+                0,
+                XmlNode::Element(XmlElement {
+                    id: new,
+                    name: "new".into(),
+                    attributes: Vec::new(),
+                    children: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let inner = document.finish_edit_journal().unwrap();
+        document.roll_back(inner).unwrap();
+        assert_eq!(states(&document), between);
+        document.element_mut(c).unwrap().name = "after".into();
+        let outer = document.finish_edit_journal().unwrap();
+        assert!(document.finish_edit_journal().is_none());
+
+        document.roll_back(outer).unwrap();
+        assert_eq!(states(&document), original);
+        assert_index_matches_tree(&document);
+    }
+
+    #[test]
+    fn an_undo_can_be_taken_back_by_every_journal_that_recorded_it() {
+        let mut document = DocxXmlDocument::parse("<a><b><x/></b><c/></a>").unwrap();
+        let state = |document: &DocxXmlDocument| format!("{:?}", document.root());
+        let XmlNode::Element(b) = &document.root().children[0] else {
+            unreachable!();
+        };
+        let b = b.id;
+        let original = state(&document);
+        document.begin_edit_journal();
+        document.element_mut(b).unwrap().children.clear();
+        let edit = document.finish_edit_journal().unwrap();
+        let edited = state(&document);
+
+        document.begin_edit_journal();
+        document.begin_edit_journal();
+        document.roll_back(edit).unwrap();
+        assert_eq!(state(&document), original);
+        let inner = document.finish_edit_journal().unwrap();
+        let outer = document.finish_edit_journal().unwrap();
+        for undo in [inner, outer] {
+            let mut document = document.clone();
+            document.roll_back(undo).unwrap();
+            assert_eq!(state(&document), edited);
+            assert_index_matches_tree(&document);
+        }
+    }
+
+    #[test]
+    fn a_subtree_brought_back_gets_new_ids_where_its_own_are_taken() {
+        let mut document = DocxXmlDocument::parse("<a><b><x/></b><c><y/></c></a>").unwrap();
+        let element = |node: &XmlNode| match node {
+            XmlNode::Element(element) => element.clone(),
+            _ => unreachable!(),
+        };
+        let b = element(&document.root().children[0]);
+        let c = element(&document.root().children[1]);
+        document.edit_subtrees(vec![(b.id, c.children.clone())], |element, children| {
+            element.children.extend(children);
+        });
+
+        let edited = element(&document.root().children[0]);
+        let shown = |node: &XmlNode| format!("{node:?}");
+        assert_eq!(shown(&edited.children[0]), shown(&b.children[0]));
+        assert_ne!(element(&edited.children[1]).id, element(&c.children[0]).id);
+        assert_eq!(element(&edited.children[1]).name, "y");
+        assert_eq!(
+            shown(&document.root().children[1]),
+            shown(&XmlNode::Element(c))
+        );
+        assert_index_matches_tree(&document);
     }
 
     #[test]

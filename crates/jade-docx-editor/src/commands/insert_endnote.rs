@@ -1,9 +1,12 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
+use crate::commands::insert_footnote::{caret_in_new_note, TakeNoteAwayCommand};
 use crate::commands::snapshot_edit::{EditCheckpoint, EditScope, SnapshotEditCommand};
+use crate::word_document::ParagraphStory;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
-/// Inserts an endnote reference at an exact collapsed body caret and creates
-/// the matching `word/endnotes.xml` entry as one atomic, undoable edit.
+/// Inserts an endnote reference at an exact collapsed body caret, creates
+/// the matching `word/endnotes.xml` entry and puts the caret in the note, as
+/// one atomic, undoable edit.
 pub struct InsertEndnoteCommand {
     range: SelectionRange,
     initial_text: String,
@@ -36,10 +39,12 @@ pub fn update_endnote_command(endnote_id: String, text: String) -> SnapshotEditC
     })
 }
 
-pub fn delete_endnote_command(endnote_id: String) -> SnapshotEditCommand {
-    SnapshotEditCommand::new("delete_endnote", move |document| {
-        document.delete_endnote(&endnote_id)
-    })
+pub fn delete_endnote_command(endnote_id: String) -> TakeNoteAwayCommand {
+    TakeNoteAwayCommand {
+        inner: SnapshotEditCommand::new("delete_endnote", move |document| {
+            document.delete_endnote(&endnote_id)
+        }),
+    }
 }
 
 impl Command for InsertEndnoteCommand {
@@ -48,13 +53,8 @@ impl Command for InsertEndnoteCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if !self.range.is_collapsed() {
-            return Err(CommandError::Custom(
-                "endnote insertion requires a collapsed selection".into(),
-            ));
-        }
-
-        let rendered_position = self.range.focus;
+        // The mark goes after the selected text.
+        let rendered_position = self.range.normalized().1;
         if !ctx
             .document
             .is_body_paragraph_surface(rendered_position.paragraph)
@@ -123,15 +123,26 @@ impl Command for InsertEndnoteCommand {
                 &self.initial_text,
             ),
         };
-        if let Err(error) = inserted {
-            checkpoint.abort(ctx)?;
-            *ctx.selection = previous_selection;
-            return Err(CommandError::Custom(error));
-        }
+        let caret = inserted.and_then(|note_id| {
+            let note = ParagraphStory::Endnote {
+                note_id,
+                paragraph: 0,
+            };
+            caret_in_new_note(ctx.document, &note)
+                .ok_or_else(|| "inserted endnote paragraph is missing".to_string())
+        });
+        let caret = match caret {
+            Ok(caret) => caret,
+            Err(error) => {
+                checkpoint.abort(ctx)?;
+                *ctx.selection = previous_selection;
+                return Err(CommandError::Custom(error));
+            }
+        };
 
         self.undo = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;
-        *ctx.selection = Some(SelectionRange::collapsed(rendered_position));
+        *ctx.selection = Some(caret);
         Ok(())
     }
 
@@ -356,7 +367,14 @@ mod tests {
             }
 
             prop_assert_eq!(paragraph_text(&document, 0), text.clone());
-            prop_assert_eq!(selection, Some(range));
+            let caret = selection;
+            let note_surface = document
+                .paragraph_story_surface(&ParagraphStory::Endnote { note_id: "2".into(), paragraph: 0 })
+                .expect("note paragraph");
+            // The note's number and the space behind it are not in its text.
+            prop_assert_eq!(caret, Some(SelectionRange::collapsed(
+                TextPosition::new(note_surface, "1 ".len() + note_text.len())
+            )));
             let parsed = document.document.as_ref().expect("document model");
             prop_assert_eq!(parsed.endnotes.values().filter(|note| note.note_type.is_none()).count(), 1);
             let note = parsed.endnotes.get("2").expect("generated endnote id");
@@ -393,6 +411,7 @@ mod tests {
                 let mut ctx = CommandContext::new(&mut document, &mut selection);
                 prop_assert!(executor.redo(&mut ctx).expect("redo"));
             }
+            prop_assert_eq!(selection, caret);
             prop_assert_eq!(exported_part(&document, "word/document.xml"), Some(applied_document));
             prop_assert_eq!(exported_part(&document, "word/_rels/document.xml.rels"), Some(applied_rels));
             prop_assert_eq!(exported_part(&document, "word/endnotes.xml"), Some(applied_endnotes));
@@ -442,29 +461,6 @@ mod tests {
             );
             assert!(exported_part(&document, "word/endnotes.xml").is_none());
         }
-    }
-
-    #[test]
-    fn noncollapsed_selection_is_rejected_without_mutation() {
-        let data = build_document_docx("<w:r><w:t>ABC</w:t></w:r>");
-        let mut document =
-            executor::block_on(WordDocument::load(&data, &Options::default())).expect("load docx");
-        let before = exported_part(&document, "word/document.xml");
-        let range = SelectionRange::new(TextPosition::new(0, 0), TextPosition::new(0, 1));
-        let mut selection = Some(range);
-        let mut executor = CommandExecutor::new();
-        let error = {
-            let mut ctx = CommandContext::new(&mut document, &mut selection);
-            executor
-                .execute(
-                    Box::new(InsertEndnoteCommand::new(range, "note".to_string())),
-                    &mut ctx,
-                )
-                .expect_err("selection must be collapsed")
-        };
-        assert!(error.to_string().contains("collapsed selection"));
-        assert!(!executor.can_undo());
-        assert_eq!(exported_part(&document, "word/document.xml"), before);
     }
 
     #[test]

@@ -13,17 +13,6 @@ use crate::word::autocorrect::{
 };
 use serde_json::{json, Map, Value};
 
-/// A paragraph's text, by surface index.
-fn paragraph_text(document: &WordDocument, paragraph: usize) -> Option<String> {
-    document.paragraph(paragraph).map(|paragraph| {
-        paragraph
-            .runs
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect::<String>()
-    })
-}
-
 /// How far after the paragraph Enter ended a 結語 or 以上 is looked for.
 const FOLLOWING_PARAGRAPHS: usize = 200;
 
@@ -52,6 +41,18 @@ fn options_js(options: &AutoCorrectOptions) -> Value {
         "autocorrectKeys": AUTOCORRECT_KEYS,
         "autoformatKeys": AUTOFORMAT_KEYS,
     })
+}
+
+impl OffscreenDocumentView {
+    /// The text the view shows of paragraph `index` (a surface index): what
+    /// AutoCorrect reads, as text the view hides is not beside the caret.
+    fn shown_surface_text(&self, index: usize) -> Option<crate::word::ShownText> {
+        let state = self.state.borrow();
+        let document = state.word_doc.as_ref()?;
+        document.paragraph(index)?;
+        let hidden = (self.renderer.borrow()).hidden_text(document, index, &state.options);
+        Some(document.shown_paragraph_text(index, &hidden))
+    }
 }
 
 #[wasm_bindgen]
@@ -113,15 +114,16 @@ impl OffscreenDocumentView {
             let Some(ended) = paragraph.checked_sub(1) else {
                 return Ok(JsValue::NULL);
             };
-            let text = paragraph_text(document, ended).unwrap_or_default();
+            let shown = |index| {
+                self.shown_surface_text(index)
+                    .map(|text| text.as_str().to_string())
+            };
+            let text = shown(ended).unwrap_or_default();
             if text.trim().is_empty() {
                 // Two Enters: the line before the empty one may be a heading.
                 match ended.checked_sub(1) {
                     Some(previous)
-                        if heading_from(
-                            &paragraph_text(document, previous).unwrap_or_default(),
-                            options,
-                        ) =>
+                        if heading_from(&shown(previous).unwrap_or_default(), options) =>
                     {
                         Action::Heading(previous)
                     }
@@ -130,7 +132,7 @@ impl OffscreenDocumentView {
             } else {
                 let following: String = (paragraph..document.paragraph_count())
                     .take(FOLLOWING_PARAGRAPHS)
-                    .filter_map(|index| paragraph_text(document, index))
+                    .filter_map(shown)
                     .collect::<Vec<_>>()
                     .join("\n");
                 match on_enter(&text, &following, options) {
@@ -150,46 +152,53 @@ impl OffscreenDocumentView {
     /// step and the caret follows them. `null` when there is nothing to do.
     #[wasm_bindgen(js_name = autoCorrectAtCaret)]
     pub fn auto_correct_at_caret(&self) -> Result<JsValue, JsValue> {
-        let (paragraph, caret, fixes) = {
+        let (paragraph, from_end, fixes) = {
             let state = self.state.borrow();
             let Some(options) = state.word_autocorrect.as_ref() else {
                 return Ok(JsValue::NULL);
             };
-            let Some(selection) = state.selection.filter(|range| range.is_collapsed()) else {
+            let Some(position) = state
+                .selection
+                .filter(|range| range.is_collapsed())
+                .map(|range| range.focus)
+            else {
                 return Ok(JsValue::NULL);
             };
-            let Some(document) = state.word_doc.as_ref() else {
+            let (Some(document), Some(shown)) = (
+                state.word_doc.as_ref(),
+                self.shown_surface_text(position.paragraph),
+            ) else {
                 return Ok(JsValue::NULL);
             };
-            let position = selection.focus;
-            let Some(text) = document.paragraph(position.paragraph).map(|paragraph| {
-                paragraph
-                    .runs
-                    .iter()
-                    .map(|run| run.text.as_str())
-                    .collect::<String>()
-            }) else {
-                return Ok(JsValue::NULL);
-            };
-            let caret = position.offset.min(text.len());
+            let text = shown.as_str();
+            let caret = shown.shown_before(position.offset);
             if !text.is_char_boundary(caret)
                 || !text[..caret].chars().next_back().is_some_and(is_trigger)
             {
                 return Ok(JsValue::NULL);
             }
             // "1. ", "* ", "・" and a space: the paragraph becomes a list.
-            if let Some(list) = list_start(&text, caret, options) {
+            if let Some(mut list) = list_start(text, caret, options) {
                 let paragraph = position.paragraph;
+                list.marker = shown.document_range(0..list.marker).end;
                 drop(state);
                 return self.run_word_session("word_autocorrect_list", move |session| {
                     session.start_list(paragraph, &list)
                 });
             }
-            let fixes = corrections(&text, caret, options);
+            let mut fixes = corrections(text, caret, options);
             if fixes.is_empty() {
                 return Ok(JsValue::NULL);
             }
-            (position.paragraph, caret, fixes)
+            for fix in &mut fixes {
+                let range = shown.document_range(fix.start..fix.end);
+                (fix.start, fix.end) = (range.start, range.end);
+            }
+            // The fixes are before the caret, so what follows it stays.
+            let from_end = document
+                .rendered_paragraph_len(position.paragraph)
+                .saturating_sub(position.offset);
+            (position.paragraph, from_end, fixes)
         };
         let mut commands = Vec::new();
         let mut sorted = fixes.clone();
@@ -212,15 +221,16 @@ impl OffscreenDocumentView {
                 });
             }
         }
-        let after = crate::word::autocorrect::position_after((paragraph, caret), paragraph, &fixes);
         self.apply_paragraph_style_headless_many_with(
             move |_, _| commands,
             HeadlessApplyOverrides {
                 dirty_from: Some(paragraph),
                 dirty_to: None,
-                selection_after: Some(Box::new(move |_| {
+                selection_after: Some(Box::new(move |document| {
+                    let end = document.rendered_paragraph_len(paragraph);
                     Some(SelectionRange::collapsed(TextPosition::new(
-                        after.0, after.1,
+                        paragraph,
+                        end.saturating_sub(from_end),
                     )))
                 })),
             },

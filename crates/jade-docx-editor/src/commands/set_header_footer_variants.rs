@@ -1,4 +1,4 @@
-use super::{Command, CommandContext, CommandError, CommandResult};
+use super::{exchange_snapshot, Command, CommandContext, CommandError, CommandResult};
 use crate::word_document::WordDocumentSnapshot;
 use jade_docx_layout::selection::SelectionRange;
 
@@ -11,8 +11,11 @@ pub struct SetHeaderFooterVariantsCommand {
     /// Section whose `w:titlePg` the toggle writes; `None` targets the final
     /// section (a caller without a caret, such as the CLI).
     section: Option<usize>,
-    snapshot: Option<WordDocumentSnapshot>,
-    previous_selection: Option<SelectionRange>,
+    /// The document on the other side of this step. Redo puts it back instead
+    /// of applying again, which could resolve `None` to another section.
+    other: Option<Box<WordDocumentSnapshot>>,
+    selection_before: Option<SelectionRange>,
+    selection_after: Option<SelectionRange>,
     changed: bool,
 }
 
@@ -26,8 +29,9 @@ impl SetHeaderFooterVariantsCommand {
             different_first_page,
             different_odd_even_pages,
             section,
-            snapshot: None,
-            previous_selection: None,
+            other: None,
+            selection_before: None,
+            selection_after: None,
             changed: false,
         }
     }
@@ -50,8 +54,9 @@ impl Command for SetHeaderFooterVariantsCommand {
             self.section,
         ) {
             Ok(changed) => {
-                self.snapshot = Some(snapshot);
-                self.previous_selection = previous_selection;
+                self.other = Some(Box::new(snapshot));
+                self.selection_before = previous_selection;
+                self.selection_after = *ctx.selection;
                 self.changed = changed;
                 Ok(())
             }
@@ -67,11 +72,14 @@ impl Command for SetHeaderFooterVariantsCommand {
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self.snapshot.take().ok_or_else(|| {
-            CommandError::Custom("missing header/footer variant snapshot for undo".into())
-        })?;
-        ctx.document.restore_snapshot(snapshot);
-        *ctx.selection = self.previous_selection;
+        exchange_snapshot(&mut self.other, ctx)?;
+        *ctx.selection = self.selection_before;
+        Ok(())
+    }
+
+    fn redo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        exchange_snapshot(&mut self.other, ctx)?;
+        *ctx.selection = self.selection_after;
         Ok(())
     }
 

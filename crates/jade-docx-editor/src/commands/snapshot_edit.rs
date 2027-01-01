@@ -16,7 +16,8 @@
 use super::body_element_undo::BodyElementUndo;
 use super::paragraph_undo::ParagraphRangeUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::word_document::{WordDocument, WordDocumentSnapshot};
+use crate::docx_xml::XmlNodeId;
+use crate::word_document::{TextPlace, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::collections::HashSet;
 
@@ -260,22 +261,19 @@ impl RunOnceEditCommand {
     }
 
     fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let other = self
-            .other
-            .take()
-            .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?;
-        self.other = Some(Box::new(
-            ctx.document
-                .exchange_snapshot(*other)
-                .ok_or(CommandError::DocumentUnavailable)?,
-        ));
-        Ok(())
+        super::exchange_snapshot(&mut self.other, ctx)
     }
 }
 
 impl Command for RunOnceEditCommand {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// Its edit records itself: a caret it hands back past the command is
+    /// then the one in the text with its changes marked.
+    fn records_by_comparison(&self, _document: &WordDocument) -> bool {
+        false
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -310,57 +308,98 @@ impl Command for RunOnceEditCommand {
 /// after the pasted content, as in Word. Without one (or when it does not
 /// address the replacement) the caret goes to the document start, because a
 /// replacement can have fewer paragraphs and shorter runs.
+///
+/// `expected` is the package `replacement` was made from, as
+/// [`WordDocument::export_docx_with_layout`] saves it with `text_box_heights`.
 pub fn package_edit_command(
     expected: Vec<u8>,
+    text_box_heights: Vec<(XmlNodeId, f64)>,
     replacement: WordDocumentSnapshot,
-    caret: Option<TextPosition>,
+    caret: Option<PackageEditCaret>,
 ) -> Box<dyn Command> {
     Box::new(PackageEditCommand {
-        expected,
-        replacement,
+        expected: Some(SavedPackage {
+            bytes: expected,
+            text_box_heights,
+        }),
+        other: Some(replacement),
         caret,
-        previous: None,
         selection: None,
     })
 }
 
+/// Where a [`package_edit_command`] leaves the caret.
+#[derive(Clone, Copy, Debug)]
+pub enum PackageEditCaret {
+    /// An offset of the document replaced, clamped to the replacement.
+    Offset(TextPosition),
+    /// A place in the replacement. Its offset is final once the replacement is
+    /// laid out: the caller reads it again then.
+    Place(TextPlace),
+}
+
+/// A package as saved with these heights of the text boxes laid out.
+struct SavedPackage {
+    bytes: Vec<u8>,
+    text_box_heights: Vec<(XmlNodeId, f64)>,
+}
+
 struct PackageEditCommand {
-    expected: Vec<u8>,
-    replacement: WordDocumentSnapshot,
-    caret: Option<TextPosition>,
-    previous: Option<WordDocumentSnapshot>,
+    /// What the document must be saved as for the first edit. The history
+    /// keeps that for a redo, whatever the pages show by then.
+    expected: Option<SavedPackage>,
+    /// The document on the other side of the edit.
+    other: Option<WordDocumentSnapshot>,
+    caret: Option<PackageEditCaret>,
     selection: Option<SelectionRange>,
 }
+
+impl PackageEditCommand {
+    fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let other = self
+            .other
+            .take()
+            .ok_or_else(|| CommandError::Custom("replacement snapshot missing".into()))?;
+        self.other = Some(
+            ctx.document
+                .exchange_snapshot(other)
+                .ok_or(CommandError::DocumentUnavailable)?,
+        );
+        Ok(())
+    }
+}
+
 impl Command for PackageEditCommand {
     fn name(&self) -> &'static str {
         "edit_document_package"
     }
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let bytes = ctx
-            .document
-            .export_docx()
-            .map_err(|e| CommandError::Custom(e.to_string()))?;
-        if bytes != self.expected {
-            return Err(CommandError::Custom(
-                "The document changed while preparing the edit; try again".into(),
-            ));
+        if let Some(expected) = &self.expected {
+            let bytes = ctx
+                .document
+                .export_docx_with_layout(&[], &expected.text_box_heights)
+                .map_err(|e| CommandError::Custom(e.to_string()))?;
+            if bytes != expected.bytes {
+                return Err(CommandError::Custom(
+                    "The document changed while preparing the edit; try again".into(),
+                ));
+            }
         }
-        self.previous = ctx.document.snapshot_for_replacement();
+        self.exchange(ctx)?;
+        self.expected = None;
         self.selection = *ctx.selection;
-        ctx.document.restore_snapshot(self.replacement.clone());
         let caret = self
             .caret
-            .and_then(|caret| clamp_caret(ctx.document, caret))
+            .and_then(|caret| match caret {
+                PackageEditCaret::Offset(position) => clamp_caret(ctx.document, position),
+                PackageEditCaret::Place(place) => Some(ctx.document.position_of(place)),
+            })
             .unwrap_or_default();
         *ctx.selection = Some(SelectionRange::collapsed(caret));
         Ok(())
     }
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let snapshot = self
-            .previous
-            .take()
-            .ok_or_else(|| CommandError::Custom("replacement snapshot missing".into()))?;
-        ctx.document.restore_snapshot(snapshot);
+        self.exchange(ctx)?;
         *ctx.selection = self.selection;
         Ok(())
     }
@@ -507,6 +546,52 @@ impl PackageSnapshotCommand {
     }
 }
 
+/// Deletes comments whose text the edit before it took out.
+pub(super) struct DeleteOrphanedCommentsCommand {
+    comments: Vec<String>,
+    undo: Option<ParagraphRangeUndo>,
+}
+
+impl DeleteOrphanedCommentsCommand {
+    pub(super) fn new(comments: Vec<String>) -> Self {
+        Self {
+            comments,
+            undo: None,
+        }
+    }
+}
+
+impl Command for DeleteOrphanedCommentsCommand {
+    fn name(&self) -> &'static str {
+        "delete_orphaned_comments"
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let doomed: HashSet<String> = self
+            .comments
+            .iter()
+            .flat_map(|id| ctx.document.comment_and_replies(id))
+            .collect();
+        let span = ctx.document.comment_anchor_paragraph_span(&doomed);
+        let mut undo = ParagraphRangeUndo::begin_with_package(ctx, span)?;
+        let comments: Vec<&String> = self.comments.iter().collect();
+        if let Err(error) = delete_orphaned_comments(ctx.document, &comments) {
+            undo.abort(ctx);
+            return Err(CommandError::Custom(error));
+        }
+        undo.finish(ctx);
+        self.undo = Some(undo);
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.undo
+            .take()
+            .ok_or_else(|| CommandError::Custom("missing comment backup for undo".into()))?
+            .undo(ctx)
+    }
+}
+
 /// Deletes the comments an edit unanchored. Deleting one takes its replies
 /// with it, so a reply orphaned together with its parent can be gone by the
 /// time its turn comes.
@@ -516,7 +601,8 @@ pub(crate) fn delete_orphaned_comments(
 ) -> Result<(), String> {
     let mut taken = HashSet::new();
     for &id in orphaned {
-        if taken.contains(id) {
+        // One a file has anchors for and no text is gone with them.
+        if taken.contains(id) || !document.has_comment(id) {
             continue;
         }
         taken.extend(document.comment_and_replies(id));
@@ -528,6 +614,14 @@ pub(crate) fn delete_orphaned_comments(
 impl Command for PackageSnapshotCommand {
     fn name(&self) -> &'static str {
         self.inner.name()
+    }
+
+    fn is_deletion(&self) -> bool {
+        self.inner.is_deletion()
+    }
+
+    fn records_by_comparison(&self, document: &crate::word_document::WordDocument) -> bool {
+        self.inner.records_by_comparison(document)
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {

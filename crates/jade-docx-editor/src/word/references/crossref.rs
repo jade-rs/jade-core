@@ -3,15 +3,20 @@
 //! and the labels a document adds), as text, page number or number, linked
 //! to its target or not (ECMA-376 Part 1 §17.16.5.45, .47, .53).
 
-use crate::word_document::{CrossReferenceKind, CrossReferenceTarget, CrossReferenceTargetType};
+use crate::word_document::{
+    CrossReferenceForm, CrossReferenceKind, CrossReferenceTarget, CrossReferenceTargetType,
+};
 use jade_selection::{SelectionRange, TextPosition};
 
 use super::edit_document;
+use super::toc::WordToc;
 use crate::word::{Position, WordSession};
 
 /// 参照する項目.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReferenceType {
+    /// 番号付きの項目.
+    NumberedItem,
     Heading,
     Bookmark,
     Footnote,
@@ -27,24 +32,51 @@ pub enum ReferenceText {
     Text,
     /// ページ番号.
     Page,
-    /// 脚注番号, ラベルと番号のみ.
+    /// 脚注番号, 番号とラベルのみ.
     Number,
+    /// 説明文のみ.
+    CaptionText,
+    /// 段落番号, 見出し番号.
+    ParagraphNumber,
+    /// 段落番号 (内容を含まない).
+    ParagraphNumberAlone,
+    /// 段落番号 (全文脈).
+    FullParagraphNumber,
+    /// 上/下.
+    Position,
 }
 
 impl ReferenceType {
     /// The texts Word offers for the type, the first being its default.
     pub fn texts(&self) -> &'static [ReferenceText] {
         match self {
-            ReferenceType::Heading | ReferenceType::Bookmark => {
-                &[ReferenceText::Text, ReferenceText::Page]
-            }
-            ReferenceType::Footnote | ReferenceType::Endnote => {
-                &[ReferenceText::Number, ReferenceText::Page]
-            }
+            ReferenceType::NumberedItem => &[
+                ReferenceText::ParagraphNumber,
+                ReferenceText::ParagraphNumberAlone,
+                ReferenceText::FullParagraphNumber,
+                ReferenceText::Text,
+                ReferenceText::Page,
+                ReferenceText::Position,
+            ],
+            ReferenceType::Heading | ReferenceType::Bookmark => &[
+                ReferenceText::Text,
+                ReferenceText::Page,
+                ReferenceText::ParagraphNumber,
+                ReferenceText::ParagraphNumberAlone,
+                ReferenceText::FullParagraphNumber,
+                ReferenceText::Position,
+            ],
+            ReferenceType::Footnote | ReferenceType::Endnote => &[
+                ReferenceText::Number,
+                ReferenceText::Page,
+                ReferenceText::Position,
+            ],
             ReferenceType::Caption(_) => &[
                 ReferenceText::Text,
                 ReferenceText::Number,
+                ReferenceText::CaptionText,
                 ReferenceText::Page,
+                ReferenceText::Position,
             ],
         }
     }
@@ -52,6 +84,7 @@ impl ReferenceType {
     /// The i18n key of a text for this type.
     pub fn text_key(&self, text: ReferenceText) -> &'static str {
         match (self, text) {
+            (ReferenceType::NumberedItem, ReferenceText::Text) => "xref.text.paragraph",
             (ReferenceType::Heading, ReferenceText::Text) => "xref.text.heading",
             (ReferenceType::Bookmark, ReferenceText::Text) => "xref.text.bookmark",
             (ReferenceType::Caption(_), ReferenceText::Text) => "xref.text.caption",
@@ -59,6 +92,11 @@ impl ReferenceType {
             (ReferenceType::Footnote, ReferenceText::Number) => "xref.text.footnote",
             (ReferenceType::Endnote, ReferenceText::Number) => "xref.text.endnote",
             (_, ReferenceText::Page) => "xref.text.page",
+            (_, ReferenceText::CaptionText) => "xref.text.caption_text",
+            (_, ReferenceText::ParagraphNumber) => "xref.text.paragraph_number",
+            (_, ReferenceText::ParagraphNumberAlone) => "xref.text.paragraph_number_alone",
+            (_, ReferenceText::FullParagraphNumber) => "xref.text.paragraph_number_full",
+            (_, ReferenceText::Position) => "xref.text.position",
             (_, _) => "xref.text.number",
         }
     }
@@ -99,18 +137,10 @@ pub fn caption_labels_in(targets: &[CrossReferenceTarget], extra: &[String]) -> 
         }
     }
     for target in targets {
-        if target.target_type != CrossReferenceTargetType::Caption {
-            continue;
-        }
-        let label: String = target
-            .label
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(|ch: char| ch.is_ascii_digit())
-            .to_string();
-        if !label.is_empty() && !labels.contains(&label) {
-            labels.push(label);
+        if let Some(label) = &target.caption_label {
+            if !labels.contains(label) {
+                labels.push(label.clone());
+            }
         }
     }
     labels
@@ -122,6 +152,7 @@ pub trait WordCrossReferences: WordSession {
     fn cross_reference_dialog(&self, custom_labels: &[String]) -> CrossReferenceDialog {
         let targets = self.word_document().cross_reference_targets();
         let mut kinds = vec![
+            ReferenceType::NumberedItem,
             ReferenceType::Heading,
             ReferenceType::Bookmark,
             ReferenceType::Footnote,
@@ -147,22 +178,14 @@ pub trait WordCrossReferences: WordSession {
             .cross_reference_targets()
             .into_iter()
             .filter(|target| match kind {
+                ReferenceType::NumberedItem => {
+                    target.target_type == CrossReferenceTargetType::NumberedItem
+                }
                 ReferenceType::Heading => target.target_type == CrossReferenceTargetType::Heading,
                 ReferenceType::Bookmark => target.target_type == CrossReferenceTargetType::Bookmark,
                 ReferenceType::Footnote => target.target_type == CrossReferenceTargetType::Footnote,
                 ReferenceType::Endnote => target.target_type == CrossReferenceTargetType::Endnote,
-                ReferenceType::Caption(label) => {
-                    target.target_type == CrossReferenceTargetType::Caption
-                        && target
-                            .label
-                            .trim_start()
-                            .strip_prefix(label.as_str())
-                            .is_some_and(|rest| {
-                                rest.starts_with(|ch: char| {
-                                    ch.is_whitespace() || ch.is_ascii_digit()
-                                })
-                            })
-                }
+                ReferenceType::Caption(label) => target.caption_label.as_ref() == Some(label),
             })
             .collect()
     }
@@ -182,19 +205,38 @@ pub trait WordCrossReferences: WordSession {
         let kind = match text {
             ReferenceText::Text => CrossReferenceKind::Text,
             ReferenceText::Page => CrossReferenceKind::Page,
+            ReferenceText::Number if target.target_type == CrossReferenceTargetType::Caption => {
+                CrossReferenceKind::LabelAndNumber
+            }
             ReferenceText::Number => CrossReferenceKind::Number,
+            ReferenceText::CaptionText => CrossReferenceKind::CaptionText,
+            ReferenceText::ParagraphNumber => CrossReferenceKind::ParagraphNumber,
+            ReferenceText::ParagraphNumberAlone => CrossReferenceKind::ParagraphNumberAlone,
+            ReferenceText::FullParagraphNumber => CrossReferenceKind::FullParagraphNumber,
+            ReferenceText::Position => CrossReferenceKind::Position,
         };
+        // A page reference is written with its page, not to be found out by
+        // the next update.
+        let page_labels = (kind == CrossReferenceKind::Page && self.has_page_labels()).then(|| {
+            self.complete_layout();
+            self.paragraph_page_labels()
+        });
         let target = target.clone();
         edit_document(
             self,
             "insert_cross_reference",
             false,
             move |document, selection| {
-                let caret = document.insert_target_cross_reference(
+                let form = CrossReferenceForm {
+                    hyperlink,
+                    include_position: false,
+                    page_labels: page_labels.as_ref(),
+                };
+                let caret = document.insert_target_cross_reference_at_caret(
                     SelectionRange::collapsed(at),
                     &target,
                     kind,
-                    hyperlink,
+                    form,
                 )?;
                 *selection = Some(caret);
                 Ok(())

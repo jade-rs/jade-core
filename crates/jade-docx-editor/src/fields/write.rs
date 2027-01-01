@@ -3,6 +3,7 @@
 
 use super::scan::{Marker, ScannedField};
 use crate::docx_xml::{XmlAttribute, XmlElement, XmlNode, XmlNodeId};
+use std::collections::HashMap;
 
 /// What replaces a field's result.
 #[derive(Clone, Debug)]
@@ -108,6 +109,29 @@ pub(crate) fn find_path(root: &XmlElement, id: XmlNodeId) -> Option<Vec<usize>> 
     }
     let mut path = Vec::new();
     walk(root, id, &mut path).then_some(path)
+}
+
+/// The path from `root` to each paragraph.
+pub(crate) fn paragraph_paths(root: &XmlElement) -> HashMap<XmlNodeId, Vec<usize>> {
+    fn walk(
+        element: &XmlElement,
+        path: &mut Vec<usize>,
+        paths: &mut HashMap<XmlNodeId, Vec<usize>>,
+    ) {
+        if element.name == "w:p" {
+            paths.insert(element.id, path.clone());
+        }
+        for (index, child) in element.children.iter().enumerate() {
+            if let XmlNode::Element(child) = child {
+                path.push(index);
+                walk(child, path, paths);
+                path.pop();
+            }
+        }
+    }
+    let mut paths = HashMap::new();
+    walk(root, &mut Vec::new(), &mut paths);
+    paths
 }
 
 pub(crate) fn at_path<'a>(root: &'a XmlElement, path: &[usize]) -> Option<&'a XmlElement> {
@@ -531,7 +555,7 @@ pub(crate) fn write_result(
     if let Some(simple) = field.simple {
         let element = find_element_mut(root, simple).ok_or("simple field not found")?;
         element.children.retain(|child| {
-            !matches!(child, XmlNode::Element(e) if matches!(e.name.as_str(), "w:r" | "w:hyperlink" | "w:smartTag" | "w:ins" | "w:fldSimple"))
+            !matches!(child, XmlNode::Element(e) if matches!(e.name.as_str(), "w:r" | "w:hyperlink" | "w:smartTag" | "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" | "w:fldSimple"))
         });
         element
             .children

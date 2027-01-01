@@ -49,18 +49,9 @@ impl Command for InsertChartCommand {
                 "charts can only be inserted in body paragraphs".into(),
             ));
         }
-        let paragraph = ctx
-            .document
-            .paragraph(rendered_position.paragraph)
-            .ok_or(CommandError::ParagraphUnavailable)?;
-        let model_len = paragraph.runs.iter().map(|run| run.text.len()).sum();
         let rendered_len = ctx
             .document
-            .model_to_rendered_text_position(TextPosition::new(
-                rendered_position.paragraph,
-                model_len,
-            ))
-            .offset;
+            .rendered_paragraph_len(rendered_position.paragraph);
         if rendered_position.offset > rendered_len {
             return Err(CommandError::Custom(format!(
                 "offset {} is past the end of paragraph {}, which is {rendered_len} bytes long",
@@ -112,7 +103,14 @@ impl Command for InsertChartCommand {
             run_index,
             kind: FloatingObjectKind::Image,
         });
-        *ctx.selection = Some(SelectionRange::collapsed(rendered_position));
+        // Behind the chart, where Word leaves the caret.
+        let inserted_len = (ctx.document)
+            .rendered_paragraph_len(rendered_position.paragraph)
+            .saturating_sub(rendered_len);
+        *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
+            rendered_position.paragraph,
+            rendered_position.offset + inserted_len,
+        )));
         Ok(())
     }
 
@@ -276,6 +274,10 @@ mod tests {
                     &mut context,
                 ).expect("insert chart");
             }
+            prop_assert_eq!(
+                current_selection.map(|range| range.focus),
+                Some(TextPosition::new(0, caret + '\u{fffc}'.len_utf8()))
+            );
             let paragraph = document.paragraph(0).expect("paragraph");
             prop_assert_eq!(paragraph.runs.iter().map(|run| run.text.as_str()).collect::<String>(), host.as_str());
             let live_chart = paragraph.runs.iter()

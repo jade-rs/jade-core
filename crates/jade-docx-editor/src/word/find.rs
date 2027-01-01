@@ -20,7 +20,8 @@ pub struct FindOptions {
     pub whole_word: bool,
 }
 
-/// A match: a paragraph and the byte range of the text found in it.
+/// A match: a paragraph and the range of the text found in it, in document
+/// offsets. Text the view hides is not searched, and can lie in the range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Found {
     pub paragraph: usize,
@@ -87,15 +88,17 @@ pub trait WordFind: WordSession {
     fn find_all(&self, query: &str, options: FindOptions) -> Vec<Found> {
         let document = self.word_document();
         (0..document.paragraph_count())
-            .filter_map(|index| Some((index, document.paragraph(index)?)))
-            .flat_map(|(index, paragraph)| {
-                let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
-                matches_in(&text, query, options)
+            .flat_map(|index| {
+                let text = self.shown_text(index);
+                matches_in(text.as_str(), query, options)
                     .into_iter()
-                    .map(move |(start, end)| Found {
-                        paragraph: index,
-                        start,
-                        end,
+                    .map(move |(start, end)| {
+                        let found = text.document_range(start..end);
+                        Found {
+                            paragraph: index,
+                            start: found.start,
+                            end: found.end,
+                        }
                     })
             })
             .collect()
@@ -146,7 +149,12 @@ pub trait WordFind: WordSession {
         replacement: &str,
         options: FindOptions,
     ) -> Result<usize, String> {
-        let found = self.find_all(query, options);
+        let mut found = self.find_all(query, options);
+        // Text struck out as deleted is found, and stays deleted.
+        found.retain(|hit| {
+            self.word_document()
+                .has_text_to_edit(hit.paragraph, hit.start..hit.end)
+        });
         if found.is_empty() {
             return Ok(0);
         }

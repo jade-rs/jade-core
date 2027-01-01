@@ -134,20 +134,17 @@ pub trait WordCounting: WordSession {
         let (start, end) = range.normalized();
         let mut count = WordCount::default();
         for paragraph in start.paragraph..=end.paragraph {
-            let text = self.text_of(paragraph).unwrap_or_default();
             let from = if paragraph == start.paragraph {
-                start.offset.min(text.len())
+                start.offset
             } else {
                 0
             };
             let to = if paragraph == end.paragraph {
-                end.offset.min(text.len())
+                end.offset
             } else {
-                text.len()
+                usize::MAX
             };
-            if let Some(piece) = text.get(from..to.max(from)) {
-                count += count_text(piece);
-            }
+            count += count_text(&self.shown_text(paragraph).text_in(from..to.max(from)));
         }
         Some(count)
     }

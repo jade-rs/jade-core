@@ -1,6 +1,6 @@
 //! Exact-selection authoring for Word's common inline fields.
 
-use super::insert_text::InsertTextCommand;
+use super::inline_objects::DeleteInlineObjectsCommand;
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::RunFieldKind;
 use crate::word_document::WordDocumentSnapshot;
@@ -90,7 +90,11 @@ impl Command for InsertFieldCommand {
             // Reuse the editor's complete replacement path so a selection can
             // cross run or paragraph boundaries without introducing a second
             // paragraph-merge/comment-rebase implementation.
-            let mut insert = InsertTextCommand::new(self.range, self.cached_text.clone(), None);
+            let mut insert = DeleteInlineObjectsCommand::replacing(
+                ctx.document,
+                self.range,
+                self.cached_text.clone(),
+            );
             insert.apply(ctx)?;
             let rendered_end = ctx
                 .selection
@@ -290,13 +294,13 @@ mod tests {
             let expected = format!("{}{}{}", &text[..start], cached, &text[end..]);
             let paragraph = document.paragraph(0).expect("field paragraph");
             prop_assert_eq!(
-                paragraph.runs.iter().map(|run| run.text.as_str()).collect::<String>(),
+                document.rendered_paragraph_text(0),
                 expected,
             );
-            let authored = paragraph.runs.iter().filter_map(|run| run.field.as_ref()).collect::<Vec<_>>();
+            let authored = paragraph.runs.iter().filter(|run| run.field.is_some()).collect::<Vec<_>>();
             prop_assert_eq!(authored.len(), 1);
-            prop_assert!(field_matches(kind, &authored[0].kind));
-            prop_assert_eq!(authored[0].cached_text.as_deref(), Some(cached.as_str()));
+            prop_assert!(field_matches(kind, &authored[0].field.as_ref().unwrap().kind));
+            prop_assert_eq!(authored[0].saved_result(), cached.as_str());
             prop_assert_eq!(selection, Some(SelectionRange::collapsed(TextPosition::new(0, start + cached.len()))));
 
             let applied = document.export_docx().expect("export field");
@@ -369,7 +373,7 @@ mod tests {
             prop_assert_eq!(document.paragraph_count(), 1);
             let paragraph = document.paragraph(0).expect("merged paragraph");
             prop_assert_eq!(
-                paragraph.runs.iter().map(|run| run.text.as_str()).collect::<String>(),
+                document.rendered_paragraph_text(0),
                 format!("{left}{cached}{right}"),
             );
             prop_assert_eq!(paragraph.runs.iter().filter(|run| run.field.is_some()).count(), 1);
@@ -462,7 +466,8 @@ mod tests {
         )
         .expect_err("deleted field target must fail");
         assert!(error.to_string().contains("index 1"), "{error}");
-        assert_eq!(document.paragraph_count(), 1);
+        // The deletion before it is taken back.
+        assert_eq!(document.paragraph_count(), 2);
         assert!(document
             .paragraph(0)
             .expect("survivor")

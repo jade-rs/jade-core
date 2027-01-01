@@ -695,9 +695,8 @@ mod tests {
     fn insert_table_of_contents_prefixes_pages_with_the_latest_sequence_value() {
         let sequence_heading = |number: &str, title: &str, level: u8| {
             let mut sequence_run = run("");
-            sequence_run.field = Some(RunField {
-                word_mac_body_result: None,
-                kind: RunFieldKind::Seq {
+            sequence_run.field = Some(
+                RunField::new(RunFieldKind::Seq {
                     identifier: "Chapter".to_string(),
                     restart_at: None,
                     repeat_previous: false,
@@ -706,11 +705,10 @@ mod tests {
                     bookmark: None,
                     number_format: None,
                     case_format: None,
-                },
-                cached_text: Some(number.to_string()),
-                source_field_id: None,
-                resolved_value: Some(number.to_string()),
-            });
+                })
+                .with_saved_aside(Some(number.to_string()))
+                .with_resolved_value(Some(number.to_string())),
+            );
             let mut element = heading("", level);
             element.as_paragraph_mut().expect("heading paragraph").runs =
                 vec![sequence_run, run(title)];
@@ -760,8 +758,7 @@ mod tests {
                     matches!(
                         run.field.as_ref().map(|field| &field.kind),
                         Some(RunFieldKind::PageRef { .. })
-                    ) && (run.text == "1"
-                        || run.field.as_ref().unwrap().cached_text.as_deref() == Some("1"))
+                    ) && run.saved_result() == "1"
                 }));
                 paragraph
                     .runs
@@ -864,9 +861,8 @@ mod tests {
     #[test]
     fn insert_table_of_contents_builds_table_of_figures_from_caption_sequence() {
         let mut seq_run = run("");
-        seq_run.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Seq {
+        seq_run.field = Some(
+            RunField::new(RunFieldKind::Seq {
                 identifier: "Figure".to_string(),
                 restart_at: None,
                 repeat_previous: false,
@@ -875,11 +871,10 @@ mod tests {
                 bookmark: None,
                 number_format: None,
                 case_format: None,
-            },
-            cached_text: Some("8".to_string()),
-            source_field_id: None,
-            resolved_value: Some("1".to_string()),
-        });
+            })
+            .with_saved_aside(Some("8".to_string()))
+            .with_resolved_value(Some("1".to_string())),
+        );
         let caption = Paragraph {
             runs: vec![run("Figure "), seq_run, run(": Architecture")],
             properties: None,
@@ -915,7 +910,8 @@ mod tests {
             .and_then(|body| body.elements.get(1))
             .and_then(BodyElement::as_paragraph)
             .expect("generated table-of-figures entry");
-        assert_eq!(first_text(entry), "Figure 1: Architecture");
+        // An entry reads as its caption does, which shows its saved number.
+        assert_eq!(first_text(entry), "Figure 8: Architecture");
         assert_eq!(
             entry.properties.as_ref().unwrap().style.as_deref(),
             Some("TableofFigures")

@@ -46,19 +46,36 @@ impl DeleteObjectCommand {
         SelectionRange::collapsed(TextPosition::new(self.target.paragraph_index, offset))
     }
 
-    fn run_is_empty(run: &Run) -> bool {
-        run.text.is_empty()
-            && run.image.is_none()
-            && run.text_box.is_none()
-            && run.math.is_none()
-            && run.field.is_none()
-            && run.hyperlink.is_none()
+    /// Whether run `index` holds nothing: no result of a field either, unless
+    /// it is all the model has of that field.
+    fn run_is_empty(runs: &[Run], index: usize) -> bool {
+        let run = &runs[index];
+        if !run.text.is_empty()
+            || run.image.is_some()
+            || run.text_box.is_some()
+            || run.math.is_some()
+        {
+            return false;
+        }
+        // A cross-reference's link is its field's.
+        let Some(field) = &run.field else {
+            return run.hyperlink.is_none();
+        };
+        field.source_field_id.is_some()
+            && runs.iter().enumerate().any(|(other, run)| {
+                let source = run.field.as_ref().and_then(|field| field.source_field_id);
+                other != index && source == field.source_field_id
+            })
     }
 }
 
 impl Command for DeleteObjectCommand {
     fn name(&self) -> &'static str {
         "delete_object"
+    }
+
+    fn is_deletion(&self) -> bool {
+        true
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -115,6 +132,7 @@ impl Command for DeleteObjectCommand {
             self.undo = Some(undo);
             return Ok(());
         }
+        ctx.document.begin_run_edit(self.target.paragraph_index);
         ctx.document.clear_object_run_drawing(self.target);
         let paragraph = ctx
             .document
@@ -129,11 +147,17 @@ impl Command for DeleteObjectCommand {
                 FloatingObjectKind::Image => run.image = None,
                 FloatingObjectKind::TextBox => run.text_box = None,
             }
-            Self::run_is_empty(run)
+            Self::run_is_empty(&paragraph.runs, self.target.run_index)
         };
 
         if remove_entire_run {
-            paragraph.runs.remove(self.target.run_index);
+            let run = paragraph.runs.remove(self.target.run_index);
+            // The writer leaves a field's runs as they are, so the emptied
+            // one has to go here.
+            if let Some(id) = run.node_id.filter(|_| run.field.is_some()) {
+                ctx.document
+                    .remove_emptied_run(self.target.paragraph_index, id);
+            }
         }
 
         ctx.document

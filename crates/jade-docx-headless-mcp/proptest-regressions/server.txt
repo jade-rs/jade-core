@@ -17,3 +17,6 @@ cc 55a5e7a27961c50fa835a55dfdb37416d5bf006127a82d67353ae71ada76c3ed
 cc a93843495a7f1aab6152b8258cc74776fd7529cf05767e235ec0ac3c8f8b96cf # shrinks to ops = [(16, 0), (3, 0)]
 cc 7bf18008c26378f91d1ef6800613b73b19ae6d2fae3304ded732e409a590f6e5 # shrinks to ops = [(16, 3), (12, 1), (3, 3)]
 cc 1775df3326207550a6f66600bff31269ff9b667e52d196b4a98eae10757093c7 # shrinks to ops = [(17, 0), (16, 0), (9, 0), (18, 0)]
+cc 9f759ec6e66bde77387a702f90b621125f76518f71e06e9b4eb0812babc022f6 # shrinks to ops = [(29, 0), (17, 0), (8, 0), (10, 4)]
+cc 2adb9cfc13af053097ee9e8974af57ccd43257b63e6dd3c753b07e8071d3f82b # shrinks to ops = [(17, 0), (8, 3), (19, 0)]
+cc 76443fa4a7bd4949a746c82784bacef76ec8f3ee740543c001a544200f57d9e0 # shrinks to ops = [(17, 0), (16, 3), (10, 4)]

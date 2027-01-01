@@ -97,7 +97,7 @@ pub struct TableStyleDisplay {
 /// Represents a table at the block level. The structure intentionally mirrors
 /// the data extracted by docxjs so that style and layout handling can be ported
 /// feature-by-feature.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Table {
     pub rows: Vec<TableRow>,
     pub columns: Vec<TableColumn>,
@@ -143,6 +143,28 @@ pub struct Table {
 }
 
 impl Table {
+    /// A copy without the rows, made without copying the rows first.
+    pub fn clone_without_rows(&self) -> Self {
+        Self {
+            rows: Vec::new(),
+            columns: self.columns.clone(),
+            style: self.style.clone(),
+            cell_style: self.cell_style.clone(),
+            style_name: self.style_name.clone(),
+            class_name: self.class_name.clone(),
+            col_band_size: self.col_band_size,
+            row_band_size: self.row_band_size,
+            look: self.look,
+            resolved_style: self.resolved_style.clone(),
+            borders: self.borders.clone(),
+            cell_margins: self.cell_margins.clone(),
+            cell_spacing: self.cell_spacing,
+            table_layout: self.table_layout,
+            bidi_visual: self.bidi_visual,
+            node_id: self.node_id,
+        }
+    }
+
     /// Band sizes for conditional formatting: a direct table value wins over
     /// the style, and an omitted size is Word's `0` (no banding).
     pub fn table_style_band_sizes(&self) -> TableStyleBandSizes {
@@ -418,7 +440,7 @@ impl TableBorders {
 }
 
 /// Column information extracted from the optional `tblGrid` definition.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TableColumn {
     pub width: Option<f32>,
 }
@@ -492,7 +514,7 @@ impl TableRowAlignment {
 }
 
 /// A single table row along with its styling metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TableRow {
     pub cells: Vec<TableCell>,
     pub style: StyleMap,
@@ -604,7 +626,7 @@ impl FromStr for TextDirection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TableCell {
     pub blocks: Vec<BodyElement>,
     pub style: StyleMap,

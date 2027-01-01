@@ -388,3 +388,23 @@ fn deleting_a_column_selection_ending_in_an_empty_cell_keeps_its_neighbors() {
     let document = edit(&body, (0, 0), (3, 0), "", false);
     assert_eq!(contents(&document), ["", "b1", "c1", "", "b2", "c2"]);
 }
+
+/// Accepting the deletion of a nested table takes everything in it, so the new
+/// text must stand beside the table.
+#[test]
+fn text_over_a_nested_table_is_kept_when_the_changes_are_accepted() {
+    let nested = table(&[cell("n1")]);
+    let after = format!("{nested}{}", paragraph("t"));
+    let around = format!("{}{after}", paragraph("s"));
+    for (content, last) in [(after, 2), (around, 3)] {
+        let body = table(&[format!("<w:tc>{content}</w:tc>{}", cell("b1"))]);
+        let accepted = |tracking| {
+            let mut document = edit(&body, (0, 0), (last, 1), "X", tracking);
+            document.set_revision_session(None);
+            document.accept_revisions(None, None, None, None).unwrap();
+            contents(&document)
+        };
+        assert_eq!(accepted(true), ["X", ""], "{body}");
+        assert_eq!(accepted(false), ["X", ""], "{body}");
+    }
+}

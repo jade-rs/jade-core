@@ -3,21 +3,24 @@ use unicode_segmentation::UnicodeSegmentation;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::document::{BodyElement, Paragraph, RevisionKind, RevisionMark, Run};
-use crate::docx_xml::{XmlNode, XmlNodeId};
+use crate::document::{BodyElement, Paragraph, RevisionMark, Run};
+use crate::docx_xml::{XmlElement, XmlNode, XmlNodeId};
+use crate::word_document::range_markers::{range_marker_key, COMMENT};
+use crate::word_document::table_wrappers::RangeKey;
 use crate::word_document::{
     is_note_own_number, DeferredBodyParagraphRemovals, WordDocument, WordDocumentSnapshot,
 };
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
-use super::paragraph_undo::{commented_body_paragraph, needs_inline_xml_undo, ParagraphRangeUndo};
+use super::cut_field::CrossingCode;
+use super::paragraph_undo::ParagraphRangeUndo;
 use super::range_notes::note_marks_in_rendered_range;
 use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
-    append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result, joined_spans,
-    range_contains_deleted_revision, rebase_comment_anchors_for_edit,
-    record_cross_paragraph_deletion, split_runs_at_preserving_source, unprotected_spans,
-    CommentAnchors, DeletedFields, ZeroWidthRuns,
+    append_rebased_tail_comment_anchors, apply_text_edit, is_field_without_text, joined_spans,
+    range_contains_protected_text, rebase_comment_anchors_for_edit,
+    record_cross_paragraph_deletion, split_off_kept_runs, split_runs_at_preserving_source,
+    unprotected_spans, CommentAnchors, DeletedFields, ZeroWidthRuns,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 
@@ -189,6 +192,9 @@ impl DeleteTextCommand {
             self.capture_join(ctx, prev_index, paragraph_index)?;
         }
         self.previous_runs = None;
+        if removes_immediately {
+            (ctx.document).gather_markers_between(prev_index, paragraph_index);
+        }
 
         let prev_len = ctx
             .document
@@ -245,6 +251,8 @@ impl DeleteTextCommand {
             append_rebased_tail_comment_anchors(prev, tail_anchors, 0, prev_len);
             ctx.document
                 .restyle_joined_runs_from(prev_index, moved, tail_style.as_deref());
+            // A note's runs name elements only while it is edited.
+            ctx.document.begin_run_edit(prev_index);
             ctx.document
                 .sync_paragraph_text_preserving_drawings(prev_index);
         }
@@ -293,6 +301,7 @@ impl DeleteTextCommand {
         }
         self.capture_join(ctx, paragraph_index, next_index)?;
         self.previous_runs = None;
+        (ctx.document).gather_markers_between(paragraph_index, next_index);
 
         let caret_offset = ctx
             .document
@@ -336,6 +345,8 @@ impl DeleteTextCommand {
             append_rebased_tail_comment_anchors(current, tail_anchors, 0, caret_offset);
             ctx.document
                 .restyle_joined_runs_from(paragraph_index, moved, tail_style.as_deref());
+            // A note's runs name elements only while it is edited.
+            ctx.document.begin_run_edit(paragraph_index);
             ctx.document
                 .sync_paragraph_text_preserving_drawings(paragraph_index);
         }
@@ -436,6 +447,11 @@ impl DeleteTextCommand {
         join_with: Option<usize>,
     ) -> CommandResult<()> {
         let note = ctx.document.is_note_paragraph_surface(index);
+        // A field that ends in the paragraph, or starts there, still does so
+        // in the next one: a contents list's `end` often has a paragraph of
+        // its own.
+        let remove =
+            |ctx: &mut CommandContext<'_>| remove_whole_paragraphs(ctx, index, index, true);
         if note || !ctx.document.paragraphs_share_a_container(index, index + 1) {
             let snapshot = if note {
                 ctx.document.snapshot_including_package()
@@ -443,7 +459,7 @@ impl DeleteTextCommand {
                 ctx.document.snapshot()
             }
             .ok_or(CommandError::DocumentUnavailable)?;
-            if let Err(error) = remove_whole_paragraphs(ctx, index, index) {
+            if let Err(error) = remove(ctx) {
                 ctx.document.restore_snapshot(snapshot);
                 return Err(error);
             }
@@ -484,7 +500,7 @@ impl DeleteTextCommand {
         });
         let backups = capture_paragraph_range(ctx, index, index + 1)?;
         self.raw_xml_undo.begin(ctx);
-        if let Err(error) = remove_whole_paragraphs(ctx, index, index) {
+        if let Err(error) = remove(ctx) {
             self.raw_xml_undo.abort(ctx);
             return Err(error);
         }
@@ -503,7 +519,7 @@ impl DeleteTextCommand {
 /// (deleting that mark joins two sections, which the ordinary join handles).
 fn paragraph_is_removable_empty(ctx: &CommandContext<'_>, index: usize) -> bool {
     ctx.document.paragraph(index).is_some_and(|paragraph| {
-        paragraph_mark_is_removable(paragraph)
+        (paragraph_mark_is_removable(paragraph) || is_inside_comments(ctx, index))
             && paragraph.runs.iter().all(|run| {
                 run.text.is_empty()
                     && !is_note_own_number(run)
@@ -516,6 +532,25 @@ fn paragraph_is_removable_empty(ctx: &CommandContext<'_>, index: usize) -> bool 
                     && run.endnote_reference_ids.is_empty()
             })
     })
+}
+
+/// Whether all that keeps the paragraph at `index` is comments that begin
+/// before it and end after it: they do without it.
+fn is_inside_comments(ctx: &CommandContext<'_>, index: usize) -> bool {
+    ctx.document.paragraph(index).is_some_and(|paragraph| {
+        let ends_no_section = paragraph
+            .properties
+            .as_ref()
+            .is_none_or(|properties| properties.section.is_none());
+        ends_no_section && paragraph.comment_markers.is_empty()
+    }) && !paragraph_inline_xml(ctx, index)
+        .iter()
+        .any(anchors_a_comment)
+}
+
+fn anchors_a_comment(node: &XmlNode) -> bool {
+    matches!(node, XmlNode::Element(element)
+        if element.name.contains(":comment") || element.children.iter().any(anchors_a_comment))
 }
 
 fn keeps_with_next(paragraph: &Paragraph) -> bool {
@@ -566,25 +601,82 @@ pub(super) fn paragraph_mark_is_removable(paragraph: &Paragraph) -> bool {
             .is_none()
 }
 
+/// Deletes a selection over paragraphs of a note one paragraph after the
+/// other, then joins them. A note's runs name the elements they are saved in
+/// for one paragraph at a time: folded at once, a field's code and its result
+/// lost each other, and the result was written as a field of its own.
+fn fold_note_with_fields(
+    ctx: &mut CommandContext<'_>,
+    start: TextPosition,
+    end: TextPosition,
+) -> CommandResult<()> {
+    let paragraphs: Vec<usize> = (start.paragraph..=end.paragraph).collect();
+    let code = CrossingCode::new(ctx.document, &paragraphs, start, end);
+    for &index in &paragraphs {
+        let zero_width = ctx.document.begin_run_edit(index);
+        let paragraph =
+            (ctx.document.paragraph_mut(index)).ok_or(CommandError::ParagraphUnavailable)?;
+        let from = if index == start.paragraph {
+            start.offset
+        } else {
+            0
+        };
+        let to = match index == end.paragraph {
+            true => end.offset,
+            false => paragraph_len(paragraph),
+        };
+        for (from, to) in unprotected_spans(&paragraph.runs, from, to, &zero_width)
+            .into_iter()
+            .rev()
+        {
+            apply_text_edit(&mut paragraph.runs, from, to, "", &zero_width);
+            rebase_comment_anchors_for_edit(paragraph, from, to, 0);
+        }
+        ctx.document.sync_paragraph_text_preserving_drawings(index);
+        let code = code.runs_in(ctx.document, index);
+        if let Some(paragraph) = ctx
+            .document
+            .paragraph_mut(index)
+            .filter(|_| !code.is_empty())
+        {
+            (paragraph.runs).retain(|run| run.node_id.is_none_or(|id| !code.contains(&id)));
+            ctx.document.sync_paragraph_text_preserving_drawings(index);
+        }
+    }
+    for _ in start.paragraph..end.paragraph {
+        let at = SelectionRange::collapsed(start);
+        let mut join = DeleteTextCommand::new(at, DeleteDirection::Forward);
+        join.merge_with_next(ctx, start.paragraph, start.paragraph + 1)?;
+    }
+    Ok(())
+}
+
 /// Removes paragraphs `first..=last`, paragraph marks included, so the
 /// paragraph after them keeps its own properties (Word deletes a selected
 /// paragraph mark; the following mark survives). Range markers such as
-/// bookmarks move to the start of that paragraph rather than vanishing.
+/// bookmarks move to the start of that paragraph rather than vanishing, and
+/// so does the code of a field that goes on past the paragraphs on either
+/// side: of every field in them when `keeps_fields`.
 pub(super) fn remove_whole_paragraphs(
     ctx: &mut CommandContext<'_>,
     first: usize,
     last: usize,
+    keeps_fields: bool,
 ) -> CommandResult<()> {
     ctx.document
         .paragraph(last + 1)
         .ok_or(CommandError::ParagraphUnavailable)?;
+    ctx.document.gather_markers_between(first, last + 1);
+    let removed: Vec<_> = (first..=last)
+        .flat_map(|index| paragraph_inline_xml(ctx, index))
+        .collect();
+    let code = match keeps_fields {
+        true => field_code(&removed, |_| true),
+        false => field_code(&removed, |field| field.is_cut()),
+    };
     let mut markers = Vec::new();
-    for index in first..=last {
-        markers.extend(
-            paragraph_inline_xml(ctx, index)
-                .into_iter()
-                .filter(is_range_marker),
-        );
+    for node in removed {
+        keep_anchors(node, &code, &mut markers);
     }
     for _ in first..=last {
         remove_paragraph_at_checked(ctx, first)?;
@@ -592,6 +684,10 @@ pub(super) fn remove_whole_paragraphs(
     ctx.document
         .insert_paragraph_inline_xml(first, markers, true)
         .map_err(CommandError::Custom)?;
+    if !code.is_empty() {
+        // The next edit takes out what no run names.
+        ctx.document.name_code_runs(first);
+    }
     Ok(())
 }
 
@@ -604,9 +700,133 @@ fn is_range_marker(node: &XmlNode) -> bool {
     })
 }
 
+/// The runs with the code of one field, as far as they are among the XML
+/// read.
+#[derive(Default)]
+struct FieldCode {
+    runs: Vec<XmlNodeId>,
+    begins: bool,
+    ends: bool,
+    /// Its `separate` was read: what follows is its result.
+    in_result: bool,
+}
+
+impl FieldCode {
+    fn is_cut(&self) -> bool {
+        !self.begins || !self.ends
+    }
+}
+
+/// The runs in `nodes` with the code of the fields `keeps` is true of.
+fn field_code(nodes: &[XmlNode], keeps: impl Fn(&FieldCode) -> bool) -> HashSet<XmlNodeId> {
+    fn read(node: &XmlNode, open: &mut Vec<FieldCode>, read_out: &mut Vec<FieldCode>) {
+        let XmlNode::Element(element) = node else {
+            return;
+        };
+        if element.name != "w:r" {
+            for child in &element.children {
+                read(child, open, read_out);
+            }
+            return;
+        }
+        let own = |open: &mut Vec<FieldCode>| {
+            // In the instruction of a field, everything is its code.
+            for field in open.iter_mut().filter(|field| !field.in_result) {
+                field.runs.push(element.id);
+            }
+        };
+        own(open);
+        for child in &element.children {
+            let XmlNode::Element(child) = child else {
+                continue;
+            };
+            let kind = (child.attributes.iter())
+                .find(|attribute| child.name == "w:fldChar" && attribute.name == "w:fldCharType")
+                .map(|attribute| attribute.value.as_str());
+            match kind {
+                Some("begin") => open.push(FieldCode {
+                    runs: vec![element.id],
+                    begins: true,
+                    ..FieldCode::default()
+                }),
+                Some("separate") => match open.last_mut() {
+                    Some(field) => {
+                        field.runs.push(element.id);
+                        field.in_result = true;
+                    }
+                    None => read_out.push(FieldCode {
+                        runs: vec![element.id],
+                        ..FieldCode::default()
+                    }),
+                },
+                Some("end") => {
+                    let mut field = open.pop().unwrap_or_default();
+                    field.runs.push(element.id);
+                    field.ends = true;
+                    read_out.push(field);
+                }
+                _ => {}
+            }
+        }
+    }
+    let (mut open, mut fields) = (Vec::new(), Vec::new());
+    for node in nodes {
+        read(node, &mut open, &mut fields);
+    }
+    fields.extend(open);
+    (fields.into_iter().filter(|field| keeps(field)))
+        .flat_map(|field| field.runs)
+        .collect()
+}
+
+/// What of `node` stays when its text goes: range markers, and the runs in
+/// `code` with their code alone, still in the tracked change they are in.
+fn keep_anchors(node: XmlNode, code: &HashSet<XmlNodeId>, kept: &mut Vec<XmlNode>) {
+    let is_marker = is_range_marker(&node);
+    let XmlNode::Element(mut element) = node else {
+        return;
+    };
+    if is_marker || range_marker_key(&element).is_some() {
+        kept.push(XmlNode::Element(element));
+    } else if element.name == "w:r" {
+        if code.contains(&element.id) {
+            (element.children).retain(|child| {
+                matches!(child, XmlNode::Element(child)
+                    if matches!(child.name.as_str(),
+                        "w:rPr" | "w:fldChar" | "w:instrText" | "w:delInstrText"))
+            });
+            kept.push(XmlNode::Element(element));
+        }
+    } else {
+        let mut inside = Vec::new();
+        for child in std::mem::take(&mut element.children) {
+            keep_anchors(child, code, &mut inside);
+        }
+        let is_change = matches!(
+            element.name.as_str(),
+            "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+        );
+        let is_run = |node: &XmlNode| matches!(node, XmlNode::Element(run) if run.name == "w:r");
+        if is_change && inside.iter().any(is_run) {
+            element.children = inside;
+            kept.push(XmlNode::Element(element));
+        } else {
+            kept.extend(inside);
+        }
+    }
+}
+
 impl Command for DeleteTextCommand {
     fn name(&self) -> &'static str {
         "delete_text"
+    }
+
+    fn is_deletion(&self) -> bool {
+        true
+    }
+
+    fn records_by_comparison(&self, document: &crate::word_document::WordDocument) -> bool {
+        document.selects_an_equation(self.range)
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -682,9 +902,8 @@ impl DeleteTextCommand {
         // and take the next thing still there, as in Word.
         let stepped_to = (start == end && ctx.document.revision_session().is_some())
             .then(|| {
-                let model = ctx.document.rendered_to_model_text_position(start);
-                let past = past_struck_content(ctx.document, model, self.direction);
-                (past != model).then(|| ctx.document.model_to_rendered_text_position(past))
+                let past = past_struck_content(ctx.document, start, self.direction);
+                (past != start).then_some(past)
             })
             .flatten();
         let (start, end) = stepped_to.map_or((start, end), |past| (past, past));
@@ -703,6 +922,13 @@ impl DeleteTextCommand {
         self.in_place = None;
         self.no_op = false;
 
+        // What is already deleted stays until the deletion is decided.
+        if start == end && protected_beside(ctx.document, start, self.direction) {
+            self.previous_selection = previous_selection;
+            self.no_op = true;
+            return Ok(());
+        }
+
         // Deleting a footnote/endnote reference mark removes the note with
         // it (Word). The mark is rendered text that no run holds, so it is
         // matched in rendered coordinates before the offsets are converted.
@@ -717,6 +943,15 @@ impl DeleteTextCommand {
                 // Tracked, the mark is marked deleted and the note stays until
                 // the deletion is accepted.
                 let tracked = ctx.document.revision_session().is_some();
+                let changes = |document: &WordDocument| -> Vec<Option<RevisionMark>> {
+                    document
+                        .paragraph(start.paragraph)
+                        .into_iter()
+                        .flat_map(|paragraph| &paragraph.runs)
+                        .map(|run| run.revision.clone())
+                        .collect()
+                };
+                let changes_before = changes(ctx.document);
                 let result = if tracked {
                     let mark = note_marks_in_rendered_range(
                         ctx.document,
@@ -750,6 +985,8 @@ impl DeleteTextCommand {
                 } else {
                     mark_start
                 };
+                // One already deleted stays as it is.
+                self.no_op = tracked && changes(ctx.document) == changes_before;
                 self.previous_snapshot = Some(snapshot);
                 self.previous_selection = previous_selection;
                 *ctx.selection = Some(SelectionRange::collapsed(TextPosition::new(
@@ -760,9 +997,27 @@ impl DeleteTextCommand {
             }
         }
 
+        // On a page number or another field whose value the model does not
+        // hold, the first press selects the field and the next deletes it,
+        // as in Word.
+        if start == end {
+            let backward = self.direction == DeleteDirection::Backward;
+            if let Some(field) = ctx.document.computed_field_beside(start, backward) {
+                self.previous_selection = previous_selection;
+                self.no_op = true;
+                *ctx.selection = Some(field);
+                return Ok(());
+            }
+        }
+
         // Offsets arrive in rendered space; the model has no bytes for the
         // note marks a body paragraph renders.
         let rendered_start = start;
+        let passed_at_start = if start.paragraph < end.paragraph {
+            ctx.document.runs_without_text_before_caret(start)
+        } else {
+            0
+        };
         let rendered_span = start != end;
         let start = ctx.document.rendered_to_model_text_position(start);
         let end = ctx.document.rendered_to_model_text_position(end);
@@ -846,11 +1101,13 @@ impl DeleteTextCommand {
                 if let (DeleteDirection::Backward, 0, Some(previous)) =
                     (self.direction, start_offset, previous)
                 {
+                    let joined_at = ctx.document.rendered_paragraph_len(previous);
                     let new_focus =
                         self.merge_with_previous(ctx, start.paragraph, previous, deferred)?;
                     self.previous_selection = previous_selection;
                     *ctx.selection = Some(SelectionRange::collapsed(
-                        ctx.document.model_to_rendered_text_position(new_focus),
+                        ctx.document
+                            .model_to_rendered_text_position_beside_objects(new_focus, joined_at),
                     ));
                     return Ok(());
                 }
@@ -860,8 +1117,12 @@ impl DeleteTextCommand {
                 {
                     let new_focus = self.merge_with_next(ctx, start.paragraph, next)?;
                     self.previous_selection = previous_selection;
+                    let joined = new_focus.paragraph == start.paragraph;
                     *ctx.selection = Some(SelectionRange::collapsed(
-                        ctx.document.model_to_rendered_text_position(new_focus),
+                        ctx.document.model_to_rendered_text_position_beside_objects(
+                            new_focus,
+                            if joined { rendered_start.offset } else { 0 },
+                        ),
                     ));
                     return Ok(());
                 }
@@ -896,13 +1157,8 @@ impl DeleteTextCommand {
                 .document
                 .paragraph(start.paragraph)
                 .map(CommentAnchors::of);
-            // Comment markers sit between runs in the XML. Once an edit has
-            // pushed some together, re-syncing the restored runs cannot tell
-            // which side of a marker the text goes back on, and the comment
-            // lost or gained text after an undo; journal this paragraph's XML.
-            // The journal also restores a field's code runs and the original
-            // position of a floating drawing inside a text run.
-            // (Note paragraphs keep their XML in their own part.)
+            // Undo puts the paragraph's XML back as it was; see the insert
+            // text command. A note keeps its XML in its own part.
             let zero_width = ctx.document.zero_width_runs(start.paragraph);
             let note_has_field = ctx.document.is_note_paragraph_surface(start.paragraph)
                 && ctx
@@ -914,27 +1170,7 @@ impl DeleteTextCommand {
                     ctx,
                     Some((start.paragraph, start.paragraph)),
                 )?)
-            } else if (recording
-                && ctx.document.has_mixed_floating_drawing_in_range(
-                    start.paragraph,
-                    delete_start,
-                    delete_end,
-                ))
-                || commented_body_paragraph(ctx, start.paragraph)
-                || needs_inline_xml_undo(ctx, start.paragraph)
-                || ctx
-                    .document
-                    .paragraph(start.paragraph)
-                    .is_some_and(|paragraph| {
-                        deletes_field_code(
-                            paragraph,
-                            delete_start,
-                            delete_end,
-                            &zero_width,
-                            recording && ctx.document.rewrites_simple_fields(start.paragraph),
-                        )
-                    })
-            {
+            } else if !ctx.document.is_note_paragraph_surface(start.paragraph) {
                 Some(ParagraphRangeUndo::begin(
                     ctx,
                     Some((start.paragraph, start.paragraph)),
@@ -942,41 +1178,55 @@ impl DeleteTextCommand {
             } else {
                 None
             };
+            let zero_width = if recording {
+                zero_width
+            } else {
+                ctx.document.begin_run_edit(start.paragraph)
+            };
             let protected_spans =
                 ctx.document
                     .paragraph(start.paragraph)
                     .is_some_and(|paragraph| {
-                        range_contains_deleted_revision(&paragraph.runs, delete_start, delete_end)
+                        range_contains_protected_text(
+                            &paragraph.runs,
+                            delete_start,
+                            delete_end,
+                            &zero_width,
+                        )
                     });
             if protected_spans {
                 let previous_runs = ctx
                     .document
-                    .paragraph(start.paragraph)
-                    .map(|paragraph| paragraph.runs.clone())
+                    .runs_for_undo(start.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let spans = unprotected_spans(&previous_runs, delete_start, delete_end);
+                let spans =
+                    unprotected_spans(&previous_runs, delete_start, delete_end, &zero_width);
+                let changes = if spans.is_empty() {
+                    ctx.document.mark_covered_objects_deleted(start.paragraph)
+                } else {
+                    true
+                };
                 if spans.is_empty() {
-                    self.no_op = true;
-                } else if recording {
-                    let mut note_xml = note_has_field
-                        .then(|| ctx.document.bind_note_field_runs(start.paragraph))
-                        .flatten();
-                    let recorded = joined_spans(&previous_runs, &spans, delete_start, delete_end)
-                        .iter()
-                        .rev()
-                        .all(|&(from, to)| {
-                            ctx.document.apply_deletion_revision_with_note_xml(
-                                start.paragraph,
-                                from,
-                                to - from,
-                                note_xml.as_mut(),
-                            )
-                        });
-                    if let Some(note) = note_xml {
+                    self.no_op = !changes;
+                    if changes {
                         ctx.document
-                            .finish_note_field_edit(start.paragraph, note, recorded)
-                            .map_err(CommandError::Custom)?;
-                    } else if recorded {
+                            .sync_paragraph_text_preserving_drawings(start.paragraph);
+                    }
+                } else if recording {
+                    let recorded = joined_spans(
+                        &previous_runs,
+                        &spans,
+                        delete_start,
+                        delete_end,
+                        &zero_width,
+                    )
+                    .iter()
+                    .rev()
+                    .all(|&(from, to)| {
+                        ctx.document
+                            .apply_deletion_revision(start.paragraph, from, to - from)
+                    });
+                    if recorded {
                         ctx.document
                             .sync_paragraph_text_preserving_drawings(start.paragraph);
                     }
@@ -998,7 +1248,7 @@ impl DeleteTextCommand {
                         rebase_comment_anchors_for_edit(paragraph, *from, *to, 0);
                     }
                 }
-                if !spans.is_empty() {
+                if changes {
                     if !recording {
                         ctx.document
                             .sync_paragraph_text_preserving_drawings(start.paragraph);
@@ -1028,21 +1278,11 @@ impl DeleteTextCommand {
 
             if recording {
                 let length = delete_end.saturating_sub(delete_start);
-                let mut note_xml = (length > 0 && note_has_field)
-                    .then(|| ctx.document.bind_note_field_runs(start.paragraph))
-                    .flatten();
                 let recorded = length > 0
-                    && ctx.document.apply_deletion_revision_with_note_xml(
-                        start.paragraph,
-                        delete_start,
-                        length,
-                        note_xml.as_mut(),
-                    );
-                if let Some(note) = note_xml {
-                    ctx.document
-                        .finish_note_field_edit(start.paragraph, note, recorded)
-                        .map_err(CommandError::Custom)?;
-                } else if recorded {
+                    && ctx
+                        .document
+                        .apply_deletion_revision(start.paragraph, delete_start, length);
+                if recorded {
                     ctx.document
                         .sync_paragraph_text_preserving_drawings(start.paragraph);
                 }
@@ -1066,11 +1306,14 @@ impl DeleteTextCommand {
                 }
             }
 
+            let previous_runs = anchored
+                .is_none()
+                .then(|| ctx.document.runs_for_undo(start.paragraph))
+                .flatten();
             let paragraph = ctx
                 .document
                 .paragraph_mut(start.paragraph)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            let previous_runs = anchored.is_none().then(|| paragraph.runs.clone());
             apply_text_edit(
                 &mut paragraph.runs,
                 delete_start,
@@ -1190,12 +1433,14 @@ impl DeleteTextCommand {
                         }
                         continue;
                     }
+                    let zero_width = ctx.document.zero_width_runs(index);
                     let (spans, stretch) = ctx
                         .document
                         .paragraph(index)
                         .map(|paragraph| {
-                            let spans = unprotected_spans(&paragraph.runs, from, to);
-                            let stretch = joined_spans(&paragraph.runs, &spans, from, to);
+                            let spans = unprotected_spans(&paragraph.runs, from, to, &zero_width);
+                            let stretch =
+                                joined_spans(&paragraph.runs, &spans, from, to, &zero_width);
                             (spans, stretch)
                         })
                         .ok_or(CommandError::ParagraphUnavailable)?;
@@ -1212,7 +1457,7 @@ impl DeleteTextCommand {
                             }
                         }
                     } else {
-                        let zero_width = ctx.document.zero_width_runs(index);
+                        let zero_width = ctx.document.begin_run_edit(index);
                         for (span_start, span_end) in spans.iter().rev() {
                             let paragraph = ctx
                                 .document
@@ -1248,7 +1493,10 @@ impl DeleteTextCommand {
             let new_focus = TextPosition::new(start.paragraph, start_offset);
             self.previous_selection = previous_selection;
             *ctx.selection = Some(SelectionRange::collapsed(
-                ctx.document.model_to_rendered_text_position(new_focus),
+                (ctx.document).model_to_rendered_text_position_beside_objects(
+                    new_focus,
+                    rendered_start.offset,
+                ),
             ));
             return Ok(());
         }
@@ -1274,8 +1522,10 @@ impl DeleteTextCommand {
                     (Some(ParagraphRangeUndo::begin(ctx, range)?), None)
                 };
             let result = (|| -> Result<(), String> {
-                let field_code = ctx.document.cross_paragraph_field_code(
-                    start.paragraph..=end.paragraph,
+                let paragraphs: Vec<usize> = (start.paragraph..=end.paragraph).collect();
+                let field_code = CrossingCode::new(
+                    ctx.document,
+                    &paragraphs,
                     TextPosition::new(start.paragraph, start_offset),
                     TextPosition::new(end.paragraph, end_offset),
                 );
@@ -1313,13 +1563,31 @@ impl DeleteTextCommand {
             self.in_place = in_place;
             self.previous_snapshot = snapshot;
             self.previous_selection = previous_selection;
+            let new_focus = TextPosition::new(start.paragraph, start_offset);
             *ctx.selection = Some(SelectionRange::collapsed(
-                ctx.document
-                    .model_to_rendered_text_position(TextPosition::new(
-                        start.paragraph,
-                        start_offset,
-                    )),
+                (ctx.document).model_to_rendered_text_position_beside_objects(
+                    new_focus,
+                    rendered_start.offset,
+                ),
             ));
+            return Ok(());
+        }
+
+        if passed_at_start == 0
+            && ctx.document.is_note_paragraph_surface(start.paragraph)
+            && (start.paragraph..=end.paragraph).any(|index| {
+                (ctx.document.paragraph(index))
+                    .is_some_and(|paragraph| paragraph.runs.iter().any(|run| run.field.is_some()))
+            })
+        {
+            // The snapshot taken above undoes this.
+            fold_note_with_fields(
+                ctx,
+                TextPosition::new(start.paragraph, start_offset),
+                TextPosition::new(end.paragraph, end_offset),
+            )?;
+            self.previous_selection = previous_selection;
+            *ctx.selection = Some(SelectionRange::collapsed(rendered_start));
             return Ok(());
         }
 
@@ -1347,12 +1615,13 @@ impl DeleteTextCommand {
                     }
                     continue;
                 }
+                let zero_width = ctx.document.zero_width_runs(paragraph_index);
                 let stretch = ctx
                     .document
                     .paragraph(paragraph_index)
                     .map(|paragraph| {
-                        let spans = unprotected_spans(&paragraph.runs, from, to);
-                        joined_spans(&paragraph.runs, &spans, from, to)
+                        let spans = unprotected_spans(&paragraph.runs, from, to, &zero_width);
+                        joined_spans(&paragraph.runs, &spans, from, to, &zero_width)
                     })
                     .ok_or(CommandError::ParagraphUnavailable)?;
                 for (span_start, span_end) in stretch.iter().rev() {
@@ -1368,9 +1637,12 @@ impl DeleteTextCommand {
                 }
             }
         }
+        if deferred.is_none() {
+            (ctx.document).gather_markers_between(start.paragraph, end.paragraph);
+        }
         let mut folded = FoldedSelection::new(
             ctx,
-            (start.paragraph, start_offset),
+            (start.paragraph, start_offset, passed_at_start),
             (end.paragraph, end_offset),
             recording,
         )?;
@@ -1405,11 +1677,7 @@ impl DeleteTextCommand {
                 .document
                 .paragraph_mut(end.paragraph)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            let mut tail = split_runs_at_preserving_source(
-                &mut paragraph.runs,
-                end_offset,
-                &folded.zero_width,
-            );
+            let mut tail = split_off_kept_runs(&mut paragraph.runs, end_offset, &folded.zero_width);
             tail.retain(|run| !folded.drops(run));
             paragraph.runs.clear();
             tail
@@ -1479,7 +1747,8 @@ impl DeleteTextCommand {
         let new_focus = TextPosition::new(start.paragraph, start_offset);
         self.previous_selection = previous_selection;
         *ctx.selection = Some(SelectionRange::collapsed(
-            ctx.document.model_to_rendered_text_position(new_focus),
+            (ctx.document)
+                .model_to_rendered_text_position_beside_objects(new_focus, rendered_start.offset),
         ));
         Ok(())
     }
@@ -1633,27 +1902,6 @@ impl DeleteTextCommand {
     }
 }
 
-/// Whether deleting `start..end` can take a zero-width run of field code with
-/// it: one at either edge goes when its whole field does. With
-/// `simple_fields`, a tracked deletion in the main document, a simple field
-/// whose result it covers becomes a complex field first.
-fn deletes_field_code(
-    paragraph: &Paragraph,
-    start: usize,
-    end: usize,
-    zero_width: &ZeroWidthRuns,
-    simple_fields: bool,
-) -> bool {
-    let mut position = 0;
-    paragraph.runs.iter().any(|run| {
-        let to = position + run.text.len();
-        let deleted = (zero_width.keeps(run) && (start..=end).contains(&position))
-            || (simple_fields && run.field.is_some() && position <= end && start <= to);
-        position = to;
-        deleted
-    })
-}
-
 /// The note reference mark right before (Backward) or right after (Forward)
 /// the rendered offset: `(mark start, note id, is footnote)`.
 /// Where the reference mark that starts at rendered `mark_start` ends.
@@ -1662,15 +1910,11 @@ fn reference_mark_end_at(
     paragraph: usize,
     mark_start: usize,
 ) -> Option<usize> {
-    let mut rendered = 0usize;
-    for span in document.reference_marker_spans(paragraph) {
-        let start = span.model_offset + rendered;
-        rendered += span.rendered_len;
-        if start == mark_start {
-            return Some(start + span.rendered_len);
-        }
-    }
-    None
+    document
+        .rendered_reference_marks(paragraph)
+        .into_iter()
+        .find(|&(start, _)| start == mark_start)
+        .map(|(start, span)| start + span.rendered_len)
 }
 
 fn adjacent_reference_mark(
@@ -1679,20 +1923,14 @@ fn adjacent_reference_mark(
     paragraph: usize,
     rendered_offset: usize,
 ) -> Option<(usize, String, bool)> {
-    let mut rendered = 0usize;
-    for span in document.reference_marker_spans(paragraph) {
-        let mark_start = span.model_offset + rendered;
-        let mark_end = mark_start + span.rendered_len;
-        let adjacent = match direction {
-            DeleteDirection::Backward => rendered_offset == mark_end,
-            DeleteDirection::Forward => rendered_offset == mark_start,
-        };
-        if adjacent {
-            return Some((mark_start, span.note_id, span.is_footnote));
-        }
-        rendered += span.rendered_len;
-    }
-    None
+    document
+        .rendered_reference_marks(paragraph)
+        .into_iter()
+        .find(|(start, span)| match direction {
+            DeleteDirection::Backward => rendered_offset == start + span.rendered_len,
+            DeleteDirection::Forward => rendered_offset == *start,
+        })
+        .map(|(start, span)| (start, span.note_id, span.is_footnote))
 }
 
 // Graphemes can straddle formatting boundaries. Borrow an uninterrupted
@@ -1738,12 +1976,27 @@ pub(crate) fn grapheme_delete_count(
     };
     let text = deletion_text(&paragraph.runs);
     let offset = document.rendered_to_model_text_position(caret).offset;
+    // A letter does not combine with text beside it that the edit keeps.
+    let zero_width = document.zero_width_runs(caret.paragraph);
+    let (mut from, mut until, mut end) = (0, text.len(), 0);
+    for run in &paragraph.runs {
+        let start = end;
+        end += run.text.len();
+        if !run.text.is_empty() && zero_width.protects(run) {
+            if end <= offset {
+                from = end;
+            } else if start >= offset {
+                until = start;
+                break;
+            }
+        }
+    }
     let cluster = match direction {
         DeleteDirection::Backward => text
-            .get(..offset)
+            .get(from..offset)
             .and_then(|before| before.graphemes(true).next_back()),
         DeleteDirection::Forward => text
-            .get(offset..)
+            .get(offset..until)
             .and_then(|after| after.graphemes(true).next()),
     };
     cluster.map_or(1, |cluster| cluster.chars().count().max(1))
@@ -1753,54 +2006,25 @@ fn paragraph_len(paragraph: &Paragraph) -> usize {
     paragraph.runs.iter().map(|run| run.text.len()).sum()
 }
 
-/// Whether review shows `mark` struck out: a tracked deletion or the source
-/// of a tracked move.
-fn is_struck(mark: Option<&RevisionMark>) -> bool {
-    mark.is_some_and(|mark| matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom))
+/// Whether the character that Backspace or Delete at `at` takes is one that an
+/// edit leaves as it is ([`WordDocument::protects_run`]).
+fn protected_beside(document: &WordDocument, at: TextPosition, direction: DeleteDirection) -> bool {
+    (document
+        .rendered_run_ranges(at.paragraph)
+        .iter()
+        .enumerate())
+    .any(|(run, range)| {
+        let beside = match direction {
+            DeleteDirection::Backward => range.start < at.offset && at.offset <= range.end,
+            DeleteDirection::Forward => range.start <= at.offset && at.offset < range.end,
+        };
+        beside && document.protects_run(at.paragraph, run)
+    })
 }
 
-/// The byte ranges of `runs`' text that review shows struck out.
-fn struck_spans(runs: &[Run]) -> Vec<(usize, usize)> {
-    let mut position = 0;
-    let mut spans = Vec::new();
-    for run in runs {
-        let end = position + run.text.len();
-        if end > position && is_struck(run.revision.as_ref()) {
-            spans.push((position, end));
-        }
-        position = end;
-    }
-    spans
-}
-
-/// `offset` moved past the struck-out text right before it (`Backward`) or
-/// right after it (`Forward`).
-fn step_over_struck_text(runs: &[Run], offset: usize, direction: DeleteDirection) -> usize {
-    let spans = struck_spans(runs);
-    let mut offset = offset;
-    match direction {
-        DeleteDirection::Backward => {
-            for &(start, end) in spans.iter().rev() {
-                if start < offset && offset <= end {
-                    offset = start;
-                }
-            }
-        }
-        DeleteDirection::Forward => {
-            for &(start, end) in &spans {
-                if start <= offset && offset < end {
-                    offset = end;
-                }
-            }
-        }
-    }
-    offset
-}
-
-/// Where a tracked Backspace or Delete at the model position `at` really
-/// starts. Word steps over what review already shows deleted (struck-out
-/// text and deleted paragraph marks) and deletes the next thing still
-/// there, so a second Backspace after one that tracked a join reaches the
+/// Where a tracked Backspace or Delete at `at` really starts. Word steps over
+/// what review already shows deleted (struck-out text, note marks, pictures
+/// and paragraph marks) and deletes the next thing still there, so a second Backspace after one that tracked a join reaches the
 /// text before that mark. It stops where an untracked one would: at the
 /// edge of a table cell, a note or a text box.
 pub(super) fn past_struck_content(
@@ -1810,11 +2034,24 @@ pub(super) fn past_struck_content(
 ) -> TextPosition {
     let forward = direction == DeleteDirection::Forward;
     loop {
-        let Some(paragraph) = document.paragraph(at.paragraph) else {
-            return at;
+        let len = document.rendered_paragraph_len(at.paragraph);
+        at.offset = at.offset.min(len);
+        let runs = document.rendered_run_ranges(at.paragraph);
+        let mut step = |(run, range): (usize, &std::ops::Range<usize>)| {
+            let beside = if forward {
+                range.start <= at.offset && at.offset < range.end
+            } else {
+                range.start < at.offset && at.offset <= range.end
+            };
+            if beside && document.protects_run(at.paragraph, run) {
+                at.offset = if forward { range.end } else { range.start };
+            }
         };
-        let len = paragraph_len(paragraph);
-        at.offset = step_over_struck_text(&paragraph.runs, at.offset.min(len), direction);
+        if forward {
+            runs.iter().enumerate().for_each(&mut step);
+        } else {
+            runs.iter().enumerate().rev().for_each(&mut step);
+        }
         let at_edge = if forward {
             at.offset == len
         } else {
@@ -1832,17 +2069,10 @@ pub(super) fn past_struck_content(
         // The mark between the two paragraphs: this one's going forward,
         // the previous one's going back.
         let mark_owner = if forward { at.paragraph } else { neighbor };
-        let mark_struck = document
-            .paragraph(mark_owner)
-            .and_then(|paragraph| paragraph.properties.as_ref())
-            .is_some_and(|properties| is_struck(properties.mark_revision.as_deref()));
-        if !mark_struck {
+        if !document.protects_mark(mark_owner) {
             return at;
         }
-        let neighbor_len = document
-            .paragraph(neighbor)
-            .map(paragraph_len)
-            .unwrap_or_default();
+        let neighbor_len = document.rendered_paragraph_len(neighbor);
         at = TextPosition::new(neighbor, if forward { 0 } else { neighbor_len });
     }
 }
@@ -1860,7 +2090,7 @@ pub(super) fn join_changes_following_section(
             .and_then(|paragraph| paragraph.properties.as_ref())
             .is_some_and(|properties| properties.section.is_some())
     };
-    has_break(first) && !has_break(last)
+    (first..last).any(has_break) && !has_break(last)
 }
 
 pub(super) fn capture_paragraph_range(
@@ -1967,19 +2197,26 @@ pub(super) struct FoldedSelection {
     pub(super) retained_styles: Vec<Option<String>>,
     /// The field code in `retained` from a paragraph the fold removes.
     moved_code: HashSet<XmlNodeId>,
+    /// How many of the first paragraph's runs without text at the start of
+    /// the selection are in front of it: a picture, a mark or a page number.
+    passed: usize,
 }
 
 impl FoldedSelection {
     /// Reads the paragraphs from `start` to `end`, each a paragraph index and
-    /// an offset in it. `keeps_every_field` keeps all of their code, for a
+    /// an offset in it, `start` with how many of the runs without text there
+    /// it is behind. `keeps_every_field` keeps all of their code, for a
     /// selection whose text stays as a tracked deletion.
     pub(super) fn new(
         ctx: &CommandContext<'_>,
-        (start_paragraph, start_offset): (usize, usize),
+        (start_paragraph, start_offset, passed): (usize, usize, usize),
         (end_paragraph, end_offset): (usize, usize),
         keeps_every_field: bool,
     ) -> CommandResult<Self> {
-        let mut zero_width = ZeroWidthRuns::default();
+        // What the view hides is read off each paragraph's own; the text typed
+        // goes into the first.
+        let mut zero_width = ctx.document.zero_width_runs(start_paragraph);
+        let mut own_zero_width = Vec::with_capacity(end_paragraph + 1 - start_paragraph);
         let mut paragraphs = Vec::with_capacity(end_paragraph + 1 - start_paragraph);
         for index in start_paragraph..=end_paragraph {
             paragraphs.push(
@@ -1987,7 +2224,9 @@ impl FoldedSelection {
                     .paragraph(index)
                     .ok_or(CommandError::ParagraphUnavailable)?,
             );
-            zero_width.extend(ctx.document.zero_width_runs(index));
+            let own = ctx.document.zero_width_runs(index);
+            zero_width.extend(own.clone());
+            own_zero_width.push(own);
         }
 
         // Each paragraph mark counts as a character, so that runs at the end
@@ -2009,7 +2248,24 @@ impl FoldedSelection {
         // A computed field's result goes or stays with its code. Cut with the
         // text, a field right at the start of the selection lost its result
         // run and kept its code, and came back on reload.
-        let keeps_as_code = |run: &Run| zero_width.keeps(run) || is_empty_field_result(run);
+        let keeps_as_code = |run: &Run| zero_width.keeps(run) || is_field_without_text(run);
+        let at_start = zero_width.clone().keeping_before_split(passed);
+        let mut head = paragraphs[0].runs.clone();
+        split_runs_at_preserving_source(&mut head, start_offset, &at_start);
+        let in_front: HashSet<_> = (head.iter().rev())
+            .take_while(|run| passed > 0 && run.text.is_empty())
+            .filter_map(|run| run.node_id)
+            .collect();
+        // A simple field without a result (an XE entry) in the first
+        // paragraph stays, as it does in a deletion inside a paragraph: its
+        // XML holds the code itself, and has no run of its own to go with. One
+        // the selection holds in a later paragraph goes, in the result of
+        // another field (a table of contents) too: a fold cannot move it.
+        let first_runs = paragraphs.first().map_or(0, |first| first.runs.len());
+        let is_simple_field = |run: &Run| {
+            let source = run.field.as_ref().and_then(|field| field.source_field_id);
+            source.is_some_and(|id| runs.iter().all(|(run, _)| run.node_id != Some(id)))
+        };
         let dropped = if keeps_every_field {
             HashSet::new()
         } else {
@@ -2017,9 +2273,17 @@ impl FoldedSelection {
             runs.iter()
                 .enumerate()
                 .filter(|&(index, &(run, position))| {
-                    keeps_as_code(run) && !fields.keeps_zero_width(index, position)
+                    keeps_as_code(run)
+                        && if is_simple_field(run) {
+                            index >= first_runs
+                                && (position < selection_end
+                                    || !fields.keeps_zero_width(index, position))
+                        } else {
+                            !fields.keeps_zero_width(index, position)
+                        }
                 })
                 .filter_map(|(_, (run, _))| run.node_id)
+                .filter(|id| !in_front.contains(id))
                 .collect()
         };
 
@@ -2036,8 +2300,7 @@ impl FoldedSelection {
             let paragraph_style = style_of(paragraph).map(str::to_string);
             let mut selected = paragraph.runs.clone();
             if index == start_paragraph {
-                selected =
-                    split_runs_at_preserving_source(&mut selected, start_offset, &zero_width);
+                selected = split_runs_at_preserving_source(&mut selected, start_offset, &at_start);
             } else if index == end_paragraph {
                 let _ = split_runs_at_preserving_source(&mut selected, end_offset, &zero_width);
             }
@@ -2051,15 +2314,12 @@ impl FoldedSelection {
                     }
                     retained.push(run);
                     retained_styles.push(paragraph_style.clone());
-                } else if run.revision.as_ref().is_some_and(|mark| {
-                    matches!(
-                        mark.kind,
-                        crate::document::RevisionKind::Deleted
-                            | crate::document::RevisionKind::MovedFrom
-                    )
-                }) {
-                    run.node_id = None;
-                    run.text_node_id = None;
+                } else if own_zero_width[index - start_paragraph].protects(&run) {
+                    // Kept with its own XML, which holds what the model does
+                    // not carry of a drawing, a phonetic guide or a field.
+                    if index != start_paragraph {
+                        moved_code.extend(run.node_id);
+                    }
                     run.revision_node_id = None;
                     retained.push(run);
                     retained_styles.push(paragraph_style.clone());
@@ -2075,6 +2335,7 @@ impl FoldedSelection {
             retained,
             retained_styles,
             moved_code,
+            passed,
         })
     }
 
@@ -2160,7 +2421,8 @@ impl FoldedSelection {
     /// note's own number takes no text offset, so a selection from right
     /// after it starts before it: it stays, as it goes only with its note.
     pub(super) fn keep_before(&self, runs: &mut Vec<Run>, offset: usize) {
-        let selected = split_runs_at_preserving_source(runs, offset, &self.zero_width);
+        let at_start = (self.zero_width.clone()).keeping_before_split(self.passed);
+        let selected = split_runs_at_preserving_source(runs, offset, &at_start);
         runs.retain(|run| !self.drops(run));
         runs.extend(
             selected
@@ -2280,11 +2542,6 @@ pub(super) fn range_tail_inline_xml(
             .iter()
             .filter_map(|copies| copies.get(slot)?.as_ref())
             .flat_map(|copy| copy.inline.iter())
-            .filter(|node| {
-                range_marker_key(node, true).is_some()
-                    || range_marker_key(node, false).is_some()
-                    || !comment_reference_ids(node).is_empty()
-            })
             .cloned()
             .collect();
         let copy_run_lens = last.runs.as_ref().map(|copy_ids| {
@@ -2342,66 +2599,44 @@ fn paragraph_inline_xml_after_offset(
     if deleted_range_markers.is_empty() {
         return (after, std::collections::HashSet::new());
     }
-    // A range may cross the cut in either direction: its start can be deleted
-    // while its end survives, or its start can survive while its end is deleted.
-    // Move the missing marker to the cut, preserving deleted-marker order.
-    let ending_ids = after
-        .iter()
-        .filter_map(|node| range_marker_key(node, false))
-        .map(|(kind, id)| (kind, id.to_string()))
-        .collect::<std::collections::HashSet<_>>();
-    let starting_ids = after
-        .iter()
-        .filter_map(|node| range_marker_key(node, true))
-        .map(|(kind, id)| (kind, id.to_string()))
-        .collect::<std::collections::HashSet<_>>();
-    let first_starting_ids = first_inline_xml
-        .iter()
-        .filter_map(|node| range_marker_key(node, true))
-        .map(|(kind, id)| (kind, id.to_string()))
-        .collect::<std::collections::HashSet<_>>();
-    let first_ending_ids = first_inline_xml
-        .iter()
-        .filter_map(|node| range_marker_key(node, false))
-        .map(|(kind, id)| (kind, id.to_string()))
-        .collect::<std::collections::HashSet<_>>();
+    // A range can go on past the selection on either side, however far: it
+    // ends or starts at the cut then, so the marker the selection holds moves
+    // there. A range with both ends in the selection goes with it. The cut
+    // can leave an end on both sides, in the halves of a link.
+    let deleted_keys = marker_keys(&deleted_range_markers);
+    let kept_keys: HashSet<_> = marker_keys(first_inline_xml)
+        .into_iter()
+        .chain(marker_keys(&after))
+        .collect();
+    let stays = |(kind, start, id): &RangeKey| {
+        let partner = (*kind, !start, id.clone());
+        !kept_keys.contains(&(*kind, *start, id.clone()))
+            && (kept_keys.contains(&partner) || !deleted_keys.contains(&partner))
+    };
     let existing_reference_ids = first_inline_xml
         .iter()
         .chain(after.iter())
         .flat_map(comment_reference_ids)
         .map(str::to_string)
-        .collect::<std::collections::HashSet<_>>();
-    let moved_comment_end_ids = deleted_range_markers
+        .collect::<HashSet<_>>();
+    // A comment that ends at the cut keeps the reference that follows its end.
+    let moved_comment_end_ids = deleted_keys
         .iter()
-        .filter_map(|node| range_marker_key(node, false))
-        .filter(|(kind, id)| {
-            *kind == "comment" && {
-                let key = (*kind, id.to_string());
-                first_starting_ids.contains(&key)
-                    && !first_ending_ids.contains(&key)
-                    && !ending_ids.contains(&key)
-                    && !existing_reference_ids.contains(*id)
-            }
-        })
-        .map(|(_, id)| id.to_string())
-        .collect::<std::collections::HashSet<_>>();
-    let crossing_markers = deleted_range_markers
-        .into_iter()
-        .filter_map(|node| {
-            if let Some((kind, id)) = range_marker_key(&node, true) {
-                let key = (kind, id.to_string());
-                return (ending_ids.contains(&key) && !starting_ids.contains(&key)).then_some(node);
-            }
-            if let Some((kind, id)) = range_marker_key(&node, false) {
-                let key = (kind, id.to_string());
-                return (first_starting_ids.contains(&key)
-                    && !first_ending_ids.contains(&key)
-                    && !ending_ids.contains(&key))
-                .then_some(node);
-            }
-            retained_comment_reference_run(node, &moved_comment_end_ids)
-        })
-        .collect::<Vec<_>>();
+        .filter(|key| key.0 == COMMENT && !key.1 && stays(key))
+        .map(|(_, _, id)| id.clone())
+        .filter(|id| !existing_reference_ids.contains(id))
+        .collect::<HashSet<_>>();
+    let mut crossing_markers = Vec::new();
+    for node in deleted_range_markers {
+        let mut markers = Vec::new();
+        paragraph_markers(&node, &mut markers);
+        crossing_markers.extend(
+            (markers.into_iter())
+                .filter(|marker| range_marker_key(marker).is_some_and(|key| stays(&key)))
+                .map(|marker| XmlNode::Element(marker.clone())),
+        );
+        crossing_markers.extend(retained_comment_reference_run(node, &moved_comment_end_ids));
+    }
     let transferred_comment_reference_ids = crossing_markers
         .iter()
         .flat_map(comment_reference_ids)
@@ -2409,6 +2644,29 @@ fn paragraph_inline_xml_after_offset(
         .collect();
     after.splice(0..0, crossing_markers);
     (after, transferred_comment_reference_ids)
+}
+
+/// The range markers of a paragraph under one of its children, those in a
+/// link or a tracked change included. A run's text box has its own.
+fn paragraph_markers<'a>(node: &'a XmlNode, found: &mut Vec<&'a XmlElement>) {
+    let XmlNode::Element(element) = node else {
+        return;
+    };
+    if range_marker_key(element).is_some() {
+        found.push(element);
+    } else if element.name != "w:r" {
+        for child in &element.children {
+            paragraph_markers(child, found);
+        }
+    }
+}
+
+fn marker_keys(nodes: &[XmlNode]) -> HashSet<RangeKey> {
+    let mut found = Vec::new();
+    for node in nodes {
+        paragraph_markers(node, &mut found);
+    }
+    found.into_iter().filter_map(range_marker_key).collect()
 }
 
 /// The characters before the cut at `byte_offset` and the characters of model
@@ -2437,23 +2695,6 @@ fn model_cut(runs: &[Run], byte_offset: usize) -> (usize, HashMap<XmlNodeId, usi
         }
     }
     (char_offset, run_lens)
-}
-
-fn range_marker_key(node: &XmlNode, start: bool) -> Option<(&'static str, &str)> {
-    let XmlNode::Element(element) = node else {
-        return None;
-    };
-    let kind = match (element.name.rsplit(':').next()?, start) {
-        ("bookmarkStart", true) | ("bookmarkEnd", false) => "bookmark",
-        ("commentRangeStart", true) | ("commentRangeEnd", false) => "comment",
-        _ => return None,
-    };
-    let id = element
-        .attributes
-        .iter()
-        .find(|attribute| attribute.name.rsplit(':').next() == Some("id"))
-        .map(|attribute| attribute.value.as_str())?;
-    Some((kind, id))
 }
 
 fn comment_reference_id(node: &XmlNode) -> Option<&str> {
@@ -2624,7 +2865,8 @@ pub(super) fn restore_multi_paragraph_edit(
             .paragraph(insert_after)
             .map(paragraph_len)
             .ok_or(CommandError::ParagraphUnavailable)?;
-        if !ctx.document.split_paragraph_at(insert_after, split_offset) {
+        // The marks and their changes come back from the backups.
+        if !(ctx.document).split_paragraph_keeping_mark(insert_after, split_offset, None) {
             return Err(CommandError::ParagraphUnavailable);
         }
 
@@ -2737,12 +2979,18 @@ impl DeleteTextRunCommand {
         let text = deletion_text(runs);
         // Tracked, struck-out text is stepped over rather than counted, as
         // Word does: the span ends at the `count`th character still there.
-        let struck = if ctx.document.revision_session().is_some() {
-            struck_spans(runs)
-        } else {
-            Vec::new()
-        };
-        let is_struck_at = |at: usize| struck.iter().any(|&(start, end)| start <= at && at < end);
+        // Hidden text is stepped over as well.
+        let zero_width = ctx.document.zero_width_runs(paragraph);
+        let mut end = 0;
+        let mut struck = Vec::new();
+        for run in runs {
+            let start = end;
+            end += run.text.len();
+            if ctx.document.revision_session().is_some() && zero_width.protects(run) {
+                struck.push(start..end);
+            }
+        }
+        let is_struck_at = |at: usize| struck.iter().any(|range| range.contains(&at));
         // `offset` is rendered (note marks count); the run text is not.
         let rendered = |model: usize| {
             ctx.document
@@ -2763,7 +3011,7 @@ impl DeleteTextRunCommand {
             .document
             .rendered_to_model_text_position(TextPosition::new(paragraph, offset))
             .offset;
-        match direction {
+        let span = match direction {
             DeleteDirection::Backward => {
                 let mut start = offset;
                 let mut characters = 0usize;
@@ -2798,7 +3046,15 @@ impl DeleteTextRunCommand {
                 }
                 (characters > 0).then_some((beside(offset, caret), rendered(end), characters))
             }
-        }
+        }?;
+        // A note's mark or an object in between is a character too: taken one
+        // at a time, each step stops at it.
+        let plain = |at: usize| {
+            ctx.document
+                .rendered_to_model_text_position(TextPosition::new(paragraph, at))
+                .offset
+        };
+        (span.1 - span.0 == plain(span.1) - plain(span.0)).then_some(span)
     }
 
     fn apply_step(
@@ -2830,16 +3086,27 @@ impl Command for DeleteTextRunCommand {
         "delete_text"
     }
 
+    fn is_deletion(&self) -> bool {
+        true
+    }
+
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.previous_selection = *ctx.selection;
         self.applied.clear();
 
-        let (start, _) = self.range.normalized();
+        let (mut start, _) = self.range.normalized();
+        if self.range.is_collapsed() && ctx.document.revision_session().is_some() {
+            start = past_struck_content(ctx.document, start, self.direction);
+        }
         // The headless dispatcher sets this selection before the first apply,
         // but redo calls the command directly after redoing the preceding
         // history entry. Do not continue a cross-paragraph delete from that
         // unrelated command's caret.
-        *ctx.selection = Some(self.range);
+        *ctx.selection = Some(if self.range.is_collapsed() {
+            SelectionRange::collapsed(start)
+        } else {
+            self.range
+        });
         let mut done = 0usize;
         // A note's reference mark next to the caret is deleted (with its
         // note) as one step by the collapsed command; the character span
@@ -2852,6 +3119,17 @@ impl Command for DeleteTextRunCommand {
         {
             self.apply_step(ctx, SelectionRange::collapsed(start))?;
             done = 1;
+        }
+        let backward = self.direction == DeleteDirection::Backward;
+        if self.count > 0
+            && ctx
+                .document
+                .computed_field_beside(start, backward)
+                .is_some()
+        {
+            // Selecting the field is all this does.
+            self.apply_step(ctx, SelectionRange::collapsed(start))?;
+            return Ok(());
         }
         if done == 0 {
             if let Some((span_start, span_end, characters)) = Self::span_within_paragraph(

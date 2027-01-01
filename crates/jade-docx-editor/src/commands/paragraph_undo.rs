@@ -8,6 +8,7 @@
 //! paragraphs as they were, a journal of the round-trip XML and the revision
 //! id counter put the document back just as exactly.
 
+use super::insert_paragraph_break::placed_stories;
 use super::raw_xml_undo::RawXmlUndo;
 use super::{CommandContext, CommandError, CommandResult};
 use crate::document::{Paragraph, Run};
@@ -81,9 +82,20 @@ impl ParagraphRangeUndo {
         Ok(undo)
     }
 
-    /// Ends a successful edit.
+    /// Ends a successful edit. A text box or note that went with the text
+    /// takes its paragraphs out of the document's order.
     pub(crate) fn finish(&mut self, ctx: &mut CommandContext<'_>) {
         self.raw_xml.finish(ctx, true);
+        let lost_a_story = self.paragraphs.iter().enumerate().any(|(offset, before)| {
+            let after = ctx.document.paragraph(self.start + offset);
+            before
+                .as_ref()
+                .zip(after)
+                .is_some_and(|(before, after)| placed_stories(after) < placed_stories(before))
+        });
+        if lost_a_story {
+            ctx.document.rebuild_paragraph_surfaces();
+        }
     }
 
     /// Puts the document back after an edit that failed part-way.
@@ -111,13 +123,23 @@ impl ParagraphRangeUndo {
     fn restore_model(self, ctx: &mut CommandContext<'_>, allow_local_restore: bool) {
         let keep_surfaces =
             allow_local_restore && self.restores_body_paragraph_in_place(ctx.document);
+        let ends_section = |paragraph: &Paragraph| {
+            let properties = paragraph.properties.as_ref();
+            properties.is_some_and(|properties| properties.section.is_some())
+        };
+        let mut sections = false;
         for (offset, paragraph) in self.paragraphs.into_iter().enumerate() {
             let Some(paragraph) = paragraph else {
                 continue;
             };
+            sections |= ends_section(&paragraph);
             if let Some(target) = ctx.document.paragraph_mut(self.start + offset) {
+                sections |= ends_section(target);
                 *target = paragraph;
             }
+        }
+        if let Some(document) = ctx.document.document_mut().filter(|_| sections) {
+            WordDocument::rebuild_section_ranges(document);
         }
         if let Some(package) = self.package {
             ctx.document.restore_package_state(*package);
@@ -132,16 +154,6 @@ impl ParagraphRangeUndo {
     }
 }
 
-/// Whether `index` is a body paragraph with comment anchors, whose edits
-/// re-syncing its runs cannot undo exactly (see the delete and insert text
-/// commands).
-pub(crate) fn commented_body_paragraph(ctx: &CommandContext<'_>, index: usize) -> bool {
-    !ctx.document.is_note_paragraph_surface(index)
-        && ctx.document.paragraph(index).is_some_and(|paragraph| {
-            !paragraph.comment_ranges.is_empty() || !paragraph.comment_markers.is_empty()
-        })
-}
-
 /// A mixed run stores some text and placement information only in its XML.
 /// Re-syncing its model cannot reconstruct those authored children in order.
 pub(super) fn needs_full_run_xml(run: &Run, source: &XmlElement) -> bool {
@@ -150,49 +162,4 @@ pub(super) fn needs_full_run_xml(run: &Run, source: &XmlElement) -> bool {
             matches!(child, XmlNode::Element(element)
                 if matches!(element.name.as_str(), "w:sym" | "w:lastRenderedPageBreak"))
         })
-}
-
-pub(super) fn needs_inline_xml_undo(ctx: &CommandContext<'_>, index: usize) -> bool {
-    let Some(raw) = ctx
-        .document
-        .raw_document
-        .as_ref()
-        .filter(|_| !ctx.document.is_note_paragraph_surface(index))
-    else {
-        return false;
-    };
-    let Some(paragraph) = ctx.document.paragraph(index) else {
-        return false;
-    };
-    paragraph.runs.iter().any(|run| {
-        run.source_alternate().is_some()
-            || (!run.object_offsets().is_empty()
-                && run
-                    .node_id
-                    .and_then(|id| raw.element(id))
-                    .is_some_and(|source| needs_full_run_xml(run, source)))
-    }) || paragraph
-        .node_id
-        .and_then(|id| raw.element(id))
-        .is_some_and(|source| source.children.iter().any(has_inline_container))
-}
-
-/// A link or content control can lose its last bound run during an edit.
-/// Recreating that run from the model cannot reconnect it to its source.
-fn has_inline_container(node: &XmlNode) -> bool {
-    let XmlNode::Element(element) = node else {
-        return false;
-    };
-    match element.name.as_str() {
-        "w:hyperlink" | "w:sdt" | "w:smartTag" | "w:customXml" => true,
-        "w:ins"
-        | "w:del"
-        | "w:moveFrom"
-        | "w:moveTo"
-        | "w:fldSimple"
-        | "mc:AlternateContent"
-        | "mc:Choice"
-        | "mc:Fallback" => element.children.iter().any(has_inline_container),
-        _ => false,
-    }
 }

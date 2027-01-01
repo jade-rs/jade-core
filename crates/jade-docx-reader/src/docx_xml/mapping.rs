@@ -148,8 +148,7 @@ impl<'a> BodyXmlBlocks<'a> {
             BodyElement::Math(_) => {
                 self.editable_math_wrapper = None;
                 let is_math_wrapper = self.blocks.peek().is_some_and(|paragraph| {
-                    paragraph.name == "w:p"
-                        && element_children(paragraph).any(|child| child.name == "m:oMathPara")
+                    paragraph.name == "w:p" && holds_display_math(paragraph)
                 });
                 if is_math_wrapper {
                     let source = self.blocks.next().expect("peeked math wrapper");
@@ -168,6 +167,16 @@ impl<'a> BodyXmlBlocks<'a> {
             }
         }
     }
+}
+
+/// Whether the parser reads a display equation from `element`: directly in
+/// it, or in a tracked change or another wrapper that is not a run.
+fn holds_display_math(element: &XmlElement) -> bool {
+    element_children(element).any(|child| match child.name.as_str() {
+        "m:oMathPara" => true,
+        "w:pPr" | "w:r" => false,
+        _ => holds_display_math(child),
+    })
 }
 
 fn has_modeled_comment(element: &XmlElement, paragraph: &Paragraph) -> bool {
@@ -269,6 +278,8 @@ pub fn attach_paragraph_xml_ids(
                         run.set_source_alternate(Some(*alternate));
                     }
                 }
+            } else {
+                next_run += split_pieces_after(xml_run, &paragraph.runs[index..]);
             }
         }
         let run = &mut paragraph.runs[index];
@@ -323,6 +334,37 @@ pub fn attach_paragraph_xml_ids(
             }
         }
     }
+}
+
+/// How many runs after the first of `runs` hold the rest of the text of
+/// `xml_run`, as an edit that formats part of it leaves them: like the
+/// pieces between soft breaks, they have no `w:r` of their own.
+fn split_pieces_after(xml_run: &XmlElement, runs: &[Run]) -> usize {
+    let mut text = String::new();
+    for child in element_children(xml_run) {
+        match child.name.as_str() {
+            "w:rPr" => {}
+            "w:t" | "w:delText" => {
+                for node in &child.children {
+                    if let XmlNode::Text(piece) = node {
+                        text.push_str(piece);
+                    }
+                }
+            }
+            _ => return 0,
+        }
+    }
+    let mut rest = text.as_str();
+    for (pieces, run) in runs.iter().enumerate() {
+        match rest.strip_prefix(run.text.as_str()) {
+            Some(after) if !run.text.is_empty() => rest = after,
+            _ => return 0,
+        }
+        if rest.is_empty() {
+            return pieces;
+        }
+    }
+    0
 }
 
 /// The runs the parser makes of `xml_run`: `true` for a soft line break,
@@ -464,7 +506,7 @@ impl BareRun {
                 BareRun::Field { kind, .. } => {
                     run.math.is_none()
                         && run.field.as_ref().is_some_and(|field| {
-                            field.kind == **kind && field.cached_text.is_none()
+                            field.kind == **kind && field.saved_aside().is_none()
                         })
                 }
                 BareRun::Object => run.image.is_some(),
@@ -1052,6 +1094,7 @@ mod tests {
 <w:p><m:oMathPara><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara></w:p>
 <w:p><w:r><w:t>After</w:t></w:r></w:p>
 <w:p><m:oMathPara><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara><w:r><w:t>Mixed</w:t></w:r></w:p>
+<w:p><w:ins w:id="1" w:author="A"><m:oMathPara><m:oMath><m:r><m:t>z</m:t></m:r></m:oMath></m:oMathPara></w:ins></w:p>
 <w:p><w:r><w:t>Last</w:t></w:r></w:p>
 </w:body></w:document>"#;
         let mut document = DocumentParser::new()
@@ -1077,7 +1120,7 @@ mod tests {
                 Some(xml_paragraphs[0].id),
                 Some(xml_paragraphs[2].id),
                 Some(xml_paragraphs[3].id),
-                Some(xml_paragraphs[4].id),
+                Some(xml_paragraphs[5].id),
             ]
         );
     }

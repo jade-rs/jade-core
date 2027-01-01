@@ -124,14 +124,7 @@ fn shown(document: &WordDocument, paragraph: usize) -> String {
             paragraph
                 .runs
                 .iter()
-                .map(|run| match &run.field {
-                    Some(field) if run.text.is_empty() => field
-                        .resolved_value
-                        .clone()
-                        .or_else(|| field.cached_text.clone())
-                        .unwrap_or_default(),
-                    _ => run.text.clone(),
-                })
+                .map(|run| run.cached_display_text())
                 .collect()
         })
         .unwrap_or_default()
@@ -1308,10 +1301,12 @@ fn a_tracked_replacement_across_paragraphs_leaves_notes_outside_it(kind: Note) {
     // From after both marks in "Hello" to inside "World": the footnotes'
     // paragraphs are listed between the two.
     let (_, last) = marks(&document, hello)[1].clone();
+    // The second endnote is numbered "ii".
+    let behind = last + if matches!(kind, Note::Foot) { 1 } else { 2 };
     apply(
         &mut document,
         &mut executor,
-        json!([{ "type": "replace_range", "start_paragraph": hello, "start_offset": last + 1,
+        json!([{ "type": "replace_range", "start_paragraph": hello, "start_offset": behind,
                  "end_paragraph": world, "end_offset": 2, "text": "X" }]),
     );
     for document in [&document, &reload(&document)] {
@@ -3631,4 +3626,27 @@ fn deciding_a_moved_footnote_paragraph() {
 #[test]
 fn deciding_a_moved_endnote_paragraph() {
     deciding_a_moved_note_paragraph(Note::End);
+}
+
+#[test]
+fn replacing_text_behind_a_reference_mark_does_not_take_the_marks_format() {
+    let mut executor = CommandExecutor::new();
+    let mut document = hello();
+    let hello = body_paragraph(&document);
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "insert_footnote", "paragraph": hello, "offset": 2, "text": "note" }]),
+    );
+    let world = paragraph_of(&document, "World");
+    apply(
+        &mut document,
+        &mut executor,
+        json!([{ "type": "replace_range", "start_paragraph": hello, "start_offset": 3,
+                 "end_paragraph": world, "end_offset": 2, "text": "X" }]),
+    );
+    let xml = body_xml(&document);
+    let typed = &xml[..xml.find("<w:t>X</w:t>").expect("the typed text")];
+    let run = &typed[typed.rfind("<w:r>").expect("its run")..];
+    assert!(!run.contains("FootnoteReference"), "{xml}");
 }

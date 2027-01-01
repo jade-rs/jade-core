@@ -6,7 +6,7 @@ use jade_docx_layout::line_wrap::{
     EastAsianLineBreakingRules, FloatExclusion, FloatPoint, FloatWrapPolygon, LineWrapContext,
     ParagraphStyle, RunStyle,
 };
-use jade_docx_layout::selection::{LineLayout, SelectionManager};
+use jade_docx_layout::selection::{LayoutOffset, LineLayout, SelectionManager};
 use jade_docx_reader::document::{RunProperties, WrapTextSide};
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -408,7 +408,7 @@ fn build_selection_manager(n: usize) -> SelectionManager {
                 absolute_content_top: top,
                 content_height: line_height,
                 fragments: Rc::from([]),
-                break_range: Some((0, 12)),
+                break_range: Some((LayoutOffset::ZERO, LayoutOffset::new(12))),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
                 vertical: false,

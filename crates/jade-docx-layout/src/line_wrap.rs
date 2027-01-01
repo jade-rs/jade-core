@@ -10267,6 +10267,8 @@ pub struct TabStopSegment {
     pub end_offset: usize,
     pub start_x: f64,
     pub end_x: f64,
+    /// Where the line started when the tab was measured.
+    line_start: usize,
     /// Stop relative to the text margin of a complete aligned print field.
     pub print_stop: Option<(TabAlignment, f64)>,
     /// Use the measured stop rather than the fitting gap when positioning the next glyph.
@@ -12621,6 +12623,7 @@ fn wrap_text_with_shaping<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         paragraph_style,
         base_offset,
         column_right_edge,
+        &[],
     )?;
     // An ADVANCE \u or \d moves the rest of its own line only: lay the
     // lines after it out again at the baseline.
@@ -12633,11 +12636,14 @@ fn wrap_text_with_shaping<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             paragraph_style,
             base_offset,
             column_right_edge,
+            &[],
         ),
         None => Ok(lines),
     }
 }
 
+/// `line_starts` are the characters a soft line starts at whatever room the
+/// line before them has left.
 #[allow(clippy::too_many_arguments)]
 fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     ctx: &C,
@@ -12647,6 +12653,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     paragraph_style: &ParagraphStyle,
     base_offset: usize,
     column_right_edge: f64,
+    line_starts: &[usize],
 ) -> Result<Vec<WrappedLine>, C::Error> {
     let right_limit = column_right_edge - paragraph_style.right_indent;
     let base_available = right_limit - base_x;
@@ -12805,7 +12812,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 paragraph_style.line_base_x(frame_base_x, lines.len()) + current_line_indent,
                 effective_available,
             );
-            if current_width + object_width > effective_available && current_width > 0.0 {
+            if (current_width + object_width > effective_available && current_width > 0.0)
+                || (line_starts.contains(&(base_offset + run_style.start))
+                    && !current_line_clusters.is_empty())
+            {
                 lines.push(WrappedLine {
                     segments: std::mem::take(&mut current_line),
                     break_kind: LineBreakKind::Soft,
@@ -13090,6 +13100,35 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                 continue;
             }
 
+            if line_starts.contains(&grapheme_start_abs) && !current_line_clusters.is_empty() {
+                buffer.flush(
+                    &mut current_line,
+                    grapheme_start_abs,
+                    segment_meta,
+                    &mut pending_leading_width,
+                );
+                pending_leading_width = 0.0;
+                lines.push(WrappedLine {
+                    segments: std::mem::take(&mut current_line),
+                    break_kind: LineBreakKind::Soft,
+                    break_range: None,
+                    break_properties: None,
+                    leaders: std::mem::take(&mut current_line_leaders),
+                    tab_stops: std::mem::take(&mut current_line_tab_stops),
+                    clusters: std::mem::take(&mut current_line_clusters),
+                    hyphen: None,
+                });
+                current_width = 0.0;
+                current_available = paragraph_style
+                    .available_width_for_line(frame_available, lines.len())
+                    .max(1.0);
+                current_line_indent = paragraph_style.line_indent(lines.len());
+                advance_state_across_runs = TextAdvanceState::default();
+                if SHAPE_ARABIC {
+                    arabic_span.end = 0;
+                }
+            }
+
             if grapheme == "\t" {
                 float_terminal_end = float_text_end(grapheme_end_abs - base_offset);
                 buffer.flush(
@@ -13176,6 +13215,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         end_offset: grapheme_end_abs,
                         start_x: cursor_x,
                         end_x: cursor_x + gap,
+                        line_start: current_line_clusters
+                            .first()
+                            .map_or(grapheme_start_abs, |first| first.start),
                         print_stop: None,
                         reanchor_after_picture_field: false,
                         wraps_authored_picture_field: false,
@@ -14244,6 +14286,9 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     end_offset: grapheme_end_abs,
                     start_x: gap_start,
                     end_x: gap_start + gap_width,
+                    line_start: current_line_clusters
+                        .first()
+                        .map_or(grapheme_start_abs, |first| first.start),
                     print_stop,
                     reanchor_after_picture_field,
                     wraps_authored_picture_field,
@@ -15512,6 +15557,24 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
             source,
             &mut snap_to_chars_cell_width_cache,
         )?;
+    }
+    // The repairs above moved text to or from a line after its tab was
+    // measured. Wrap again with that line starting where it does now, so that
+    // the tab, its leader and the text after it are placed from there.
+    if let Some(start) = moved_tab_line_start(&lines, paragraph_style)
+        .filter(|start| line_starts.len() < MAX_MOVED_TAB_LINES && !line_starts.contains(start))
+    {
+        let line_starts: Vec<_> = line_starts.iter().copied().chain([start]).collect();
+        return wrap_runs_into_lines::<C, SHAPE_ARABIC>(
+            ctx,
+            text,
+            run_styles,
+            base_x,
+            paragraph_style,
+            base_offset,
+            column_right_edge,
+            &line_starts,
+        );
     }
     if reconciles_kerning {
         reconcile_windows_ascii_wrap_kerning(
@@ -20115,11 +20178,7 @@ fn measure_wrapped_line_width<C: LineWrapContext, const SHAPE_ARABIC: bool>(
         // A tab has its own measured advance. In particular, the last CJK
         // letter before a decimal field is not adjacent to its first digit.
         // Preserve that boundary when rechecking a tentative line break.
-        let starts_field = |offset| {
-            !line.tab_stops.is_empty()
-                && paragraph_style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
-                && line.tab_stops.iter().any(|tab| tab.end_offset == offset)
-        };
+        let starts_field = |offset| line.tab_stops.iter().any(|tab| tab.end_offset == offset);
         if starts_field(segment.start) {
             state = TextAdvanceState::default();
         }
@@ -20261,6 +20320,39 @@ fn insert_wrap_continuation(lines: &mut Vec<WrappedLine>, index: usize) {
     lines.insert(index + 1, tail);
 }
 
+/// How many lines of a paragraph start anew for the tab in them.
+const MAX_MOVED_TAB_LINES: usize = 8;
+
+/// Whether a tab goes to Word for Windows' default stops, where
+/// [`repair_moved_tab`] places it again.
+fn repairs_default_tabs(style: &ParagraphStyle) -> bool {
+    style.word_platform == crate::line_metrics::WordLayoutPlatform::Windows
+        && !style.bidi
+        && !style.in_table_cell
+        && style.tab_stops.is_empty()
+        && style.float_line_segments.is_empty()
+        && style
+            .positional_tabs
+            .as_ref()
+            .is_none_or(|tabs| tabs.is_empty())
+}
+
+/// The start of the first line whose tab was measured when the line started
+/// elsewhere.
+fn moved_tab_line_start(lines: &[WrappedLine], style: &ParagraphStyle) -> Option<usize> {
+    // `reconcile_windows_float_tabs` places the tabs beside a float again.
+    if repairs_default_tabs(style) || style.uses_legacy_windows_float_tab_grid() {
+        return None;
+    }
+    lines.iter().find_map(|line| {
+        let start = line.clusters.first()?.start;
+        line.tab_stops
+            .iter()
+            .any(|tab| tab.line_start != start)
+            .then_some(start)
+    })
+}
+
 /// A soft wrap can move text in front of an already measured tab. Find
 /// the next default stop from the new cursor. When the first word no
 /// longer fits, Word wraps the tab with that word, including when the
@@ -20272,20 +20364,12 @@ fn repair_moved_tab(
     index: usize,
     available: f64,
 ) {
-    if style.word_platform != crate::line_metrics::WordLayoutPlatform::Windows
+    if !repairs_default_tabs(style)
         // Only a soft wrap can have moved a prefix across this boundary.
         // The original cursor excludes fractional printer corrections,
         // whereas the painted cluster widths below include them.
         || index == 0
         || lines[index - 1].break_kind != LineBreakKind::Soft
-        || style.bidi
-        || style.in_table_cell
-        || !style.tab_stops.is_empty()
-        || !style.float_line_segments.is_empty()
-        || style
-            .positional_tabs
-            .as_ref()
-            .is_some_and(|tabs| !tabs.is_empty())
     {
         return;
     }
@@ -20445,14 +20529,11 @@ fn ensure_lines_fit_available_width_from<C: LineWrapContext, const SHAPE_ARABIC:
                 effective_available,
             );
         }
-        let mut ends_frame = match lines[line_index].break_kind {
-            LineBreakKind::Page | LineBreakKind::Column => {
-                !paragraph_style.manual_break_columns.is_empty()
-            }
-            // Text before a manual break cannot run on into the line after it.
-            LineBreakKind::Hard(_) => windows_left_to_right,
-            _ => false,
-        };
+        // Text before a manual break cannot run on into the line after it.
+        let mut ends_frame = matches!(
+            lines[line_index].break_kind,
+            LineBreakKind::Page | LineBreakKind::Column | LineBreakKind::Hard(_)
+        );
         if character_borders {
             apply_character_border_inline_spacing(&mut lines[line_index]);
         }
@@ -35867,6 +35948,81 @@ mod tests {
             let lines = wrap(kind, 120.0, "Title\t1");
             assert!((lines[0].tab_stops[0].end_x - 150.0).abs() < 0.001);
         }
+    }
+
+    /// The text after a tab is no neighbour of the text before it: a page
+    /// number at a stop stays on its line, whatever character comes before the
+    /// tab and however the lines above it break.
+    #[test]
+    fn a_number_stays_at_its_stop_on_a_wrapped_line() {
+        use crate::line_metrics::WordLayoutPlatform::{Mac, Windows};
+        let ctx = TestContext::new(10.0);
+        let mut wrong = Vec::new();
+        for platform in [Mac, Windows] {
+            for (kind, position, share) in [
+                ("right", 146.25, 1.0),
+                ("right", 150.0, 1.0),
+                ("center", 135.0, 0.5),
+                ("decimal", 142.5, 1.0),
+            ] {
+                let style = ParagraphStyle {
+                    word_platform: platform,
+                    tab_stops: resolve_tab_stops(&[TabStop {
+                        kind: Some(kind.into()),
+                        position: Some(position),
+                        leader: Some("dot".into()),
+                    }]),
+                    ..mac_style(15, "left", true)
+                };
+                for (tail, number) in [
+                    ("ができる", "2"),
+                    ("する。", "2"),
+                    ("（管轄）", "12"),
+                    ("違反asdasd", "2"),
+                    ("違反asdasdできる", "12"),
+                ] {
+                    for lead in 1..45 {
+                        let text = format!("{}{tail}\t{number}", "契".repeat(lead));
+                        let lines = wrap_text_into_lines(
+                            &ctx,
+                            &text,
+                            &[make_run(&text)],
+                            0.0,
+                            &style,
+                            0,
+                            200.0,
+                        )
+                        .unwrap();
+                        let line = lines
+                            .iter()
+                            .find(|line| !line.tab_stops.is_empty())
+                            .unwrap();
+                        let tab = &line.tab_stops[0];
+                        let shown: String = line
+                            .clusters
+                            .iter()
+                            .map(|cluster| cluster.text.as_str())
+                            .collect();
+                        let width = 10.0 * number.len() as f64;
+                        let start = points_to_px(position) - share * width;
+                        if !shown.ends_with(&format!("\t{number}"))
+                            || tab.start_x <= start && (tab.end_x - start).abs() > 0.001
+                        {
+                            wrong.push(format!(
+                                "{platform:?} {kind} {position} {lead}+{tail}: {shown:?} from {} to {}, not {start}",
+                                tab.start_x, tab.end_x
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     /// Word for Mac 16.118 keeps a tab on its line when the first word after it

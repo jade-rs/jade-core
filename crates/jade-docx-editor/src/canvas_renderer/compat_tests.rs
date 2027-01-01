@@ -1842,3 +1842,119 @@ fn justified_line_without_a_gap_keeps_its_runs_together() {
         assert!((end_of_line("both") - end_of_line("left")).abs() < 0.01);
     }
 }
+
+/// Word for Windows prints a table of contents' links in the text's colour,
+/// without the underline of their Hyperlink style
+/// (tests/word-oracle/windows/feature-probe-w6-fields-7: every text record of
+/// toc-current's page 1 is black and no rule is drawn, while the same export
+/// has coloured text and drawn underlines in other probes).
+#[test]
+fn a_table_of_contents_is_drawn_as_text_not_as_links() {
+    let colors = |data: &[u8], text: &str| {
+        let document = futures::executor::block_on(crate::word_document::WordDocument::load(
+            data,
+            &Options::default(),
+        ))
+        .expect("load");
+        let mut renderer = recording_renderer();
+        renderer.sync_word_document(&document);
+        renderer
+            .render(
+                document.document.as_ref().expect("document"),
+                &Options::default(),
+            )
+            .expect("render");
+        let mut color = String::new();
+        let mut drawn = String::new();
+        let mut colors = std::collections::BTreeSet::new();
+        for op in renderer.host.painter().inner().ops() {
+            match op {
+                Op::SetFillStyle(value) | Op::SetStrokeStyle(value) => color = value,
+                Op::FillText(value, ..) | Op::FillShapedText(value, ..) => {
+                    drawn.push_str(&value);
+                    colors.insert(color.to_ascii_lowercase());
+                }
+                Op::Stroke | Op::FillRect(..) => {
+                    colors.insert(color.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+        assert!(drawn.contains(text), "{drawn}");
+        colors
+    };
+    let fixture = |name: &str| {
+        std::fs::read(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../public/fixtures")
+                .join(name),
+        )
+        .expect("read fixture")
+    };
+    let blue = |colors: &std::collections::BTreeSet<String>| {
+        colors
+            .iter()
+            .any(|color| ["#0563c1", "#467886"].contains(&color.as_str()))
+    };
+    for name in [
+        "word-windows-feature-probe-w6-fields-w6-fields-toc-current.docx",
+        "toc.docx",
+    ] {
+        let drawn = colors(&fixture(name), "1");
+        assert!(!blue(&drawn), "{name}: {drawn:?}");
+    }
+    // Any other link keeps its colour.
+    let ordinary =
+        r#"<w:p><w:hyperlink w:anchor="part"><w:r><w:t>Test</w:t></w:r></w:hyperlink></w:p>"#;
+    let drawn = colors(&super::section_tests::build_docx_with_body(ordinary), "T");
+    assert!(blue(&drawn), "{drawn:?}");
+}
+
+/// With field codes shown, a table of contents is its code once, on one line
+/// with what follows the field: its entries and their marks are hidden.
+#[test]
+fn a_table_of_contents_shows_its_code_once() {
+    let data = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/fixtures/toc.docx"),
+    )
+    .expect("read fixture");
+    let document = futures::executor::block_on(crate::word_document::WordDocument::load(
+        &data,
+        &Options::default(),
+    ))
+    .expect("load");
+    let mut renderer = recording_renderer();
+    renderer.sync_word_document(&document);
+    renderer.set_field_code_display(Some(crate::fields::field_code_display(
+        &document,
+        &crate::fields::FieldCodeView {
+            all: true,
+            ..Default::default()
+        },
+    )));
+    renderer
+        .render(
+            document.document.as_ref().expect("document"),
+            &Options::default(),
+        )
+        .expect("render");
+    let mut lines: Vec<(f64, String)> = Vec::new();
+    for op in renderer.host.painter().inner().ops() {
+        if let Op::FillText(text, _, y) | Op::FillShapedText(text, _, y) = op {
+            match lines.last_mut() {
+                Some((line, drawn)) if (*line - y).abs() < 1.0 => drawn.push_str(&text),
+                _ => lines.push((y, text)),
+            }
+        }
+    }
+    let codes: Vec<&String> = lines
+        .iter()
+        .map(|(_, line)| line)
+        .filter(|line| line.contains("TOC"))
+        .collect();
+    assert_eq!(codes.len(), 1, "{lines:?}");
+    assert!(codes[0].contains('i'), "{lines:?}");
+    assert!(!lines
+        .iter()
+        .any(|(_, line)| line.contains("bbb1") || line.contains("....")));
+}

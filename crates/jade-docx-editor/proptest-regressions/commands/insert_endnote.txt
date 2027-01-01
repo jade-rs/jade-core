@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc ac495504a2e7baf0c76653046a4f4ae4d1cc09e19648cd8fd3387b96ad254620 # shrinks to body_text = "AAAA", prefix = "A", note_text = "", updated_text = "", raw_offset = 95, snapshot_coordinates = true
+cc 84122060da1cccee7cd2ce92f34b4c25989cde7f36b4973d5881233d771e7996 # shrinks to body_text = "A", prefix = "A", note_text = "", updated_text = " ", raw_offset = 0, snapshot_coordinates = false
+cc 98949a72f5f0f2b3dc67919c368a5fbb3b749aaf0effc937a8c56026474a9d2f # shrinks to body_text = "A", initial_text = "", updated_text = " ", raw_offset = 0

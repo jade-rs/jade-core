@@ -32,11 +32,11 @@ enum Entry<'a> {
 
 /// What pairs a range's start with its end: the kind of range, whether this
 /// is its start, and its `w:id`.
-pub(super) type RangeKey = (&'static str, bool, String);
+pub(crate) type RangeKey = (&'static str, bool, String);
 
 /// The key of a bookmark, editing permission or move range marker. Comment
 /// ranges are left to the comment edits.
-pub(super) fn range_key(element: &XmlElement) -> Option<RangeKey> {
+pub(crate) fn range_key(element: &XmlElement) -> Option<RangeKey> {
     let (kind, start) = match element.name.as_str() {
         "w:bookmarkStart" => ("bookmark", true),
         "w:bookmarkEnd" => ("bookmark", false),
@@ -56,7 +56,7 @@ pub(super) fn range_key(element: &XmlElement) -> Option<RangeKey> {
 }
 
 /// Every range marker under `node`, in document order.
-pub(super) fn range_markers<'a>(node: &'a XmlNode, out: &mut Vec<&'a XmlElement>) {
+pub(crate) fn range_markers<'a>(node: &'a XmlNode, out: &mut Vec<&'a XmlElement>) {
     if let XmlNode::Element(element) = node {
         if range_key(element).is_some() {
             out.push(element);

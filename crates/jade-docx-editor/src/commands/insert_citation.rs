@@ -810,7 +810,7 @@ mod tests {
         ].into_iter().enumerate() {
             let xml = format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{field}</w:p></w:body></w:document>"#);
             let document = executor::block_on(WordDocument::load(&build_docx_xml(&xml, &[]), &Options::default())).unwrap();
-            let cached = |document: &WordDocument| document.paragraph(0).unwrap().runs.iter().filter_map(|run| run.field.as_ref()?.cached_text.as_deref()).collect::<String>();
+            let cached = |document: &WordDocument| document.paragraph(0).unwrap().runs.iter().filter_map(|run| run.field.as_ref().map(|_| run.saved_result())).collect::<String>();
             assert_eq!(cached(&document), "entry\n\n\u{c}\u{e}\u{2011}\u{ad}\u{f0fc}");
             let bytes = document.export_docx().unwrap();
             let reloaded = executor::block_on(WordDocument::load(&bytes, &Options::default())).unwrap();
@@ -1017,7 +1017,7 @@ mod tests {
                         Some(crate::document::RunFieldKind::PageRef { .. })
                     ) {
                         assert_eq!(run.text, "7 & 8");
-                        assert_eq!(run.field.as_ref().unwrap().cached_text, None);
+                        assert_eq!(run.saved_result(), "7 & 8");
                     }
                 }
             }
@@ -1053,21 +1053,7 @@ mod tests {
                             .unwrap()
                             .runs
                             .iter()
-                            .map(|run| {
-                                if run.text.is_empty() {
-                                    run.field
-                                        .as_ref()
-                                        .and_then(|field| {
-                                            field
-                                                .resolved_value
-                                                .as_deref()
-                                                .or(field.cached_text.as_deref())
-                                        })
-                                        .unwrap_or("")
-                                } else {
-                                    run.text.as_str()
-                                }
-                            })
+                            .map(|run| run.cached_display_text())
                             .collect::<String>()
                     })
                     .collect::<Vec<_>>()

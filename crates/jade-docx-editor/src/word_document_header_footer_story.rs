@@ -321,7 +321,7 @@ fn image_content_type(extension: &str) -> Option<&'static str> {
 
 impl WordDocument {
     /// The header, footer, note and comment parts the main part relates.
-    fn story_part_paths(&self) -> Vec<String> {
+    pub(super) fn story_part_paths(&self) -> Vec<String> {
         const STORY_TYPES: [&str; 5] =
             ["/header", "/footer", "/footnotes", "/endnotes", "/comments"];
         let Some(part) = self.document_part.as_ref() else {
@@ -747,7 +747,7 @@ impl WordDocument {
     /// Re-reads a story after its part changed, with any picture the
     /// package does not have yet (one added while it was edited) read from
     /// the media written beside it.
-    fn refresh_story(
+    pub(in crate::word_document) fn refresh_story(
         &mut self,
         role: HeaderFooterRole,
         variant: HeaderFooterVariant,
@@ -1131,6 +1131,7 @@ impl WordDocument {
         }) {
             return Ok(false);
         }
+        // Only compared with `files`, which a save wrote as well.
         let current = read_zip(&self.export_docx().map_err(|error| error.to_string())?)?;
         let mut changed = HashSet::new();
         for relationship in relationships.iter() {

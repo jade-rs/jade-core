@@ -5,10 +5,12 @@
 //! switches applied to the result.
 
 use super::formula::{evaluate_formula, FormulaContext};
+use super::paragraph_numbers::{self, NumberContext, ParagraphNumber};
 use super::properties::{DocumentProperties, PropertyValue};
-use super::scan::{Role, ScannedField, Story};
+use super::scan::{Role, ScannedBookmark, ScannedField, Story};
 use super::write::NewResult;
 use super::FieldEnvironment;
+use crate::docx_xml::XmlNodeId;
 use crate::word::references::citations::{render_citation, BibliographyStyle};
 use crate::word_document::CitationSourceInfo;
 use jade_docx_reader::field_datetime::{
@@ -28,6 +30,14 @@ pub(crate) enum StoryKind {
     Notes,
 }
 
+/// The body as the fields of another story see it.
+#[derive(Clone, Debug)]
+pub(crate) struct BodyStory {
+    pub story: Story,
+    /// The physical page each paragraph starts on.
+    pub pages: Vec<Option<usize>>,
+}
+
 /// What the whole document tells field evaluation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DocumentData {
@@ -45,12 +55,12 @@ pub(crate) struct DocumentData {
     pub words: usize,
     pub characters: usize,
     pub characters_with_spaces: usize,
-    /// Footnote and endnote references of the body, in order.
-    pub note_references: Vec<(bool, String)>,
-    pub footnote_format: Option<String>,
-    pub endnote_format: Option<String>,
-    /// The body's paragraphs, which a header's STYLEREF reads.
-    pub body_paragraphs: Vec<super::scan::ScannedParagraph>,
+    /// The mark each footnote's (`true`) or endnote's reference shows.
+    pub note_marks: HashMap<(bool, String), String>,
+    /// The body, for the fields of a header, a footer or a note: what they
+    /// refer to is there.
+    pub body: Option<BodyStory>,
+    pub paragraph_numbers: HashMap<XmlNodeId, ParagraphNumber>,
 }
 
 impl DocumentData {
@@ -116,6 +126,22 @@ enum Evaluated {
     },
     /// The current result stays.
     Keep,
+}
+
+/// How REF and STYLEREF ask for a paragraph's number.
+#[derive(Clone, Copy)]
+enum NumberSwitch {
+    Own,
+    Relative,
+    Full,
+}
+
+impl NumberSwitch {
+    fn of(code: &FieldCode) -> Option<Self> {
+        [("n", Self::Own), ("r", Self::Relative), ("w", Self::Full)]
+            .into_iter()
+            .find_map(|(switch, context)| code.has_switch(switch).then_some(context))
+    }
 }
 
 #[derive(Default)]
@@ -356,16 +382,76 @@ impl<'a> Evaluation<'a> {
 
     /// The text a bookmark holds now: what ASK or SET last assigned, else
     /// its text in the story.
+    /// The bookmark `name` with the story it is in: this one, or the body
+    /// for the fields of the others.
+    fn bookmark(&self, name: &str) -> Option<(&'a Story, &'a ScannedBookmark)> {
+        let key = name.to_lowercase();
+        std::iter::once(self.story)
+            .chain(self.data.body.as_ref().map(|body| &body.story))
+            .find_map(|story| story.bookmarks.get(&key).map(|bookmark| (story, bookmark)))
+    }
+
+    fn bookmark_paragraph(&self, name: &str) -> Option<&'a super::scan::ScannedParagraph> {
+        let (story, bookmark) = self.bookmark(name)?;
+        story.paragraphs.get(bookmark.paragraph)
+    }
+
+    /// Whether bookmark `name` is before field `index`. A note stands where
+    /// its reference is. A header is above the body, and a footer below it.
+    fn is_above(&self, index: usize, name: &str) -> Option<bool> {
+        let (story, bookmark) = self.bookmark(name)?;
+        let field = self.field(index);
+        if std::ptr::eq(story, self.story) {
+            return Some(bookmark.order < field.order);
+        }
+        if self.kind == StoryKind::HeaderFooter {
+            return Some(self.part.contains("footer"));
+        }
+        Some(bookmark.order < self.note_reference(index)?.0)
+    }
+
+    /// The order and paragraph, in the body, of the reference to the note
+    /// field `index` is in.
+    fn note_reference(&self, index: usize) -> Option<(usize, usize)> {
+        let note = self
+            .story
+            .paragraphs
+            .get(self.field(index).paragraph)?
+            .note
+            .as_ref()?;
+        let body = self.data.body.as_ref()?;
+        body.story.note_references.get(note).copied()
+    }
+
+    /// The physical page bookmark `name` starts on.
+    fn page_of_bookmark(&self, name: &str) -> Option<usize> {
+        let (story, bookmark) = self.bookmark(name)?;
+        if std::ptr::eq(story, self.story) {
+            return (self.page_of)(bookmark.paragraph);
+        }
+        *self.data.body.as_ref()?.pages.get(bookmark.paragraph)?
+    }
+
+    /// The physical page field `index` is on. A header is on many.
+    fn page_of_field(&self, index: usize) -> Option<usize> {
+        match self.kind {
+            StoryKind::Body => (self.page_of)(self.field(index).paragraph),
+            StoryKind::Notes => {
+                let (_, paragraph) = self.note_reference(index)?;
+                *self.data.body.as_ref()?.pages.get(paragraph)?
+            }
+            StoryKind::HeaderFooter => None,
+        }
+    }
+
     fn bookmark_text(&self, name: &str) -> Option<String> {
         let key = name.to_lowercase();
         self.assigned
             .get(&key)
             .map(|(_, text)| text.clone())
             .or_else(|| {
-                self.story
-                    .bookmarks
-                    .get(&key)
-                    .map(|bookmark| bookmark.text.clone())
+                self.bookmark(name)
+                    .map(|(_, bookmark)| bookmark.text.clone())
             })
     }
 
@@ -792,16 +878,17 @@ impl<'a> Evaluation<'a> {
                 let Some(name) = first else {
                     return Evaluated::Keep;
                 };
-                let Some(bookmark) = self.story.bookmarks.get(&name.to_lowercase()) else {
+                if self.lost_its_target(&name) {
+                    return Evaluated::Keep;
+                }
+                let Some((story, bookmark)) = self.bookmark(&name) else {
                     return Evaluated::Final(super::undefined_bookmark_message(japanese).into());
                 };
                 if code.has_switch("p") {
-                    let here = self.field(index).paragraph;
-                    if let (Some(target), Some(own)) =
-                        ((self.page_of)(bookmark.paragraph), (self.page_of)(here))
-                    {
-                        if target == own {
-                            return Evaluated::Final(self.relative_word(bookmark.paragraph < here));
+                    if let Some(target) = self.page_of_bookmark(&name) {
+                        if self.page_of_field(index) == Some(target) {
+                            let above = self.is_above(index, &name).unwrap_or_default();
+                            return Evaluated::Final(self.relative_word(above));
                         }
                         let Some(target) = self.page_text(target) else {
                             return Evaluated::Keep;
@@ -813,7 +900,14 @@ impl<'a> Evaluation<'a> {
                         });
                     }
                 }
-                match self.page_number(bookmark.paragraph) {
+                let number = if std::ptr::eq(story, self.story) {
+                    self.page_number(bookmark.paragraph)
+                } else {
+                    self.page_of_bookmark(&name)
+                        .and_then(|page| self.page_label(page))
+                        .map(|label| PageNumber::Label(label.clone()))
+                };
+                match number {
                     Some(number) => self.page_number_result(code, number),
                     None => Evaluated::Keep,
                 }
@@ -822,36 +916,22 @@ impl<'a> Evaluation<'a> {
                 let Some(name) = first else {
                     return Evaluated::Keep;
                 };
-                let Some(bookmark) = self.story.bookmarks.get(&name.to_lowercase()) else {
+                let Some((_, bookmark)) = self.bookmark(&name) else {
                     return Evaluated::Final(super::undefined_bookmark_message(japanese).into());
                 };
                 if code.has_switch("p") {
-                    let here = self.field(index).paragraph;
-                    return Evaluated::Final(self.relative_word(bookmark.paragraph < here));
+                    return match self.is_above(index, &name) {
+                        Some(above) => Evaluated::Final(self.relative_word(above)),
+                        None => Evaluated::Keep,
+                    };
                 }
                 let Some((footnote, id)) = bookmark.note.clone() else {
                     return Evaluated::Keep;
                 };
-                let ordinal = self
-                    .data
-                    .note_references
-                    .iter()
-                    .filter(|(kind, _)| *kind == footnote)
-                    .position(|(_, candidate)| *candidate == id)
-                    .map(|position| position as u32 + 1);
-                let Some(ordinal) = ordinal else {
-                    return Evaluated::Keep;
-                };
-                let format = if footnote {
-                    self.data.footnote_format.as_deref().unwrap_or("decimal")
-                } else {
-                    self.data.endnote_format.as_deref().unwrap_or("lowerRoman")
-                };
-                Evaluated::Value(FieldValue::Text(format_number_value(
-                    format,
-                    ordinal,
-                    Some("en-US"),
-                )))
+                match self.data.note_marks.get(&(footnote, id)) {
+                    Some(mark) => Evaluated::Value(FieldValue::Text(mark.clone())),
+                    None => Evaluated::Keep,
+                }
             }
             "STYLEREF" => self.style_reference(index, code),
             "SEQ" => self.sequence(index, code),
@@ -929,11 +1009,7 @@ impl<'a> Evaluation<'a> {
             | "CONTROL" | "OCX" | "IMPORT" | "SUBJECTS" => Evaluated::Keep,
             // A field named by a bookmark alone is a REF.
             name => {
-                let bookmark = self
-                    .story
-                    .bookmarks
-                    .keys()
-                    .any(|key| key.eq_ignore_ascii_case(name))
+                let bookmark = self.bookmark(name).is_some()
                     || self.assigned.contains_key(&name.to_lowercase());
                 if bookmark {
                     let original = code
@@ -1014,8 +1090,24 @@ impl<'a> Evaluation<'a> {
         Some(Evaluated::Value(FieldValue::Number(number)))
     }
 
+    /// Whether a cross-reference's own bookmark (`_Ref…`) marks nothing any
+    /// more: its caption or heading was deleted, and only the pair of
+    /// markers moved into the text that follows. A paragraph with no text at
+    /// all, such as an empty numbered cell, is a target: it has a number and
+    /// a page.
+    fn lost_its_target(&self, name: &str) -> bool {
+        name.starts_with("_Ref")
+            && self.bookmark(name).is_some_and(|(_, bookmark)| {
+                bookmark.text.is_empty() && bookmark.note.is_none() && !bookmark.object
+            })
+            && self
+                .bookmark_paragraph(name)
+                .is_some_and(|paragraph| !paragraph.text.is_empty())
+    }
+
     fn reference(&mut self, index: usize, code: &FieldCode, name: &str) -> Evaluated {
         let japanese = self.japanese();
+        let repeats_text = !code.has_switch("p") && NumberSwitch::of(code).is_none();
         let Some(text) = self.bookmark_text(name) else {
             return Evaluated::Final(error_text(
                 japanese,
@@ -1023,26 +1115,64 @@ impl<'a> Evaluation<'a> {
                 "エラー! 参照元が見つかりません。",
             ));
         };
-        if code.has_switch("p")
-            && !(code.has_switch("n") || code.has_switch("r") || code.has_switch("w"))
-        {
-            let here = self.field(index).paragraph;
-            let target = self
-                .story
-                .bookmarks
-                .get(&name.to_lowercase())
-                .map(|b| b.paragraph);
-            if let Some(target) = target {
-                return Evaluated::Final(self.relative_word(target < here));
-            }
-        }
-        if code.has_switch("n") || code.has_switch("r") || code.has_switch("w") {
-            // Paragraph numbers need list context: keep Word's.
+        // A bookmark that is there but has no text (nothing in it any more, or
+        // a picture, which Word copies itself) has no new result to give: the
+        // last good one stays. SET and ASK can give an empty value.
+        let no_new_result = if repeats_text {
+            text.is_empty() && !self.assigned.contains_key(&name.to_lowercase())
+                || self.repeats_itself(index, name)
+        } else {
+            self.lost_its_target(name)
+        };
+        if no_new_result {
             return Evaluated::Keep;
+        }
+        if !repeats_text && NumberSwitch::of(code).is_none() && self.bookmark(name).is_some() {
+            return match self.is_above(index, name) {
+                Some(above) => Evaluated::Final(self.relative_word(above)),
+                None => Evaluated::Keep,
+            };
+        }
+        if let Some(context) = NumberSwitch::of(code) {
+            return match self.bookmark_paragraph(name) {
+                Some(target) => {
+                    let above = self.is_above(index, name);
+                    self.paragraph_number(index, code, context, target, above)
+                }
+                None => Evaluated::Keep,
+            };
         }
         // A bookmark spanning a paragraph mark ends its text at the mark.
         let text = text.trim_end_matches('\n').to_string();
         Evaluated::Value(FieldValue::Text(text))
+    }
+
+    /// Whether what bookmark `name` holds has field `index` in it, by way of
+    /// other references too: each update would write the result into itself.
+    fn repeats_itself(&self, index: usize, name: &str) -> bool {
+        let mut names = vec![name.to_lowercase()];
+        let mut next = 0;
+        while let Some(bookmark) = names.get(next).map(|name| self.story.bookmarks.get(name)) {
+            next += 1;
+            for &held in bookmark.map_or(&[][..], |bookmark| &bookmark.fields) {
+                if held == index {
+                    return true;
+                }
+                let code = self
+                    .field(held)
+                    .code_with(|child| &self.field(child).result_text);
+                let named = code.as_ref().and_then(|code| match code.name.as_str() {
+                    "REF" => code.operand(0),
+                    name => Some(name),
+                });
+                if let Some(name) = named.map(str::to_lowercase) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn style_reference(&self, index: usize, code: &FieldCode) -> Evaluated {
@@ -1057,13 +1187,13 @@ impl<'a> Evaluation<'a> {
                 "エラー! 指定したスタイルは使われていません。",
             ));
         };
-        if code.has_switch("n") || code.has_switch("r") || code.has_switch("w") {
-            return Evaluated::Keep;
-        }
         let paragraphs = if self.kind == StoryKind::HeaderFooter {
-            &self.data.body_paragraphs
+            self.data
+                .body
+                .as_ref()
+                .map_or(&[][..], |body| &body.story.paragraphs)
         } else {
-            &self.story.paragraphs
+            &self.story.paragraphs[..]
         };
         let matches = |paragraph: &&super::scan::ScannedParagraph| {
             paragraph.style_id.as_deref() == Some(style_id.as_str())
@@ -1091,6 +1221,21 @@ impl<'a> Evaluation<'a> {
         };
         match found {
             Some(paragraph) => {
+                // `\s` is what a caption's chapter number uses: the number
+                // without its words, as `\n \t`.
+                let context = NumberSwitch::of(code)
+                    .or_else(|| code.has_switch("s").then_some(NumberSwitch::Own));
+                if let Some(context) = context {
+                    let here = self.field(index).paragraph;
+                    let above = self
+                        .story
+                        .paragraphs
+                        .iter()
+                        .position(|candidate| candidate.id == paragraph.id)
+                        .filter(|&at| at != here && self.kind != StoryKind::HeaderFooter)
+                        .map(|at| at < here);
+                    return self.paragraph_number(index, code, context, paragraph, above);
+                }
                 let text = paragraph.text.trim_end_matches('\n').to_string();
                 if code.has_switch("p") {
                     let here = self.field(index).paragraph;
@@ -1108,6 +1253,42 @@ impl<'a> Evaluation<'a> {
                 "エラー! 指定したスタイルは使われていません。",
             )),
         }
+    }
+
+    /// `target`'s number as the field at `index` shows it, followed by 上 or
+    /// 下 when `\p` asks for the place as well.
+    fn paragraph_number(
+        &self,
+        index: usize,
+        code: &FieldCode,
+        switch: NumberSwitch,
+        target: &super::scan::ScannedParagraph,
+        above: Option<bool>,
+    ) -> Evaluated {
+        let numbers = &self.data.paragraph_numbers;
+        let here = self.field(index).paragraph;
+        // The ids are the body's.
+        let own = self
+            .story
+            .paragraphs
+            .get(here)
+            .filter(|_| self.kind == StoryKind::Body)
+            .and_then(|paragraph| numbers.get(&paragraph.id));
+        let context = match switch {
+            NumberSwitch::Own => NumberContext::Own,
+            NumberSwitch::Relative => NumberContext::Relative(own),
+            NumberSwitch::Full => NumberContext::Full,
+        };
+        let digits_only = code.has_switch("t") || code.has_switch("s");
+        let mut text = numbers.get(&target.id).map_or_else(
+            || paragraph_numbers::UNNUMBERED.to_string(),
+            |number| number.text(context, digits_only),
+        );
+        if let Some(above) = above.filter(|_| code.has_switch("p")) {
+            text.push(' ');
+            text.push_str(&self.relative_word(above));
+        }
+        Evaluated::Value(FieldValue::Text(text))
     }
 
     fn heading_level(&self, paragraph: usize) -> Option<u8> {

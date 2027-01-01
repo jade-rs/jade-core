@@ -8,6 +8,12 @@ fn child<'a>(element: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
         _ => None,
     })
 }
+fn elements(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+    element.children.iter().filter_map(|node| match node {
+        XmlNode::Element(element) => Some(element),
+        _ => None,
+    })
+}
 fn attr(element: &XmlElement, name: &str) -> Option<String> {
     element
         .attributes
@@ -18,6 +24,14 @@ fn attr(element: &XmlElement, name: &str) -> Option<String> {
 fn without_changes(mut element: XmlElement) -> XmlElement {
     element.children.retain(|node| !matches!(node, XmlNode::Element(e) if e.name == "w:rPrChange" || e.name == "w:pPrChange"));
     element
+}
+/// Whether `element`, in the `w:rPr` of a paragraph mark, says that the mark
+/// was put in or taken out, which is no part of what the mark looks like.
+fn is_mark_revision(element: &XmlElement) -> bool {
+    matches!(
+        element.name.as_str(),
+        "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo"
+    )
 }
 /// What a `w:rPr` or `w:pPr` says, for telling whether an edit changed it.
 /// Its direct properties are a set, so each is compared whatever its place:
@@ -40,6 +54,7 @@ fn signature(element: Option<&XmlElement>) -> String {
                 XmlNode::Element(e)
                     if e.name == "w:rPrChange"
                         || e.name == "w:pPrChange"
+                        || element.name == "w:rPr" && is_mark_revision(e)
                         || element.name == "w:pPr"
                             && matches!(e.name.as_str(), "w:rPr" | "w:sectPr") => {}
                 XmlNode::Element(e) => {
@@ -59,6 +74,10 @@ fn signature(element: Option<&XmlElement>) -> String {
     let mut result = String::new();
     if let Some(element) = element {
         visit(element, &mut result);
+        // One without a property says as much as none.
+        if result == element.name {
+            result.clear();
+        }
     }
     result
 }
@@ -231,6 +250,11 @@ fn record_paragraph_changes(
                 .unwrap_or_else(|| raw.create_element(property_name, Vec::new(), Vec::new()));
             // CT_PPrBase excludes paragraph-mark and section properties.
             // Their current values stay outside the paragraph-format revision.
+            if change_name == "w:rPrChange" {
+                original
+                    .children
+                    .retain(|node| !matches!(node, XmlNode::Element(e) if is_mark_revision(e)));
+            }
             if property_name == "w:pPr" {
                 original.children.retain(|node| {
                     !matches!(node, XmlNode::Element(e)
@@ -701,6 +725,15 @@ impl WordDocument {
                         matches!(node, XmlNode::Element(e) if e.name == "w:rPr" || e.name == "w:sectPr")
                     ).cloned());
                 }
+                if decision == RevisionDecision::Reject && revision.paragraph_mark {
+                    // Whether the mark was put in or taken out is decided apart.
+                    let mark: Vec<_> = elements(&props)
+                        .filter(|e| is_mark_revision(e) && child(&replacement, &e.name).is_none())
+                        .cloned()
+                        .map(XmlNode::Element)
+                        .collect();
+                    replacement.children.splice(0..0, mark);
+                }
                 replacement.id = props.id;
                 replacement
                     .children
@@ -847,6 +880,10 @@ impl WordDocument {
                     }
                 }
             }
+        }
+        // A section-ending paragraph's section was read again with the rest.
+        if let Some(document) = self.document_mut() {
+            Self::rebuild_section_ranges(document);
         }
         unbound_runs.dedup();
         if !unbound_runs.is_empty() {

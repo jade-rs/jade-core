@@ -1,9 +1,9 @@
 /// Logical byte bounds of source ranges, independent of visual bidi order.
 /// Empty input has no range; zero-length and reversed ranges remain representable.
 #[inline]
-pub fn logical_source_range(
-    ranges: impl IntoIterator<Item = (usize, usize)>,
-) -> Option<(usize, usize)> {
+pub fn logical_source_range<T: Ord + Copy>(
+    ranges: impl IntoIterator<Item = (T, T)>,
+) -> Option<(T, T)> {
     let mut ranges = ranges.into_iter();
     let (start, end) = ranges.next()?;
     let mut bounds = (start.min(end), start.max(end));

@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7cfe15b6049e87ad77634b7b41567d985ba4c5aed4b0f217ab33df80195ae55f # shrinks to fixture = 2, steps = [(8, 0, "a"), (0, 0, "あ"), (15, 0, "a")]
+cc 2ebab8a6db0934a6e199c023dd05dcdbecbb11ee719afc8e857a3b5792784992 # shrinks to fixture = 2, steps = [(14, 0, "あ")]
+cc aa6ecddfffa4ba6ef60b32a012a5e397a3a8c247200900fda469f9e68c391d8c # shrinks to fixture = 3, steps = [(14, 39189, "a"), (2, 53847, "a")]
+cc 7bc9387d7deb7481118341c34022b7f986c18351beabf228750526dd71eb2dca # shrinks to fixture = 2, steps = [(34, 30192, "a"), (9, 0, "あ")]
+cc c93a32ad6f0e1c424bf9b6dc205a67bb68706315213e52422e140624514040d8 # shrinks to fixture = 0, steps = [(47, 24240, "a"), (64, 51394, "あ"), (18, 54444, "a")]
+cc 0b1c2f8cb7fbafcfd4dda5983797a14beeee746a4400bd379c7fdb8b7cea4ca2 # shrinks to fixture = 3, steps = [(31, 946, "a"), (47, 0, "あ"), (0, 0, "aaああa"), (31, 0, "あ"), (50, 41170, "a"), (50, 37900, "a"), (16, 0, "あ")]

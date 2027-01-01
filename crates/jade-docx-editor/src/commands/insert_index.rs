@@ -330,13 +330,7 @@ mod tests {
             prop_assert_eq!(reopened.paragraph_count(), unique.len() + 2);
             for (offset, expected) in unique.iter().enumerate() {
                 let paragraph = reopened.paragraph(offset + 2).expect("reopened index line");
-                let visible = paragraph.runs.iter().map(|run| {
-                    if run.text.is_empty() {
-                        run.field.as_ref().and_then(|field| field.cached_text.clone()).unwrap_or_default()
-                    } else {
-                        run.text.clone()
-                    }
-                }).collect::<String>();
+                let visible = paragraph.runs.iter().map(|run| run.saved_result()).collect::<String>();
                 prop_assert!(visible.starts_with(expected), "{visible:?} did not start with {expected:?}");
             }
         }
@@ -439,7 +433,8 @@ mod tests {
                     .contains("index entries can only be marked in body paragraphs"),
             "{error}"
         );
-        assert_eq!(document.paragraph_count(), 1);
+        // The deletion before it is taken back.
+        assert_eq!(document.paragraph_count(), 2);
         assert!(document.index_entries().is_empty());
     }
 }

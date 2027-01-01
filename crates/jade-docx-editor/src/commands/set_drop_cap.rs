@@ -568,7 +568,8 @@ mod tests {
         )
         .expect_err("deleted target must fail");
         assert!(error.to_string().contains("index 1"), "{error}");
-        assert_eq!(document.paragraph_count(), 1);
+        // The deletion before it is taken back.
+        assert_eq!(document.paragraph_count(), 2);
         assert!(document
             .paragraph(0)
             .and_then(|paragraph| paragraph.properties.as_ref())

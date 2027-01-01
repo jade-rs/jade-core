@@ -92,6 +92,93 @@ fn imported_note_markers_preserve_the_authored_separator_and_inline_text() {
     }
 }
 
+/// A host reads a note with `listFootnotes` / `listEndnotes` and configures a
+/// text-keyed plugin with that text, which has neither the note's number nor
+/// the separator after it. The marks go on the same characters on the page.
+#[test]
+fn decoration_plugins_mark_note_text_as_hosts_read_it() {
+    use crate::plugins::{DecoratedRange, DecorationPlugin, DecorationStyle};
+    use jade_painter::recording::Op;
+
+    struct Asked;
+    impl DecorationPlugin for Asked {
+        fn name(&self) -> &str {
+            "asked"
+        }
+        fn decorate(&self, _text: &str) -> Vec<DecoratedRange> {
+            Vec::new()
+        }
+    }
+
+    for fixture in ["footnote.docx", "endnote.docx"] {
+        let (model, mut renderer, painter) = render_fixture_recorded(fixture);
+        let document = model.document.as_ref().unwrap().clone();
+        let notes = if fixture == "footnote.docx" {
+            model.footnote_infos()
+        } else {
+            model.endnote_infos()
+        };
+        let text = notes[0].text.clone();
+        assert!(
+            text.ends_with("World") && !text.starts_with(' '),
+            "{text:?}"
+        );
+
+        renderer.register_plugin(Box::new(Asked));
+        // A paragraph replayed from the cache asks no plugin.
+        renderer.clear_paragraph_render_cache();
+        renderer.mark_full_repaint();
+        renderer.render(&document, &Options::default()).unwrap();
+        let asked = renderer.take_pending_decorations();
+        assert!(
+            asked.contains(&text),
+            "{fixture}: {text:?} not in {asked:?}"
+        );
+
+        let mark = |start: usize, end: usize, color: &str| DecoratedRange {
+            start,
+            end,
+            style: DecorationStyle::Highlight {
+                color: color.into(),
+            },
+        };
+        let world = text.len() - "World".len();
+        renderer.apply_decoration_result(
+            text.clone(),
+            vec![
+                mark(world, world + 1, "#ab12cd"),
+                mark(world + 1, text.len(), "#12abcd"),
+            ],
+        );
+        renderer.invalidate_render_cache_for_decoration_texts(std::slice::from_ref(&text));
+        renderer.mark_full_repaint();
+        painter.clear();
+        renderer.render(&document, &Options::default()).unwrap();
+        let ops = painter.ops();
+        let rect = |color: &str| {
+            let at = ops
+                .iter()
+                .rposition(|op| op == &Op::SetFillStyle(color.into()))
+                .unwrap_or_else(|| panic!("{fixture}: {color} is drawn"));
+            ops[at..]
+                .iter()
+                .find_map(|op| match op {
+                    Op::FillRect(x, _, width, _) => Some((*x, *width)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (first, rest) = (rect("#ab12cd"), rect("#12abcd"));
+        assert!(
+            (first.0 + first.1 - rest.0).abs() < 0.01,
+            "{first:?} {rest:?}"
+        );
+        // The first mark is on the W, the widest letter of the word: not on
+        // the number, the space after it or another letter.
+        assert!(first.1 > rest.1 / 4.0 * 1.5, "{first:?} {rest:?}");
+    }
+}
+
 /// Page of the first line registered for surface `index`.
 fn surface_page(renderer: &Renderer, index: usize) -> Option<usize> {
     let line = renderer.selection.paragraphs().get(index)?.lines.first()?;
@@ -103,15 +190,19 @@ fn surface_page(renderer: &Renderer, index: usize) -> Option<usize> {
 fn reference_mark_page(renderer: &Renderer, index: usize, id: &str) -> usize {
     let paragraph = &renderer.selection.paragraphs()[index];
     let mark = renderer.footnote_display_map[id].to_string();
-    assert!(paragraph.text.ends_with(&mark), "{:?}", paragraph.text);
-    let start = paragraph.text.len() - mark.len();
+    assert!(
+        paragraph.text.as_str().ends_with(&mark),
+        "{:?}",
+        paragraph.text
+    );
+    let start = paragraph.text.end() - mark.len();
     let pages: Vec<_> = paragraph
         .lines
         .iter()
         .filter(|line| {
             line.fragments
                 .iter()
-                .any(|fragment| fragment.start < paragraph.text.len() && fragment.end > start)
+                .any(|fragment| fragment.start < paragraph.text.end() && fragment.end > start)
         })
         .map(|line| renderer.page_for_y(line.absolute_top))
         .collect();
@@ -129,7 +220,7 @@ fn surface_starting_with(renderer: &Renderer, prefix: &str) -> usize {
         .selection
         .paragraphs()
         .iter()
-        .position(|paragraph| paragraph.text.starts_with(prefix))
+        .position(|paragraph| paragraph.text.as_str().starts_with(prefix))
         .unwrap_or_else(|| panic!("no surface starts with {prefix:?}"))
 }
 
@@ -192,7 +283,7 @@ fn body_and_table_references_number_without_text_box_notes() {
             .unwrap_or_else(|| panic!("footnote {id} surface"));
         let text = &renderer.selection.paragraphs()[surface].text;
         assert!(
-            text.starts_with(&format!("{number} ")),
+            text.as_str().starts_with(&format!("{number} ")),
             "footnote {id} at surface {surface}: {text:?}"
         );
         assert_eq!(
@@ -261,7 +352,7 @@ fn table_rows_number_notes_on_the_page_they_are_placed() {
         let number = expected[&(row + 1).to_string()];
         let text = &renderer.selection.paragraphs()[surface].text;
         assert!(
-            text.ends_with(&format!("space.{number}")),
+            text.as_str().ends_with(&format!("space.{number}")),
             "row {row}: {text:?}"
         );
     }
@@ -285,11 +376,11 @@ fn tentative_table_splits_keep_notes_on_the_reference_page() {
             let id = (row + 1).to_string();
             let mark = renderer.footnote_display_map[&id].to_string();
             assert!(
-                paragraph.text.ends_with(&mark),
+                paragraph.text.as_str().ends_with(&mark),
                 "row {row}: {:?}",
                 paragraph.text
             );
-            let mark_start = paragraph.text.len() - mark.len();
+            let mark_start = paragraph.text.end() - mark.len();
             // A split paragraph can start on the previous page. Every fragment
             // of the actual reference mark must share its note's first page.
             let reference_pages = paragraph
@@ -297,7 +388,7 @@ fn tentative_table_splits_keep_notes_on_the_reference_page() {
                 .iter()
                 .filter(|line| {
                     line.fragments.iter().any(|fragment| {
-                        fragment.start < paragraph.text.len() && fragment.end > mark_start
+                        fragment.start < paragraph.text.end() && fragment.end > mark_start
                     })
                 })
                 .map(|line| renderer.page_for_y(line.absolute_top))
@@ -447,7 +538,8 @@ fn assert_long_footnote_continuation(platform: jade_docx_layout::line_metrics::W
         let paragraph = &renderer.selection.paragraphs()[surface];
         let expected = format!("Long note line {}.", offset + 1);
         assert!(
-            paragraph.text.ends_with(&expected) && paragraph.text.matches(&expected).count() == 1,
+            paragraph.text.as_str().ends_with(&expected)
+                && paragraph.text.as_str().matches(&expected).count() == 1,
             "surface {surface}: {:?}",
             paragraph.text
         );
@@ -551,6 +643,67 @@ fn assert_long_footnote_continuation(platform: jade_docx_layout::line_metrics::W
     assert!(
         !drawn.contains("continued"),
         "unlisted continuation notice is not drawn"
+    );
+}
+
+/// The rule above the notes is text of the page: dark on a light page, and
+/// light in dark mode, where black on the page's dark background vanished.
+#[test]
+fn the_footnote_separator_takes_the_text_color() {
+    use jade_docx_layout::line_metrics::{
+        set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+    };
+    use jade_painter::recording::Op;
+    // Word for Mac strokes the rule; Word for Windows fills it as text.
+    let platform = word_layout_platform();
+    set_word_layout_platform(WordLayoutPlatform::Mac);
+    let model = load_fixture("footnote-long-continuation.docx");
+    let rule_colors = |dark: bool| {
+        let painter = RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(RecordingHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        let mut options = Options::default();
+        options.set_dark_mode(dark);
+        renderer
+            .render(model.document.as_ref().expect("document"), &options)
+            .expect("render");
+        let mut color = String::new();
+        let mut from = None;
+        let mut colors = Vec::new();
+        for op in painter.ops() {
+            match op {
+                Op::SetStrokeStyle(style) => color = style,
+                Op::MoveTo(x, y) => from = Some((x, y)),
+                Op::LineTo(x, y)
+                    if from.is_some_and(|(x0, y0): (f64, f64)| {
+                        (y0 - y).abs() < 0.01
+                            && (x0 - renderer.margin_left).abs() < 0.01
+                            && x - x0 > 100.0
+                    }) =>
+                {
+                    colors.push(color.clone());
+                }
+                _ => {}
+            }
+        }
+        colors
+    };
+    let light = rule_colors(false);
+    let dark = rule_colors(true);
+    set_word_layout_platform(platform);
+    assert!(
+        !light.is_empty() && light.iter().all(|color| color == "#000000"),
+        "{light:?}"
+    );
+    assert_eq!(dark.len(), light.len());
+    assert!(
+        dark.iter().all(|color| color == DARK_MODE_TEXT_COLOR),
+        "{dark:?}"
     );
 }
 
@@ -782,10 +935,12 @@ fn continuation_notice_leaves_per_surface_caches_alone() {
         .expect("settings")
         .content;
     assert!(settings.contains("</w:footnotePr>"));
-    *settings = settings.replace(
-        "</w:footnotePr>",
-        r#"<w:footnote w:id="1"/></w:footnotePr>"#,
-    );
+    *settings = settings
+        .replace(
+            "</w:footnotePr>",
+            r#"<w:footnote w:id="1"/></w:footnotePr>"#,
+        )
+        .into();
     let bytes = model.export_docx().expect("export selected notice");
     let model = futures::executor::block_on(WordDocument::load(&bytes, &Options::default()))
         .expect("reload selected notice");
@@ -1227,9 +1382,12 @@ fn each_page_numbers_follow_the_reference_line_across_pages() {
             "{fillers} fillers: reference line on page {last_page}, early reference on {early_page}"
         );
         assert!(
-            paragraph.text.ends_with(&format!("word59{expected}")),
+            paragraph
+                .text
+                .as_str()
+                .ends_with(&format!("word59{expected}")),
             "{fillers} fillers: {:?}",
-            &paragraph.text[paragraph.text.len().saturating_sub(12)..]
+            &paragraph.text.as_str()[paragraph.text.as_str().len().saturating_sub(12)..]
         );
         // The paragraph's text is laid out exactly once across its pages.
         let laid_out: String = renderer
@@ -1239,7 +1397,7 @@ fn each_page_numbers_follow_the_reference_line_across_pages() {
             .collect::<String>()
             .split_whitespace()
             .collect();
-        let registered: String = paragraph.text.split_whitespace().collect();
+        let registered: String = paragraph.text.as_str().split_whitespace().collect();
         assert_eq!(laid_out, registered, "{fillers} fillers");
         outcomes.insert((first_page != last_page, last_page != early_page));
     }
@@ -1938,7 +2096,7 @@ fn windows_split_footnotes_keep_two_lines_on_each_page() {
                     .selection
                     .paragraphs()
                     .iter()
-                    .find(|paragraph| paragraph.text.contains("Note line 0"))
+                    .find(|paragraph| paragraph.text.as_str().contains("Note line 0"))
                     .expect("note surface");
                 let pages: Vec<usize> = note
                     .lines
@@ -1998,7 +2156,7 @@ fn windows_unlisted_footnote_separator_takes_one_default_line() {
                 .selection
                 .paragraphs()
                 .iter()
-                .filter(|paragraph| paragraph.text.contains("Note line 0") == note)
+                .filter(|paragraph| paragraph.text.as_str().contains("Note line 0") == note)
                 .flat_map(|paragraph| paragraph.lines.iter())
                 .filter(|line| renderer.page_for_y(line.absolute_top) == 0)
                 .count()
@@ -2054,7 +2212,7 @@ fn windows_reference_lines_move_with_the_lines_widow_control_keeps() {
                     .selection
                     .paragraphs()
                     .iter()
-                    .find(|paragraph| paragraph.text.contains("Note line 0"))
+                    .find(|paragraph| paragraph.text.as_str().contains("Note line 0"))
                     .expect("note surface");
                 let case = format!(
                     "{body_lines} lines, reference on {reference_line}, widow {widow_control}, {fillers} fillers"

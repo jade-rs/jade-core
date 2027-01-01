@@ -157,7 +157,7 @@ impl Command for AdjustFontSizeCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if self.range.is_collapsed() {
+        if ctx.document.formats_nothing(self.range) {
             return Err(CommandError::InvalidSelection);
         }
 
@@ -178,6 +178,8 @@ impl Command for AdjustFontSizeCommand {
             start.paragraph..=end.paragraph,
             |document, paragraph_index, notes| {
                 // Resolve all per-run sizes before splitting the selection endpoints.
+                let covered = document.formatted_units(paragraph_index);
+                let mut unit_sizes = Vec::new();
                 let segments: Vec<(usize, usize, f32)> = {
                     let paragraph = document
                         .paragraph(paragraph_index)
@@ -200,11 +202,12 @@ impl Command for AdjustFontSizeCommand {
 
                     let mut segments = Vec::new();
                     let mut run_start = 0usize;
-                    for run in &paragraph.runs {
+                    for (run_index, run) in paragraph.runs.iter().enumerate() {
                         let run_end = run_start + run.text.len();
                         let seg_start = run_start.max(range_start);
                         let seg_end = run_end.min(range_end);
-                        if seg_start < seg_end {
+                        let is_covered = covered.contains(&run_index);
+                        if seg_start < seg_end || is_covered {
                             let effective_size = run
                                 .properties
                                 .as_ref()
@@ -220,7 +223,12 @@ impl Command for AdjustFontSizeCommand {
                                     })
                                 })
                                 .unwrap_or(DEFAULT_FONT_SIZE_PT);
-                            segments.push((seg_start, seg_end, self.step(effective_size)));
+                            let size = self.step(effective_size);
+                            if is_covered {
+                                unit_sizes.push((run_index, size));
+                            } else {
+                                segments.push((seg_start, seg_end, size));
+                            }
                         }
                         run_start = run_end;
                     }
@@ -229,7 +237,7 @@ impl Command for AdjustFontSizeCommand {
 
                 let selects_mark = paragraph_index < end.paragraph;
                 let batches_mark = selects_mark
-                    && !segments.is_empty()
+                    && !(segments.is_empty() && unit_sizes.is_empty())
                     && document.is_note_paragraph_surface(paragraph_index);
                 if selects_mark {
                     let paragraph = document
@@ -278,15 +286,27 @@ impl Command for AdjustFontSizeCommand {
                     }
                 }
 
-                if segments.is_empty() {
+                if segments.is_empty() && unit_sizes.is_empty() {
                     return Ok(());
                 }
 
-                let zero_width = document.zero_width_runs(paragraph_index);
+                let zero_width = document.begin_run_format(paragraph_index, notes);
                 let paragraph = document
                     .paragraph_mut(paragraph_index)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let restyled = mutate_run_property_segments(
+                let mut restyled = Vec::new();
+                for (run_index, size) in unit_sizes {
+                    let run = &mut paragraph.runs[run_index];
+                    merge_run_properties(
+                        run.properties.get_or_insert_with(Default::default),
+                        &RunProperties {
+                            font_size: Some(size),
+                            ..Default::default()
+                        },
+                    );
+                    restyled.extend(run.node_id);
+                }
+                restyled.extend(mutate_run_property_segments(
                     &mut paragraph.runs,
                     &segments,
                     &zero_width,
@@ -299,7 +319,7 @@ impl Command for AdjustFontSizeCommand {
                             },
                         );
                     },
-                );
+                ));
                 document.sync_font_size_runs(paragraph_index, &restyled, batches_mark, notes);
                 Ok(())
             },

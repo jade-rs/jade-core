@@ -68,10 +68,26 @@ impl OffscreenDocumentView {
         })
     }
 
+    /// The `{start, end}` offsets of a word the voice reports: a UTF-16 range
+    /// of an utterance's `text`.
+    #[wasm_bindgen(js_name = readAloudRange)]
+    pub fn read_aloud_range(
+        &self,
+        surface: usize,
+        from: usize,
+        start: usize,
+        length: usize,
+    ) -> Result<JsValue, JsValue> {
+        let range = self.read_word_session(|session| {
+            crate::word::read_aloud::spoken_range(&session.shown_text(surface), from, start, length)
+        })?;
+        Ok(to_js(&json!({ "start": range.start, "end": range.end })))
+    }
+
     /// 読み上げ from the caret: each paragraph with something to say, as
     /// `{paragraph, offset, story, anchorParagraph, noteId, text}` — the
-    /// place its `text` starts, as `setSelectionRange` takes it. The voice
-    /// is the browser's; its word boundaries are UTF-16 ranges of `text`.
+    /// place its `text` starts, as `setSelectionRange` takes it — and
+    /// `surface` and `from`, for `readAloudRange`. The voice is the browser's.
     #[wasm_bindgen(js_name = readAloudUtterances)]
     pub fn read_aloud_utterances(&self) -> Result<JsValue, JsValue> {
         let caret = self.current_selection().focus;
@@ -88,6 +104,8 @@ impl OffscreenDocumentView {
                         "anchorParagraph": place.anchor_paragraph,
                         "noteId": place.note_id,
                         "text": utterance.text,
+                        "surface": utterance.paragraph,
+                        "from": utterance.from,
                     }))
                 })
                 .collect::<Vec<_>>()
