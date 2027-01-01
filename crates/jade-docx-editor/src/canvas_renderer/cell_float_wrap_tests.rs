@@ -351,9 +351,30 @@ fn windows_cell_text_flows_around_a_nested_table_in_its_anchor_frame() {
 }
 
 #[test]
-fn windows_cell_text_still_runs_under_a_box() {
-    let (x, y, _) = plain(WordLayoutPlatform::Windows, 15);
-    let body = table(&[boxed(&square("largest"), CENTER, (40, 20), 0, WORDS)], "");
-    let first = words(WordLayoutPlatform::Windows, 15, &body, "A")[0];
-    assert_eq!((first.1, first.2), (x, y));
+fn windows_cell_text_uses_the_word_wrap_side_for_a_centered_box() {
+    // First A in Word 16.0.19127.20936 at 600 dpi. Equal lanes switch
+    // from left to right for "largest" in compatibility mode 15.
+    let dot = |pt: f64| (pt * 600.0 / 72.0).round() as i32;
+    let windows = WordLayoutPlatform::Windows;
+    for (mode, largest) in [(14, 645), (15, 1565)] {
+        let (x, y, _) = plain(windows, mode);
+        assert_eq!((dot(x), dot(y)), (645, 693));
+        for (side, expected_x) in [
+            ("largest", largest),
+            ("left", 645),
+            ("right", 1565),
+            ("bothSides", 645),
+        ] {
+            let body = table(&[boxed(&square(side), CENTER, (40, 20), 0, WORDS)], "");
+            let first = words(windows, mode, &body, "A")[0];
+            assert_eq!(
+                (dot(first.1), dot(first.2)),
+                (expected_x, 693),
+                "{mode} {side}"
+            );
+        }
+        let body = table(&[boxed("<wp:wrapNone/>", CENTER, (40, 20), 0, WORDS)], "");
+        let first = words(windows, mode, &body, "A")[0];
+        assert_eq!((first.1, first.2), (x, y));
+    }
 }

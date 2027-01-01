@@ -453,20 +453,22 @@ impl SkiaRenderHost {
     }
 
     /// Register the usable embedded fonts before laying out or drawing a document.
-    /// Call this after registering the installed faces: Word for Mac uses an
-    /// embedded font only for a family it has no face of.
+    /// Register installed faces first. Word for Windows and Mac use the
+    /// package font only if the family is unavailable on the host.
     pub fn register_embedded_fonts(&mut self, document: &WordDocument) -> usize {
-        let installed: Vec<String> = if word_layout_platform() == WordLayoutPlatform::Mac {
-            let faces = self.faces.borrow();
-            faces
-                .iter()
-                .map(|face| face.family.to_lowercase())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let embedded = document.embedded_fonts();
+        if embedded.is_empty() {
+            return 0;
+        }
+        // Snapshot the host families before adding any styles from this file.
+        let installed: Vec<String> = self
+            .faces
+            .borrow()
+            .iter()
+            .map(|face| face.family.to_lowercase())
+            .collect();
         let mut registered = 0;
-        for font in document.embedded_fonts() {
+        for font in embedded {
             if installed.contains(&font.family.to_lowercase()) {
                 continue;
             }

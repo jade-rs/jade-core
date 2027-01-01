@@ -1,8 +1,8 @@
 //! A text frame without `w:w` sizes itself to its text. Word for Windows
-//! 16.0.19127 makes a frame that holds a single line exactly as wide as that
-//! line — the text beside "alpha theta omicron" in 12pt Times New Roman
-//! starts 95.28pt plus `w:hSpace` after the frame's left edge, not at the
-//! next whole pixel. A frame that holds more than one line (two paragraphs,
+//! 16.0.19127 adds half a twip per single-line frame before rounding to the
+//! printer grid. With 12pt Times New Roman and `w:hSpace="180"`, the text
+//! beside "alpha theta omicron" starts 104.28pt after the left margin.
+//! A frame that holds more than one line (two paragraphs,
 //! a line break, text that wraps) takes the whole text column instead: its
 //! text starts at the column's left edge even when the frame is aligned
 //! right, and the text after it continues below it.
@@ -104,7 +104,7 @@ fn assert_continues_below(lines: &[(f64, f64)], plain: &[(f64, f64)], frame_line
 }
 
 #[test]
-fn a_one_line_frame_is_exactly_as_wide_as_its_text() {
+fn a_one_line_frame_includes_half_a_twip_once() {
     let plain = lines_after("", 0);
     let space = 180.0 / 15.0;
     let frame = |words: &str| {
@@ -113,12 +113,16 @@ fn a_one_line_frame_is_exactly_as_wide_as_its_text() {
         assert!((lines[1].0 - plain[1].0).abs() < 0.01);
         lines[0].0 - plain[0].0 - space
     };
-    // Widths add up exactly, which widths rounded up to a pixel do not.
+    // Word 16.0.19127.20936, 600 dpi, hSpace from 180 through 191 twips:
+    // the following text moves one dot at different points for each
+    // string. Two frames have one more half-twip allowance than one
+    // combined frame, independent of the font installed on the host.
+    let half_twip = 0.5 / 15.0;
     let (one, two, both) = (frame("alpha"), frame("omicron"), frame("alphaomicron"));
     assert!(one > 10.0 && two > one);
     assert!(
-        (both - one - two).abs() < 0.01,
-        "{one} + {two} is not {both}"
+        (one + two - both - half_twip).abs() < 0.01,
+        "expected {one} + {two} - {both} to be {half_twip}"
     );
     assert!(
         [one, two, both]

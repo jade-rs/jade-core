@@ -2687,15 +2687,15 @@ struct MixedRunDrawing {
     unmodeled_vml: bool,
 }
 
-/// See [`WordDocument::background_header_stories`].
-// Read by the renderer, which the document core does not have.
+/// Additional stories Word lays out at the top of a page.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct BackgroundHeaderStories {
-    /// Follows the header the page has.
-    pub(crate) after_header: Rc<Body>,
-    /// Stands for the header of a page that has none.
-    pub(crate) without_header: Rc<Body>,
+pub(crate) enum ImplicitHeaderStories {
+    Windows(Rc<Body>),
+    MacBackground {
+        after_header: Rc<Body>,
+        without_header: Rc<Body>,
+    },
 }
 
 /// `a == b`, eight bytes at a time on wasm. The `memcmp` a slice comparison
@@ -2751,11 +2751,26 @@ impl WordDocument {
         }
     }
 
-    /// The empty paragraphs Word for Mac lays out in the header for a page
-    /// background, or `None` for a document without one.
-    pub(crate) fn background_header_stories(&self) -> Option<BackgroundHeaderStories> {
-        self.document.as_ref()?.background_color.as_ref()?;
+    pub(crate) fn implicit_header_stories(&self) -> Option<ImplicitHeaderStories> {
+        use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
         let styles = self.styles_part.as_ref();
+        let windows = word_layout_platform() == WordLayoutPlatform::Windows;
+        if windows {
+            // A nonzero character indent on Normal reserves an empty header
+            // line even without a header part. A twip indent alone does not.
+            let s = styles?;
+            let indent = s
+                .get_style(s.default_paragraph_style_id()?)?
+                .paragraph_properties
+                .as_ref()?
+                .indent
+                .as_ref()?;
+            if !indent.has_character_indent() {
+                return None;
+            }
+        } else {
+            self.document.as_ref()?.background_color.as_ref()?;
+        }
         let story = |style_ids: &[Option<&str>]| {
             let mut elements = style_ids
                 .iter()
@@ -2777,8 +2792,11 @@ impl WordDocument {
             }
             Rc::new(Body { elements })
         };
+        if windows {
+            return Some(ImplicitHeaderStories::Windows(story(&[None])));
+        }
         let header = styles.and_then(|styles| styles.resolve_paragraph_style_id("header"));
-        Some(BackgroundHeaderStories {
+        Some(ImplicitHeaderStories::MacBackground {
             after_header: story(&[None]),
             without_header: story(&[header, None]),
         })
@@ -3299,74 +3317,6 @@ impl WordDocument {
             let footer_even_ref = wide(HeaderFooterRole::Footer, HeaderFooterVariant::Even);
             let doc_title_page = default_section.map(|s| s.title_page).unwrap_or(false);
 
-            let load_header_lines =
-                |document: &mut WordDocument,
-                 rel_id: Option<String>,
-                 document_variables: &HashMap<String, String>,
-                 theme: Option<&ThemePart>|
-                 -> Result<Option<Vec<HeaderLine>>, Box<dyn std::error::Error>> {
-                    let Some(rel_id) = rel_id else {
-                        return Ok(None);
-                    };
-                    let Some(rel) = doc_part.relationships.iter().find(|r| r.id == rel_id) else {
-                        return Ok(None);
-                    };
-                    let target_path = Self::resolve_target_path(&doc_part.path, &rel.target);
-                    document.load_part(&target_path)?;
-                    let Some(part) = document.parts.get(&target_path).cloned() else {
-                        return Ok(None);
-                    };
-                    let mut parsed = parser.parse_document_xml(&part.content)?;
-                    if let Some(package) = document.package.as_ref() {
-                        Self::resolve_images(&mut parsed, &part, package);
-                        Self::resolve_charts(&mut parsed, &part, package);
-                        Self::resolve_diagrams(&mut parsed, &part, package);
-                    }
-                    Self::resolve_hyperlinks(&mut parsed, &part);
-                    if let Some(styles_part) = document.styles_part.as_ref() {
-                        // Header/footer parts share the main document's style
-                        // definitions. Materialize run defaults before the
-                        // second field pass so language-dependent formats use
-                        // the same effective w:lang as body fields.
-                        Self::apply_style_paragraph_defaults_to_document(
-                            &mut parsed,
-                            styles_part,
-                            reading_settings
-                                .compat
-                                .setting_on("overrideTableStyleFontSizeAndJustification"),
-                        );
-                        Self::apply_table_style_cell_margins_to_document(&mut parsed, styles_part);
-                        Self::apply_table_styles_to_document(&mut parsed, styles_part);
-                        Self::apply_style_numbering_to_document(&mut parsed, styles_part);
-                        Self::apply_run_font_defaults_to_document(&mut parsed, styles_part);
-                    }
-                    if let Some(theme) = theme {
-                        Self::apply_theme_to_document(
-                            &mut parsed,
-                            theme,
-                            &reading_settings.color_scheme_mapping,
-                        );
-                    }
-                    // Bookmark names are shared across Word stories. Seed the
-                    // header/footer resolver from the main document so REF and
-                    // comparison fields do not depend on stale cached results.
-                    parsed.resolve_structural_fields_with_bookmarks_from(&parsed_doc);
-                    Self::resolve_package_value_fields(
-                        &mut parsed,
-                        &document_properties,
-                        document_variables,
-                        package_size_bytes,
-                    );
-                    let lines = parsed
-                        .body
-                        .as_ref()
-                        .map(|body| Self::extract_text_lines_from_body(body, true));
-                    if let Some(part) = document.parts.get_mut(&target_path) {
-                        part.parsed_document = Some(Rc::new(parsed));
-                    }
-                    Ok(lines)
-                };
-
             document.title_page = doc_title_page;
 
             let mut footnotes_map: BTreeMap<String, crate::document::Note> = BTreeMap::new();
@@ -3539,70 +3489,158 @@ impl WordDocument {
             // fields must be flattened only after that part has loaded. Using
             // the same resolver for every story prevents stale cached field
             // results from leaking through outside the main body.
-            let header_lines = load_header_lines(
-                &mut document,
+            let wide_references = [
                 header_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let footer_lines = load_header_lines(
-                &mut document,
                 footer_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let header_lines_first = load_header_lines(
-                &mut document,
                 header_first_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let footer_lines_first = load_header_lines(
-                &mut document,
                 footer_first_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let header_lines_even = load_header_lines(
-                &mut document,
                 header_even_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            let footer_lines_even = load_header_lines(
-                &mut document,
                 footer_even_ref,
-                &doc_settings.document_variables,
-                theme_part.as_ref(),
-            )?;
-            // Sections other than the default one may reference their own
-            // header/footer parts; parse them now so per-section stories
-            // (and Word's link-to-previous inheritance) resolve on the first
-            // render instead of on a later edit.
-            let section_references: Vec<String> = parsed_doc
+            ];
+            let mut section_references = parsed_doc
                 .sections
                 .iter()
                 .filter_map(|section| section.properties.as_ref())
                 .flat_map(|props| {
                     [
-                        props.header_reference.clone(),
-                        props.footer_reference.clone(),
-                        props.header_reference_first.clone(),
-                        props.footer_reference_first.clone(),
-                        props.header_reference_even.clone(),
-                        props.footer_reference_even.clone(),
+                        props.header_reference.as_deref(),
+                        props.footer_reference.as_deref(),
+                        props.header_reference_first.as_deref(),
+                        props.footer_reference_first.as_deref(),
+                        props.header_reference_even.as_deref(),
+                        props.footer_reference_even.as_deref(),
                     ]
                 })
                 .flatten()
-                .collect();
-            for reference in section_references {
-                load_header_lines(
-                    &mut document,
-                    Some(reference),
-                    &doc_settings.document_variables,
-                    theme_part.as_ref(),
-                )?;
+                .peekable();
+            let has_section_stories =
+                parsed_doc.sections.len() > 1 && section_references.peek().is_some();
+            let story_path = |id: &str| {
+                let rel = doc_part.relationships.iter().find(|r| r.id == id)?;
+                Some(Self::resolve_target_path(&doc_part.path, &rel.target))
+            };
+            // One part can be the document-wide fallback and also appear
+            // in several sections. Parse its source once, before applying
+            // style defaults, just as we do for the main story.
+            let mut loaded_stories = Vec::new();
+            for target_path in wide_references
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .chain(section_references)
+                .filter_map(story_path)
+            {
+                if document
+                    .parts
+                    .get(&target_path)
+                    .is_some_and(|p| p.parsed_document.is_some())
+                {
+                    continue;
+                }
+                document.load_part(&target_path)?;
+                let Some(part) = document.parts.get_mut(&target_path) else {
+                    continue;
+                };
+                let mut parsed = parser.parse_document_xml(&part.content)?;
+                if let Some(package) = document.package.as_ref() {
+                    Self::resolve_images(&mut parsed, part, package);
+                    Self::resolve_charts(&mut parsed, part, package);
+                    Self::resolve_diagrams(&mut parsed, part, package);
+                }
+                Self::resolve_hyperlinks(&mut parsed, part);
+                part.parsed_document = Some(Rc::new(parsed));
+                loaded_stories.push(target_path);
             }
+
+            if let (Some(web_settings), Some(body)) = (
+                document.loaded_related_part(RelationshipTypes::WebSettings),
+                parsed_doc.body.as_mut(),
+            ) {
+                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
+                if !margins.is_empty() {
+                    Self::apply_web_div_margins(&mut body.elements, &margins);
+                }
+            }
+
+            // Windows allocates the header stories while reading the source.
+            // Capture only the sparse boundaries. The cascade below fills in
+            // missing properties, so it cannot tell us what occupied the pages.
+            let print_pieces = if windows_first_paint
+                && (doc_settings.has_header_shape_defaults || has_section_stories)
+            {
+                crate::PrintPieces::with_stories(
+                    &parsed_doc,
+                    document.styles_part.as_ref(),
+                    document.numbering_part.as_ref(),
+                    doc_settings.has_header_shape_defaults,
+                    |id| {
+                        let path = story_path(id)?;
+                        document
+                            .parts
+                            .get(&path)?
+                            .parsed_document
+                            .as_ref()?
+                            .body
+                            .as_ref()
+                    },
+                )
+            } else {
+                None
+            };
+
+            for path in loaded_stories {
+                let Some(story) = document
+                    .parts
+                    .get_mut(&path)
+                    .and_then(|part| part.parsed_document.as_mut())
+                else {
+                    continue;
+                };
+                let parsed = Rc::make_mut(story);
+                if let Some(styles_part) = document.styles_part.as_ref() {
+                    // Header/footer parts share the main document's style
+                    // definitions. Materialize run defaults before the
+                    // second field pass so language-dependent formats use
+                    // the same effective w:lang as body fields.
+                    Self::apply_style_paragraph_defaults_to_document(
+                        parsed,
+                        styles_part,
+                        reading_settings
+                            .compat
+                            .setting_on("overrideTableStyleFontSizeAndJustification"),
+                    );
+                    Self::apply_table_style_cell_margins_to_document(parsed, styles_part);
+                    Self::apply_table_styles_to_document(parsed, styles_part);
+                    Self::apply_style_numbering_to_document(parsed, styles_part);
+                    Self::apply_run_font_defaults_to_document(parsed, styles_part);
+                }
+                if let Some(theme) = theme_part.as_ref() {
+                    Self::apply_theme_to_document(
+                        parsed,
+                        theme,
+                        &reading_settings.color_scheme_mapping,
+                    );
+                }
+                // Bookmark names are shared across Word stories. Seed the
+                // header/footer resolver from the main document so REF and
+                // comparison fields do not depend on stale cached results.
+                parsed.resolve_structural_fields_with_bookmarks_from(&parsed_doc);
+                Self::resolve_package_value_fields(
+                    parsed,
+                    &document_properties,
+                    &doc_settings.document_variables,
+                    package_size_bytes,
+                );
+            }
+            let [header_lines, footer_lines, header_lines_first, footer_lines_first, header_lines_even, footer_lines_even] =
+                wide_references.map(|reference| {
+                    let path = story_path(reference.as_deref()?)?;
+                    let story = document.parts.get(&path)?.parsed_document.as_ref()?;
+                    Some(Self::extract_text_lines_from_body(
+                        story.body.as_ref()?,
+                        true,
+                    ))
+                });
 
             // The package retains every source story for export; the renderer
             // loads only special notes selected by the document settings.
@@ -3632,24 +3670,6 @@ impl WordDocument {
             parsed_doc.manuscript_grid =
                 Self::manuscript_from_loaded_headers(&document, &parsed_doc, &doc_part);
             document.even_and_odd_headers = doc_settings.even_and_odd_headers;
-            if let (Some(web_settings), Some(body)) = (
-                document.loaded_related_part(RelationshipTypes::WebSettings),
-                parsed_doc.body.as_mut(),
-            ) {
-                let margins = jade_docx_reader::web_settings::div_margins(web_settings);
-                if !margins.is_empty() {
-                    Self::apply_web_div_margins(&mut body.elements, &margins);
-                }
-            }
-
-            // Windows allocates the header stories while reading the source.
-            // Capture only the sparse boundaries. The cascade below fills in
-            // missing properties, so it cannot tell us what occupied the pages.
-            let print_pieces = if windows_first_paint && doc_settings.has_header_shape_defaults {
-                crate::PrintPieces::with_header_stories(&parsed_doc, document.styles_part.as_ref())
-            } else {
-                None
-            };
             // Before the styles fill paragraphs in: the paragraph a textless
             // shape is given takes the defaults a `w:p` in its text box would
             // be read with, which it is saved as once edited.
@@ -5083,9 +5103,7 @@ impl WordDocument {
                 // left and first-line indent on both platforms. The paragraph's
                 // own indent and any style tab stops still apply.
                 style_props.indent = style_props.indent.as_ref().map(Self::right_indent_only);
-            } else if jade_docx_reader::word_platform::word_layout_platform()
-                == jade_docx_reader::word_platform::WordLayoutPlatform::Mac
-            {
+            } else if style_props.indent.is_some() {
                 if let Some(numbering) = numbering {
                     keeps_style_indent =
                         numbering.list_id().is_some() && !styles.numbering_sets_indent(numbering);
@@ -5808,9 +5826,9 @@ impl WordDocument {
         }
     }
 
-    /// Under a list level without a `w:ind` Word for Mac 16.118 keeps the
-    /// style's left and first-line indent. A direct `w:leftChars="0"` only takes the character
-    /// indent away, not the one in twips.
+    /// A list level without an indent leaves the style's left and first-line
+    /// indents in place. A direct `w:leftChars="0"` clears the character
+    /// indent while retaining the fallback value in twips.
     fn inherit_style_indent_under_numbering(
         paragraph: &mut Paragraph,
         style_props: &ParagraphProperties,
@@ -6225,6 +6243,7 @@ impl WordDocument {
                     continue;
                 };
                 if text_box.blocks.is_empty() && !text_box.shape.is_line() {
+                    text_box.editing_placeholder = true;
                     text_box.blocks.push(BodyElement::from_paragraph(Paragraph {
                         runs: Vec::new(),
                         properties: None,
@@ -51740,6 +51759,11 @@ impl WordDocument {
                 symbols,
                 source_alternate: None,
                 in_field_result: false,
+                print_counter_units: 0,
+                print_counter_simple: false,
+                print_counter_instruction_back: 0,
+                print_counter_plain_result: false,
+                print_counter_has_end: false,
                 starts_print_record: false,
             })
         });
@@ -73686,6 +73710,74 @@ mod tests {
 
         assert_eq!(margins.top, Some(0.0));
         assert_eq!(margins.bottom, Some(0.0));
+    }
+
+    #[test]
+    fn a_numbered_style_replaces_inherited_indent_unless_the_level_omits_it() {
+        let mut styles = crate::styles::StylesPart::from_xml(
+            r#"
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="paragraph" w:styleId="Base"><w:pPr>
+                <w:ind w:left="840" w:leftChars="400" w:right="120"/>
+              </w:pPr></w:style>
+              <w:style w:type="paragraph" w:styleId="Item"><w:basedOn w:val="Base"/>
+                <w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr>
+              </w:style>
+            </w:styles>"#,
+        )
+        .unwrap();
+        let num = super::NumberingPart::from_xml(
+            r#"
+            <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">
+                <w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>
+                <w:pPr><w:ind w:left="420" w:hanging="210"/></w:pPr>
+              </w:lvl></w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+              <w:num w:numId="2"><w:abstractNumId w:val="0"/>
+                <w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0">
+                  <w:numFmt w:val="decimal"/><w:lvlText w:val="Part %1"/>
+                </w:lvl></w:lvlOverride>
+              </w:num>
+            </w:numbering>"#,
+        )
+        .unwrap();
+        styles.merge_numbering_from_part(&num);
+        let indent = |props: &str| {
+            let mut document = DocumentParser::new()
+                .parse_document_xml(&format!(
+                    r#"
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:pPr>{props}</w:pPr><w:r><w:t>Text</w:t></w:r></w:p></w:body>
+                </w:document>"#
+                ))
+                .unwrap();
+            WordDocument::apply_style_paragraph_defaults_to_document(&mut document, &styles, false);
+            let indent = document.body.as_ref().unwrap().elements[0]
+                .as_paragraph()
+                .unwrap()
+                .properties
+                .as_ref()
+                .unwrap()
+                .indent
+                .as_ref()
+                .unwrap();
+            (indent.left, indent.left_chars, indent.right)
+        };
+        assert_eq!(
+            indent(r#"<w:pStyle w:val="Item"/>"#),
+            (None, None, Some(6.0))
+        );
+        assert_eq!(
+            indent(r#"<w:pStyle w:val="Item"/><w:ind w:left="660"/>"#),
+            (Some(33.0), None, Some(6.0))
+        );
+        assert_eq!(
+            indent(
+                r#"<w:pStyle w:val="Base"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr><w:ind w:leftChars="0"/>"#
+            ),
+            (Some(42.0), Some(0), Some(6.0))
+        );
     }
 
     #[test]

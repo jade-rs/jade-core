@@ -125,6 +125,7 @@ where
                 None,
                 line_bottom_leading,
                 paragraph_style.line_indent(0),
+                false,
             );
         }
         Ok(())

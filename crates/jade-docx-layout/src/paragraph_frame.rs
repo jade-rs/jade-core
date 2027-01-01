@@ -273,20 +273,21 @@ pub fn resolve_frame_text_width(column_width: f64, natural_content_width: f64) -
     natural_content_width.clamp(1.0, column_width.max(1.0))
 }
 
-/// Width of an auto-width frame (`w:framePr` without `w:w`) in Word for
-/// Windows. A frame that holds a single line is exactly as wide as that
-/// line. One that holds more — several paragraphs, a line break, text too
-/// long for one line — takes the whole text column, whatever its alignment.
+/// Word for Windows leaves half a twip of room in a single-line
+/// auto-width frame. Include it before positioning the frame, since
+/// centering a two-digit PAGE field can otherwise move it one printer
+/// dot to the right. Multiple lines occupy the whole column.
 pub fn resolve_windows_auto_frame_width(
     column_width: f64,
     natural_content_width: f64,
     lines: usize,
 ) -> f64 {
     let column_width = column_width.max(1.0);
-    if lines > 1 || natural_content_width > column_width {
+    if lines > 1 {
         column_width
     } else {
-        resolve_frame_text_width(column_width, natural_content_width)
+        const HALF_TWIP_PX: f64 = 0.5 / 15.0;
+        resolve_frame_text_width(column_width, natural_content_width + HALF_TWIP_PX)
     }
 }
 
@@ -580,10 +581,45 @@ mod tests {
 
     #[test]
     fn windows_auto_width_is_one_line_of_text_or_the_whole_column() {
-        assert_eq!(resolve_windows_auto_frame_width(624.0, 127.04, 1), 127.04);
+        assert_eq!(
+            resolve_windows_auto_frame_width(624.0, 127.04, 1),
+            127.04 + 1.0 / 30.0
+        );
+        assert_eq!(resolve_windows_auto_frame_width(624.0, 623.99, 1), 624.0);
         assert_eq!(resolve_windows_auto_frame_width(624.0, 127.04, 2), 624.0);
         assert_eq!(resolve_windows_auto_frame_width(624.0, 9_000.0, 1), 624.0);
         assert_eq!(resolve_windows_auto_frame_width(624.0, 0.0, 1), 1.0);
+    }
+
+    #[test]
+    fn windows_auto_frame_aligns_one_and_two_digit_counters_on_the_printer_grid() {
+        // Windows Word 16.0.19127.20936, Century 10.5pt, A4.
+        let reference = FrameReferenceBoxes {
+            page_width: 11906.0 / 15.0,
+            margin_left: 1474.0 / 15.0,
+            margin_right: 851.0 / 15.0,
+            ..boxes()
+        };
+        let digit = 14.0 * 1139.0 / 2048.0;
+        for (align, expected) in [
+            (FrameAlign::Center, [2586., 2561., 2537., 2513., 2488.]),
+            (FrameAlign::End, [4557., 4509., 4460., 4411., 4363.]),
+        ] {
+            let frame = ParagraphFrame {
+                x_align: Some(align),
+                h_anchor: Some(FrameAnchor::Margin),
+                ..Default::default()
+            };
+            for (i, dot) in expected.into_iter().enumerate() {
+                let width = resolve_windows_auto_frame_width(
+                    reference.column_width,
+                    digit * (i + 1) as f64,
+                    1,
+                );
+                let rect = resolve_paragraph_frame_rect(&frame, &reference, width, 24.0);
+                assert_eq!((rect.left * 6.25).round(), dot);
+            }
+        }
     }
 
     #[test]
