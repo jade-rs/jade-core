@@ -32177,14 +32177,14 @@ mod tests {
     #[test]
     fn print_cell_tracking_needs_explicit_gaps_and_ordinary_full_width_cells() {
         let mut props = RunProperties::default();
-        let face = "14px 'ＭＳ 明朝'";
+        let face = "10.5pt 'ＭＳ 明朝'";
         assert!(!can_print_tracked_cells("休日", &props, face));
         props.char_spacing = Some(2.6);
         assert!(can_print_tracked_cells("休日", &props, face));
         assert!(!can_print_tracked_cells(
             "休日",
             &props,
-            "14px 'ＭＳ Ｐ明朝'"
+            "10.5pt 'ＭＳ Ｐ明朝'"
         ));
         assert!(!can_print_tracked_cells("休A", &props, face));
         assert!(!can_print_tracked_cells("", &props, face));
