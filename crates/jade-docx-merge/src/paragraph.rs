@@ -265,7 +265,7 @@ fn text_element(tag: &str, text: &str) -> String {
 }
 
 /// 段落の run の子 1 つが持つ文字。`jade-docx-extract` の数え方に合わせる。
-fn child_text(xml: &str) -> String {
+pub fn child_text(xml: &str) -> String {
     let mut out = String::new();
     let mut at = 0usize;
     while let Some(tag) = tags_from(xml, at).next() {
