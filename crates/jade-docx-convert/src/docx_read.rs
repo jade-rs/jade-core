@@ -25,12 +25,19 @@ pub fn read_docx(bytes: &[u8]) -> Result<FlowDocument, String> {
         .ok_or("the document has no main part")?;
     let root = parse(&xml)?;
     let body = root.child("body").ok_or("the document has no body")?;
+    let theme = package
+        .part_str(&sibling(&main, "theme/theme1.xml"))
+        .ok()
+        .flatten()
+        .and_then(|xml| parse(&xml).ok())
+        .map(|root| ThemeFonts::read(&root))
+        .unwrap_or_default();
     let styles = package
         .part_str(&sibling(&main, "styles.xml"))
         .ok()
         .flatten()
         .and_then(|xml| parse(&xml).ok())
-        .map(|root| Styles::read(&root))
+        .map(|root| Styles::read(&root, theme))
         .unwrap_or_default();
     let numbering = package
         .part_str(&sibling(&main, "numbering.xml"))
@@ -49,7 +56,7 @@ pub fn read_docx(bytes: &[u8]) -> Result<FlowDocument, String> {
         title: core_property(&package, "title"),
         author: core_property(&package, "creator"),
         default_font: reader.styles.defaults.0.font.clone(),
-        default_size: reader.styles.defaults.0.size,
+        default_size: Some(reader.styles.default_size()),
         language: reader.styles.language.clone(),
         sections: Vec::new(),
     };
@@ -259,7 +266,7 @@ struct RunProperties {
 }
 
 impl RunProperties {
-    fn read(properties: &Element) -> Self {
+    fn read(properties: &Element, theme: &ThemeFonts) -> Self {
         let mut out = Self {
             bold: properties.flag("b"),
             italic: properties.flag("i"),
@@ -283,11 +290,16 @@ impl RunProperties {
             .child_val("sz")
             .and_then(|value| value.parse().ok());
         if let Some(fonts) = properties.child("rFonts") {
-            out.font = fonts
-                .attr("w:ascii")
-                .or_else(|| fonts.attr("w:hAnsi"))
-                .map(str::to_string);
-            out.east_asian_font = fonts.attr("w:eastAsia").map(str::to_string);
+            // A theme font wins over a face named beside it.
+            let face = |themed: &str, named: &str| {
+                fonts
+                    .attr(themed)
+                    .and_then(|key| theme.face(key))
+                    .or_else(|| fonts.attr(named))
+                    .map(str::to_string)
+            };
+            out.font = face("w:asciiTheme", "w:ascii").or_else(|| face("w:hAnsiTheme", "w:hAnsi"));
+            out.east_asian_font = face("w:eastAsiaTheme", "w:eastAsia");
         }
         if let Some(color) = properties.child_val("color") {
             if color != "auto" && color.len() == 6 {
@@ -350,9 +362,12 @@ impl RunProperties {
             small_caps: self.small_caps.unwrap_or(false),
             all_caps: self.all_caps.unwrap_or(false),
             hidden: self.hidden.unwrap_or(false),
-            size: self.size.filter(|size| Some(*size) != defaults.size),
+            size: self
+                .size
+                .filter(|size| *size != defaults.size.unwrap_or(DEFAULT_SIZE)),
             font: differs(&self.font, &defaults.font),
-            east_asian_font: differs(&self.east_asian_font, &defaults.east_asian_font),
+            // What is written has one default font, for every script.
+            east_asian_font: differs(&self.east_asian_font, &defaults.font),
             color: self.color.clone(),
             highlight: self.highlight.clone(),
             shading: self.shading.clone(),
@@ -369,8 +384,57 @@ struct Style {
     run: RunProperties,
 }
 
+/// Half-points of a run that no style and no default sizes.
+const DEFAULT_SIZE: u32 = 20;
+
+/// The fonts of the theme: `major` or `minor`, then the script.
+#[derive(Default)]
+struct ThemeFonts {
+    latin: [Option<String>; 2],
+    east_asian: [Option<String>; 2],
+}
+
+impl ThemeFonts {
+    fn read(root: &Element) -> Self {
+        let mut out = Self::default();
+        for (at, name) in ["majorFont", "minorFont"].into_iter().enumerate() {
+            let Some(fonts) = root.find(name) else {
+                continue;
+            };
+            let named = |element: Option<&Element>| {
+                element
+                    .and_then(|element| element.attr("typeface"))
+                    .filter(|face| !face.is_empty())
+                    .map(str::to_string)
+            };
+            out.latin[at] = named(fonts.child("latin"));
+            // Left empty, the font is the one listed for the script.
+            out.east_asian[at] = named(fonts.child("ea")).or_else(|| {
+                named(
+                    fonts
+                        .children_named("font")
+                        .find(|font| font.attr("script") == Some("Jpan")),
+                )
+            });
+        }
+        out
+    }
+
+    /// The face a `w:asciiTheme` or `w:eastAsiaTheme` value names.
+    fn face(&self, key: &str) -> Option<&str> {
+        let at = usize::from(key.starts_with("minor"));
+        let fonts = if key.ends_with("EastAsia") {
+            &self.east_asian
+        } else {
+            &self.latin
+        };
+        fonts[at].as_deref()
+    }
+}
+
 #[derive(Default)]
 struct Styles {
+    theme: ThemeFonts,
     defaults: (RunProperties, ParagraphProperties),
     styles: HashMap<String, Style>,
     default_paragraph: Option<String>,
@@ -378,11 +442,18 @@ struct Styles {
 }
 
 impl Styles {
-    fn read(root: &Element) -> Self {
-        let mut out = Self::default();
+    fn default_size(&self) -> u32 {
+        self.defaults.0.size.unwrap_or(DEFAULT_SIZE)
+    }
+
+    fn read(root: &Element, theme: ThemeFonts) -> Self {
+        let mut out = Self {
+            theme,
+            ..Self::default()
+        };
         if let Some(defaults) = root.child("docDefaults") {
             if let Some(run) = defaults.child("rPrDefault").and_then(|d| d.child("rPr")) {
-                out.defaults.0 = RunProperties::read(run);
+                out.defaults.0 = RunProperties::read(run, &out.theme);
                 out.language = run
                     .child("lang")
                     .and_then(|lang| lang.attr("w:val"))
@@ -414,7 +485,7 @@ impl Styles {
                         .unwrap_or_default(),
                     run: style
                         .child("rPr")
-                        .map(RunProperties::read)
+                        .map(|run| RunProperties::read(run, &out.theme))
                         .unwrap_or_default(),
                 },
             );
@@ -705,6 +776,7 @@ impl Reader<'_> {
             &mut paragraph,
             &mut state,
         );
+        paragraph.spell_out_defaults(self.styles.default_size());
         paragraph
     }
 
@@ -777,7 +849,7 @@ impl Reader<'_> {
             properties = properties.merged(&self.styles.character_style(style));
         }
         if let Some(direct) = direct {
-            properties = properties.merged(&RunProperties::read(direct));
+            properties = properties.merged(&RunProperties::read(direct, &self.styles.theme));
         }
         let mut format = properties.format(&self.styles.defaults.0);
         format.link = state

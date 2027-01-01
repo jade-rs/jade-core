@@ -114,3 +114,66 @@ fn fixtures_survive_the_round_trip() {
         }
     }
 }
+
+#[test]
+fn a_title_and_shading_are_written() {
+    use jade_docx_convert::flow::{CharFormat, FlowSection, Paragraph, ParagraphKind};
+
+    let mut title = Paragraph {
+        kind: ParagraphKind::Title,
+        shading: Some("D9E2F3".into()),
+        ..Paragraph::default()
+    };
+    title.push_text(
+        "題名",
+        &CharFormat {
+            shading: Some("FFF2CC".into()),
+            ..CharFormat::default()
+        },
+    );
+    title.spell_out_defaults(21);
+    let document = FlowDocument {
+        default_font: Some("MS Mincho".into()),
+        default_size: Some(21),
+        sections: vec![FlowSection {
+            blocks: vec![Block::Paragraph(title.clone())],
+            ..FlowSection::default()
+        }],
+        ..FlowDocument::default()
+    };
+    let read = jade_doc_reader::read_doc(&jade_doc_writer::write_doc(&document).unwrap()).unwrap();
+    assert_eq!(*read.paragraphs()[0], title);
+}
+
+#[test]
+fn a_font_of_one_run_does_not_become_the_default_of_another() {
+    use jade_docx_convert::flow::{CharFormat, FlowSection, Paragraph};
+
+    let mut paragraph = Paragraph::default();
+    paragraph.push_text(
+        "a",
+        &CharFormat {
+            font: Some("Arial".into()),
+            ..CharFormat::default()
+        },
+    );
+    paragraph.push_text("b", &CharFormat::default());
+    let document = FlowDocument {
+        default_font: Some("Times New Roman".into()),
+        sections: vec![FlowSection {
+            blocks: vec![Block::Paragraph(paragraph)],
+            ..FlowSection::default()
+        }],
+        ..FlowDocument::default()
+    };
+    let read = jade_doc_reader::read_doc(&jade_doc_writer::write_doc(&document).unwrap()).unwrap();
+    let fonts: Vec<_> = read.paragraphs()[0]
+        .inlines
+        .iter()
+        .map(|inline| match inline {
+            Inline::Text(_, format) => (format.font.as_deref(), format.east_asian_font.as_deref()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(fonts, [(Some("Arial"), None), (None, None)]);
+}

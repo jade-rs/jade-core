@@ -245,6 +245,8 @@ impl<'document> DocxWriter<'document> {
         }
         if paragraph.keep_with_next {
             properties.push_str("<w:keepNext/>");
+        } else if paragraph.heading_lets_go() {
+            properties.push_str(r#"<w:keepNext w:val="0"/>"#);
         }
         if paragraph.page_break_before {
             properties.push_str("<w:pageBreakBefore/>");
@@ -707,7 +709,8 @@ pub(crate) fn run_properties(format: &CharFormat) -> String {
             let font = escape(font);
             let _ = write!(out, r#" w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}""#);
         }
-        if let Some(font) = format.east_asian_font.as_ref().or(format.font.as_ref()) {
+        let japanese = format.font.as_ref().filter(|font| is_japanese_font(font));
+        if let Some(font) = format.east_asian_font.as_ref().or(japanese) {
             let _ = write!(out, r#" w:eastAsia="{}""#, escape(font));
         }
         out.push_str("/>");

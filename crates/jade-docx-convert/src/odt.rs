@@ -233,21 +233,20 @@ impl OdtWriter {
             };
             let _ = write!(properties, r#" fo:text-align="{value}""#);
         }
-        if paragraph.list.is_none() {
-            if paragraph.indent_left != 0 {
-                let _ = write!(
-                    properties,
-                    r#" fo:margin-left="{}""#,
-                    length(paragraph.indent_left as i64)
-                );
-            }
-            if paragraph.indent_first_line != 0 {
-                let _ = write!(
-                    properties,
-                    r#" fo:text-indent="{}""#,
-                    length(paragraph.indent_first_line as i64)
-                );
-            }
+        // A list paragraph's own indents stand in for its level's.
+        if paragraph.indent_left != 0 {
+            let _ = write!(
+                properties,
+                r#" fo:margin-left="{}""#,
+                length(paragraph.indent_left as i64)
+            );
+        }
+        if paragraph.indent_first_line != 0 {
+            let _ = write!(
+                properties,
+                r#" fo:text-indent="{}""#,
+                length(paragraph.indent_first_line as i64)
+            );
         }
         if paragraph.indent_right != 0 {
             let _ = write!(
@@ -268,7 +267,7 @@ impl OdtWriter {
         }
         match paragraph.line_spacing {
             Some(LineSpacing::Multiple(line)) => {
-                let _ = write!(properties, r#" fo:line-height="{}%""#, line * 100 / 240);
+                let _ = write!(properties, r#" fo:line-height="{}%""#, line_percent(line));
             }
             Some(LineSpacing::Exact(line)) => {
                 let _ = write!(properties, r#" fo:line-height="{}""#, length(line as i64));
@@ -287,6 +286,8 @@ impl OdtWriter {
         }
         if paragraph.keep_with_next {
             properties.push_str(r#" fo:keep-with-next="always""#);
+        } else if paragraph.heading_lets_go() {
+            properties.push_str(r#" fo:keep-with-next="auto""#);
         }
         if let Some(shading) = &paragraph.shading {
             let _ = write!(properties, r##" fo:background-color="#{shading}""##);
@@ -840,7 +841,7 @@ pub fn read_odt(bytes: &[u8]) -> Result<FlowDocument, String> {
             .filter(|t| !t.trim().is_empty());
     }
     document.default_font = reader.default_text.font.clone();
-    document.default_size = reader.default_text.size;
+    document.default_size = Some(reader.default_text.size.unwrap_or(DEFAULT_SIZE));
     let text = content
         .find("body")
         .and_then(|body| body.child("text"))
@@ -992,7 +993,8 @@ impl TextProps {
             east_asian_font: self
                 .east_asian_font
                 .clone()
-                .filter(|font| Some(font) != defaults.east_asian_font.as_ref()),
+                // What is written has one default font, for every script.
+                .filter(|font| Some(font) != defaults.font.as_ref()),
             color: self.color.clone(),
             highlight: None,
             shading: self.background.clone(),
@@ -1000,6 +1002,9 @@ impl TextProps {
         }
     }
 }
+
+/// Half-points of text nothing sizes, as LibreOffice shows it.
+const DEFAULT_SIZE: u32 = 24;
 
 #[derive(Clone, Debug, Default)]
 struct ParaProps {
@@ -1429,11 +1434,11 @@ impl OdtReader {
             shading: properties.background.clone(),
             inlines: Vec::new(),
         };
-        if paragraph.list.is_some() {
-            paragraph.indent_left = 0;
-            paragraph.indent_first_line = 0;
+        if let Some(item) = paragraph.list {
+            paragraph.drop_list_indents(list_level_indents(item.level));
         }
         self.inlines(element, &text, None, &mut paragraph);
+        paragraph.spell_out_defaults(self.default_text.size.unwrap_or(DEFAULT_SIZE));
         paragraph
     }
 

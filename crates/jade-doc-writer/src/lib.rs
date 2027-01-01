@@ -117,6 +117,8 @@ struct Builder {
     /// Each paragraph: its end (after its mark) in CPs, style and grpprl.
     paragraphs: Vec<(u32, u16, Vec<u8>)>,
     fonts: Vec<(String, u8)>,
+    /// The font Japanese text takes unless its run names one.
+    east_asian: u16,
     /// The main document's field characters: CP and FLD.
     fields: Vec<(u32, [u8; 2])>,
     data: Vec<u8>,
@@ -194,7 +196,9 @@ impl Builder {
             .clone()
             .unwrap_or_else(|| "Times New Roman".to_string());
         let mut fonts = vec![(body.clone(), charset_of(&body))];
-        let east_asian = if japanese {
+        let east_asian = if is_japanese_font(&body) {
+            body.as_str()
+        } else if japanese {
             "ＭＳ 明朝"
         } else {
             "Times New Roman"
@@ -202,11 +206,13 @@ impl Builder {
         if !fonts.iter().any(|(name, _)| name == east_asian) {
             fonts.push((east_asian.to_string(), charset_of(east_asian)));
         }
+        let east_asian = fonts.len() as u16 - 1;
         Self {
             text: Vec::new(),
             runs: Vec::new(),
             paragraphs: Vec::new(),
             fonts,
+            east_asian,
             fields: Vec::new(),
             data: Vec::new(),
             in_main: true,
@@ -317,6 +323,9 @@ impl Builder {
         {
             push_sprm(&mut grpprl, 0x2A0C, &[ico(highlight)]);
         }
+        if let Some(fill) = format.shading.as_deref().and_then(hex_rgb) {
+            push_sprm(&mut grpprl, 0xCA71, &shading(fill));
+        }
         grpprl
     }
 
@@ -348,6 +357,7 @@ impl Builder {
         let mut grpprl = Vec::new();
         let istd = match paragraph.kind {
             ParagraphKind::Heading(level) => level.clamp(1, 9) as u16,
+            ParagraphKind::Title => TITLE_ISTD,
             _ => 0,
         };
         if let Some(alignment) = paragraph.alignment {
@@ -360,7 +370,7 @@ impl Builder {
             push_sprm(&mut grpprl, 0x2403, &[value]);
         }
         let (left, first) = match paragraph.list {
-            Some(item) => (360 + 360 * item.level as i32, -360),
+            Some(item) => paragraph.list_indents((360 + 360 * item.level as i32, -360)),
             None => (paragraph.indent_left, paragraph.indent_first_line),
         };
         let clamp = |value: i32| value.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -401,6 +411,9 @@ impl Builder {
             operand.extend_from_slice(&multiple.to_le_bytes());
             push_sprm(&mut grpprl, 0x6412, &operand);
         }
+        if paragraph.heading_lets_go() {
+            push_sprm(&mut grpprl, 0x2406, &[0]);
+        }
         if paragraph.keep_with_next {
             push_sprm(&mut grpprl, 0x2406, &[1]);
         }
@@ -412,6 +425,9 @@ impl Builder {
             // list as it meets ilfo takes the level it already has.
             push_sprm(&mut grpprl, 0x260A, &[item.level.min(8)]);
             push_sprm(&mut grpprl, 0x460B, &ilfo.to_le_bytes());
+        }
+        if let Some(fill) = paragraph.shading.as_deref().and_then(hex_rgb) {
+            push_sprm(&mut grpprl, 0xC64D, &shading(fill));
         }
         if in_table {
             push_sprm(&mut grpprl, 0x2416, &[1]);
@@ -906,14 +922,22 @@ impl Builder {
         let size = document
             .default_size
             .unwrap_or(if self.japanese { 21 } else { 24 });
-        let east_asian = if self.fonts.len() > 1 { 1u16 } else { 0 };
+        let east_asian = self.east_asian;
         // Normal: the body face and size.
         let mut normal_chpx = Vec::new();
         push_sprm(&mut normal_chpx, 0x4A4F, &0u16.to_le_bytes());
         push_sprm(&mut normal_chpx, 0x4A50, &east_asian.to_le_bytes());
         push_sprm(&mut normal_chpx, 0x4A51, &0u16.to_le_bytes());
         push_sprm(&mut normal_chpx, 0x4A43, &(size as u16).to_le_bytes());
-        styles.push(paragraph_style(0, 0x0FFF, 0, "Normal", &[], &normal_chpx));
+        styles.push(paragraph_style(
+            0,
+            0,
+            0x0FFF,
+            0,
+            "Normal",
+            &[],
+            &normal_chpx,
+        ));
         let heading_sizes = [32u16, 28, 26, 24, 22, 22, 21, 21, 21];
         for level in 1..=9u16 {
             let mut papx = Vec::new();
@@ -922,13 +946,13 @@ impl Builder {
             push_sprm(&mut papx, 0xA414, &60u16.to_le_bytes());
             push_sprm(&mut papx, 0x2640, &[(level - 1) as u8]);
             let mut chpx = Vec::new();
-            push_sprm(&mut chpx, 0x0835, &[1]);
             push_sprm(
                 &mut chpx,
                 0x4A43,
                 &heading_sizes[level as usize - 1].to_le_bytes(),
             );
             styles.push(paragraph_style(
+                level,
                 level,
                 0,
                 0,
@@ -941,6 +965,12 @@ impl Builder {
         for _ in 11..15 {
             styles.push(Vec::new());
         }
+        let mut papx = Vec::new();
+        push_sprm(&mut papx, 0xA413, &240u16.to_le_bytes());
+        push_sprm(&mut papx, 0xA414, &120u16.to_le_bytes());
+        let mut chpx = Vec::new();
+        push_sprm(&mut chpx, 0x4A43, &40u16.to_le_bytes());
+        styles.push(paragraph_style(62, TITLE_ISTD, 0, 0, "Title", &papx, &chpx));
         let mut out = Vec::new();
         // Stshi: 18 bytes.
         let mut stshi = Vec::new();
@@ -1062,9 +1092,19 @@ fn level_of(level: usize, ordered: bool) -> Vec<u8> {
     lvl
 }
 
+/// The Title style's place in the sheet, the first past the fixed ones.
+const TITLE_ISTD: u16 = 15;
+
+/// A SHDOperand filling with `rgb`: an automatic foreground, the fill, and
+/// no pattern.
+fn shading(rgb: [u8; 3]) -> [u8; 11] {
+    [10, 0, 0, 0, 0xFF, rgb[0], rgb[1], rgb[2], 0, 0, 0]
+}
+
 /// A paragraph style's STD: sti, base, next, name, and its PAPX and CHPX.
 fn paragraph_style(
     sti: u16,
+    istd: u16,
     base: u16,
     next: u16,
     name: &str,
@@ -1079,7 +1119,7 @@ fn paragraph_style(
     std.extend_from_slice(&0u16.to_le_bytes());
     push_name(&mut std, name);
     // UpxPapx: the style's istd, then its sprms.
-    let mut upx = sti.to_le_bytes().to_vec();
+    let mut upx = istd.to_le_bytes().to_vec();
     upx.extend_from_slice(papx);
     push_upx(&mut std, &upx);
     push_upx(&mut std, chpx);
@@ -1120,18 +1160,7 @@ fn push_upx(std: &mut Vec<u8>, upx: &[u8]) {
 }
 
 fn charset_of(font: &str) -> u8 {
-    if !font.is_ascii()
-        || [
-            "MS Mincho",
-            "MS Gothic",
-            "MS PMincho",
-            "MS PGothic",
-            "Meiryo",
-            "Yu Mincho",
-            "Yu Gothic",
-        ]
-        .contains(&font)
-    {
+    if is_japanese_font(font) {
         128
     } else {
         0
