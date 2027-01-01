@@ -44,19 +44,6 @@ pub(crate) const PARAGRAPH_MARK_SYMBOL: &str = "\u{21B5}";
 /// browser's fallback apply as before.
 pub(crate) const PARAGRAPH_MARK_FAMILIES: &str = "'Lucida Grande', 'Segoe UI Symbol', ";
 
-/// `descriptor` (`"[style ]<size>pt <families>"`) with
-/// [`PARAGRAPH_MARK_FAMILIES`] ahead of its families. A descriptor without a
-/// size is returned unchanged.
-pub(crate) fn paragraph_mark_font_descriptor(descriptor: &str) -> String {
-    match descriptor.find("pt ") {
-        Some(index) => {
-            let (head, families) = descriptor.split_at(index + 3);
-            format!("{head}{PARAGRAPH_MARK_FAMILIES}{families}")
-        }
-        None => descriptor.to_owned(),
-    }
-}
-
 /// Immutable command text with drawing flags resolved at construction, including
 /// when loading the legacy string-only wire representation.
 #[derive(Clone, PartialEq, Eq)]
@@ -1391,15 +1378,6 @@ impl ParagraphCommandCacheStats {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn paragraph_mark_faces_go_ahead_of_the_runs_own() {
-        assert_eq!(
-            super::paragraph_mark_font_descriptor("bold 9.00pt 'ＭＳ 明朝', 'MS Mincho', serif"),
-            "bold 9.00pt 'Lucida Grande', 'Segoe UI Symbol', 'ＭＳ 明朝', 'MS Mincho', serif"
-        );
-        assert_eq!(super::paragraph_mark_font_descriptor("serif"), "serif");
-    }
-
     use super::*;
 
     #[test]

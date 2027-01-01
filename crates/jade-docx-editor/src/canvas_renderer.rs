@@ -2,8 +2,8 @@ use crate::document::*;
 use crate::docx_xml::XmlNodeId;
 use crate::draw_command::executor::{execute_commands_with_font_state, FontStateTracker};
 use crate::draw_command::{
-    paragraph_mark_font_descriptor, DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle,
-    TextStyle as CmdTextStyle, PARAGRAPH_MARK_SYMBOL,
+    DrawCommand, GlyphRunStep, TabLeaderStyle as CmdTabLeaderStyle, TextStyle as CmdTextStyle,
+    PARAGRAPH_MARK_FAMILIES, PARAGRAPH_MARK_SYMBOL,
 };
 use crate::number_format::{format_note_marker, format_number};
 use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingPart};
@@ -31264,10 +31264,8 @@ where
                 // the paragraph's line height, which a small paragraph mark
                 // or tight spacing makes shorter than that font: note it.
                 self.band_note_control_marks.set(true);
-                let mark_width = self.measure_text_cached(
-                    symbol,
-                    style.for_paragraph_mark().control_mark_descriptor(),
-                )?;
+                let mark_width =
+                    self.measure_text_cached(symbol, style.control_mark_descriptor_for(symbol))?;
                 self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                 if cache_eligible {
                     cache_commands.push(DrawCommand::ControlMark {
@@ -38522,13 +38520,10 @@ where
                         let mark_properties = wrapped_line.break_properties.clone();
                         let style = self.apply_run_style_rc(mark_properties.as_ref())?;
                         let context = self.host.painter();
-                        let font_style = if symbol == PARAGRAPH_MARK_SYMBOL {
-                            style.for_paragraph_mark().as_ref()
-                        } else {
-                            style.as_ref()
-                        };
-                        let mark_width =
-                            self.measure_text_cached(symbol, font_style.control_mark_descriptor())?;
+                        let mark_width = self.measure_text_cached(
+                            symbol,
+                            style.control_mark_descriptor_for(symbol),
+                        )?;
                         self.draw_control_mark(&context, symbol, line_start_x, baseline, &style)?;
                         if let Some(buf) = commands_out.as_deref_mut() {
                             buf.push(DrawCommand::ControlMark {
@@ -49020,7 +49015,7 @@ where
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
-            paragraph_mark_style: OnceCell::new(),
+            paragraph_mark_font: OnceCell::new(),
             font_hint,
             resolved,
         }
@@ -51992,27 +51987,19 @@ where
             return Ok(());
         }
         self.note_control_mark_font(style);
-        // The band guards below bound the mark by its run's faces; only its
-        // drawing moves to faces that carry it.
-        let run_style = style;
-        let style = if symbol == PARAGRAPH_MARK_SYMBOL {
-            run_style.for_paragraph_mark().as_ref()
-        } else {
-            run_style
-        };
         if !self.should_draw_current_page_for_render() {
             return Ok(());
         }
         // Only a noted mark can reach past its line's ink, which the band
         // covers.
         if self.band_guard_control_marks.get() && self.band_note_control_marks.get() {
-            self.band_guard_control_mark(baseline_y, run_style);
+            self.band_guard_control_mark(baseline_y, style);
         }
 
         context.save();
         context.set_fill_style_str(CONTROL_MARK_COLOR);
         context.set_text_baseline("alphabetic");
-        context.set_font(style.control_mark_descriptor());
+        context.set_font(style.control_mark_descriptor_for(symbol));
         let reduction_points = style.font_size_pt * ((1.0 - CONTROL_MARK_FONT_SCALE) * 0.5) as f32;
         let baseline_lift = points_to_px(reduction_points);
         let text_y = baseline_y + style.baseline_shift_px * CONTROL_MARK_FONT_SCALE - baseline_lift;
@@ -59131,9 +59118,9 @@ struct AppliedRunStyle {
     /// Font inputs are fixed when this cached style is constructed. Resolve the
     /// mark descriptor only if it is drawn; clones share the resulting string.
     control_mark_font: OnceCell<Rc<str>>,
-    /// This style with faces that carry the paragraph mark ahead of its own
-    /// ([`Self::for_paragraph_mark`]), built the first time a mark is drawn.
-    paragraph_mark_style: OnceCell<Rc<AppliedRunStyle>>,
+    /// [`Self::control_mark_font`] with faces that carry the paragraph mark
+    /// ahead of the run's, resolved the first time a paragraph mark is drawn.
+    paragraph_mark_font: OnceCell<Rc<str>>,
     font_hint: Option<FontHint>,
     /// Pre-computed `ResolvedRunStyle` to avoid re-creating it per segment.
     resolved: Rc<ResolvedRunStyle>,
@@ -59170,27 +59157,19 @@ impl AppliedRunStyle {
         })
     }
 
-    /// This style with [`paragraph_mark_font_descriptor`]'s faces ahead of
-    /// every slot's own, for measuring and drawing the paragraph mark.
-    fn for_paragraph_mark(&self) -> &Rc<AppliedRunStyle> {
-        self.paragraph_mark_style.get_or_init(|| {
-            let resolved = &self.resolved;
-            let mut style = self.clone();
-            style.resolved = Rc::new(ResolvedRunStyle::new(
-                paragraph_mark_font_descriptor(&resolved.font_descriptor_latin_ascii),
-                paragraph_mark_font_descriptor(&resolved.font_descriptor_latin_hansi),
-                paragraph_mark_font_descriptor(&resolved.font_descriptor_east_asia),
-                paragraph_mark_font_descriptor(&resolved.font_descriptor_complex),
-                resolved.letter_spacing_px,
-                resolved.text_scale_x,
-                resolved.enable_pair_kerning,
-                resolved.font_hint.clone(),
-            ));
-            style.control_mark_font = OnceCell::from(Rc::from(paragraph_mark_font_descriptor(
-                self.control_mark_descriptor(),
-            )));
-            style.paragraph_mark_style = OnceCell::new();
-            Rc::new(style)
+    /// The font `symbol` is measured and drawn in: the paragraph mark names
+    /// faces that carry it ([`PARAGRAPH_MARK_FAMILIES`]) ahead of the run's.
+    fn control_mark_descriptor_for(&self, symbol: &str) -> &str {
+        if symbol != PARAGRAPH_MARK_SYMBOL {
+            return self.control_mark_descriptor();
+        }
+        self.paragraph_mark_font.get_or_init(|| {
+            let size = (f64::from(self.font_size_pt) * CONTROL_MARK_FONT_SCALE).max(1.0) as f32;
+            let family = self.families.for_script(ScriptCategory::Latin);
+            Rc::from(format!(
+                "{}{size:0.2}pt {PARAGRAPH_MARK_FAMILIES}{family}",
+                self.font_style_prefix
+            ))
         })
     }
 }
@@ -75688,7 +75667,7 @@ mod tests {
             families,
             descriptors,
             control_mark_font: OnceCell::new(),
-            paragraph_mark_style: OnceCell::new(),
+            paragraph_mark_font: OnceCell::new(),
             font_hint: None,
             resolved,
         }

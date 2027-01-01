@@ -123,7 +123,7 @@ fn line_end_marks_measure_only_the_scaled_font_and_replay_in_the_same_style() {
         .unwrap();
 
     // The paragraph mark is drawn in faces that carry it.
-    let mark_font = style.for_paragraph_mark().control_mark_descriptor();
+    let mark_font = style.control_mark_descriptor_for(symbol);
     let painted = effective_fill_text_fonts(&painter.ops());
     assert_eq!(painted.len(), 1);
     assert_eq!(painted[0].1, mark_font);
@@ -232,10 +232,17 @@ fn the_paragraph_mark_names_faces_that_carry_it() {
         style.control_mark_descriptor(),
         "bold 9.00pt 'Times New Roman', 'Times New Roman', serif"
     );
-    // The mark's style is built once and survives a clone.
-    assert!(Rc::ptr_eq(
-        style.for_paragraph_mark(),
-        style.clone().for_paragraph_mark()
+    // The mark's font is built once and survives a clone.
+    let mark_font = style.control_mark_descriptor_for(PARAGRAPH_MARK_SYMBOL);
+    assert_eq!(
+        mark_font,
+        "bold 9.00pt 'Lucida Grande', 'Segoe UI Symbol', 'Times New Roman', 'Times New Roman', serif"
+    );
+    assert!(std::ptr::eq(
+        mark_font,
+        style
+            .clone()
+            .control_mark_descriptor_for(PARAGRAPH_MARK_SYMBOL)
     ));
 }
 
