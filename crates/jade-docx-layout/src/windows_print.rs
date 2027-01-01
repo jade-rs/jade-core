@@ -1824,12 +1824,18 @@ impl PrintPage {
                 delta * DOTS_PER_PX
             } else if script_gap != 0.0
                 || half_cell_pair
-                // A positive justification gap can be smaller than one
-                // font unit. Its sum over a line of full cells still changes
-                // the printer's rounded positions.
+                // A sub-unit expansion can accumulate across full cells.
+                // When the font's realized pitch rounded down, a positive
+                // delta of this size can just recover that rounding. Keep
+                // the line's correction for the punctuation gaps instead.
                 || (actual - advance).abs() <= em_px / 2048.0
-                    && !(fixed && full && spacing.balanced && spacing.grid_px==0.0
-                        && delta>0.0 && matches!(alignment,PrintAlignment::Justified{..})
+                    && !(fixed
+                        && full
+                        && spacing.balanced
+                        && spacing.grid_px == 0.0
+                        && correction >= 0.0
+                        && delta > 0.0
+                        && matches!(alignment, PrintAlignment::Justified { .. })
                         && glyphs.peek().is_some())
                 || scalar == Some(advance)
                 || delta.abs() < 1e-5
@@ -4083,10 +4089,19 @@ mod tests {
             )
             .unwrap()[0]
         };
-        for centered in [true, false] {
-            let single = origin(&["春", "夏"], 2, centered);
-            assert_eq!(origin(&["春", "夏", "　", "　", "秋"], 4, centered), single);
-            assert_eq!(origin(&["春", "夏", "　", "秋"], 3, centered), single);
+        // Word 16.0.19127.20936, 600 dpi. With no space the two glyphs
+        // end at 175 dots. With a space we use its origin at 176 dots,
+        // even if another tab closes onto the field. A second space
+        // doesn't add its advance to the field width.
+        let dots = |v: f64| (v * DOTS_PER_PX).round() as i32;
+        for (centered, end, before_space) in [(true, 2413, 2412), (false, 2325, 2324)] {
+            assert_eq!(dots(origin(&["春", "夏"], 2, centered)), end);
+            for text in [&["春", "夏", "　"][..], &["春", "夏", "　", "　"][..]] {
+                assert_eq!(dots(origin(text, text.len(), centered)), before_space);
+                let mut closed = text.to_vec();
+                closed.push("秋");
+                assert_eq!(dots(origin(&closed, text.len(), centered)), before_space);
+            }
         }
     }
 

@@ -20076,7 +20076,16 @@ fn measure_tab_segment<C: LineWrapContext>(
                     && matches!(grapheme, "\u{2002}" | "\u{2003}");
                 let trailing_blank = grapheme == " " || picture_space;
                 let space_width = advance + fitted_gap;
-                if trailing_blank {
+                // An aligned text field ends before its last spaces. They
+                // still advance the cursor used to choose the next tab.
+                // Picture suffixes have their own break-space rules below.
+                let tab_space = grapheme == "\u{3000}"
+                    && !measured_object
+                    && !prefix.aligns_trimmed_picture_field
+                    && !prefix.right_position_tab
+                    && paragraph_style.word_platform
+                        == crate::line_metrics::WordLayoutPlatform::Windows;
+                if trailing_blank || tab_space {
                     trailing_space += space_width;
                 } else {
                     trailing_space = 0.0;
@@ -34709,9 +34718,9 @@ mod tests {
 
     #[test]
     fn windows_eq_uses_the_guide_only_between_letters_of_one_field() {
-        let ctx = ResolvingFixedWidthContext {
-            width_per_grapheme: 10.0,
-        };
+        // A real Windows face can override measured ASCII widths. The
+        // synthetic face keeps both guides and base letters at 10 px.
+        let ctx = VariableWidthContext::new(10.0, 10.0);
         let paragraph = ParagraphStyle {
             word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
             ..ParagraphStyle::default()
@@ -36272,6 +36281,62 @@ mod tests {
                     assert_eq!(tab.start_x, 30.0);
                     let expected = (points_to_px(position_pt) - anchor_offset).max(tab.start_x);
                     assert!((tab.end_x - expected).abs() < 0.001, "{kind} {position_pt}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_aligned_tab_excludes_ideographic_spaces_but_advances_past_the_next_stop() {
+        let ctx = TestContext::new(10.0);
+        for compatibility_mode in [14, 15] {
+            for (kind, start) in [("right", 120.0), ("center", 130.0)] {
+                let paragraph = ParagraphStyle {
+                    word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+                    east_asian_rules: EastAsianLineBreakingRules {
+                        compatibility_mode: Some(compatibility_mode),
+                        ..EastAsianLineBreakingRules::default()
+                    },
+                    default_tab_width: 48.0,
+                    tab_stops: resolve_tab_stops(&[
+                        TabStop {
+                            kind: Some(kind.into()),
+                            position: Some(105.0),
+                            leader: None,
+                        },
+                        TabStop {
+                            kind: Some("left".into()),
+                            position: Some(116.25),
+                            leader: None,
+                        },
+                    ]),
+                    ..ParagraphStyle::default()
+                };
+                for (spaces, next) in [("", 155.0), ("  ", 192.0), ("　　", 192.0), ("　 ", 192.0)]
+                {
+                    let text = format!("\t春夏{spaces}\t秋");
+                    let lines = wrap_text_into_lines(
+                        &ctx,
+                        &text,
+                        &[make_run(&text)],
+                        0.0,
+                        &paragraph,
+                        0,
+                        300.0,
+                    )
+                    .unwrap();
+                    assert_eq!(lines.len(), 1);
+                    let [first, second] = lines[0].tab_stops.as_slice() else {
+                        panic!("expected two tab stops");
+                    };
+                    assert!(
+                        (first.end_x - start).abs() < 0.001,
+                        "{compatibility_mode} {kind} {spaces:?} {first:?}"
+                    );
+                    assert!(
+                        (second.end_x - next).abs() < 0.001,
+                        "{compatibility_mode} {kind} {spaces:?} {second:?}"
+                    );
                 }
             }
         }
