@@ -978,9 +978,8 @@ impl WordDocument {
             .map_err(|e| e.to_string())?;
         }
         let serialized = raw.to_string().map_err(|e| e.to_string())?;
-        self.styles_part = Some(StylesPart::from_xml(&serialized).map_err(|e| e.to_string())?);
-        if let (Some(styles), Some(numbering)) = (&mut self.styles_part, &self.numbering_part) {
-            styles.merge_numbering_from_part(numbering);
+        if !self.reparse_styles_part(&serialized) {
+            return Err("the pasted styles could not be read".to_string());
         }
         self.upsert_xml_part_content(&path, serialized);
         self.ensure_content_types_has_override(

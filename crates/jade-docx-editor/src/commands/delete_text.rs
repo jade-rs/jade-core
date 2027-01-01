@@ -2385,16 +2385,34 @@ fn paragraph_inline_xml_after_offset(
         })
         .map(|(_, id)| id.to_string())
         .collect::<std::collections::HashSet<_>>();
+    // A bookmark or an editing permission can also reach to a paragraph
+    // outside the deleted ones. Only one deleted whole goes with the text.
+    let deleted_keys = |start| {
+        deleted_range_markers
+            .iter()
+            .filter_map(|node| range_marker_key(node, start))
+            .map(|(kind, id)| (kind, id.to_string()))
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let (deleted_starts, deleted_ends) = (deleted_keys(true), deleted_keys(false));
     let crossing_markers = deleted_range_markers
         .into_iter()
         .filter_map(|node| {
             if let Some((kind, id)) = range_marker_key(&node, true) {
                 let key = (kind, id.to_string());
-                return (ending_ids.contains(&key) && !starting_ids.contains(&key)).then_some(node);
+                let reaches_out = ending_ids.contains(&key)
+                    || kind != "comment"
+                        && !deleted_ends.contains(&key)
+                        && !first_starting_ids.contains(&key);
+                return (reaches_out && !starting_ids.contains(&key)).then_some(node);
             }
             if let Some((kind, id)) = range_marker_key(&node, false) {
                 let key = (kind, id.to_string());
-                return (first_starting_ids.contains(&key)
+                let reaches_out = first_starting_ids.contains(&key)
+                    || kind != "comment"
+                        && !deleted_starts.contains(&key)
+                        && !starting_ids.contains(&key);
+                return (reaches_out
                     && !first_ending_ids.contains(&key)
                     && !ending_ids.contains(&key))
                 .then_some(node);
@@ -2445,6 +2463,7 @@ fn range_marker_key(node: &XmlNode, start: bool) -> Option<(&'static str, &str)>
     };
     let kind = match (element.name.rsplit(':').next()?, start) {
         ("bookmarkStart", true) | ("bookmarkEnd", false) => "bookmark",
+        ("permStart", true) | ("permEnd", false) => "permission",
         ("commentRangeStart", true) | ("commentRangeEnd", false) => "comment",
         _ => return None,
     };
