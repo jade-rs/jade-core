@@ -2638,17 +2638,14 @@ fn unspaced_windows_advance(
     })
 }
 
+// U+0020 at an automatic note separator or a recorded field/marker boundary.
 #[inline]
-fn automatic_note_separator_width_px(
-    grapheme: &str,
+fn marked_space_width_px(
     paragraph_style: Option<&ParagraphStyle>,
     text_offset: Option<usize>,
     font_descriptor: &str,
     style: &ResolvedRunStyle,
 ) -> Option<f64> {
-    if grapheme != " " {
-        return None;
-    }
     let paragraph = paragraph_style?;
     let offset = text_offset?;
     if paragraph.automatic_note_separator_offset != Some(offset)
@@ -6053,6 +6050,10 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             && paragraph_style.is_some_and(|paragraph| {
                 paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
             });
+        // Check offsets only while measuring a space. The ordinary width
+        // determines Mac tracking even when a marker overrides the advance.
+        let width =
+            marked_space_width_px(paragraph_style, text_offset, font_descriptor, style).or(width);
         (width, extra_spacing * if twice { 2.0 } else { 1.0 })
     } else {
         (None, extra_spacing)
@@ -6080,15 +6081,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         },
         style,
         monospace_cell,
-        automatic_note_separator_width_px(
-            grapheme,
-            paragraph_style,
-            text_offset,
-            font_descriptor,
-            style,
-        )
-        .or(space_width)
-        .or(requested_ascii_measure),
+        space_width.or(requested_ascii_measure),
     );
     if let (Some(paragraph), Some(offset)) = (paragraph_style, text_offset) {
         if !paragraph.unspaced_field_results.is_empty()
@@ -26661,6 +26654,11 @@ mod tests {
             ),
             (
                 crate::line_metrics::WordLayoutPlatform::Mac,
+                vec![3, 5],
+                3.0,
+            ),
+            (
+                crate::line_metrics::WordLayoutPlatform::Windows,
                 vec![3, 5],
                 3.0,
             ),
