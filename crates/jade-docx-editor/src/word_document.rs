@@ -2683,6 +2683,23 @@ pub(crate) struct BackgroundHeaderStories {
     pub(crate) without_header: Rc<Body>,
 }
 
+/// `a == b`, eight bytes at a time on wasm. The `memcmp` a slice comparison
+/// calls there goes byte by byte, and Replace All compares the settings part
+/// several times for every replacement. A native `memcmp` is faster than this.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if cfg!(not(target_arch = "wasm32")) {
+        return a == b;
+    }
+    let (a_words, a_rest) = a.as_chunks::<8>();
+    let (b_words, b_rest) = b.as_chunks::<8>();
+    a.len() == b.len()
+        && a_words
+            .iter()
+            .zip(b_words)
+            .all(|(a, b)| u64::from_ne_bytes(*a) == u64::from_ne_bytes(*b))
+        && a_rest == b_rest
+}
+
 // Some header/footer editing helpers are consumed only by the visual editor.
 // The headless core intentionally compiles this implementation without those
 // callers, so retain the shared methods without treating them as dead code.
@@ -10362,7 +10379,7 @@ impl WordDocument {
         };
         let mut cache = self.settings_protection_mention_cache.borrow_mut();
         if let Some((cached, mentions)) = cache.as_ref() {
-            if cached.as_slice() == bytes {
+            if same_bytes(cached, bytes) {
                 return *mentions;
             }
         }
