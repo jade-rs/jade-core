@@ -96,6 +96,7 @@ struct ActiveField {
     // The run containing the first letter of a page counter's field
     // code supplies its character format when Word updates the result.
     counter_format: Option<Box<RunProperties>>,
+    counter_instruction_run: Option<usize>,
     // A field opened while its parent is still reading instruction text is an
     // operand, not visible document content. Its cached result is substituted
     // into the parent instruction when this frame closes.
@@ -115,6 +116,9 @@ struct ActiveField {
     // `fldChar` run is then only a boundary, even when a nested field's run
     // sits between the two.
     has_result_run: bool,
+    // Instruction, begin/end markers and optional separator. Result
+    // characters are counted only when the first result run is attached.
+    counter_code_units: u32,
 }
 
 #[derive(Clone)]
@@ -611,6 +615,7 @@ impl DocumentParser {
         let mut current_run_sequence_result = None;
         let mut current_run_has_field_end = false;
         let mut current_run_field_has_result = false;
+        let mut current_counter_code_units = 0;
         let mut active_fields: Vec<ActiveField> = Vec::new();
         // Inside `w:background`, whose VML holds the page's fill effect.
         let mut in_page_background = false;
@@ -1377,7 +1382,7 @@ impl DocumentParser {
                         }
                         b"w:headerReference" => {
                             if parsing_section_props {
-                                let rel_id = Self::process_header_footer_reference(
+                                let rel_id = self.process_header_footer_reference(
                                     e.attributes(),
                                     current_section_props.as_mut(),
                                     true,
@@ -1391,7 +1396,7 @@ impl DocumentParser {
                         }
                         b"w:footerReference" => {
                             if parsing_section_props {
-                                let rel_id = Self::process_header_footer_reference(
+                                let rel_id = self.process_header_footer_reference(
                                     e.attributes(),
                                     current_section_props.as_mut(),
                                     false,
@@ -1456,6 +1461,9 @@ impl DocumentParser {
                             current_run_field_has_result = current_field
                                 .as_ref()
                                 .is_some_and(|(_, ctx)| ctx.has_result_run);
+                            current_counter_code_units = current_field
+                                .as_ref()
+                                .map_or(0, |(_, ctx)| ctx.counter_code_units);
                             current_run_is_instruction_operand =
                                 current_field.is_some_and(|(_, ctx)| ctx.is_instruction_operand);
                             current_run_field_text.clear();
@@ -2289,7 +2297,7 @@ impl DocumentParser {
                                     attribute.key.as_ref() == b"w:fldCharType"
                                         && attribute.value.as_ref() == b"end"
                                 });
-                            if let Some(kind) = Self::process_fld_char_event(
+                            if let Some((kind, code_units)) = Self::process_fld_char_event(
                                 e.attributes(),
                                 &mut active_fields,
                                 &resolved_bookmark_text,
@@ -2298,6 +2306,7 @@ impl DocumentParser {
                                 &mut document.toc_entry_fields,
                                 document.body.as_ref().map_or(0, |body| body.elements.len()),
                             ) {
+                                current_counter_code_units = code_units;
                                 current_run_field = Some(kind);
                                 current_simple_wrapper_id = None;
                                 current_run_field_text.clear();
@@ -2421,7 +2430,7 @@ impl DocumentParser {
                             attribute.key.as_ref() == b"w:fldCharType"
                                 && attribute.value.as_ref() == b"end"
                         });
-                        if let Some(kind) = Self::process_fld_char_event(
+                        if let Some((kind, code_units)) = Self::process_fld_char_event(
                             e.attributes(),
                             &mut active_fields,
                             &resolved_bookmark_text,
@@ -2430,6 +2439,7 @@ impl DocumentParser {
                             &mut document.toc_entry_fields,
                             document.body.as_ref().map_or(0, |body| body.elements.len()),
                         ) {
+                            current_counter_code_units = code_units;
                             current_run_field = Some(kind);
                             current_simple_wrapper_id = None;
                             current_run_field_text.clear();
@@ -2883,7 +2893,7 @@ impl DocumentParser {
                     }
                     b"w:headerReference" => {
                         if parsing_section_props {
-                            let rel_id = Self::process_header_footer_reference(
+                            let rel_id = self.process_header_footer_reference(
                                 e.attributes(),
                                 current_section_props.as_mut(),
                                 true,
@@ -2897,7 +2907,7 @@ impl DocumentParser {
                     }
                     b"w:footerReference" => {
                         if parsing_section_props {
-                            let rel_id = Self::process_header_footer_reference(
+                            let rel_id = self.process_header_footer_reference(
                                 e.attributes(),
                                 current_section_props.as_mut(),
                                 false,
@@ -4016,6 +4026,10 @@ impl DocumentParser {
                                     && !current_instr_text.trim().is_empty()
                                 {
                                     field.counter_format = props.cloned().map(Box::new);
+                                    if header_footer {
+                                        field.counter_instruction_run =
+                                            current_paragraph.as_ref().map(|p| p.runs.len());
+                                    }
                                 }
                                 let half_points = |points: f32| (points * 2.0).round();
                                 field.instruction_formats.push((
@@ -4128,7 +4142,33 @@ impl DocumentParser {
                                         && run.text.is_empty()
                                         && cached_text.is_none()
                                         && current_run_field_has_result;
+                                    if duplicates_previous_result
+                                        && header_footer
+                                        && self.windows_counter_format
+                                    {
+                                        if let Some(source) = paragraph
+                                            .runs
+                                            .last_mut()
+                                            .and_then(|r| r.text_controls.as_mut())
+                                            .filter(|c| {
+                                                c.print_counter_units != 0
+                                                    && !c.print_counter_simple
+                                            })
+                                        {
+                                            source.print_counter_has_end = true;
+                                        }
+                                    }
                                     if !duplicates_previous_result {
+                                        // Every w:r starts with Some(default()). Capture the
+                                        // absence of direct formatting before the instruction
+                                        // format replaces the cached field result's properties.
+                                        let source_was_plain = header_footer
+                                            && self.windows_counter_format
+                                            && current_counter_code_units != 0
+                                            && run
+                                                .properties
+                                                .as_ref()
+                                                .is_none_or(RunProperties::is_empty);
                                         if let Some(field) = active_fields
                                             .iter_mut()
                                             .rev()
@@ -4173,6 +4213,40 @@ impl DocumentParser {
                                             .rev()
                                             .find(|field| field.kind.as_ref() == Some(&kind))
                                             .and_then(|field| field.word_mac_body_result.clone());
+                                        if header_footer
+                                            && self.windows_counter_format
+                                            && !current_run_field_has_result
+                                            && current_counter_code_units != 0
+                                        {
+                                            let result = cached_text
+                                                .as_deref()
+                                                .map_or(0, |s| s.encode_utf16().count());
+                                            if let Ok(units) = u32::try_from(
+                                                current_counter_code_units as usize + result,
+                                            ) {
+                                                let controls = run
+                                                    .text_controls
+                                                    .get_or_insert_with(Default::default);
+                                                controls.print_counter_units = units;
+                                                if let Some(field) =
+                                                    active_fields.iter().rev().find(|field| {
+                                                        field.kind.as_ref() == Some(&kind)
+                                                    })
+                                                {
+                                                    controls.print_counter_simple =
+                                                        field.source == FieldSource::Simple;
+                                                    controls.print_counter_instruction_back = field
+                                                        .counter_instruction_run
+                                                        .and_then(|i| {
+                                                            paragraph.runs.len().checked_sub(i)
+                                                        })
+                                                        .and_then(|n| u16::try_from(n).ok())
+                                                        .unwrap_or(0);
+                                                    controls.print_counter_plain_result =
+                                                        source_was_plain;
+                                                }
+                                            }
+                                        }
                                         run.field = Some(RunField {
                                             word_mac_body_result,
                                             kind,
@@ -4233,6 +4307,7 @@ impl DocumentParser {
                                         guide_runs: pending.guide_runs.clone(),
                                         continuation: index > 0,
                                         overstrike: None,
+                                        enclosure_text_first: None,
                                     }));
                                 }
                             }
@@ -10328,6 +10403,7 @@ impl DocumentParser {
     /// (the legacy behavior used by renderers that ignore page-specific
     /// variants).
     fn process_header_footer_reference(
+        &self,
         attributes: Attributes<'_>,
         section: Option<&mut SectionProperties>,
         is_header: bool,
@@ -10343,14 +10419,22 @@ impl DocumentParser {
         }
         let normalized_type = ref_type.as_deref().unwrap_or("default");
         if let Some(section) = section {
-            match (normalized_type, is_header) {
-                ("first", true) => section.header_reference_first = rel_id.clone(),
-                ("first", false) => section.footer_reference_first = rel_id.clone(),
-                ("even", true) => section.header_reference_even = rel_id.clone(),
-                ("even", false) => section.footer_reference_even = rel_id.clone(),
-                (_, true) => section.header_reference = rel_id.clone(),
-                (_, false) => section.footer_reference = rel_id.clone(),
+            let (slot, destination) = match (normalized_type, is_header) {
+                ("first", true) => (2, &mut section.header_reference_first),
+                ("first", false) => (3, &mut section.footer_reference_first),
+                ("even", true) => (4, &mut section.header_reference_even),
+                ("even", false) => (5, &mut section.footer_reference_even),
+                (_, true) => (0, &mut section.header_reference),
+                (_, false) => (1, &mut section.footer_reference),
+            };
+            if self.windows_counter_format
+                && rel_id.is_some()
+                && section.print_story_order[slot] == 0
+            {
+                let order = &mut section.print_story_order;
+                order[slot] = 1 + order.iter().copied().max().unwrap_or(0);
             }
+            *destination = rel_id.clone();
         }
         if normalized_type == "default" {
             rel_id
@@ -10369,6 +10453,15 @@ impl DocumentParser {
         }
     }
 
+    fn counter_code_units(kind: &RunFieldKind, instruction: &str, separator: bool) -> u32 {
+        if !kind.is_page_counter() {
+            return 0;
+        }
+        // Keep the original spacing and switches across instrText runs.
+        let units = instruction.encode_utf16().count() + 2 + usize::from(separator);
+        u32::try_from(units).unwrap_or_default()
+    }
+
     fn process_fld_char_event(
         attributes: Attributes<'_>,
         active_fields: &mut Vec<ActiveField>,
@@ -10377,7 +10470,7 @@ impl DocumentParser {
         toc_fields: &mut Vec<TocOptions>,
         toc_entry_fields: &mut Vec<TocEntryField>,
         paragraph: usize,
-    ) -> Option<RunFieldKind> {
+    ) -> Option<(RunFieldKind, u32)> {
         let mut fld_char_type: Option<String> = None;
         let mut locked = false;
         let mut closed_instruction_only_field = None;
@@ -10405,10 +10498,12 @@ impl DocumentParser {
                     saved_instruction: Some(String::new()),
                     instruction_formats: Vec::new(),
                     counter_format: None,
+                    counter_instruction_run: None,
                     word_mac_body_result: None,
                     paragraph_run_start: None,
                     sequence_result_run: None,
                     has_result_run: false,
+                    counter_code_units: 0,
                 });
             }
             Some("separate") => {
@@ -10442,6 +10537,7 @@ impl DocumentParser {
                         }
                         let kind =
                             with_eq_argument_formats(kind, &instr, &field.instruction_formats);
+                        field.counter_code_units = Self::counter_code_units(&kind, &instr, true);
                         field.kind = Some(kind.with_lock(field.locked));
                     } else if field_instruction_is_toc(&instr) {
                         // `TOC` is not pushed as an active field: its result is
@@ -10475,9 +10571,16 @@ impl DocumentParser {
                                 with_eq_argument_formats(kind, &instr, &field.instruction_formats)
                             })
                             .map(|kind| kind.with_lock(field.locked));
+                        if let Some(kind) = field.kind.as_ref() {
+                            field.counter_code_units =
+                                Self::counter_code_units(kind, &instr, false);
+                        }
                     }
-                    if !field.is_instruction_operand && field.kind.is_some() {
-                        closed_instruction_only_field = field.kind.clone();
+                    if !field.is_instruction_operand {
+                        closed_instruction_only_field = field
+                            .kind
+                            .clone()
+                            .map(|kind| (kind, field.counter_code_units));
                     }
                     Self::append_operand_result_to_parent(
                         field,
@@ -10539,6 +10642,7 @@ impl DocumentParser {
                         } else {
                             None
                         },
+                        counter_code_units: Self::counter_code_units(&kind, &instr, true),
                         kind: Some(kind.with_lock(locked)),
                         locked,
                         source: FieldSource::Simple,
@@ -10548,6 +10652,7 @@ impl DocumentParser {
                         saved_instruction: None,
                         instruction_formats: Vec::new(),
                         counter_format: None,
+                        counter_instruction_run: None,
                         word_mac_body_result: None,
                         paragraph_run_start: Some(paragraph_run_start),
                         sequence_result_run: None,
@@ -12199,12 +12304,13 @@ fn with_eq_argument_formats(
                 .iter()
                 .rev()
                 .find(|(start, _)| *start <= at)
-                .map(|(_, format)| format.clone())
+                .map(|(_, format)| (at, format.clone()))
         };
-        if let (Some(text), Some(enclosure)) = (format(text), format(enclosure)) {
+        if let (Some((t, text)), Some((e, enclosure))) = (format(text), format(enclosure)) {
             *resolved = Some(Box::new(crate::document::EqEnclosedFormats {
                 text,
                 enclosure,
+                text_first: t < e,
             }));
         }
     }
@@ -22101,6 +22207,119 @@ mod tests {
     }
 
     #[test]
+    fn windows_print_preserves_interleaved_section_stories() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:pPr><w:sectPr>
+            <w:headerReference w:type="even" r:id="rB"/>
+            <w:footerReference w:type="first" r:id="rA"></w:footerReference>
+            <w:headerReference w:type="default" r:id="rC"/>
+            <w:footerReference w:type="even" r:id="rA"/>
+        </w:sectPr></w:pPr></w:p><w:p/></w:body></w:document>"#;
+        for enabled in [true, false] {
+            let doc = DocumentParser::new()
+                .formatting_windows_counters(enabled)
+                .parse_document_xml(xml)
+                .unwrap();
+            let p = doc.body.as_ref().unwrap().elements[0]
+                .as_paragraph()
+                .unwrap();
+            let s = p.properties.as_ref().unwrap().section.as_ref().unwrap();
+            let expected = if enabled {
+                ["rB", "rA", "rC", "rA"]
+            } else {
+                ["rC", "rA", "rB", "rA"]
+            };
+            assert!(s.print_story_references().eq(expected));
+        }
+    }
+
+    #[test]
+    fn windows_print_counters_keep_source_units_only_for_header_stories() {
+        let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:r><w:instrText xml:space="preserve"> PA</w:instrText></w:r>
+            <w:r><w:instrText xml:space="preserve">GE </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:t>12345</w:t></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+          <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+          <w:p><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>
+        </w:ftr>"#;
+        let read = |xml: &str, enabled| {
+            let doc = DocumentParser::new()
+                .formatting_windows_counters(enabled)
+                .parse_document_xml(xml)
+                .unwrap();
+            doc.body
+                .as_ref()
+                .unwrap()
+                .elements
+                .iter()
+                .filter_map(BodyElement::as_paragraph)
+                .flat_map(|p| &p.runs)
+                .filter(|r| r.field.is_some())
+                .map(|r| {
+                    r.text_controls.as_ref().map_or((0, false), |c| {
+                        (c.print_counter_units, c.print_counter_simple)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(xml, true), [(14, false), (8, false), (14, true)]);
+        assert_eq!(read(xml, false), [(0, false); 3]);
+        let main = xml.replace("w:ftr", "w:body");
+        assert_eq!(read(&main, true), [(0, false); 3]);
+    }
+
+    #[test]
+    fn windows_print_counter_source_formats_survive_result_updates() {
+        let xml = r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:p>
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:r><w:rPr><w:b/></w:rPr><w:instrText> PAGE </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:t>1</w:t></w:r>
+            <w:r><w:rPr><w:i/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>
+            </w:p></w:ftr>"#;
+        let document = DocumentParser::new()
+            .formatting_windows_counters(true)
+            .parse_document_xml(xml)
+            .unwrap();
+        let runs = &document.body.as_ref().unwrap().elements[0]
+            .as_paragraph()
+            .unwrap()
+            .runs;
+        let i = runs.iter().position(|r| r.field.is_some()).unwrap();
+        let source = runs[i].text_controls.as_ref().unwrap();
+        assert_eq!(runs[i].properties.as_ref().unwrap().bold, Some(true));
+        assert_eq!(source.print_counter_instruction_back, 2);
+        assert!(source.print_counter_plain_result);
+        assert!(source.print_counter_has_end);
+        assert_eq!(runs[i - 2].properties.as_ref().unwrap().bold, Some(true));
+        assert_eq!(runs[i + 1].properties.as_ref().unwrap().italic, Some(true));
+        for (format, plain) in [("<w:rPr/>", true), ("<w:rPr><w:i/></w:rPr>", false)] {
+            let input = xml.replace("<w:t>1</w:t>", &format!("{format}<w:t>1</w:t>"));
+            let document = DocumentParser::new()
+                .formatting_windows_counters(true)
+                .parse_document_xml(&input)
+                .unwrap();
+            let run = &document.body.as_ref().unwrap().elements[0]
+                .as_paragraph()
+                .unwrap()
+                .runs[i];
+            assert_eq!(
+                run.text_controls
+                    .as_ref()
+                    .unwrap()
+                    .print_counter_plain_result,
+                plain
+            );
+            assert_eq!(run.properties.as_ref().unwrap().bold, Some(true));
+        }
+    }
+
+    #[test]
     fn parses_page_field_instruction_from_fld_simple() {
         let body = r#"
             <w:p>
@@ -24361,6 +24580,20 @@ mod tests {
             })
         );
         assert_eq!(parse_eq_enclosed_field(r#"EQ \o\ad("契約","　　")"#), None);
+    }
+
+    #[test]
+    fn eq_enclosure_retains_instruction_order_with_identical_formats() {
+        for (code, text_first) in [(r"eq \o\ac(○,印)", false), (r"eq \o\ac(印,○)", true)] {
+            let field = with_eq_argument_formats(
+                parse_eq_enclosed_field(code).unwrap(),
+                code,
+                &[(0, Default::default())],
+            );
+            let mut props = RunProperties::default();
+            assert!(field.set_eq_enclosure(&mut props));
+            assert_eq!(props.ruby.unwrap().enclosure_text_first, Some(text_first));
+        }
     }
 
     #[test]

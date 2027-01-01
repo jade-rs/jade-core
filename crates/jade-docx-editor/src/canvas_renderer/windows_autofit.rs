@@ -30,6 +30,7 @@ pub(super) struct TableFrame {
     pub width: Option<f64>,
     /// The widest an automatic table gets.
     pub room: f64,
+    pub nested: bool,
 }
 
 /// Widens `widths` to `total`, in proportion to `weights`, taking nothing
@@ -88,6 +89,49 @@ fn squeeze(widths: &mut [f64], minimums: &[f64], group: &[bool], total: f64) {
         if *in_group {
             *width = minimum + (*width - minimum) * share;
         }
+    }
+}
+
+// Word sizes each absolute column in whole twips. It rounds the change,
+// not the resulting edge: a shrinking half twip goes towards the smaller
+// width. Return the residual one twip at a time, starting at the first
+// column. Nested tables round their cumulative edges separately.
+fn fit_absolute_columns(widths: &mut [f64], minimums: &[f64], total: f64) {
+    let requested = (total * 15.0).round();
+    let initial = (widths.iter().sum::<f64>() * 15.0).round();
+    let delta = requested - initial;
+    if delta == 0.0 {
+        return;
+    }
+    let shrinking = delta < 0.;
+    let basis = |w: f64, m: f64| if shrinking { w - m } else { w };
+    let sum: f64 = widths
+        .iter()
+        .zip(minimums)
+        .map(|(&w, &m)| basis(w, m))
+        .sum();
+    if sum <= 0.0 {
+        return;
+    }
+    let scale = delta / sum;
+    let mut residual = delta;
+    for (width, &minimum) in widths.iter_mut().zip(minimums) {
+        let change = basis(*width, minimum) * scale;
+        // Protect an exact half after converting the authored widths to pixels.
+        let rounded = (change + change.signum() * 1e-9).round();
+        residual -= rounded;
+        *width = ((*width * 15.0).round() + rounded) / 15.0;
+    }
+    for (width, &minimum) in widths.iter_mut().zip(minimums) {
+        if residual == 0.0 {
+            break;
+        }
+        let step = residual.signum();
+        if step < 0.0 && (*width * 15.0).round() <= (minimum * 15.0).round() {
+            continue;
+        }
+        *width += step / 15.0;
+        residual -= step;
     }
 }
 
@@ -221,7 +265,20 @@ pub(super) fn column_widths(
         }
         total.min(frame.room)
     });
-    total = total.max(minimums.iter().sum::<f64>().min(frame.room));
+    let minimum_total = minimums.iter().sum::<f64>();
+    total = total.max(minimum_total.min(frame.room));
+    if !frame.nested
+        && frame.width.is_some()
+        && !has_fractions
+        && total >= minimum_total
+        && absolute
+            .iter()
+            .zip(&wanted)
+            .all(|(p, &w)| p.is_some_and(|value| (w - value).abs() < 1e-6))
+    {
+        fit_absolute_columns(&mut wanted, &minimums, total);
+        return Some(wanted);
+    }
 
     if left > 1e-9 && fractions.iter().all(Option::is_some) {
         let sum = 1.0 - left;
@@ -305,11 +362,53 @@ mod tests {
     }
 
     fn widths(cells: &[CellDemand], columns: usize, room: f64) -> Vec<f64> {
-        column_widths(cells, columns, TableFrame { width: None, room })
-            .expect("every column has a cell")
-            .iter()
-            .map(|width| (width * 100.0).round() / 100.0)
-            .collect()
+        column_widths(
+            cells,
+            columns,
+            TableFrame {
+                width: None,
+                room,
+                nested: false,
+            },
+        )
+        .expect("every column has a cell")
+        .iter()
+        .map(|width| (width * 100.0).round() / 100.0)
+        .collect()
+    }
+
+    #[test]
+    fn absolute_cells_round_the_change_and_share_residual_twips_from_the_left() {
+        let fit = |initial: &[i32], total: f64| {
+            let cells: Vec<_> = initial
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    cell(
+                        i,
+                        370. / 15.,
+                        370. / 15.,
+                        Preferred::Absolute(f64::from(w) / 15.),
+                    )
+                })
+                .collect();
+            let frame = TableFrame {
+                width: Some(total / 15.),
+                room: 800.,
+                nested: false,
+            };
+            column_widths(&cells, initial.len(), frame)
+                .unwrap()
+                .iter()
+                .map(|w| (w * 15.0).round() as i32)
+                .collect::<Vec<_>>()
+        };
+        let cols = [1786, 1683, 5029, 1234];
+        assert_eq!(fit(&cols, 9731.), [1786, 1683, 5028, 1234]);
+        assert_eq!(fit(&cols, 9722.), [1785, 1681, 5023, 1233]);
+        assert_eq!(fit(&cols, 9735.), [1786, 1684, 5031, 1234]);
+        assert_eq!(fit(&[3042; 4], 8674.), [2169, 2169, 2168, 2168]);
+        assert_eq!(fit(&[3042; 3], 5782.0884), [1928, 1927, 1927]);
     }
 
     #[test]
@@ -367,7 +466,8 @@ mod tests {
                 2,
                 TableFrame {
                     width: None,
-                    room: 100.0
+                    room: 100.0,
+                    nested: false
                 }
             ),
             None

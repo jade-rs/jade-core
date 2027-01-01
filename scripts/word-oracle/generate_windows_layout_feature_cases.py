@@ -6476,6 +6476,257 @@ def print_box_inset_document(inside, indent, extra, style, story):
                    stories={'foot': ('footer', anchors)} if story else None)
 
 
+def print_nested_alignment_cases():
+    """Switch the nested table's anchor and move the host between parent cells."""
+    parents = [(1474, 7130, False, 99), (1474, 7130, True, 99), (1174, 6130, False, 180),
+               (1134, 6130, False, 0, 15, 0, 0), (1474, 7130, False, 99, 14)]
+    for anchor in ('margin', 'page', 'text'):
+        for position in ('center', 'right', 'left', 'abs'):
+            for i, parent in enumerate(parents):
+                yield f'{anchor}-{position}-{i}', _nested_table_document(anchor, position, *parent)
+
+
+def _nested_table_document(anchor, position, origin, width, reverse, pad, mode=15, border=6,
+                           child_pad=99, blank_lines=2, y=23, height=1, after='光'):
+    page = section(size='<w:pgSz w:w="11906" w:h="16838"/>',
+                   margins=f'<w:pgMar w:top="851" w:right="851" w:bottom="851" w:left="{origin}"/>')
+    fmt = '<w:rFonts w:ascii="ＭＳ 明朝" w:eastAsia="ＭＳ 明朝" w:hAnsi="ＭＳ 明朝"/><w:sz w:val="20"/>'
+    settings = ('<w:compat><w:useFELayout/><w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+
+    def paragraph(text=''):
+        pr = f'<w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="exact"/><w:rPr>{fmt}</w:rPr>'
+        return para(run(text, fmt) if text else '', pr)
+
+    def table(cells, floating=False):
+        x = f'w:tblpXSpec="{position}"' if position != 'abs' else 'w:tblpX="277"'
+        pos = ('<w:tblpPr w:leftFromText="142" w:rightFromText="142" w:vertAnchor="text" '
+               f'w:horzAnchor="{anchor}" {x} w:tblpY="{y}"/>') if floating else ''
+        inset = child_pad if floating else pad
+        indent = '' if floating else '<w:tblInd w:w="99" w:type="dxa"/>'
+        borders = ''
+        if border:
+            sides = ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')
+            rules = ''.join(f'<w:{s} w:val="single" w:sz="{border}"/>' for s in sides)
+            borders = f'<w:tblBorders>{rules}</w:tblBorders>'
+        margins = ''.join(f'<w:{s} w:w="{inset}" w:type="dxa"/>' for s in ('left', 'right'))
+        props = (f'{pos}<w:tblW w:w="0" w:type="auto"/>{indent}{borders}'
+                 f'<w:tblLayout w:type="fixed"/><w:tblCellMar>{margins}</w:tblCellMar>')
+        grid = ''.join(f'<w:gridCol w:w="{w}"/>' for w, _ in cells)
+        row = ''.join(f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/></w:tcPr>{t}</w:tc>' for w, t in cells)
+        rows = f'<w:tr>{row}</w:tr>' * (height if floating else 1)
+        return f'<w:tbl><w:tblPr>{props}</w:tblPr><w:tblGrid>{grid}</w:tblGrid>{rows}</w:tbl>'
+
+    child = table([(3420, paragraph('月')), (1620, paragraph('星'))], floating=True)
+    host = paragraph('森') + child + paragraph() * blank_lines + paragraph(after)
+    cells = [(2410, paragraph('雪')), (width, host)]
+    if reverse:
+        cells.reverse()
+    return package(table(cells) + paragraph('丘'), page, settings=settings)
+
+
+def print_nested_order_cases():
+    """Check parent text, a floating child and following paragraphs in print order."""
+    hosts = [('full', 6130, 'center'), ('mid', 7130, 'center'), ('start', 7130, 'left'), ('end', 7130, 'right')]
+    for name, width, position in hosts:
+        for blanks in (0, 1, 2, 3, 5):
+            for rows, y in ((1, 0), (1, 23), (1, 320), (3, 23), (3, 0)):
+                yield f'{name}-{blanks}-{rows}-{y}', _nested_table_document(
+                    'margin', position, 1474, width, False, 99, blank_lines=blanks, y=y, height=rows)
+        for length in (3, 8, 20):
+            yield f'{name}-lead-{length}', _nested_table_document(
+                'margin', position, 1474, width, False, 99, blank_lines=0, after='光' + '山' * (length - 1))
+
+
+def print_cell_rule_cases():
+    """Move a fixed column by one twip across the 600 dpi dot boundaries."""
+    from itertools import product
+
+    for left, border, pad in product(range(1700, 1706), (0, 2, 4, 6, 8, 12), (0, 108)):
+        yield f'edge-{left}-{border}-{pad}', _cell_rule_table(left, border, pad)
+    for kind, border, pad, indent in product(('two', 'both', 'mix'), (0, 2, 4, 6), (0, 108), (0, 67)):
+        yield f'{kind}-{border}-{pad}-{indent}', _cell_rule_table(1701, border, pad, indent, kind)
+
+
+def _cell_rule_table(left, border, pad, indent=0, kind='edge', alignment='left', mode=15,
+                     right=None, edges=None, nil_first=False):
+    page = section('<w:docGrid w:type="lines" w:linePitch="360"/>',
+                   size='<w:pgSz w:w="11900" w:h="16840"/>',
+                   margins=f'<w:pgMar w:top="850" w:right="1000" w:bottom="850" w:left="{left}"/>')
+    fmt = ('<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="ＭＳ 明朝"/>'
+           '<w:sz w:val="24"/><w:szCs w:val="24"/>')
+    settings = ('<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                '<w:compatSetting w:name="compatibilityMode" '
+                f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+
+    def rule(side, width):
+        value = 'single' if width else 'nil'
+        return f'<w:{side} w:val="{value}" w:sz="{width}" w:space="0" w:color="000000"/>'
+
+    sides = ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')
+    rules = ''.join(rule(side, border) for side in sides) if border else ''
+    borders = f'<w:tblBorders>{rules}</w:tblBorders>' if rules else ''
+    tbl_indent = '' if indent is None else f'<w:tblInd w:w="{indent}" w:type="dxa"/>'
+    margins = (0, pad, 0, pad if right is None else right)
+    padding = ''.join(f'<w:{k} w:w="{v}" w:type="dxa"/>' for k, v in zip(sides, margins))
+    props = ('<w:tblPr><w:tblW w:w="0" w:type="auto"/>'
+             f'<w:jc w:val="{alignment}"/>{tbl_indent}{borders}<w:tblLayout w:type="fixed"/>'
+             f'<w:tblCellMar>{padding}</w:tblCellMar></w:tblPr>')
+    cell_rules = rules if kind in ('both', 'mix') or nil_first else ''
+    text = '花12,345円' if kind in ('mix', 'two') else '春夏秋'
+    height, alignments, valign = 300, ('left', 'right', 'center'), ''
+    if nil_first:
+        text = '12,345,678円'
+        height, alignments, valign = 282, ('left', *alignments), '<w:vAlign w:val="center"/>'
+
+    body = ''
+    for delta in range(-5, 7):
+        widths = (6105 + delta, 2385) if kind == 'two' else (2805 + delta, 2790, 2895)
+        grid = ''.join(f'<w:gridCol w:w="{w}"/>' for w in widths)
+        rows = ''
+        for row_index, align in enumerate(alignments):
+            pr = (f'<w:jc w:val="{align}"/><w:spacing w:before="0" w:after="0" '
+                  f'w:line="{height}" w:lineRule="exact"/><w:rPr>{fmt}</w:rPr>')
+            row = ''
+            for i, (w, label) in enumerate(zip(widths, ('山', text, '水'))):
+                lines = cell_rules
+                if nil_first and row_index == 0:
+                    lines = ''.join(f'<w:{side} w:val="nil"/>' for side in sides[:4])
+                if edges is not None:
+                    lines = rule('left', edges[i]) + rule('right', edges[i + 1])
+                tc_borders = f'<w:tcBorders>{lines}</w:tcBorders>' if lines else ''
+                row += (f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/>{tc_borders}{valign}</w:tcPr>'
+                        f'{para(run(label, fmt), pr)}</w:tc>')
+            rows += f'<w:tr>{row}</w:tr>'
+        body += f'<w:tbl>{props}<w:tblGrid>{grid}</w:tblGrid>{rows}</w:tbl>'
+        body += para('', '<w:spacing w:before="0" w:after="0" w:line="80" w:lineRule="exact"/>')
+    return package(body, page, settings=settings)
+
+
+def print_punctuation_language_cases():
+    """Keep the font fixed while changing the East Asian language of all 144 pairs."""
+    page = section(size='<w:pgSz w:w="11900" w:h="16840"/>',
+                   margins='<w:pgMar w:top="960" w:right="1200" w:bottom="960" w:left="1200"/>')
+    marks = '（「）」。、．，・：；秋'
+    groups = ['山' + a + b + '空' for a in marks for b in marks]
+    lines = [''.join(groups[j:j + 4]) for j in range(0, len(groups), 4)]
+    for i, font in enumerate(('ＭＳ 明朝', '游明朝', 'ＭＳ ゴシック', 'メイリオ')):
+        for mode in (14, 15):
+            settings = ('<w:characterSpacingControl w:val="compressPunctuation"/>'
+                        '<w:compat><w:balanceSingleByteDoubleByteWidth/><w:useFELayout/>'
+                        '<w:compatSetting w:name="compatibilityMode" '
+                        f'w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat>')
+            for lang in ('none', 'ja-JP', 'zh-CN', 'zh-TW', 'ko-KR', 'en-US', 'latin'):
+                if mode == 14 and lang not in ('none', 'ja-JP'):
+                    continue
+                if lang == 'none':
+                    language = ''
+                elif lang == 'latin':
+                    language = '<w:lang w:val="ja-JP"/>'
+                else:
+                    language = f'<w:lang w:val="en-US" w:eastAsia="{lang}"/>'
+                props = (f'<w:rFonts w:ascii="{font}" w:eastAsia="{font}" w:hAnsi="{font}" w:hint="eastAsia"/>'
+                         f'<w:sz w:val="21"/><w:szCs w:val="21"/>{language}<w:kern w:val="2"/>')
+                pr = ('<w:widowControl w:val="0"/>'
+                      '<w:spacing w:before="0" w:after="0" w:line="320" w:lineRule="exact"/>'
+                      f'<w:jc w:val="left"/><w:rPr>{props}</w:rPr>')
+                body = ''.join(para(run(line, props), pr) for line in lines)
+                yield f'f{i}-{mode}-{lang}', package(body, page, settings=settings)
+
+
+def print_asymmetric_rule_cases():
+    """Distinguish the two cell margins from the sum of the shared vertical rules."""
+    edges = [(0, 2, 6, 0), (3, 6, 2, 7), (7, 5, 9, 2), (2, 5, 2, 8), (6, 3, 6, 2),
+             (6, 0, 2, 0), (6, 7, 3, 0), (8, 10, 11, 4), (2, 3, 4, 5), (4, 9, 5, 4)]
+    margins = [(0, 0), (0, 108), (108, 0), (1, 2), (3, 4), (6, 9), (12, 6), (7, 7), (9, 9), (108, 108)]
+    for index, widths in enumerate(edges):
+        for left, right in margins:
+            yield f'b{index}-{left}-{right}', _cell_rule_table(1701, 0, left, right=right, edges=widths)
+
+
+def print_legacy_grid_cases():
+    """Compare aligned fixed grids with explicit zero and nonzero indents."""
+    from itertools import product
+
+    borders = (0, 2, 3, 4, 6, 11)
+    for align, border, pad, indent in product(('left', 'center', 'right'), borders, (0, 13, 108), (0, 67)):
+        yield f'{align}-{border}-{pad}-{indent}', _cell_rule_table(
+            1701, border, pad, indent, alignment=align, mode=14)
+    for mode, border in product((14, 15), borders):
+        yield f'margin{mode}-{border}-108-0', _cell_rule_table(1704, border, 108, mode=mode)
+
+
+def print_grid_indent_cases():
+    """Distinguish no indent from an explicit indent with unequal cell margins."""
+    from itertools import product
+
+    margins = [(0, 13, 108), (2, 108, 13), (3, 0, 0), (6, 3, 9), (6, 0, 12), (11, 17, 0)]
+    for align, mode, index, explicit in product(('left', 'center', 'right'), (11, 12, 14, 15), range(6), (0, 1)):
+        border, left, right = margins[index]
+        yield f'{align}-{mode}-{index}-{explicit}', _cell_rule_table(
+            1701, border, left, 67 if explicit else None, alignment=align, mode=mode, right=right)
+
+
+def print_cell_records_cases():
+    """Move a run boundary across a cell end, row end and print record."""
+    from itertools import product
+
+    page = section(size='<w:pgSz w:w="11906" w:h="16838"/>',
+                   margins='<w:pgMar w:top="850" w:left="743" w:bottom="900" w:right="1130"/>')
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    props = '<w:spacing w:line="233" w:lineRule="exact" w:before="0" w:after="0"/>'
+    table = '<w:tblPr><w:tblW w:type="dxa" w:w="9900"/><w:tblLayout w:type="fixed"/></w:tblPr>'
+    for columns, key, n, mark, lead in product(range(1, 7), ('plain', 'jp'), (1, 5), (1, 0), (0, 23)):
+        font, first, second, count = ('ＭＳ 明朝', '森', '空', 40) if key == 'jp' else ('Cambria', 'q', 'k', 78)
+        fmt = f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}" w:cs="{font}"/><w:sz w:val="18"/>'
+        style = props + (f'<w:rPr>{fmt}</w:rPr>' if mark else '')
+        before = para(run('f' * lead, fmt), style) if lead else ''
+        width = 9900 // columns
+        grid = '<w:tblGrid>' + f'<w:gridCol w:w="{width}"/>' * columns + '</w:tblGrid>'
+        text = run(first * n, fmt) + run(second * (count // columns - n), fmt)
+        cell = f'<w:tc><w:tcPr><w:tcW w:type="dxa" w:w="{width}"/></w:tcPr>{para(text, style)}</w:tc>'
+        row = '<w:tr>' + cell * columns + '</w:tr>'
+        body = before + f'<w:tbl>{table}{grid}{row * 32}</w:tbl>'
+        yield f'{key}-{n}-{columns}-{mark}-{lead}', package(body, page, settings=settings)
+
+
+def print_link_gaps_cases():
+    """Exercise internal fields separated by empty, odd and even text lengths."""
+    from itertools import product
+
+    page = section(size='<w:pgSz w:w="11906" w:h="16838"/>',
+                   margins='<w:pgMar w:top="900" w:right="750" w:bottom="900" w:left="1350"/>')
+    settings = ('<w:compat><w:compatSetting w:name="compatibilityMode" '
+                'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>')
+    props = '<w:spacing w:line="245" w:lineRule="exact" w:after="0"/>'
+    face = '<w:rFonts w:ascii="Cambria" w:hAnsi="Cambria" w:eastAsia="Cambria" w:cs="Cambria"/><w:sz w:val="21"/>'
+    line = para(run('k', face) * 295, props)
+    normal = para(run('a'), props)
+    formats = {
+        'color': '<w:color w:val="234567"/>',
+        'lang': '<w:lang w:val="en-US"/>',
+        'sz': '<w:sz w:val="26"/>',
+        'bold': '<w:b/>',
+        'style': '<w:rStyle w:val="Hyperlink"/>',
+    }
+
+    def sample(count, prior, size, style):
+        before = int(style != 'plain')
+        gap = para(run('m' * size), props) if size else f'<w:p><w:pPr>{props}</w:pPr></w:p>'
+        fmt = formats.get(style, '')
+        first = para('<w:hyperlink w:anchor="aaaaa">' + run('z', fmt) + '</w:hyperlink>', props)
+        again = para('<w:hyperlink w:anchor="bbbbb">' + run('g', fmt) + '</w:hyperlink>', props)
+        body = normal * before + first + (gap * prior + again) * (count - 1)
+        body += normal * (29 - before - (count - 1) * prior - count)
+        return package(body + line, page, settings=settings)
+
+    for count, prior, size in product((2, 3), (1, 3, 6), (0, 1, 2, 3, 6, 14)):
+        yield f'n{count}-p{prior}-s{size}-plain', sample(count, prior, size, 'plain')
+    for style, prior, count in product(formats, (0, 1, 5), (1, 2, 3)):
+        yield f'n{count}-p{prior}-s1-{style}', sample(count, prior, 1, style)
+
+
 def line_spacing_cases():
     fonts = (('times', ''), ('arial', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>'),
              ('courier', '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>'))
@@ -6721,6 +6972,15 @@ def indent_cases():
 
 
 COHORTS = {
+    'feature-print-link-gaps': ('print-link-gaps-', print_link_gaps_cases),
+    'feature-print-cell-records': ('print-cell-records-', print_cell_records_cases),
+    'feature-print-grid-indent': ('print-grid-indent-', print_grid_indent_cases),
+    'feature-print-legacy-grid': ('print-legacy-grid-', print_legacy_grid_cases),
+    'feature-print-asymmetric-rule': ('print-asymmetric-rule-', print_asymmetric_rule_cases),
+    'feature-print-punctuation-language': ('print-punctuation-language-', print_punctuation_language_cases),
+    'feature-print-cell-rule': ('print-cell-rule-', print_cell_rule_cases),
+    'feature-print-nested-order': ('print-nested-order-', print_nested_order_cases),
+    'feature-print-nested-alignment': ('print-nested-alignment-', print_nested_alignment_cases),
     'feature-print-box-inset': ('print-box-inset-', print_box_inset_cases),
     'feature-print-piece-mark': ('print-piece-mark-', print_piece_mark_cases),
     'feature-print-piece-highlight': ('print-piece-highlight-', print_piece_highlight_cases),
