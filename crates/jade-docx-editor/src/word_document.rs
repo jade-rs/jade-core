@@ -1657,15 +1657,57 @@ pub(crate) struct DeferredBodyParagraphRemovals {
     entries: Vec<(usize, usize)>,
 }
 
+/// Most body surfaces point directly into the document body. Keep their
+/// single entry next to the surface so splitting or joining a paragraph
+/// can shift later indices without visiting a separate allocation for each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BodyPath {
+    Single(PathEntry),
+    Nested(Box<[PathEntry]>),
+}
+
+impl BodyPath {
+    fn from_slice(path: &[PathEntry]) -> Self {
+        match path {
+            [entry] => Self::Single(*entry),
+            _ => Self::Nested(path.into()),
+        }
+    }
+
+    fn as_slice(&self) -> &[PathEntry] {
+        match self {
+            Self::Single(entry) => std::slice::from_ref(entry),
+            Self::Nested(path) => path,
+        }
+    }
+}
+
+impl std::ops::Deref for BodyPath {
+    type Target = [PathEntry];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for BodyPath {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Single(entry) => std::slice::from_mut(entry),
+            Self::Nested(path) => path,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParagraphSurface {
     Body {
-        path: Vec<PathEntry>,
+        path: BodyPath,
     },
     /// A display equation in the body, a text box or a note.
     Math(MathLocation),
     TextBox {
-        host_path: Vec<PathEntry>,
+        host_path: BodyPath,
         run_index: usize,
         block_path: Vec<PathEntry>,
     },
@@ -1681,14 +1723,14 @@ enum ParagraphSurface {
 /// the rest of the surface list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MathLocation {
-    Body(Vec<PathEntry>),
+    Body(BodyPath),
     TextBox(TextBoxMathLocation),
     Note(NoteMathLocation),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TextBoxMathLocation {
-    host_path: Vec<PathEntry>,
+    host_path: BodyPath,
     run_index: usize,
     block_path: Vec<PathEntry>,
 }
@@ -6518,7 +6560,9 @@ impl WordDocument {
             match element {
                 BodyElement::Paragraph(paragraph) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Body { path: path.clone() });
+                    out.push(ParagraphSurface::Body {
+                        path: BodyPath::from_slice(path),
+                    });
                     Self::enumerate_paragraph_text_boxes(paragraph.as_ref(), path, out);
                     for note_id in Self::paragraph_footnote_reference_ids(paragraph.as_ref()) {
                         if !emitted_footnotes.insert(note_id) {
@@ -6560,7 +6604,9 @@ impl WordDocument {
                 }
                 BodyElement::Math(_) => {
                     path.push(PathEntry::Element(idx));
-                    out.push(ParagraphSurface::Math(MathLocation::Body(path.clone())));
+                    out.push(ParagraphSurface::Math(MathLocation::Body(
+                        BodyPath::from_slice(path),
+                    )));
                     path.pop();
                 }
             }
@@ -6623,7 +6669,7 @@ impl WordDocument {
 
     fn enumerate_paragraph_text_boxes(
         paragraph: &Paragraph,
-        host_path: &Vec<PathEntry>,
+        host_path: &[PathEntry],
         out: &mut Vec<ParagraphSurface>,
     ) {
         for (run_index, run) in paragraph.runs.iter().enumerate() {
@@ -6642,7 +6688,7 @@ impl WordDocument {
 
     fn enumerate_text_box_surfaces(
         elements: &[BodyElement],
-        host_path: &Vec<PathEntry>,
+        host_path: &[PathEntry],
         run_index: usize,
         path: &mut Vec<PathEntry>,
         out: &mut Vec<ParagraphSurface>,
@@ -6652,7 +6698,7 @@ impl WordDocument {
                 BodyElement::Paragraph(_) => {
                     path.push(PathEntry::Element(idx));
                     out.push(ParagraphSurface::TextBox {
-                        host_path: host_path.clone(),
+                        host_path: BodyPath::from_slice(host_path),
                         run_index,
                         block_path: path.clone(),
                     });
@@ -6682,7 +6728,7 @@ impl WordDocument {
                     path.push(PathEntry::Element(idx));
                     out.push(ParagraphSurface::Math(MathLocation::TextBox(
                         TextBoxMathLocation {
-                            host_path: host_path.clone(),
+                            host_path: BodyPath::from_slice(host_path),
                             run_index,
                             block_path: path.clone(),
                         },
@@ -8206,7 +8252,7 @@ impl WordDocument {
             .push(BodyElement::from_paragraph(last.clone()));
         section.end += 1;
         self.paragraph_surfaces.push(ParagraphSurface::Body {
-            path: vec![PathEntry::Element(body_index + 1)],
+            path: BodyPath::Single(PathEntry::Element(body_index + 1)),
         });
         self.body_surface_indices.push(index + 1);
         self.text_metrics_cache.get_mut().invalidate_all();
@@ -23499,7 +23545,11 @@ impl WordDocument {
         ) else {
             return None;
         };
-        let common = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+        let common = first
+            .iter()
+            .zip(last.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
         let (
             PathEntry::TableCell {
                 row: first_row,
@@ -27174,14 +27224,13 @@ impl WordDocument {
         }
 
         let mut nested = false;
-        let anchor_path = if self.paragraph_count() == 0 {
+        let anchor_path: Option<&[PathEntry]> = if self.paragraph_count() == 0 {
             None
         } else {
             let anchor_index = after_paragraph.min(self.paragraph_count().saturating_sub(1));
             match self
                 .paragraph_surfaces
                 .get(anchor_index)
-                .cloned()
                 .ok_or_else(|| "anchor paragraph is unavailable".to_string())?
             {
                 ParagraphSurface::Math(_) => {
@@ -27203,13 +27252,13 @@ impl WordDocument {
         let nested_width = self.nested_table_width(after_paragraph);
         let table = self.build_table_for_insert(rows, columns, column_widths, nested_width);
 
-        if nested || anchor_path.as_ref().is_some_and(|path| path.len() > 1) {
+        if nested || anchor_path.is_some_and(|path| path.len() > 1) {
             let paragraph = after_paragraph.min(self.paragraph_count().saturating_sub(1));
             let end = self.paragraph(paragraph).map_or(0, paragraph_text_len);
             return self.insert_nested_table(paragraph, end, false, table);
         }
 
-        let body_insert_index = match anchor_path.as_deref() {
+        let body_insert_index = match anchor_path {
             None => 0,
             Some([PathEntry::Element(body_index)]) => body_index.saturating_add(1),
             Some(_) => {
@@ -27340,12 +27389,12 @@ impl WordDocument {
         if rows == 0 || columns == 0 {
             return Err("insert_table requires rows >= 1 and columns >= 1".to_string());
         }
-        let path = match self.paragraph_surfaces.get(paragraph).cloned() {
+        let path: &[PathEntry] = match self.paragraph_surfaces.get(paragraph) {
             Some(ParagraphSurface::Body { path }) => path,
-            Some(ParagraphSurface::TextBox { .. }) => Vec::new(),
+            Some(ParagraphSurface::TextBox { .. }) => &[],
             _ => return self.insert_table_after_paragraph(paragraph, rows, columns, column_widths),
         };
-        let [PathEntry::Element(body_index)] = path.as_slice() else {
+        let [PathEntry::Element(body_index)] = path else {
             let width = self.nested_table_width(paragraph);
             let table = self.build_table_for_insert(rows, columns, column_widths, width);
             return self.insert_nested_table(paragraph, offset, offset == 0, table);
@@ -42741,7 +42790,7 @@ impl WordDocument {
             Some(paragraph) => paragraph,
             None => return false,
         };
-        let mut new_path = original_path.to_vec();
+        let mut new_path = BodyPath::from_slice(original_path);
         if let Some(PathEntry::Element(idx)) = new_path.last_mut() {
             *idx = insert_index;
         }
@@ -42768,10 +42817,9 @@ impl WordDocument {
         // the last paragraph was split: the paragraph count then disagreed
         // with the next full rebuild and a later join failed half-applied.
         let mut original_text_boxes = Vec::new();
-        let original_host_path = original_path.to_vec();
         Self::enumerate_paragraph_text_boxes(
             original_paragraph,
-            &original_host_path,
+            original_path,
             &mut original_text_boxes,
         );
 
@@ -45283,7 +45331,7 @@ impl WordDocument {
     /// The innermost table around `surface` in its own story, with its cell.
     fn innermost_table(&self, surface: &ParagraphSurface) -> Option<(&Table, usize, usize)> {
         let document = self.document.as_deref()?;
-        let (elements, path) = match surface {
+        let (mut elements, path): (&[BodyElement], &[PathEntry]) = match surface {
             ParagraphSurface::Body { path } => (&document.body.as_ref()?.elements, path),
             ParagraphSurface::TextBox {
                 host_path,
@@ -45300,7 +45348,6 @@ impl WordDocument {
             } => (&kind.notes(document).get(note_id)?.body, path),
             ParagraphSurface::Math { .. } => return None,
         };
-        let mut elements = elements;
         let mut table = None;
         let mut entries = path.iter();
         while let Some(PathEntry::Element(index)) = entries.next() {
@@ -76555,7 +76602,7 @@ mod tests {
         let mut text_box_surfaces = Vec::new();
         WordDocument::enumerate_text_box_surfaces(
             &blocks,
-            &Vec::new(),
+            &[],
             0,
             &mut Vec::new(),
             &mut text_box_surfaces,
@@ -79377,6 +79424,29 @@ mod tests {
         let updated = doc.paragraph_surfaces.clone();
         doc.rebuild_paragraph_surfaces();
         assert_eq!(updated, doc.paragraph_surfaces);
+    }
+
+    #[test]
+    fn shifting_inline_and_nested_body_paths_matches_a_full_rebuild() {
+        let mut doc = load_body_document(
+            "<w:p><w:r><w:t>AB</w:t></w:r></w:p>\
+             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+             <w:p><w:r><w:t>After</w:t></w:r></w:p>",
+        );
+        let original = doc.paragraph_surfaces.clone();
+        assert!(doc.split_paragraph_at(0, 1));
+        assert!(matches!(
+            &doc.paragraph_surfaces[1],
+            ParagraphSurface::Body {
+                path: BodyPath::Single(PathEntry::Element(1))
+            }
+        ));
+        let shifted = doc.paragraph_surfaces.clone();
+        doc.rebuild_paragraph_surfaces();
+        assert_eq!(shifted, doc.paragraph_surfaces);
+        assert!(doc.remove_paragraph_at(1));
+        assert_eq!(doc.paragraph_surfaces, original);
+        assert_eq!(doc.body_surface_indices, [0, 1, 2]);
     }
 
     #[test]
