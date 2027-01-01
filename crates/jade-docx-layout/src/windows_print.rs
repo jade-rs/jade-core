@@ -1227,6 +1227,19 @@ impl PrintPage {
                     measure("Courier New", bold, italic, em.round() as u32, ch, None)
                 } else {
                     measure(family, bold, italic, em.round() as u32, ch, pair).or_else(|| {
+                        // A missing U+3000 in a subset must not disable device
+                        // positioning for the entire run, including its digits.
+                        if ch == '　' {
+                            let width_em =
+                                crate::line_metrics::windows_ideographic_space_em(family)?;
+                            return Some(DeviceGlyph {
+                                pdf_width: None,
+                                width_em,
+                                advance_dots: (em.round() * width_em).round(),
+                                kerning_em: 0.0,
+                                has_latin_positioning: true,
+                            });
+                        }
                         // The fallback in the descriptor is the face that
                         // supplied the Latin outline. Its hinted advance,
                         // pair adjustment and PDF width must agree.
@@ -4221,6 +4234,49 @@ mod tests {
                 .map(|i: usize| (origins[i] * DOTS_PER_PX).round() as i32);
             assert_eq!(actual, expected, "{twips}");
         }
+    }
+
+    #[test]
+    fn proportional_blank_missing_from_subset_keeps_print_origins() {
+        let base = PrintPage::new(816., 1056.).unwrap();
+        let full = base.with_device_metrics(|_, _, _, em, ch, _| {
+            let width_em = if ch == '　' { 1360.0 / 2048.0 } else { 1.0 };
+            Some(DeviceGlyph {
+                pdf_width: None,
+                width_em,
+                advance_dots: (f64::from(em) * width_em).round(),
+                kerning_em: 0.0,
+                has_latin_positioning: true,
+            })
+        });
+        let subset = base.with_device_metrics(|_, _, _, em, ch, _| {
+            (ch != '　').then_some(DeviceGlyph {
+                pdf_width: None,
+                width_em: 1.0,
+                advance_dots: f64::from(em),
+                kerning_em: 0.0,
+                has_latin_positioning: true,
+            })
+        });
+        let origins = |page: PrintPage| {
+            page.glyph_origins(
+                96.0,
+                37.296875,
+                PrintAlignment::Start,
+                [("１", 0.0), ("　", 14.0), ("朝", 23.296875)]
+                    .into_iter()
+                    .map(|(text, offset_px)| PrintGlyph {
+                        text,
+                        offset_px,
+                        descriptor: "10.5pt 'Meiryo UI', sans-serif",
+                        starts_run: offset_px == 0.0,
+                        spacing: PrintSpacing::default(),
+                    }),
+            )
+            .unwrap()
+        };
+        assert_eq!(origins(subset), origins(full));
+        assert_eq!(origins(subset.for_pdf()), origins(full.for_pdf()));
     }
 
     #[test]

@@ -4054,15 +4054,30 @@ const MS_PGOTHIC_WIDTH_FORMS_UNITS: [u16; 159] = [
     145, 143, 151, 144, 64, 59,
 ];
 
+fn is_ms_pgothic(family: &str) -> bool {
+    matches!(
+        family,
+        "ＭＳ Ｐゴシック" | "ＭＳＰゴシック" | "MS P Gothic" | "MS PGothic" | "MS-PGothic"
+    )
+}
+
 fn ms_pgothic_size_pt(font_descriptor: &str) -> Option<f32> {
     let (size_pt, family) = split_font_descriptor(font_descriptor)?;
-    (size_pt.is_finite()
-        && size_pt > 0.0
-        && matches!(
-            family.trim_matches(['\'', '"']),
-            "ＭＳ Ｐゴシック" | "ＭＳＰゴシック" | "MS P Gothic" | "MS PGothic" | "MS-PGothic"
-        ))
-    .then_some(size_pt)
+    (size_pt.is_finite() && size_pt > 0.0 && is_ms_pgothic(family.trim_matches(['\'', '"'])))
+        .then_some(size_pt)
+}
+
+/// Word's PDF and XPS subsets can retain U+0020 but omit U+3000. Both
+/// layout and the printer need the original advance for that blank.
+pub(crate) fn windows_ideographic_space_em(family: &str) -> Option<f64> {
+    if family.eq_ignore_ascii_case("Meiryo UI") {
+        // Meiryo UI 6.51, all four styles. Meiryo itself uses a full em.
+        Some(1360.0 / 2048.0)
+    } else if is_ms_pgothic(family) {
+        Some(f64::from(MS_PGOTHIC_PUNCTUATION_UNITS[0]) / 256.0)
+    } else {
+        None
+    }
 }
 
 fn ms_pgothic_advance_px(font_descriptor: &str, grapheme: &str) -> Option<f64> {
@@ -5278,21 +5293,20 @@ pub(crate) fn word_substitute_advance_px(
     mac_paragraph: bool,
 ) -> Option<f64> {
     let mac = word_layout_platform() == WordLayoutPlatform::Mac;
-    // A Windows PDF may encode a full-width space as a WinAnsi
-    // space, leaving U+3000 out of the embedded subset. Its advance in
-    // MS PGothic is still 170/256 em, the same as on Mac.
-    if mac || grapheme == "　" {
+    if mac {
         if let Some(width) = ms_pgothic_advance_px(font_descriptor, grapheme) {
             return Some(width);
         }
-    }
-    if mac {
         if is_emoji_presentation_cluster(grapheme) {
             return emoji_advance_px(font_descriptor);
         }
         if let Some(width) = word_mac_angsana_advance_px(font_descriptor, grapheme) {
             return Some(width);
         }
+    } else if grapheme == "　" {
+        let (size, family) = split_font_descriptor(font_descriptor)?;
+        let em = windows_ideographic_space_em(family.trim_matches(['\'', '"']))?;
+        return (size.is_finite() && size > 0.0).then_some(f64::from(size) * 96.0 / 72.0 * em);
     }
     // Word measures this symbol in the authored high-ANSI Cambria Math
     // face even when the paragraph classifies it as East Asian.
@@ -7831,6 +7845,24 @@ mod tests {
                 );
             }
         }
+        set_word_layout_platform(previous);
+    }
+
+    #[test]
+    fn windows_proportional_ideographic_space_uses_the_requested_face() {
+        let previous = word_layout_platform();
+        let width = |font, text| word_substitute_advance_px(font, text, "10.5pt Arial", false);
+        let ui = "10.5pt 'Meiryo UI', sans-serif";
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        assert_eq!(width(ui, "　"), Some(9.296875));
+        assert_eq!(width("bold italic 12pt meiryo ui", "　"), Some(10.625));
+        assert_eq!(width("12pt 'ＭＳ Ｐゴシック'", "　"), Some(10.625));
+        assert_eq!(width("12pt Meiryo, 'Meiryo UI'", "　"), None);
+        assert_eq!(width(ui, " "), None);
+        assert_eq!(width(ui, "。"), None);
+        set_word_layout_platform(WordLayoutPlatform::Mac);
+        assert_eq!(width(ui, "　"), None);
+        assert_eq!(width("12pt 'MS PGothic'", "　"), Some(10.625));
         set_word_layout_platform(previous);
     }
 
