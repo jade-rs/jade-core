@@ -471,6 +471,7 @@ pub struct PrintSpacing {
     automatic_hyphen: bool,
     latin_east_asia: bool,
     word_spaces_only: bool,
+    page_counter_space: bool,
     omit_auto_after: bool,
     justify_grid: bool,
 }
@@ -567,6 +568,12 @@ impl PrintSpacing {
     /// ordinary justification at the same boundary.
     pub fn without_auto_space_after(mut self) -> Self {
         self.omit_auto_after = true;
+        self
+    }
+
+    /// A single U+0020 beside a live counter in a balanced header or footer.
+    pub fn with_page_counter_space(mut self) -> Self {
+        self.page_counter_space = true;
         self
     }
 
@@ -1407,7 +1414,11 @@ impl PrintPage {
             // that case measuring the ordinary space/A pair again would
             // subtract it a second time. Preserve the word-space glyph
             // for PDF and realize the wider interval as device padding.
-            let balanced_latin_cell = if text == " "
+            let balanced_latin_cell = if spacing.page_counter_space {
+                // Keep the ordinary space glyph and realize the rest of the
+                // cell as a separate device gap, even between Latin glyphs.
+                Some(actual)
+            } else if text == " "
                 && spacing.latin_east_asia
                 && tracking_cells == 2.0
                 && !consecutive_space
@@ -1546,6 +1557,7 @@ impl PrintPage {
                 && matches!(alignment, PrintAlignment::Justified { .. })
                 && actual > em_px * 0.5;
             let balanced_blank = fixed_blank
+                || spacing.page_counter_space
                 || space
                     && spacing.balanced
                     && (balanced_sequence
@@ -4352,6 +4364,59 @@ mod tests {
             [dots(4), dots(5), dots(7), dots(8), dots(9)],
             [333, 454, 553, 609, 704]
         );
+    }
+
+    #[test]
+    fn windows_print_rounds_counter_space_padding_separately() {
+        // Word 16.0.19127.20936, footer-times-plain-both. The live digits
+        // are 12 pt. The separator is 10 pt. Each of its 34-dot cells
+        // combines a 21-dot space with 13 dots of padding. Rounding the
+        // combined advance instead loses one dot on each side of the slash.
+        let page = PrintPage::new(816.0, 1056.0)
+            .unwrap()
+            .in_column(96.0, 0.0)
+            .with_device_metrics(|_, _, _, em, ch, _| {
+                let width_em = match ch {
+                    '1' => 0.5,
+                    ' ' => 0.25,
+                    '/' => 569.0 / 2048.0,
+                    _ => return None,
+                };
+                Some(DeviceGlyph {
+                    pdf_width: None,
+                    width_em,
+                    advance_dots: (f64::from(em) * width_em).round(),
+                    kerning_em: 0.0,
+                    has_latin_positioning: true,
+                })
+            });
+        let line = "1 / 1";
+        let unit = 10.0 * 4.0 / 3.0 / 2048.0;
+        let cell = unit * 821.0;
+        let slash = unit * 569.0;
+        let last = 8.0 + 2.0 * cell + slash;
+        let offsets = [0.0, 8.0, 8.0 + cell, last - cell, last];
+        let glyphs = line.char_indices().map(|(i, ch)| PrintGlyph {
+            text: &line[i..i + 1],
+            offset_px: offsets[i],
+            descriptor: if ch == '1' {
+                "12pt Times New Roman"
+            } else {
+                "10pt Times New Roman"
+            },
+            starts_run: matches!(i, 0 | 1 | 4),
+            spacing: PrintSpacing {
+                balanced: true,
+                latin_east_asia: ch != '1',
+                page_counter_space: ch == ' ',
+                ..Default::default()
+            },
+        });
+        let origins = page
+            .glyph_origins(96.0, last + 8.0, PrintAlignment::Start, glyphs)
+            .unwrap();
+        let dots = [0, 2, 4].map(|i| (origins[i] * DOTS_PER_PX).round() as i32);
+        assert_eq!(dots, [600, 684, 741]);
     }
 
     #[test]

@@ -157,9 +157,14 @@ impl CellIr {
 /// 「2019 年」を同じ鍵にしているが、あれは類似度による救済が無いぶん攻めた
 /// 正規化で、こちらは似ているかどうかを別に測れるので数字は残しておく。
 pub fn normalize(text: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 
-    let folded: String = text.nfkc().collect();
+    // Most text has nothing to fold; checking costs less than rebuilding.
+    let folded = if is_nfkc_quick(text.chars()) == IsNormalized::Yes {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.nfkc().collect::<String>())
+    };
     let mut out = String::with_capacity(folded.len());
     let mut pending_space = false;
     for ch in folded.chars() {
@@ -179,6 +184,20 @@ pub fn normalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_composes_and_folds_wherever_it_is_needed() {
+        for (text, expected) in [
+            ("か\u{3099}", "が"),
+            ("本文 か\u{3099}", "本文 が"),
+            ("ｶﾞ①", "ガ1"),
+            ("㍻ ﬁ", "平成 fi"),
+            ("e\u{301}", "é"),
+            (" 条文\t第1条\n", "条文 第1条"),
+        ] {
+            assert_eq!(normalize(text), expected, "{text:?}");
+        }
+    }
 
     #[test]
     fn normalize_folds_widths_and_spacing() {
