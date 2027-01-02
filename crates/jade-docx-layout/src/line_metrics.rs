@@ -6058,6 +6058,40 @@ pub fn page_counter(run: &Run) -> bool {
         .is_some_and(|field| field.kind.is_page_counter())
 }
 
+/// The characters of `run` that size its line: its own text, or the result a
+/// field without any in its run shows. A page counter has none here
+/// ([`page_counter`]), nor has an EQ field, whose parts have their own sizes.
+#[inline]
+pub fn line_sizing_text(run: &Run) -> &str {
+    match run.field.as_ref() {
+        Some(field) if run.text.is_empty() => field_line_sizing_text(run, field),
+        _ => &run.text,
+    }
+}
+
+fn field_line_sizing_text<'a>(
+    run: &'a Run,
+    field: &jade_docx_reader::document::RunField,
+) -> &'a str {
+    use jade_docx_reader::document::RunFieldKind;
+    let kind = field.kind.base_kind();
+    if kind.is_page_counter()
+        || matches!(
+            kind,
+            RunFieldKind::NonDisplay { .. }
+                | RunFieldKind::Ask { .. }
+                | RunFieldKind::Set { .. }
+                | RunFieldKind::EqDistributed { .. }
+                | RunFieldKind::EqOverstrike { .. }
+                | RunFieldKind::EqRuby { .. }
+                | RunFieldKind::EqEnclosed { .. }
+        )
+    {
+        return "";
+    }
+    run.cached_display_text()
+}
+
 /// Font slots used by a run, including neutral inline note rules. In East
 /// Asian documents those rules use the East Asian face's line box, even
 /// though they have no text glyphs; ordinary empty runs remain empty.
@@ -6066,7 +6100,7 @@ pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
     if run.text.is_empty() && page_counter(run) {
         return (true, false);
     }
-    let slots = cached_font_slots(&run.text);
+    let slots = cached_font_slots(line_sizing_text(run));
     let latin = slots.latin || slots.spacing;
     let east_asian = slots.east_asian;
     if run.note_separator.is_none() {

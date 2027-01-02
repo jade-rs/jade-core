@@ -14,14 +14,15 @@
 //! いると、新の側の定義で描かれる。旧にしかない画像・リンク・脚注は、参照先が
 //! 新の側に無いので落とす (`revision::Carried`)。
 //!
-//! テキストボックスの中の変更は印を付けない (新の側のまま出す)。動いただけの
-//! ものも印を付けない。印が要るなら先に `docx_diff::split_moves` で分ける。
+//! 動いただけのものには印を付けない。印が要るなら先に `docx_diff::split_moves`
+//! で分ける。古いアプリ向けの写し (`mc:Fallback`) の中は新の側のまま出す。
 
 mod fragment;
 mod markup;
 mod paragraph;
 mod revision;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, Write};
 use std::ops::Range;
@@ -33,7 +34,7 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use fragment::{BlockId, Body};
-use markup::{attribute, content_of, tags};
+use markup::{attribute, children, content_of, open_and_close, tags};
 use revision::{cells_of, mark_block, mark_row, mark_table, rows_of, Carried, Mode, RevisionIds};
 
 const DOCUMENT_PART: &str = "word/document.xml";
@@ -84,38 +85,16 @@ fn merge_with(
     repack(new_docx, &merged)
 }
 
-struct Merger<'a> {
-    old: Body<'a>,
-    new: Body<'a>,
-    carried: Carried,
-    ids: RevisionIds,
+/// 差分を、新旧それぞれの番号から引けるようにしたもの。
+struct Changes<'c> {
+    by_old: HashMap<BlockId, &'c BlockChange>,
+    by_new: HashMap<BlockId, &'c BlockChange>,
 }
 
-impl Merger<'_> {
-    fn document(&mut self, blocks: &[BlockChange]) -> String {
-        let (old, new) = (self.old.inner.clone(), self.new.inner.clone());
-        let xml = self.new.xml;
-        let mut out = String::with_capacity(xml.len() + xml.len() / 4);
-        out.push_str(&xml[..new.start]);
-        self.blocks(old, new.clone(), blocks, &mut out);
-        out.push_str(&xml[new.end..]);
-        out
-    }
-
-    /// 本文、またはセル 1 つの中身を合成する。
-    ///
-    /// 並べる順は**新の文書の並び**を軸にする。消えたものは、旧の文書で直前に
-    /// あった「新にも残っているもの」の後ろへ差し込む。最後に書いたものが
-    /// 消えた表なら `true` (セルは段落で終わらなければならない)。
-    fn blocks(
-        &mut self,
-        old_range: Range<usize>,
-        new_range: Range<usize>,
-        changes: &[BlockChange],
-        out: &mut String,
-    ) -> bool {
-        let mut by_old: HashMap<BlockId, &BlockChange> = HashMap::new();
-        let mut by_new: HashMap<BlockId, &BlockChange> = HashMap::new();
+impl<'c> Changes<'c> {
+    fn new(changes: &'c [BlockChange]) -> Self {
+        let mut by_old = HashMap::new();
+        let mut by_new = HashMap::new();
         for change in changes {
             let (old, new) = ids_of(change);
             if let Some(id) = old {
@@ -125,20 +104,55 @@ impl Merger<'_> {
                 by_new.insert(id, change);
             }
         }
+        Self { by_old, by_new }
+    }
+}
 
+struct Merger<'a> {
+    old: Body<'a>,
+    new: Body<'a>,
+    carried: Carried,
+    ids: RevisionIds,
+}
+
+impl<'a> Merger<'a> {
+    fn document(&mut self, blocks: &[BlockChange]) -> String {
+        let (old, new) = (self.old.inner.clone(), self.new.inner.clone());
+        let xml = self.new.xml;
+        let mut out = String::with_capacity(xml.len() + xml.len() / 4);
+        out.push_str(&xml[..new.start]);
+        self.blocks(old, new.clone(), &Changes::new(blocks), &mut out);
+        out.push_str(&xml[new.end..]);
+        out
+    }
+
+    /// 本文、セル 1 つ、またはテキストボックス 1 つの中身を合成する。
+    ///
+    /// 並べる順は**新の文書の並び**を軸にする。消えたものは、旧の文書で直前に
+    /// あった「新にも残っているもの」の後ろへ差し込む。最後に書いたものが
+    /// 消えた表なら `true` (セルは段落で終わらなければならない)。
+    fn blocks(
+        &mut self,
+        old_range: Range<usize>,
+        new_range: Range<usize>,
+        changes: &Changes<'_>,
+        out: &mut String,
+    ) -> bool {
         // 旧の並びを辿り、消えたものを「直前の残っているもの」に紐づける。
         let new_blocks = self.new.outer_blocks(new_range.clone());
         let placed: HashSet<BlockId> = new_blocks.iter().map(|(id, _)| *id).collect();
         let mut removed: HashMap<Option<BlockId>, Vec<(BlockId, Range<usize>)>> = HashMap::new();
         let mut anchor: Option<BlockId> = None;
-        for (id, range) in self.old.outer_blocks(old_range) {
-            let Some(change) = by_old.get(&id) else {
+        let old_blocks = self.old.outer_blocks(old_range);
+        let sources: HashSet<BlockId> = old_blocks.iter().map(|(id, _)| *id).collect();
+        for (id, range) in old_blocks {
+            let Some(change) = changes.by_old.get(&id) else {
                 continue;
             };
             match ids_of(change).1 {
-                None => removed.entry(anchor).or_default().push((id, range)),
                 Some(new) if placed.contains(&new) => anchor = Some(new),
-                Some(_) => {}
+                // 相手がテキストボックスの内と外に分かれたものも、ここからは消えた。
+                _ => removed.entry(anchor).or_default().push((id, range)),
             }
         }
 
@@ -159,7 +173,13 @@ impl Merger<'_> {
         for (id, range) in new_blocks {
             out.push_str(&xml[at..range.start]);
             at = range.end;
-            self.block(range, by_new.get(&id).copied(), out);
+            let change = changes.by_new.get(&id).copied();
+            let source = change.and_then(|change| ids_of(change).0);
+            if source.is_some_and(|source| !sources.contains(&source)) {
+                self.added(id, range, out);
+            } else {
+                self.block(range, change, changes, out);
+            }
             ends_with_removed_table = match removed.remove(&Some(id)) {
                 Some(following) => self.push_removed(&following, out),
                 None => false,
@@ -183,28 +203,156 @@ impl Merger<'_> {
         matches!(removed.last(), Some((BlockId::Table(_), _)))
     }
 
-    fn block(&mut self, range: Range<usize>, change: Option<&BlockChange>, out: &mut String) {
+    /// 新の側で入ったものを書く。
+    fn added(&mut self, id: BlockId, range: Range<usize>, out: &mut String) {
+        let xml = &self.new.xml[range];
+        out.push_str(&match id {
+            BlockId::Paragraph(_) => mark_block(xml, Mode::Insert, &mut self.ids, &self.carried),
+            BlockId::Table(_) => mark_table(xml, Mode::Insert, &mut self.ids, &self.carried),
+        });
+    }
+
+    /// 段落の中のテキストボックスを、1 つずつ本文と同じように合成する。
+    ///
+    /// 返すのは段落の XML と、段落から消えたテキストボックスの run。
+    fn text_boxes(
+        &mut self,
+        new_range: Range<usize>,
+        old_range: Range<usize>,
+        changes: &Changes<'_>,
+    ) -> (Cow<'a, str>, String) {
+        let xml = self.new.xml;
+        let new_boxes = self.new.text_boxes(&new_range);
+        let old_boxes = self.old.text_boxes(&old_range);
+        if new_boxes.is_empty() && old_boxes.is_empty() {
+            return (Cow::Borrowed(&xml[new_range]), String::new());
+        }
+        let pairs = self.pair_text_boxes(&new_boxes, &old_boxes, changes);
+        let gone: Vec<usize> = (0..old_boxes.len())
+            .filter(|at| !pairs.contains(&Some(*at)))
+            .map(|at| old_boxes[at].start - old_range.start)
+            .collect();
+        let removed = revision::removed_text_boxes(
+            &self.old.xml[old_range],
+            &gone,
+            &mut self.ids,
+            &self.carried,
+        );
+
+        // 入ったテキストボックスだけの run は、run ごと挿入にする。
+        let new_runs: Vec<Range<usize>> = children(&xml[new_range.clone()])
+            .filter(|(tag, run)| tag.name == "w:r" && run.contains("<w:txbxContent"))
+            .filter(|(_, run)| children(run).all(|(_, xml)| paragraph::child_text(xml).is_empty()))
+            .map(|(tag, run)| {
+                let start = new_range.start + tag.start;
+                start..start + run.len()
+            })
+            .filter(|run| {
+                let inside = |content: &Range<usize>| run.contains(&content.start);
+                let mut boxes = new_boxes.iter().zip(&pairs);
+                boxes.all(|(content, pair)| !inside(content) || pair.is_none())
+            })
+            .collect();
+
+        let mut out = String::with_capacity(new_range.len() + 256);
+        let mut at = new_range.start;
+        for (content, old) in new_boxes.into_iter().zip(pairs) {
+            if content.start < at {
+                continue;
+            }
+            if let Some(run) = new_runs.iter().find(|run| run.contains(&content.start)) {
+                out.push_str(&xml[at..run.start]);
+                out.push_str(&self.ids.wrap(Mode::Insert, &xml[run.clone()]));
+                at = run.end;
+                continue;
+            }
+            out.push_str(&xml[at..content.start]);
+            at = content.end;
+            let old = old.map_or(0..0, |old| old_boxes[old].clone());
+            if self.blocks(old, content, changes, &mut out) {
+                // テキストボックスもセルと同じく段落で終わる。
+                out.push_str("<w:p/>");
+            }
+        }
+        out.push_str(&xml[at..new_range.end]);
+        (Cow::Owned(out), removed)
+    }
+
+    /// 新のテキストボックスごとに、中身がいちばん多く対応する旧のものを選ぶ。
+    /// 手掛かりの無いものは、残ったものと並び順で組ませる。
+    fn pair_text_boxes(
+        &self,
+        new: &[Range<usize>],
+        old: &[Range<usize>],
+        changes: &Changes<'_>,
+    ) -> Vec<Option<usize>> {
+        let mut free = vec![true; old.len()];
+        let mut pairs: Vec<Option<usize>> = Vec::with_capacity(new.len());
+        for content in new {
+            let mut shared = vec![0usize; old.len()];
+            for (id, _) in self.new.outer_blocks(content.clone()) {
+                let source = changes.by_new.get(&id).and_then(|change| ids_of(change).0);
+                let source = source.and_then(|id| self.old.range(id));
+                let Some(source) = source else { continue };
+                if let Some(at) = old.iter().position(|old| old.contains(&source.start)) {
+                    shared[at] += 1;
+                }
+            }
+            let best = (0..old.len())
+                .filter(|&at| free[at] && shared[at] > 0)
+                .max_by_key(|&at| (shared[at], std::cmp::Reverse(at)));
+            if let Some(best) = best {
+                free[best] = false;
+            }
+            pairs.push(best);
+        }
+        for pair in pairs.iter_mut().filter(|pair| pair.is_none()) {
+            *pair = free.iter().position(|free| *free);
+            if let Some(at) = *pair {
+                free[at] = false;
+            }
+        }
+        pairs
+    }
+
+    fn block(
+        &mut self,
+        range: Range<usize>,
+        change: Option<&BlockChange>,
+        changes: &Changes<'_>,
+        out: &mut String,
+    ) {
         let xml = &self.new.xml[range.clone()];
         match change {
-            Some(BlockChange::Paragraph(change)) => match change.kind {
-                ChangeKind::Added => {
-                    out.push_str(&mark_block(xml, Mode::Insert, &mut self.ids, &self.carried))
-                }
-                ChangeKind::Changed => {
-                    let old = change
-                        .old_index
-                        .and_then(|index| self.old.range(BlockId::Paragraph(index)))
-                        .map(|range| &self.old.xml[range]);
-                    out.push_str(&paragraph::rebuild_changed(
-                        xml,
-                        old,
+            Some(BlockChange::Paragraph(change)) if change.kind == ChangeKind::Added => {
+                self.added(BlockId::Paragraph(0), range, out)
+            }
+            Some(BlockChange::Paragraph(change)) => {
+                let old = change
+                    .old_index
+                    .and_then(|index| self.old.range(BlockId::Paragraph(index)));
+                let (mut xml, removed) =
+                    self.text_boxes(range, old.clone().unwrap_or_default(), changes);
+                // 移動と無変更はそのまま。移動そのものは一覧と左右の枠で見える。
+                if change.kind == ChangeKind::Changed {
+                    xml = Cow::Owned(paragraph::rebuild_changed(
+                        &xml,
+                        old.map(|range| &self.old.xml[range]),
                         &change.body_segments(),
                         &mut self.ids,
                     ));
                 }
-                // 移動と無変更はそのまま。移動そのものは一覧と左右の枠で見える。
-                _ => out.push_str(xml),
-            },
+                if removed.is_empty() {
+                    return out.push_str(&xml);
+                }
+                let (open, close) = open_and_close(&xml);
+                match xml.strip_suffix(&close) {
+                    Some(head) => out.push_str(head),
+                    None => out.push_str(&open),
+                }
+                out.push_str(&removed);
+                out.push_str(&close);
+            }
             Some(BlockChange::Table(change)) => self.table(range, change, out),
             // 差分に出てこないものはそのまま。
             None => out.push_str(xml),
@@ -329,7 +477,7 @@ impl Merger<'_> {
             let content = content_of(xml, &cell);
             out.push_str(&xml[at..content.start]);
             at = content.end;
-            if self.blocks(old_cell, content, &changes.blocks, out) {
+            if self.blocks(old_cell, content, &Changes::new(&changes.blocks), out) {
                 // セルは段落で終わらなければならない。
                 out.push_str("<w:p/>");
             }
@@ -433,7 +581,7 @@ fn repack(new_docx: &[u8], document_xml: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use docx_diff::{diff_documents, load_document_bytes, DiffOptions, Limits};
-    use markup::{children, element_end, tags_from, Tag, TagKind};
+    use markup::{element_end, tags_from, Tag, TagKind};
 
     const HEAD: &str = concat!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
@@ -762,5 +910,90 @@ mod tests {
                 "却下: {merged}"
             );
         }
+    }
+
+    /// `texts` を 1 段落ずつ持つテキストボックスと、それを抱える段落。
+    fn boxed(host: &str, boxes: &[&[&str]]) -> String {
+        let boxes: String = boxes
+            .iter()
+            .map(|texts| {
+                let content: String = texts
+                    .iter()
+                    .map(|text| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
+                    .collect();
+                format!("<w:r><w:pict><w:txbxContent>{content}</w:txbxContent></w:pict></w:r>")
+            })
+            .collect();
+        format!("<w:p><w:r><w:t>{host}</w:t></w:r>{boxes}</w:p>")
+    }
+
+    fn decides_both_ways(old: &str, new: &str) -> String {
+        let out = merged(old, new);
+        assert_eq!(texts(&decide(&out, "w:ins")), texts(new), "承諾: {out}");
+        assert_eq!(texts(&decide(&out, "w:del")), texts(old), "却下: {out}");
+        out
+    }
+
+    #[test]
+    fn テキストボックスの中の変更にも印を付ける() {
+        let old = boxed("本文の段落", &[&["契約の期間は一年とする", "消える段落"]]);
+        let new = boxed("本文の段落", &[&["契約の期間は二年とする"]]);
+        let out = decides_both_ways(&old, &new);
+        assert!(out.contains(">二</w:t></w:r></w:ins>"), "{out}");
+        assert!(out.contains("消える段落</w:delText>"), "{out}");
+        // 抱える段落の文字が変わっていても同じ。
+        let new = boxed(
+            "本文の別の段落",
+            &[&["契約の期間は二年とする", "足した段落"]],
+        );
+        decides_both_ways(&old, &new);
+    }
+
+    #[test]
+    fn テキストボックスは中身の対応で組ませる() {
+        let old = boxed("本文", &[&["甲の連絡先はこちら"], &["乙の連絡先はこちら"]]);
+        let new = boxed("本文", &[&["乙の連絡先はそちら"], &["甲の連絡先はこちら"]]);
+        let out = merged(&old, &new);
+        assert_eq!(texts(&decide(&out, "w:ins")), texts(&new), "{out}");
+        // 新しいテキストボックスの中身はすべて入った文字。
+        let out = merged("<w:p><w:r><w:t>本文</w:t></w:r></w:p>", &new);
+        assert_eq!(texts(&decide(&out, "w:del")), ["本文"], "{out}");
+    }
+
+    #[test]
+    fn テキストボックスの内と外に分かれた文字は消えて入ったもの() {
+        let text = "<w:p><w:r><w:t>箱へ移した長い段落</w:t></w:r></w:p>";
+        let old = format!("{text}{}", boxed("本文", &[&["元の中身"]]));
+        let new = boxed("本文", &[&["箱へ移した長い段落"]]);
+        decides_both_ways(&old, &new);
+    }
+
+    #[test]
+    fn 残った段落のテキストボックスの増減は箱ごと印を付ける() {
+        let with = boxed("本文の段落", &[&["箱の中身"]]);
+        for host in ["本文の段落", "本文の別の段落"] {
+            let without = boxed(host, &[]);
+            let out = decides_both_ways(&with, &without);
+            assert!(out.contains("<w:del w:id=\"1\""), "{out}");
+            assert!(decide(&out, "w:del").contains("<w:pict>"), "{out}");
+            assert!(!decide(&out, "w:ins").contains("<w:pict>"), "{out}");
+            let out = decides_both_ways(&without, &with);
+            assert!(!decide(&out, "w:del").contains("<w:pict>"), "{out}");
+        }
+        decides_both_ways(&boxed("", &[&["箱の中身"]]), "<w:p/>");
+    }
+
+    #[test]
+    fn 消えたテキストボックスは無い脚注を指さない() {
+        let note = r#"<w:r><w:footnoteReference w:id="4"/></w:r></w:p>"#;
+        let old = boxed("本文", &[&["箱"]]).replacen("</w:p>", note, 1);
+        let out = merged(&old, &boxed("本文", &[]));
+        assert!(out.contains("<w:t>箱</w:t>"), "{out}");
+        // このテストの docx には脚注のパーツが無く、新旧で同じとみなされる。
+        assert!(out.contains("footnoteReference"), "{out}");
+        let carried = Carried::default();
+        let out = mark_block(&old, Mode::Delete, &mut RevisionIds::default(), &carried);
+        assert!(out.contains("<w:t>箱</w:t>"), "{out}");
+        assert!(!out.contains("footnoteReference"), "{out}");
     }
 }

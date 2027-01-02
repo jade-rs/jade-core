@@ -1,5 +1,5 @@
 //! Owned inputs for Windows paragraph font-line summaries.
-use jade_docx_layout::line_metrics::run_font_slots;
+use jade_docx_layout::line_metrics::{line_sizing_text, run_font_slots};
 use jade_docx_reader::document::{Paragraph, Run, RunProperties};
 use rustc_hash::FxHashMap;
 
@@ -27,7 +27,7 @@ fn key(paragraph: &Paragraph) -> Key {
 }
 fn contributing_runs(paragraph: &Paragraph) -> impl Iterator<Item = &Run> {
     paragraph.runs.iter().filter(|run| {
-        (!run.text.is_empty()
+        (!line_sizing_text(run).is_empty()
             || run.note_separator.is_some()
             || jade_docx_layout::line_metrics::page_counter(run))
             && !run.suppresses_line_height_contribution()
