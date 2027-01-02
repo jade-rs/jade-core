@@ -64724,9 +64724,9 @@ fn is_duplicate_field_value(
     index: usize,
     value: &str,
 ) -> bool {
-    let Some(previous) = previous_index
+    let Some((previous, previous_has_text)) = previous_index
         .and_then(|previous| runs.get(previous))
-        .and_then(|run| run.field.as_ref())
+        .and_then(|run| Some((run.field.as_ref()?, !run.text.is_empty())))
     else {
         return false;
     };
@@ -64736,15 +64736,19 @@ fn is_duplicate_field_value(
             let saved_piece = field.cached_text.as_deref() == Some(value)
                 && field.resolved_value.as_deref() != Some(value)
                 && !field.kind.is_page_counter();
+            // A result held as text shows there. A run of the field without
+            // any, such as a comment's reference mark, adds nothing.
+            let has_own_value = !previous_has_text
+                && (saved_piece
+                    || matches!(
+                        field.kind.base_kind(),
+                        RunFieldKind::Ref {
+                            numbering: true,
+                            ..
+                        } | RunFieldKind::Unsupported { .. }
+                    ));
             field.source_field_id.is_some()
-                && !saved_piece
-                && !matches!(
-                    field.kind.base_kind(),
-                    RunFieldKind::Ref {
-                        numbering: true,
-                        ..
-                    } | RunFieldKind::Unsupported { .. }
-                )
+                && !has_own_value
                 && field.kind == previous.kind
                 && field.source_field_id == previous.source_field_id
         })
