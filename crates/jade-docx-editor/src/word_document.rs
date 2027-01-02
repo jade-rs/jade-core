@@ -1467,11 +1467,29 @@ fn paragraph_text_metrics(paragraph: &Paragraph) -> DocumentTextMetrics {
     metrics
 }
 
-/// The bytes the last layout showed for each field run, by the XML node of
-/// the run: shared between a document and the renderer laying it out.
-/// The value each field run was last laid out showing, by run node: what
-/// caret offsets past a field count, and what the caret walks through.
-pub type RenderedFieldLengths = std::sync::Arc<std::sync::Mutex<HashMap<XmlNodeId, String>>>;
+/// The field run a shown value belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FieldRunKey {
+    /// The run's XML node.
+    Node(XmlNodeId),
+    /// The run's place, in a document whose XML tree is not built yet: no
+    /// edit has moved it.
+    Opened { paragraph: usize, run: usize },
+}
+
+impl FieldRunKey {
+    pub(crate) fn new(paragraph: usize, run: usize, node_id: Option<XmlNodeId>) -> Self {
+        match node_id {
+            Some(id) => Self::Node(id),
+            None => Self::Opened { paragraph, run },
+        }
+    }
+}
+
+/// The value each field run was last laid out showing: what caret offsets
+/// past a field count, and what the caret walks through. Shared between a
+/// document and the renderer laying it out.
+pub type RenderedFieldLengths = std::sync::Arc<std::sync::Mutex<HashMap<FieldRunKey, String>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WordDocument {
@@ -3818,10 +3836,37 @@ impl WordDocument {
         let text_metrics_cache = self.text_metrics_cache.get_mut().clone();
         self.rebuild_paragraph_surfaces();
         *self.text_metrics_cache.get_mut() = text_metrics_cache;
+        self.key_rendered_fields_by_node();
         // The counter was read at load from a tree that was not there, so
         // the next tracked change would reuse the ids the file already has.
         self.refresh_revision_counter();
         Ok(())
+    }
+
+    /// Moves what the fields show from their places to the nodes their runs
+    /// have now: nothing lays them out again until something changes them.
+    fn key_rendered_fields_by_node(&self) {
+        let Ok(mut shown) = self.rendered_field_lengths.lock() else {
+            return;
+        };
+        let opened: Vec<_> = shown
+            .keys()
+            .filter_map(|key| match *key {
+                FieldRunKey::Opened { paragraph, run } => Some((*key, paragraph, run)),
+                FieldRunKey::Node(_) => None,
+            })
+            .collect();
+        for (key, paragraph, run) in opened {
+            let Some(value) = shown.remove(&key) else {
+                continue;
+            };
+            let node = self
+                .paragraph(paragraph)
+                .and_then(|paragraph| paragraph.runs.get(run)?.node_id);
+            if let Some(id) = node {
+                shown.entry(FieldRunKey::Node(id)).or_insert(value);
+            }
+        }
     }
 
     fn normalize_document_property_name(name: &str) -> String {
@@ -40649,15 +40694,21 @@ impl WordDocument {
                 paragraph
                     .runs
                     .iter()
-                    .filter_map(|run| {
-                        let id = run.field.as_ref().and(run.node_id)?;
-                        Some((id, shown.get(&id)?.clone()))
+                    .enumerate()
+                    .filter_map(|(at, run)| {
+                        run.field.as_ref()?;
+                        Some((
+                            at,
+                            shown
+                                .get(&FieldRunKey::new(index, at, run.node_id))?
+                                .clone(),
+                        ))
                     })
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
         let mut model_offset = 0usize;
-        for run in &paragraph.runs {
+        for (at, run) in paragraph.runs.iter().enumerate() {
             let ids = run.footnote_reference_ids.len() + run.endnote_reference_ids.len();
             for _ in 0..ids {
                 let Some(span) = marks.next_if(|span| span.model_offset == model_offset) else {
@@ -40673,11 +40724,8 @@ impl WordDocument {
                     _ => out.extend(std::iter::repeat_n('*', span.rendered_len)),
                 }
             }
-            let shown = run
-                .field
-                .as_ref()
-                .and(run.node_id)
-                .and_then(|id| shown_fields.get(&id))
+            let shown = shown_fields
+                .get(&at)
                 .filter(|shown| shown.len() != run.text.len());
             if self.run_is_object_character(index, run) {
                 out.push('\u{fffc}');
@@ -40766,9 +40814,9 @@ impl WordDocument {
         }
         let mut spans = Vec::new();
         let mut model_offset = 0usize;
-        for run in &paragraph.runs {
+        for (at, run) in paragraph.runs.iter().enumerate() {
             if run.field.is_some() {
-                if let Some(shown) = run.node_id.and_then(|id| lengths.get(&id)) {
+                if let Some(shown) = lengths.get(&FieldRunKey::new(index, at, run.node_id)) {
                     if shown.len() != run.text.len() {
                         spans.push((model_offset, run.text.len(), shown.len()));
                     }

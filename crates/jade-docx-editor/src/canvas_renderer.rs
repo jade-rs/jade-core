@@ -6174,6 +6174,24 @@ fn first_family(stack: &str) -> String {
 /// their run and laid-out plan.
 type InlineMaths = HashMap<usize, (usize, Rc<math::OwnedMathPlan>)>;
 
+/// A field run of a paragraph and the value it was laid out showing.
+#[derive(Clone, Debug)]
+struct ShownField {
+    run_index: usize,
+    node_id: Option<jade_docx_reader::XmlNodeId>,
+    value: Box<str>,
+}
+
+impl ShownField {
+    fn new(run_index: usize, run: &Run, value: &str) -> Self {
+        Self {
+            run_index,
+            node_id: run.node_id,
+            value: value.into(),
+        }
+    }
+}
+
 /// A text box paragraph's inline equations and in-line pictures, by their
 /// offset in its layout text, with their run, and the offsets of the spaces
 /// beside fields that need a balanced advance when measuring a frame.
@@ -6184,6 +6202,7 @@ struct TextBoxInlines<'p> {
     field_space_offsets: Vec<usize>,
     /// See [`ParagraphStyle::unspaced_field_results`].
     field_results: Vec<std::ops::Range<usize>>,
+    shown_fields: Vec<ShownField>,
 }
 type AppliedRunStyleIdentityKey = (usize, Option<u64>);
 type AppliedRunStyleIdentityCache =
@@ -30471,13 +30490,10 @@ where
                         &value,
                     ) {
                         segment.push_str(&value);
-                        if let (Some(lengths), Some(id)) =
-                            (self.rendered_field_lengths.as_ref(), run.node_id)
-                        {
-                            if let Ok(mut lengths) = lengths.lock() {
-                                lengths.insert(id, value.clone());
-                            }
-                        }
+                        self.record_shown_fields(
+                            paragraph_index,
+                            &[ShownField::new(run_index, run, &value)],
+                        );
                     }
                 } else if !run.text.is_empty() {
                     segment.push_str(&run.text);
@@ -47342,6 +47358,7 @@ where
         let mut pictures = HashMap::new();
         let mut field_space_offsets = Vec::new();
         let mut field_results = Vec::new();
+        let mut shown_fields = Vec::new();
         let mut counter_starts = (self.rendering_header_footer_story
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
@@ -47428,6 +47445,7 @@ where
                         &value,
                     ) {
                         text.push_str(&value);
+                        shown_fields.push(ShownField::new(run_index, run, &value));
                     }
                 }
                 None => text.push_str(&run.text),
@@ -47480,8 +47498,32 @@ where
                 pictures,
                 field_space_offsets,
                 field_results,
+                shown_fields,
             },
         ))
+    }
+
+    /// Tells the document what the fields of paragraph `paragraph_index` show
+    /// (`WordDocument::rendered_field_lengths`).
+    fn record_shown_fields(&self, paragraph_index: usize, fields: &[ShownField]) {
+        if fields.is_empty() {
+            return;
+        }
+        let Some(Ok(mut shown)) = self.rendered_field_lengths.as_ref().map(|it| it.lock()) else {
+            return;
+        };
+        for field in fields {
+            // A header's or footer's paragraphs count from 0 as the body's do.
+            if field.node_id.is_none() && self.rendering_header_footer_story {
+                continue;
+            }
+            let key = crate::word_document::FieldRunKey::new(
+                paragraph_index,
+                field.run_index,
+                field.node_id,
+            );
+            shown.insert(key, field.value.to_string());
+        }
     }
 
     /// Text-box lines consume the shared requested-face font box and spacing
@@ -48274,6 +48316,7 @@ where
         // re-entry (lazy page, re-laid-out anchor) replaces it.
         self.selection.reset_paragraph_registration(paragraph_index);
         self.selection.append_paragraph_text(paragraph_index, text);
+        self.record_shown_fields(paragraph_index, &inlines.shown_fields);
         let spelling = self.spelling_decorations(
             text,
             run_styles
@@ -65382,6 +65425,7 @@ mod tests {
     mod cell_highlight_tests;
     mod completed_pagination_objects;
     mod decoration_histories;
+    mod deferred_field_lengths;
     mod enter_window_seek;
     mod float_seek_tests;
     mod float_wrap_witness_tests;
