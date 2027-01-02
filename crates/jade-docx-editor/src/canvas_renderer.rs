@@ -6724,6 +6724,8 @@ where
     hf_story_layouts: HashMap<(usize, bool), RefCell<SelectionManager>>,
     /// Witness from the last whole paint of plain stories on the terminal page.
     terminal_chrome: Option<TerminalChrome>,
+    terminal_text_prefix: Option<Box<TerminalTextPrefix>>,
+    band_tail_top: Option<f64>,
     /// The page-local vertical span of the header (`[0]`) and footer (`[1]`)
     /// story painted on each page (0-based) since that page was last cleared
     /// whole: what its retained pixels hold. A band clear over either would
@@ -7639,8 +7641,8 @@ struct BandRedrawPlan {
     /// An adjacent table must paint under the clip before the band can commit.
     pending_table: Option<usize>,
     retains_edited_line: bool,
-    /// A shorter final paragraph cannot displace following body or note ink.
-    permits_terminal_shrink: bool,
+    /// Resizing the final paragraph cannot displace following body or note ink.
+    permits_terminal_resize: bool,
     retain_chrome: bool,
     chrome_retained: bool,
     /// Page-local top Y of the band (padded), clamped to `>= 0`.
@@ -7669,6 +7671,47 @@ struct TerminalChrome {
     platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
     font_environment: u64,
     decorations: u64,
+}
+
+/// The immediately preceding successful edit of a wrapped final paragraph.
+/// Layout alone cannot certify retained pixels (e.g. a color-only edit).
+struct TerminalTextPrefix {
+    edited: usize,
+    page: usize,
+    geometry: [f64; 9],
+    marks: crate::FormattingMarkKinds,
+    dark: bool,
+    ignore_fonts: bool,
+    platform: jade_docx_layout::line_metrics::WordLayoutPlatform,
+    fonts: u64,
+    properties: Option<ParagraphProperties>,
+    runs: Vec<(String, Option<RunProperties>)>,
+    mark_fonts: Option<Rc<[ControlMarkFont]>>,
+    lines: Vec<SelectionLineLayout>,
+    tail_top: f64,
+}
+
+impl TerminalTextPrefix {
+    fn one_character_at_end(&self, paragraph: &Paragraph) -> bool {
+        let Some(((old, style), prefix)) = self.runs.split_last() else {
+            return false;
+        };
+        let Some((last, runs)) = paragraph.runs.split_last() else {
+            return false;
+        };
+        if self.properties != paragraph.properties
+            || *style != last.properties
+            || !prefix
+                .iter()
+                .map(|(text, props)| (text, props))
+                .eq(runs.iter().map(|run| (&run.text, &run.properties)))
+        {
+            return false;
+        }
+        old.strip_prefix(&last.text)
+            .or_else(|| last.text.strip_prefix(old))
+            .is_some_and(|diff| diff.chars().count() == 1)
+    }
 }
 
 impl BandRedrawPlan {
@@ -13706,6 +13749,8 @@ where
             header_footer_height_baseline: None,
             hf_story_layouts: HashMap::new(),
             terminal_chrome: None,
+            terminal_text_prefix: None,
+            band_tail_top: None,
             painted_story_spans: Vec::new(),
             rendering_header_footer_story: false,
             auxiliary_story_capture_mode: AuxiliaryStoryCaptureMode::Disabled,
@@ -16223,7 +16268,7 @@ where
                 self.host.mark_page_rendered(page.saturating_sub(1));
                 let dpr = self.host.device_pixel_ratio();
                 let (clip_top, clip_height) = Self::device_aligned_vertical_clip_rect_for_dpr(
-                    plan.local_top,
+                    self.band_tail_top.unwrap_or(plan.local_top),
                     plan.local_bottom,
                     dpr,
                 );
@@ -18461,22 +18506,164 @@ where
         })
     }
 
+    fn plain_terminal_text(&self) -> Option<&Paragraph> {
+        let paragraph = self
+            .last_document
+            .as_ref()?
+            .body
+            .as_ref()?
+            .elements
+            .last()?
+            .as_paragraph()?;
+        if paragraph.runs.len() > 8
+            || self.has_active_decoration_plugins()
+            || self.cell_rect_selection.is_some()
+            || self.inline_table_row_selection.is_some()
+            || self
+                .selection
+                .selection_range()
+                .is_some_and(|range| !range.is_collapsed())
+            || !paragraph_is_retainable_terminal_line(paragraph)
+            || paragraph.runs.iter().any(|run| {
+                !run.text.chars().all(|ch| {
+                    matches!(
+                        ch,
+                        ' '..='~'
+                            | '\u{3000}'..='\u{3096}'
+                            | '\u{309b}'..='\u{30ff}'
+                            | '\u{3400}'..='\u{9fff}'
+                            | '\u{ff01}'..='\u{ff60}'
+                    )
+                })
+            })
+        {
+            return None;
+        }
+        Some(paragraph)
+    }
+
+    fn terminal_prefix_matches(&self, prefix: &TerminalTextPrefix, options: &Options) -> bool {
+        self.band_redraw_plan.is_some_and(|plan| {
+            plan.permits_terminal_resize
+                && plan.page == prefix.page
+                && plan.local_top < prefix.tail_top
+                && prefix.tail_top < plan.local_bottom
+        }) && self.band_redraw_edited_paragraph == Some(prefix.edited)
+            && prefix.geometry == self.terminal_chrome_geometry()
+            && prefix.marks == options.shown_formatting_marks()
+            && prefix.dark == options.dark_mode()
+            && prefix.ignore_fonts == options.ignore_fonts
+            && prefix.platform == jade_docx_layout::line_metrics::word_layout_platform()
+            && prefix.fonts == jade_docx_layout::font_resolver::font_environment_version()
+            && self
+                .plain_terminal_text()
+                .is_some_and(|p| prefix.one_character_at_end(p))
+    }
+
+    fn terminal_text_prefix(
+        &self,
+        plan: BandRedrawPlan,
+        edited: usize,
+        options: &Options,
+        retained: Option<Box<TerminalTextPrefix>>,
+    ) -> Option<Box<TerminalTextPrefix>> {
+        let text = self.selection.paragraphs().get(edited)?;
+        if !(2..=64).contains(&text.lines.len()) || text.text.len() > 8192 {
+            return None;
+        }
+        let (last, lines) = text.lines.split_last()?;
+        let (start, end) = last.logical_source_range()?;
+        // Ranges count UTF-8 bytes. Removing the last scalar of a line
+        // can move the paragraph mark onto the previous line.
+        text.text.get(start..end)?.chars().nth(1)?;
+        let paragraph = self.plain_terminal_text()?;
+        let cache = self.paragraph_layout_cache.borrow();
+        let layout = cache.get_entry(edited)?;
+        let (top, _) =
+            self.trailing_band_line_bounds(edited, last, layout, options.any_formatting_marks())?;
+        // Leave space for the outward-rounded glyph clip. The preceding
+        // line still paints its overlap with this band.
+        let tail_top = top - BAND_PAD_PX;
+        // The prefix has just been compared with the newly laid out lines.
+        // Reuse its glyphs and styles across a burst unless the line count changed.
+        if let Some(mut prefix) = retained.filter(|prefix| prefix.lines.len() == lines.len()) {
+            prefix.tail_top = tail_top;
+            prefix
+                .runs
+                .last_mut()?
+                .0
+                .clone_from(&paragraph.runs.last()?.text);
+            return Some(prefix);
+        }
+        Some(Box::new(TerminalTextPrefix {
+            edited,
+            page: plan.page,
+            geometry: self.terminal_chrome_geometry(),
+            marks: options.shown_formatting_marks(),
+            dark: options.dark_mode(),
+            ignore_fonts: options.ignore_fonts,
+            platform: jade_docx_layout::line_metrics::word_layout_platform(),
+            fonts: jade_docx_layout::font_resolver::font_environment_version(),
+            properties: paragraph.properties.clone(),
+            runs: paragraph
+                .runs
+                .iter()
+                .map(|run| (run.text.clone(), run.properties.clone()))
+                .collect(),
+            mark_fonts: layout.control_mark_fonts.clone(),
+            lines: lines.to_vec(),
+            tail_top,
+        }))
+    }
+
+    // Check the new line breaks, fragments, glyph positions and all changed
+    // ink before publishing the smaller slice. A miss takes the normal full
+    // repaint retry, including when text flows back onto a preceding line.
+    fn terminal_prefix_still_valid(&self, prefix: &TerminalTextPrefix, options: &Options) -> bool {
+        let Some(text) = self.selection.paragraphs().get(prefix.edited) else {
+            return false;
+        };
+        let cache = self.paragraph_layout_cache.borrow();
+        let Some(layout) = cache.get_entry(prefix.edited) else {
+            return false;
+        };
+        prefix.geometry == self.terminal_chrome_geometry()
+            && prefix.fonts == jade_docx_layout::font_resolver::font_environment_version()
+            && layout.control_mark_fonts == prefix.mark_fonts
+            && text.lines.len() > prefix.lines.len()
+            && text.lines.starts_with(&prefix.lines)
+            && text.lines[prefix.lines.len()..].iter().all(|line| {
+                self.trailing_band_line_bounds(
+                    prefix.edited,
+                    line,
+                    layout,
+                    options.any_formatting_marks(),
+                )
+                .is_some_and(|(top, _)| top >= prefix.tail_top + 0.5)
+            })
+    }
+
     /// Only discard paint inside a hard page-local clip. An ink estimate
     /// cannot prove that a glyph or decoration misses a retained pixel.
+    fn active_edit_band_bounds(&self, page: usize) -> Option<(f64, f64)> {
+        if !self.band_redraw_clip_active
+            || self.band_redraw_escalate
+            || self.band_redraw_plan?.page != page
+        {
+            return None;
+        }
+        let (start, end) = self.last_edit_band_rows?;
+        let dpr = self.host.device_pixel_ratio();
+        (dpr.is_finite() && dpr > 0.0).then(|| (f64::from(start) / dpr, f64::from(end) / dpr))
+    }
+
     fn clip_above_edit_band(&self, bottom: f64) -> bool {
-        self.band_redraw_clip_active
-            && !self.band_redraw_escalate
-            && !self.band_redraw_in_edited_paragraph
+        (!self.band_redraw_in_edited_paragraph || self.band_tail_top.is_some())
             && !self.rendering_header_footer_story
             && !self.rendering_note_story
-            && self.band_redraw_plan.is_some_and(|plan| {
-                let (band_top, _) = Self::device_aligned_vertical_clip_rect_for_dpr(
-                    plan.local_top,
-                    plan.local_bottom,
-                    self.host.device_pixel_ratio(),
-                );
-                self.current_page_number == plan.page && bottom < band_top
-            })
+            && self
+                .active_edit_band_bounds(self.current_page_number)
+                .is_some_and(|(top, _)| bottom < top)
     }
 
     /// A clipped, non-structural edit leaves the clean prefix on the page
@@ -18515,6 +18702,54 @@ where
         {
             return None;
         }
+        let elements = &document.body.as_ref()?.elements;
+        let validate = |index: usize, block: usize| {
+            let resume = elements.get(block)?.as_paragraph()?;
+            let prefix = elements.get(page_top.body_element_index..block)?;
+            if Self::body_element_paragraph_surface_count(prefix)
+                != index.checked_sub(page_top.paragraph_index)?
+            {
+                return None;
+            }
+            self.validated_band_checkpoint(
+                document,
+                resume,
+                index,
+                page_top.body_element_index,
+                plan.page,
+                options,
+            )
+        };
+
+        // The paragraph-wide clip needs the adjoining table's last border.
+        // A verified final-line clip can start clear of even its outer ink.
+        // In that case try the edited paragraph's own checkpoint first.
+        if let (Some(top), Some(table)) = (self.band_tail_top, plan.pending_table) {
+            if plan.permits_terminal_resize
+                && plan.first_repainted_paragraph == edited
+                && table >= page_top.body_element_index
+                && self
+                    .paragraph_layout_cache
+                    .borrow()
+                    .get_entry(edited)
+                    .is_some_and(|layout| {
+                        let bottom = layout.start_y - layout.start_page_offset_y;
+                        layout.start_page.checked_add(1) == Some(plan.page)
+                            && bottom.is_finite()
+                            && !band_clip_overlaps_neighbor_ink(
+                                top,
+                                top,
+                                self.host.device_pixel_ratio(),
+                                Some(bottom + BAND_TABLE_EDGE_REACH_PX),
+                                None,
+                            )
+                    })
+            {
+                if let Some(snapshot) = validate(edited, table + 1) {
+                    return Some(snapshot);
+                }
+            }
+        }
         let (index, block) = {
             let cache = self.paragraph_seek_cache.borrow();
             let (&index, snapshot) = cache.range(..plan.first_repainted_paragraph).next_back()?;
@@ -18526,20 +18761,7 @@ where
         {
             return None;
         }
-        let elements = &document.body.as_ref()?.elements;
-        let resume = elements.get(block)?.as_paragraph()?;
-        let prefix = elements.get(page_top.body_element_index..block)?;
-        if Self::body_element_paragraph_surface_count(prefix) != index - page_top.paragraph_index {
-            return None;
-        }
-        self.validated_band_checkpoint(
-            document,
-            resume,
-            index,
-            page_top.body_element_index,
-            plan.page,
-            options,
-        )
+        validate(index, block)
     }
 
     /// The ordinary dirty-paragraph checkpoint was recorded after adding
@@ -18830,7 +19052,9 @@ where
         }
         // Gate 8a: a full repaint is pending — band redraw only refines a
         // dirty-page render.
-        if self.render_full_repaint {
+        // A pending story edit can replace ink outside the body even if
+        // its height stays constant. A body clip cannot repaint that ink.
+        if self.render_full_repaint || self.header_footer_height_baseline.is_some() {
             self.band_redraw_fallback_full_repaint
                 .set(self.band_redraw_fallback_full_repaint.get() + 1);
             return None;
@@ -19208,6 +19432,44 @@ where
             },
         };
 
+        let permits_terminal_resize = trailing_join.is_none()
+            && matches!(body.elements.last(), Some(BodyElement::Paragraph(last)) if std::ptr::eq(last.as_ref(), paragraph))
+            && document.sections.len() <= 1
+            && document.footnotes.is_empty()
+            && document.endnotes.is_empty()
+            && self.column_layout.count() == 1
+            && !crate::word_document::manuscript::manuscript_is_vertical(
+                self.current_text_direction,
+            )
+            && !self.any_section_valign_enabled()
+            && !self.structure.borrow().enabled
+            && self.style_ref_style_ids.borrow().is_empty();
+        // Reserve one extra line only when an insertion near the right margin
+        // can wrap the final paragraph. This is a sizing hint. The clip still
+        // passes every object, neighbour and story check below, and the paint
+        // must prove that the new paragraph and all of its ink fit.
+        let mut local_bottom = local_bottom;
+        if let Some((old, line)) = paragraphs
+            .get(edited)
+            .filter(|_| permits_terminal_resize)
+            .and_then(|old| old.lines.last().map(|line| (old, line)))
+        {
+            let remaining = self.page_width - self.margin_right - line.cursor_end_x;
+            if (-BAND_PAD_PX..=1.5 * line.height).contains(&remaining)
+                && paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.len())
+                    .sum::<usize>()
+                    > old.text.len()
+            {
+                let next_line = end_local + line.height + BAND_PAD_PX;
+                if next_line <= self.page_height {
+                    local_bottom = local_bottom.max(next_line);
+                }
+            }
+        }
+
         // An empty paragraph has a placeholder line, not measured text ink.
         // Its height can stay unchanged when the first glyph is inserted while
         // its baseline and ink bounds change. A band that does not cover the
@@ -19387,23 +19649,11 @@ where
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
         }
-        let permits_terminal_shrink = trailing_join.is_none()
-            && matches!(body.elements.last(), Some(BodyElement::Paragraph(last)) if std::ptr::eq(last.as_ref(), paragraph))
-            && document.sections.len() <= 1
-            && document.footnotes.is_empty()
-            && document.endnotes.is_empty()
-            && self.column_layout.count() == 1
-            && !crate::word_document::manuscript::manuscript_is_vertical(
-                self.current_text_direction,
-            )
-            && !self.any_section_valign_enabled()
-            && !self.structure.borrow().enabled
-            && self.style_ref_style_ids.borrow().is_empty();
         Some(BandRedrawPlan {
             page,
             pending_table: preceding_table,
             retains_edited_line,
-            permits_terminal_shrink,
+            permits_terminal_resize,
             retain_chrome: false,
             chrome_retained: false,
             local_top,
@@ -20293,6 +20543,22 @@ where
             })
             .map(|_| index);
         cache
+    }
+
+    /// Forward delete may remove a character or join the last two paragraphs.
+    /// The command history determines which cache can be restored.
+    pub(crate) fn deletion_edit_caches(
+        &self,
+        model: &WordDocument,
+        first: usize,
+        can_join: bool,
+    ) -> (LocalTextEditCache, Option<LocalTextEditCache>) {
+        // Only a non-structural edit can reuse per-index hashes. Take them
+        // before capturing any speculative join, which never restores them.
+        let edit = self.local_text_edit_cache_for_paragraph(model, first);
+        let tail = (can_join && model.paragraph_count().checked_sub(first) == Some(2))
+            .then(|| self.local_text_edit_cache_for_trailing_body_edit(model, first));
+        (edit, tail)
     }
 
     /// Capture feature facts and the existing auxiliary count before a
@@ -22184,6 +22450,13 @@ where
             }
         }
 
+        // Keep the conservative paragraph limits for the existing ink and
+        // neighbor checks. Only narrow the actual clear, clip and damage.
+        let retained_prefix = self
+            .terminal_text_prefix
+            .take()
+            .filter(|prefix| self.terminal_prefix_matches(prefix, options));
+        self.band_tail_top = retained_prefix.as_ref().map(|prefix| prefix.tail_top);
         self.edit_paint = self.resolve_edit_paint(options);
 
         if self.band_redraw_plan.is_none() && self.host.requires_full_page_repaint_without_band() {
@@ -22668,7 +22941,18 @@ where
             })
         };
         let (window_seek_snapshot, band_page_retry) = match mid_page_seek {
-            Some(snapshot) => (Some(snapshot), window_seek_snapshot),
+            Some(snapshot) => {
+                // Only discharge the border replay after accepting the
+                // exact terminal seek, including the section-owner check.
+                if self.band_tail_top.is_some()
+                    && self.band_redraw_edited_paragraph == Some(snapshot.paragraph_index)
+                {
+                    if let Some(plan) = &mut self.band_redraw_plan {
+                        plan.pending_table = None;
+                    }
+                }
+                (Some(snapshot), window_seek_snapshot)
+            }
             None => (window_seek_snapshot, None),
         };
         // Keep geometry for pixel-only walks, and keep a candidate terminal
@@ -22679,7 +22963,10 @@ where
                 .as_mut()
                 .zip(self.terminal_chrome.as_ref())
                 .filter(|(plan, chrome)| {
-                    trailing_join_band.is_some()
+                    // A local edit of the final paragraph has the same
+                    // story exclusion and a page-start retry as a tail join.
+                    // Recheck the backing, stories and paint state on entry.
+                    (trailing_join_band.is_some() || plan.permits_terminal_resize)
                         && band_page_retry.is_some()
                         && plan.page == chrome.page
                 })
@@ -23024,30 +23311,10 @@ where
                 self.current_doc_grid_char_spacing_px = seek.current_doc_grid_char_spacing_px;
 
                 if !self.pageless_mode {
-                    // Allocate blank pages until the seek page so page indices
-                    // remain consistent. Every page — including the resume page
-                    // (`next_page == seek.page_number`) — goes through
-                    // `begin_next_page_backing`, which respects
-                    // `should_draw_page_for_current_render`:
-                    //
-                    //   * When the resume page IS drawn this pass (the page-top
-                    //     path: `seek.page_number` == the first VISIBLE page),
-                    //     `begin_next_page_backing` performs the full touching path
-                    //     (`start_new_page` + clear + crop marks) — byte-for-byte
-                    //     identical to the previous explicit branch here, so the
-                    //     established page-top seek stays unchanged.
-                    //
-                    //   * When the resume page is NOT drawn this pass (the S6
-                    //     spanning path resumes on a page STRICTLY BEFORE the
-                    //     visible window), it takes the no-touch advance and leaves
-                    //     that page's existing pixels intact. Force-activating +
-                    //     clearing a non-visible resume page here was the layout
-                    //     corruption: the resumed walk's `should_draw` gate then
-                    //     skipped redrawing its content, leaving the page blank
-                    //     (crop-only) — the "page 140 entirely different content"
-                    //     regression. The differential state trace proved the
-                    //     layout-cache writes are already correct; only this draw
-                    //     side needed to respect the visible-window gate.
+                    // Offscreen resume pages must retain their pixels. For a
+                    // visible resume, activate the backing here but wait for
+                    // the chrome block below to clear it and install any band
+                    // clip. Installing twice leaves a clip after the restore.
                     // Existing clean prefix pages already have stable slots and
                     // logical sizes. Jump over them in one host operation rather
                     // than replaying page-offset, valign, and canvas bookkeeping
@@ -23079,7 +23346,11 @@ where
                         let previous_page_height = self.page_height;
                         self.advance_page_offset(previous_page_height);
                         let next_page = self.current_page_number + 1;
-                        self.begin_next_page_backing(next_page, None)?;
+                        if next_page == seek.page_number {
+                            self.activate_next_page_backing(next_page, None)?;
+                        } else {
+                            self.begin_next_page_backing(next_page, None)?;
+                        }
                         self.record_valign_used_height_for_current_page();
                         self.current_page_number += 1;
                         self.deferred_cached_draw_page = self.current_page_number;
@@ -24117,11 +24388,27 @@ where
                 self.band_redraw_escalate = true;
             }
         }
+        if retained_prefix
+            .as_ref()
+            .is_some_and(|prefix| !self.terminal_prefix_still_valid(prefix, options))
+        {
+            self.band_redraw_escalate = true;
+        }
+        let tail_top = self.band_tail_top.take();
         let escalate = self.band_redraw_escalate
             || self
                 .band_redraw_plan
                 .is_some_and(|p| p.pending_table.is_some());
         let completed_band_plan = self.band_redraw_plan;
+        if !escalate {
+            if let (Some(plan), Some(edited)) = (
+                completed_band_plan.filter(|plan| plan.permits_terminal_resize),
+                self.band_redraw_edited_paragraph,
+            ) {
+                self.terminal_text_prefix =
+                    self.terminal_text_prefix(plan, edited, options, retained_prefix);
+            }
+        }
         self.band_redraw_plan = None;
         self.band_redraw_escalate = false;
         self.band_redraw_edited_paragraph = None;
@@ -24216,11 +24503,12 @@ where
             for region in downstream_dirty_regions {
                 self.mark_dirty_rect(region);
             }
+            let top = tail_top.unwrap_or(plan.local_top);
             self.mark_dirty_rect(DirtyRect::new(
                 0.0,
-                self.page_top_y(page) + plan.local_top,
+                self.page_top_y(page) + top,
                 self.page_width,
-                (plan.local_bottom - plan.local_top).max(1.0),
+                (plan.local_bottom - top).max(1.0),
                 page,
             ));
         }
@@ -25809,6 +26097,18 @@ where
         let right = self.page_width - self.margin_right;
         let top = self.margin_top;
         let bottom = self.page_height - self.margin_bottom;
+        // Crop marks extend outwards. Keep text boundaries above and leave
+        // a full stroke plus a device pixel of room for antialiasing.
+        // The host may have advanced to `page` before the layout cursor.
+        if self
+            .active_edit_band_bounds(page)
+            .is_some_and(|(start, end)| {
+                let guard = CROP_MARK_STROKE_WIDTH + 1.0 / self.host.device_pixel_ratio();
+                start > top + guard && end + guard < bottom
+            })
+        {
+            return;
+        }
         let max_x = self.page_width;
         let max_y = self.page_height;
 
@@ -33527,10 +33827,13 @@ where
                         && self.column_index == old.end_column;
                     let new_start_abs = cache_start_y + cache_start_page_offset_y;
                     let stable_start = (new_start_abs - old.start_y).abs() < BAND_EPS;
-                    let shrank_in_place = plan.permits_terminal_shrink
+                    let resized_in_place = plan.permits_terminal_resize
                         && new_height >= 0.0
-                        && new_height < old_height;
-                    (same_height || shrank_in_place) && stable_page && stable_column && stable_start
+                        && (new_height < old_height || self.current_y <= plan.local_bottom);
+                    (same_height || resized_in_place)
+                        && stable_page
+                        && stable_column
+                        && stable_start
                 }
                 // No pre-edit layout to compare against — cannot prove stability,
                 // so escalate to be safe.
@@ -55281,6 +55584,22 @@ where
         next_page: usize,
         displayed_number: Option<usize>,
     ) -> Result<(), JsValue> {
+        let (activated, displayed_number) =
+            self.activate_next_page_backing(next_page, displayed_number)?;
+        if activated {
+            self.clear_current_page_for_render(next_page, displayed_number)?;
+            self.draw_content_crop_marks_for_page(next_page);
+        }
+        Ok(())
+    }
+
+    /// Returns whether the host activated a drawable page and its resolved
+    /// display number. Skipped pages advance without disturbing their pixels.
+    fn activate_next_page_backing(
+        &mut self,
+        next_page: usize,
+        displayed_number: Option<usize>,
+    ) -> Result<(bool, Option<usize>), JsValue> {
         // The next page has neither been cleared nor settled its page
         // borders until `clear_current_page_for_render` says so: a skipped
         // page must not inherit this page's answers.
@@ -55313,13 +55632,12 @@ where
             && self.switch_host_page(|host| {
                 host.advance_page_with_placeholder(page_width, page_height)
             })?;
-        if !skipped_existing && !skipped_placeholder {
+        let activated = !skipped_existing && !skipped_placeholder;
+        if activated {
             self.switch_host_page(|host| host.start_new_page(page_width, page_height, margin_top))?;
             self.invalidate_context_state_tracking();
-            self.clear_current_page_for_render(next_page, displayed_number)?;
-            self.draw_content_crop_marks_for_page(next_page);
         }
-        Ok(())
+        Ok((activated, displayed_number))
     }
 
     /// The page about to start takes the vertical margins of the continuous
@@ -66778,7 +67096,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
-            permits_terminal_shrink: false,
+            permits_terminal_resize: false,
             retain_chrome: false,
             chrome_retained: false,
             page: 1,
@@ -66838,7 +67156,7 @@ mod tests {
             renderer.band_redraw_plan = Some(BandRedrawPlan {
                 pending_table: None,
                 retains_edited_line: false,
-                permits_terminal_shrink: false,
+                permits_terminal_resize: false,
                 retain_chrome: false,
                 chrome_retained: false,
                 page: 1,
@@ -67009,7 +67327,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
-            permits_terminal_shrink: false,
+            permits_terminal_resize: false,
             retain_chrome: false,
             chrome_retained: false,
             page: 2,
@@ -67321,6 +67639,18 @@ mod tests {
         }))
     }
 
+    fn assert_indexed_band_matches_scan(model: &WordDocument, first: usize) {
+        let document = model.document.as_deref().unwrap();
+        let elements = &document.body.as_ref().unwrap().elements;
+        let scanned = top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, first);
+        let indexed = indexed_paragraph_window::<BAND_WINDOW_LEN>(document, model, first).unwrap();
+        assert_eq!(indexed.table_indices, scanned.table_indices);
+        assert_eq!(
+            indexed.paragraphs.map(|p| p.map(std::ptr::from_ref)),
+            scanned.paragraphs.map(|p| p.map(std::ptr::from_ref))
+        );
+    }
+
     #[test]
     fn indexed_paragraph_windows_match_scans_across_tables_and_document_end() {
         let mut doc = doc_with_paragraph_texts(&["line"; 100]);
@@ -67328,17 +67658,8 @@ mod tests {
         elements.insert(1, band_table_with_cell_paragraphs(2));
         elements.insert(98, band_table_with_cell_paragraphs(12));
         let model = WordDocument::from_document(doc);
-        let document = model.document.as_deref().unwrap();
-        let elements = &document.body.as_ref().unwrap().elements;
         for first in 0..=115 {
-            let scanned = top_level_paragraph_window::<BAND_WINDOW_LEN>(elements, first);
-            let indexed =
-                indexed_paragraph_window::<BAND_WINDOW_LEN>(document, &model, first).unwrap();
-            assert_eq!(indexed.table_indices, scanned.table_indices);
-            assert_eq!(
-                indexed.paragraphs.map(|p| p.map(std::ptr::from_ref)),
-                scanned.paragraphs.map(|p| p.map(std::ptr::from_ref))
-            );
+            assert_indexed_band_matches_scan(&model, first);
         }
         let other = doc_with_paragraph_texts(&["other"]);
         assert!(indexed_paragraph_window::<1>(&other, &model, 0).is_none());
@@ -68150,6 +68471,45 @@ mod tests {
     }
 
     #[test]
+    fn forward_delete_keeps_hashes_when_the_last_pair_does_not_join() {
+        let (mut renderer, _) = recording_renderer();
+        let mut model =
+            WordDocument::from_document(doc_with_paragraph_texts(&["one", "two", "three"]));
+        renderer.set_incremental_layout_enabled(true);
+        renderer
+            .render_with_numbering_rc(
+                Rc::clone(model.document.as_ref().unwrap()),
+                &Options::default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (edit, tail) = renderer.deletion_edit_caches(&model, 1, true);
+        assert!(tail.is_some());
+        renderer.drop_document_cache();
+        Rc::make_mut(model.document.as_mut().unwrap())
+            .body
+            .as_mut()
+            .unwrap()
+            .elements[1]
+            .as_paragraph_mut()
+            .unwrap()
+            .runs[0]
+            .text
+            .remove(0);
+        renderer.restore_local_text_edit_cache(edit, &model, 1);
+        let hashes = renderer.body_hashes.borrow();
+        assert!(hashes.len() >= 3 && hashes[0].is_some() && hashes[2].is_some());
+        assert!(hashes[1].is_none());
+        drop(hashes);
+        assert!(renderer.deletion_edit_caches(&model, 0, true).1.is_none());
+        assert!(renderer.deletion_edit_caches(&model, 1, false).1.is_none());
+    }
+
+    #[test]
     fn local_text_edit_rehashes_only_the_changed_body_paragraph() {
         let (mut renderer, _) = recording_renderer();
         let mut model =
@@ -68860,6 +69220,25 @@ mod tests {
         }
         assert_eq!(scans(&renderer), before, "typing must not rescan");
         assert_eq!(renderer.last_document_deleted_runs, Some(false));
+
+        // Each deletion invalidates the edited text but preserves
+        // the unmodified paragraphs' feature and footnote facts.
+        for offset in (11..=20).rev() {
+            edit(
+                &mut renderer,
+                &mut control,
+                &mut model,
+                &mut executor,
+                &mut selection,
+                Box::new(DeleteTextCommand::new(
+                    SelectionRange::collapsed(TextPosition::new(edited, offset)),
+                    DeleteDirection::Backward,
+                )),
+            );
+            assert_eq!(scans(&renderer), before, "Backspace must not rescan");
+            assert_indexed_band_matches_scan(&model, edited.saturating_sub(BAND_WINDOW_BEFORE));
+            assert_eq!(renderer.horizontal_float_wrap_cache.scans, 0);
+        }
 
         // A tracked deletion adds a deleted run to the edited paragraph.
         model.set_revision_session(Some(crate::word_document::RevisionSession {
@@ -79174,7 +79553,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
-            permits_terminal_shrink: false,
+            permits_terminal_resize: false,
             retain_chrome: false,
             chrome_retained: false,
             page: 2,
