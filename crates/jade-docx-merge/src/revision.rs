@@ -8,10 +8,11 @@
 //! (ECMA-376 §17.3.3.7)。`w:t` のままだと本文として読まれてしまう。
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use crate::markup::{children, element_end, open_and_close, tags, tags_from, TagKind};
+use crate::markup::{children, element_end, open_and_close, tags, tags_from, Tag, TagKind};
+use crate::story::{note_key, NoteKey};
 
 /// 変更履歴の作者。実在の人物ではないと分かる名前にする。
 pub const AUTHOR: &str = "ellisii";
@@ -89,10 +90,26 @@ pub struct Carried {
     /// 新旧で同じものを指す `r:id`。
     pub relationships: HashSet<String>,
     /// 脚注と文末脚注のパーツが新旧で同じか。
-    pub notes: bool,
+    pub same_notes: bool,
+    /// 新の側へ写した旧の脚注と、そこでの番号。
+    pub note_ids: HashMap<NoteKey, String>,
 }
 
 impl Carried {
+    /// 旧の側の脚注の参照を、新の側の番号に直したもの。相手が無ければ `None`。
+    pub fn note_reference(&self, xml: &str, tag: &Tag<'_>) -> Option<String> {
+        let raw = &xml[tag.start..tag.end];
+        let key = note_key(xml, tag)?;
+        let Some(id) = self.note_ids.get(&key) else {
+            return self.same_notes.then(|| raw.to_string());
+        };
+        ["\"", "'"].iter().find_map(|quote| {
+            let old = format!("w:id={quote}{}{quote}", key.1);
+            raw.contains(&old)
+                .then(|| raw.replacen(&old, &format!("w:id={quote}{id}{quote}"), 1))
+        })
+    }
+
     fn allows(&self, xml: &str) -> bool {
         let mut rest = xml;
         while let Some(at) = rest.find(" r:") {
@@ -228,7 +245,12 @@ fn deleted_run(run: &str, carried: &Carried) -> Option<String> {
                 continue;
             }
             "w:commentReference" => continue,
-            "w:footnoteReference" | "w:endnoteReference" if !carried.notes => continue,
+            "w:footnoteReference" | "w:endnoteReference" => {
+                match carried.note_reference(run, &tag) {
+                    Some(reference) => out.push_str(&reference),
+                    None => continue,
+                }
+            }
             "w:t" => out.push_str(&renamed(xml, "w:t", "w:delText")),
             "w:instrText" => out.push_str(&renamed(xml, "w:instrText", "w:delInstrText")),
             _ if carried.allows(xml) => out.push_str(&without_references(xml, carried)),
@@ -248,16 +270,15 @@ fn without_references<'a>(xml: &'a str, carried: &Carried) -> Cow<'a, str> {
     let mut out = String::with_capacity(xml.len());
     let mut at = 0usize;
     for tag in tags(xml) {
-        let gone = match tag.name {
-            "w:footnoteReference" | "w:endnoteReference" => !carried.notes,
-            "w:commentReference" | "w:commentRangeStart" | "w:commentRangeEnd" => true,
-            "w:bookmarkStart" | "w:bookmarkEnd" => true,
-            _ => false,
+        let kept = match tag.name {
+            "w:footnoteReference" | "w:endnoteReference" => carried.note_reference(xml, &tag),
+            "w:commentReference" | "w:commentRangeStart" | "w:commentRangeEnd" => None,
+            "w:bookmarkStart" | "w:bookmarkEnd" => None,
+            _ => continue,
         };
-        if gone {
-            out.push_str(&xml[at..tag.start]);
-            at = tag.end;
-        }
+        out.push_str(&xml[at..tag.start]);
+        out.push_str(&kept.unwrap_or_default());
+        at = tag.end;
     }
     out.push_str(&xml[at..]);
     Cow::Owned(out)
@@ -500,7 +521,8 @@ mod tests {
 
         let carried = Carried {
             relationships: ["rId1", "rId2"].map(String::from).into(),
-            notes: true,
+            same_notes: true,
+            ..Carried::default()
         };
         let out = mark_block(xml, Mode::Delete, &mut RevisionIds::default(), &carried);
         for kept in ["</w:hyperlink>", "rId2", "footnoteReference"] {

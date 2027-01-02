@@ -65,6 +65,21 @@ pub fn load_document_bytes(bytes: &[u8], limits: &Limits) -> Result<DocumentIr> 
     Ok(build(paragraphs, limits))
 }
 
+/// 取り出してある XML から読む。`document_xml` は本文の形をしていればよく、
+/// ヘッダーや脚注の中身を `w:body` に包んだものでもよい。
+pub fn load_document_parts(
+    document_xml: &str,
+    numbering_xml: Option<&str>,
+    styles_xml: Option<&str>,
+    limits: &Limits,
+) -> Result<DocumentIr> {
+    let paragraphs =
+        jade_docx_extract::extract_from_xml_parts(document_xml, numbering_xml, styles_xml)
+            .map_err(|e| anyhow!("{}", readable_error(&e.to_string())))?;
+    check_table_depth(&paragraphs)?;
+    Ok(build(paragraphs, limits))
+}
+
 /// 表の入れ子の上限。木は再帰で辿るので、際限なく入れ子にしたファイルは
 /// スタックを使い切る前に断る。
 const MAX_TABLE_DEPTH: usize = 256;
