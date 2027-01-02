@@ -7,10 +7,11 @@
 //! 削除した文字は `w:t` ではなく `w:delText` に入れる決まりになっている
 //! (ECMA-376 §17.3.3.7)。`w:t` のままだと本文として読まれてしまう。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::markup::{children, element_end, open_and_close, tags_from, TagKind};
+use crate::markup::{children, element_end, open_and_close, tags, tags_from, TagKind};
 
 /// 変更履歴の作者。実在の人物ではないと分かる名前にする。
 pub const AUTHOR: &str = "ellisii";
@@ -230,13 +231,65 @@ fn deleted_run(run: &str, carried: &Carried) -> Option<String> {
             "w:footnoteReference" | "w:endnoteReference" if !carried.notes => continue,
             "w:t" => out.push_str(&renamed(xml, "w:t", "w:delText")),
             "w:instrText" => out.push_str(&renamed(xml, "w:instrText", "w:delInstrText")),
-            _ if carried.allows(xml) => out.push_str(xml),
+            _ if carried.allows(xml) => out.push_str(&without_references(xml, carried)),
             _ => continue,
         }
         kept = true;
     }
     out.push_str(&close);
     kept.then_some(out)
+}
+
+/// 図形の中身から、新の側に相手が無いかもしれないものを除く。
+fn without_references<'a>(xml: &'a str, carried: &Carried) -> Cow<'a, str> {
+    if !xml.contains("<w:txbxContent") {
+        return Cow::Borrowed(xml);
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut at = 0usize;
+    for tag in tags(xml) {
+        let gone = match tag.name {
+            "w:footnoteReference" | "w:endnoteReference" => !carried.notes,
+            "w:commentReference" | "w:commentRangeStart" | "w:commentRangeEnd" => true,
+            "w:bookmarkStart" | "w:bookmarkEnd" => true,
+            _ => false,
+        };
+        if gone {
+            out.push_str(&xml[at..tag.start]);
+            at = tag.end;
+        }
+    }
+    out.push_str(&xml[at..]);
+    Cow::Owned(out)
+}
+
+/// 残った段落 (`old` はその旧の姿) から消えたテキストボックスを、消した run に
+/// する。`gone` は `old` の中での、消えたテキストボックスの中身の位置。
+pub fn removed_text_boxes(
+    old: &str,
+    gone: &[usize],
+    ids: &mut RevisionIds,
+    carried: &Carried,
+) -> String {
+    let mut out = String::new();
+    for (run_tag, run) in children(old).filter(|(tag, _)| tag.name == "w:r") {
+        let mut props = "";
+        for (tag, xml) in children(run) {
+            if tag.name == "w:rPr" {
+                props = xml;
+                continue;
+            }
+            let start = run_tag.start + tag.start;
+            let range = start..start + xml.len();
+            if !gone.iter().any(|at| range.contains(at)) {
+                continue;
+            }
+            if let Some(run) = deleted_run(&format!("<w:r>{props}{xml}</w:r>"), carried) {
+                out.push_str(&ids.wrap(Mode::Delete, &run));
+            }
+        }
+    }
+    out
 }
 
 fn renamed(xml: &str, from: &str, to: &str) -> String {
