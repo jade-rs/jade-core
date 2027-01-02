@@ -245,7 +245,12 @@ pub fn escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             // Characters XML 1.0 cannot carry at all.
-            '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' => {}
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {}
             _ => out.push(ch),
         }
     }
@@ -278,5 +283,6 @@ mod tests {
     #[test]
     fn escaping_drops_what_xml_cannot_carry() {
         assert_eq!(escape("a<b>&\u{1}\"'"), "a&lt;b&gt;&amp;&quot;&apos;");
+        assert_eq!(escape("a\u{ffff}b\u{fffe}c\u{fffd}"), "abc\u{fffd}");
     }
 }

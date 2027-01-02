@@ -164,7 +164,7 @@ fn hex_rgb(color: &str) -> Option<[u8; 3]> {
     if color.len() != 6 {
         return None;
     }
-    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&color[range], 16).ok();
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(color.get(range)?, 16).ok();
     Some([channel(0..2)?, channel(2..4)?, channel(4..6)?])
 }
 
