@@ -228,6 +228,17 @@ impl Command for ReplaceInParagraphCommand {
         "insert_text"
     }
 
+    /// Lets a document with comments look for those this takes out in the one
+    /// paragraph, not in all of its XML for each paragraph of a Replace All.
+    fn deleted_text(&self) -> Option<SelectionRange> {
+        // The replacements are last first.
+        let (last, first) = (self.replacements.first()?, self.replacements.last()?);
+        Some(SelectionRange::new(
+            TextPosition::new(self.paragraph, first.start),
+            TextPosition::new(self.paragraph, last.end),
+        ))
+    }
+
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         if !self.replacements.is_empty() {
             let range = Some((self.paragraph, self.paragraph));
@@ -302,7 +313,7 @@ mod tests {
     use crate::commands::snapshot_edit::{RunOnceEditCommand, SnapshotEditCommand};
     use crate::commands::CommandExecutor;
     use crate::headless_api::apply_headless_commands_with_executor_to_document;
-    use crate::word_document::docx_with_body;
+    use crate::word_document::{docx_with_body, AddCommentRequest};
     use futures::executor::block_on;
     use jade_docx_headless_api::HeadlessEditRequest;
 
@@ -455,6 +466,37 @@ mod tests {
             assert!(executor.redo(&mut ctx).expect("redo"));
             assert!(xml_of(ctx.document) == after, "redo");
         }
+    }
+
+    /// The paragraph tells that no comment can go with a replacement in it, so
+    /// each one does not look for comments in the whole document.
+    #[test]
+    fn a_replacement_looks_for_comments_in_its_paragraph() {
+        let mut document = document_of(
+            "<w:p><w:r><w:t>ab ab</w:t></w:r></w:p><w:p><w:r><w:t>cd</w:t></w:r></w:p>",
+        );
+        document
+            .add_comment(AddCommentRequest {
+                start_paragraph: 1,
+                start_offset: 0,
+                end_paragraph: 1,
+                end_offset: 2,
+                text: "note".into(),
+                author: None,
+                initials: None,
+                date: None,
+            })
+            .expect("a comment");
+        let commands = [replace(0, 3, 5, "x"), replace(0, 0, 2, "")];
+        let (command, count) =
+            ReplaceInParagraphCommand::from_leading(&document, &commands, 2).expect("joined");
+        assert_eq!(count, 2);
+        let deleted = command.deleted_text().expect("the text it takes out");
+        assert_eq!(
+            deleted,
+            SelectionRange::new(TextPosition::new(0, 0), TextPosition::new(0, 5))
+        );
+        assert!(!document.deletion_may_take_comments(deleted));
     }
 
     /// Hidden text inside a match is not on the page to be replaced.
