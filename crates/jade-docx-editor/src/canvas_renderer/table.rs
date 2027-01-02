@@ -3788,7 +3788,7 @@ where
             table,
             width,
             &config,
-            &|field| self.resolve_run_field(field),
+            &|run| self.resolve_cell_run(run),
             None,
         )?;
         Ok(TextBoxTablePlan {
@@ -4488,7 +4488,7 @@ where
                         .as_ref()
                         .map(|document| (document, body_element_index)),
                 }),
-                &|field| self.resolve_run_field(field),
+                &|run| self.resolve_cell_run(run),
                 Some(&layout_config),
                 rtl_merged_percentage_grid,
                 windows_frame,
@@ -4505,7 +4505,7 @@ where
                     &column_widths,
                     padding_x,
                     &|paragraph| layout_config.line_height_for(paragraph),
-                    &|field| self.resolve_run_field(field),
+                    &|run| self.resolve_cell_run(run),
                     Some(&layout_config),
                     false,
                 )?
@@ -4853,7 +4853,7 @@ where
                     total_row_count,
                     &mut natural_paragraph_layouts,
                     None,
-                    &|field| self.resolve_run_field(field),
+                    &|run| self.resolve_cell_run(run),
                 )?
             };
 
@@ -5534,7 +5534,7 @@ where
                             total_row_count,
                             &mut natural_layouts,
                             None,
-                            &|field| renderer.resolve_run_field(field),
+                            &|run| renderer.resolve_cell_run(run),
                         )?;
                         replace_prepared_cell_layouts(cells, fresh);
                     }
@@ -5959,7 +5959,7 @@ where
                                         visible_index,
                                         total_row_count,
                                         &mut pending_cells,
-                                        &|field| self.resolve_run_field(field),
+                                        &|run| self.resolve_cell_run(run),
                                     )?;
                                 }
                                 if decision == NoteAreaReserve::MoveReference {
@@ -6010,7 +6010,7 @@ where
                                         visible_index,
                                         total_row_count,
                                         &mut pending_cells,
-                                        &|field| self.resolve_run_field(field),
+                                        &|run| self.resolve_cell_run(run),
                                     )?;
                                 }
                                 continue;
@@ -6335,7 +6335,7 @@ where
                             visible_index,
                             total_row_count,
                             &mut pending_cells,
-                            &|field| self.resolve_run_field(field),
+                            &|run| self.resolve_cell_run(run),
                         )?;
                     }
                 }
@@ -6389,7 +6389,7 @@ where
                                 total_row_count,
                                 &mut natural_paragraph_layouts,
                                 None,
-                                &|field| self.resolve_run_field(field),
+                                &|run| self.resolve_cell_run(run),
                             )?;
                             replace_prepared_cell_layouts(&mut render_cells, fresh);
                         }
@@ -16073,7 +16073,7 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
     default_padding_x: f64,
     line_height_for: &dyn Fn(&Paragraph) -> f64,
     request: Option<AutofitRequest<'_>>,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
     config: Option<&LayoutConfig>,
     fit_merged_percentage_grid_to_words: bool,
     windows_frame: Option<windows_autofit::TableFrame>,
@@ -16978,7 +16978,7 @@ fn table_autofit_cache_signature(
     available_width: f64,
     default_padding_x: f64,
     line_height_for: &dyn Fn(&Paragraph) -> f64,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
 ) -> Option<TableAutofitCacheSignature> {
     table_autofit_cache_signature_from_source(
         AutofitSource::encode(table)?,
@@ -16998,7 +16998,7 @@ fn table_autofit_cache_signature_from_source(
     available_width: f64,
     default_padding_x: f64,
     line_height_for: &dyn Fn(&Paragraph) -> f64,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
 ) -> Option<TableAutofitCacheSignature> {
     let mut bytes = Vec::with_capacity(128 + 8 * column_widths.len());
     // Cached gutter metrics are Windows-specific; switching policy must miss.
@@ -17036,8 +17036,8 @@ fn table_autofit_cache_signature_from_source(
                                 }
                             }
                         }
-                        if let Some(field) = &run.field {
-                            let value = field_value_for(field);
+                        if run.field.is_some() {
+                            let value = field_value_for(run);
                             bytes.push(u8::from(value.is_some()));
                             if let Some(value) = value {
                                 bytes.extend_from_slice(&value.len().to_le_bytes());
@@ -17110,7 +17110,7 @@ fn autofit_content_widths<C: TableAutofitContext>(
     column_widths: &[f64],
     default_padding_x: f64,
     line_height_for: &dyn Fn(&Paragraph) -> f64,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
     config: Option<&LayoutConfig>,
     fit_nested_cell_text: bool,
 ) -> Result<AutofitContentWidths, C::Error> {
@@ -22337,7 +22337,7 @@ fn refresh_prepared_row_text<P: Painter<Error: PainterError>>(
     visible_row_index: usize,
     row_count: usize,
     cells: &mut [PreparedCell],
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
 ) -> Result<f64, JsValue> {
     // Only cells that reference notes can change: lay out just those again.
     // Keep the original paragraphs: the shared metrics and East Asian rules
@@ -22655,7 +22655,7 @@ fn prepare_row_layout<P: Painter<Error: PainterError>>(
     row_count: usize,
     natural_paragraph_layouts: &mut NaturalParagraphLayoutCache,
     cell_filter: Option<&[bool]>,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
 ) -> Result<Vec<PreparedCell>, JsValue> {
     let prepare = |hint, filter: Option<&[bool]>, cache: &mut NaturalParagraphLayoutCache| {
         prepare_row_cells(
@@ -22861,7 +22861,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
     row_count: usize,
     natural_paragraph_layouts: &mut NaturalParagraphLayoutCache,
     cell_filter: Option<&[bool]>,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
 ) -> Result<Vec<PreparedCell>, JsValue> {
     let mut layouts: Vec<PreparedCell> = Vec::new();
     let mut prefetched_border: Option<(TableStyleCellFormat, CellBorderSpec)> = None;
@@ -24705,7 +24705,7 @@ fn measure_windows_nested_autofit<C: TableAutofitContext>(
     table: &Table,
     default_padding_x: f64,
     line_height_for: &dyn Fn(&Paragraph) -> f64,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
     config: Option<&LayoutConfig>,
 ) -> Result<Option<WindowsNestedAutofit>, C::Error> {
     if table_floats(table) || table.bidi_visual || !table.style.contains_key("width") {
@@ -24759,7 +24759,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
     table: &Table,
     available_width: f64,
     config: &LayoutConfig,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
     autofit: Option<&WindowsNestedAutofit>,
 ) -> Result<NestedTableLayout, JsValue> {
     let column_count = compute_column_count(table).max(1);
@@ -25072,7 +25072,7 @@ fn collect_paragraph_text(
     render_changes: bool,
     render_original: bool,
     note_markers: &NoteMarkers,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
     include_inline_math: bool,
 ) -> (String, Vec<StyledRunRange>, Vec<TableNoteAnchor>) {
     let (text, styled_runs, note_anchors, _) = collect_paragraph_text_and_floats(
@@ -25094,7 +25094,7 @@ fn collect_paragraph_text_and_floats(
     render_changes: bool,
     render_original: bool,
     note_markers: &NoteMarkers,
-    field_value_for: &dyn Fn(&RunField) -> Option<String>,
+    field_value_for: &dyn Fn(&Run) -> Option<String>,
     include_inline_math: bool,
     collect_floats: bool,
 ) -> (
@@ -25106,6 +25106,7 @@ fn collect_paragraph_text_and_floats(
     let mut note_anchors = Vec::new();
     let mut text = String::new();
     let mut styled_runs = Vec::new();
+    let mut previous_shown = None;
     let mut floats = CollectedCellFloats::default();
     for (run_index, run) in paragraph.runs.iter().enumerate() {
         // The model numbers every text box's paragraphs, shown or not.
@@ -25125,6 +25126,14 @@ fn collect_paragraph_text_and_floats(
             if hidden {
                 continue;
             }
+        }
+        let previous = previous_shown;
+        if run
+            .properties
+            .as_ref()
+            .is_none_or(|properties| properties.vanish != Some(true))
+        {
+            previous_shown = Some(run_index);
         }
         if collect_floats {
             floats.objects.extend(cell_floating_object(
@@ -25181,14 +25190,20 @@ fn collect_paragraph_text_and_floats(
             continue;
         }
         let marker = note_markers.marker_text_for_run(run);
-        let field_text = run.field.as_ref().and_then(field_value_for);
+        let field_text = run.field.as_ref().and_then(|_| field_value_for(run));
+        // The value shows once across the runs of one saved result.
+        let duplicate = field_text.as_deref().is_some_and(|value| {
+            super::is_duplicate_field_value(&paragraph.runs, previous, run_index, value)
+        });
         if run.text.is_empty()
             && field_text.as_deref().is_none_or(str::is_empty)
             && marker.is_empty()
         {
             continue;
         }
-        if !run.text.is_empty() || field_text.as_deref().is_some_and(|text| !text.is_empty()) {
+        if !duplicate
+            && (!run.text.is_empty() || field_text.as_deref().is_some_and(|text| !text.is_empty()))
+        {
             let start = text.len();
             // As in body paragraphs: a field's result lives in `run.text`
             // once authored or brought up to date, and a resolved value
@@ -28611,7 +28626,7 @@ mod tests {
                 true,
                 false,
                 &NoteMarkers::default(),
-                &|field| renderer.resolve_run_field(field),
+                &|run| renderer.resolve_cell_run(run),
                 false,
             );
             assert_eq!(text, expected);
@@ -28635,7 +28650,7 @@ mod tests {
             true,
             false,
             &NoteMarkers::default(),
-            &|field| renderer.resolve_run_field(field),
+            &|run| renderer.resolve_cell_run(run),
             false,
         );
         assert_eq!(text, "editable");
@@ -28653,7 +28668,7 @@ mod tests {
             true,
             false,
             &NoteMarkers::default(),
-            &|field| renderer.resolve_run_field(field),
+            &|run| renderer.resolve_cell_run(run),
             false,
         );
         assert_eq!(text, "8");
@@ -28690,7 +28705,7 @@ mod tests {
                     cache: &cache,
                     body: None,
                 }),
-                &|field| renderer.resolve_run_field(field),
+                &|run| renderer.resolve_cell_run(run),
                 None,
                 false,
                 None,

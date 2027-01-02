@@ -80,6 +80,109 @@ fn a_justified_line_ending_in_a_manual_break_is_spread_unless_the_document_says_
     assert!(spread > kept + 100.0, "spread {spread} vs kept {kept}");
 }
 
+/// A date put in with its result holds it as text. Broken or typed into, each
+/// piece showed the whole date again, and the typed character not at all.
+#[test]
+fn an_inserted_date_shows_its_text_once_when_broken_or_typed_into() {
+    use crate::headless_api::apply_headless_commands_to_document;
+    use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
+    let cell = r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+    for body in ["<w:p/>", cell] {
+        for time in [false, true] {
+            let mut word_doc =
+                futures::executor::block_on(crate::word_document::WordDocument::load(
+                    &super::section_tests::build_docx_with_body(body),
+                    &Options::default(),
+                ))
+                .expect("load");
+            let commands = vec![
+                HeadlessCommand::InsertDateTimeField {
+                    start_paragraph: 0,
+                    start_offset: 0,
+                    end_paragraph: 0,
+                    end_offset: 0,
+                    time,
+                    format: "yyyy/MM/dd".into(),
+                    cached_text: "2026/01/09".into(),
+                },
+                HeadlessCommand::InsertText {
+                    paragraph: 0,
+                    offset: 9,
+                    text: "x".into(),
+                },
+                HeadlessCommand::InsertParagraphBreak {
+                    paragraph: 0,
+                    offset: 6,
+                    count: 1,
+                },
+            ];
+            apply_headless_commands_to_document(&mut word_doc, &HeadlessEditRequest { commands })
+                .expect("edit");
+            let document = word_doc
+                .document
+                .as_ref()
+                .expect("document")
+                .as_ref()
+                .clone();
+            let shown: String = ops(&document)
+                .iter()
+                .filter_map(|op| match op {
+                    Op::FillText(text, ..) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let shown = shown.replace('↵', "");
+            assert_eq!(shown, "2026/01/0x9", "time {time} in {body}");
+        }
+    }
+}
+
+/// One result saved in two runs shows once, in a cell as in the body: the
+/// clock's date over both, or each run's piece without a clock.
+#[test]
+fn a_saved_field_result_in_two_runs_shows_once() {
+    let paragraph = r#"<w:p><w:fldSimple w:instr=" DATE \@ &quot;yyyy/MM/dd&quot; "><w:r><w:t>2026/</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>01/09</w:t></w:r></w:fldSimple></w:p>"#;
+    let cell = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>{paragraph}</w:tc></w:tr></w:tbl><w:p/>"#
+    );
+    for body in [paragraph, &cell] {
+        let word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+            &super::section_tests::build_docx_with_body(body),
+            &Options::default(),
+        ))
+        .expect("load");
+        for clock in [false, true] {
+            let mut renderer = recording_renderer();
+            if clock {
+                renderer.set_current_datetime(Some(FieldDateTime {
+                    year: 2031,
+                    month: 5,
+                    day: 30,
+                    hour: 9,
+                    minute: 5,
+                    second: 0,
+                    weekday: 5,
+                }));
+            }
+            let document = word_doc.document.as_ref().expect("document");
+            renderer.render(document, &Options::default()).unwrap();
+            let shown: String = renderer
+                .host
+                .painter()
+                .inner()
+                .ops()
+                .iter()
+                .filter_map(|op| match op {
+                    Op::FillText(text, ..) => Some(text.replace('↵', "")),
+                    _ => None,
+                })
+                .collect();
+            let wanted = if clock { "2031/05/30" } else { "2026/01/09" };
+            assert_eq!(shown, wanted, "{body}");
+        }
+    }
+}
+
 /// Word for Mac 16.118 does the same in a table cell.
 #[test]
 fn a_justified_cell_line_ending_in_a_manual_break_is_spread() {

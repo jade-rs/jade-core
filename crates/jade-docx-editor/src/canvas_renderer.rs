@@ -29843,7 +29843,12 @@ where
                     None
                 };
                 if let Some(value) = value.or_else(|| self.resolve_run(run)) {
-                    if !is_duplicate_field_value(&paragraph.runs, previous_visible_run, run_index) {
+                    if !is_duplicate_field_value(
+                        &paragraph.runs,
+                        previous_visible_run,
+                        run_index,
+                        &value,
+                    ) {
                         segment.push_str(&value);
                         if let (Some(lengths), Some(id)) =
                             (self.rendered_field_lengths.as_ref(), run.node_id)
@@ -46784,6 +46789,7 @@ where
                         &paragraph.runs,
                         run_index.checked_sub(1),
                         run_index,
+                        &value,
                     ) {
                         text.push_str(&value);
                     }
@@ -56067,6 +56073,7 @@ where
                                     &paragraph.runs,
                                     run_index.checked_sub(1),
                                     run_index,
+                                    &value,
                                 ) {
                                     0
                                 } else {
@@ -60718,10 +60725,23 @@ where
         {
             return None;
         }
+        self.resolve_cell_run(run)
+    }
+
+    /// [`Self::resolve_run`] for a run in a table cell.
+    fn resolve_cell_run(&self, run: &Run) -> Option<String> {
+        let field = run.field.as_ref()?;
         // A field put in with its result (a date, a citation) holds it as the
-        // run's text, which typing and deleting inside it change; the result
-        // it was given stays behind. One read from a file has no text here.
-        if matches!(field.kind, RunFieldKind::Unsupported { .. }) && !run.text.is_empty() {
+        // run's text, which typing and deleting inside it change, and a break
+        // splits; the result it was given, or the clock, would show whole in
+        // each piece. One read from a file has no text here.
+        if matches!(
+            field.kind.base_kind(),
+            RunFieldKind::Unsupported { .. }
+                | RunFieldKind::Date { .. }
+                | RunFieldKind::Time { .. }
+        ) && !run.text.is_empty()
+        {
             return None;
         }
         self.resolve_run_field(field)
@@ -64609,8 +64629,14 @@ fn hf_story_is_page_independent(elements: &[BodyElement]) -> bool {
 /// result runs of the same source field. Numbered REF values are stored per run,
 /// including cached fragments, so each run paints its own part of the label. A
 /// field Jade does not evaluate, such as INDEX, shows its saved result, whose
-/// pieces are per run too.
-fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: usize) -> bool {
+/// pieces are per run too. So are those of any other field that shows `value`,
+/// its saved result, for want of a live one (a date without a clock).
+fn is_duplicate_field_value(
+    runs: &[Run],
+    previous_index: Option<usize>,
+    index: usize,
+    value: &str,
+) -> bool {
     let Some(previous) = previous_index
         .and_then(|previous| runs.get(previous))
         .and_then(|run| run.field.as_ref())
@@ -64620,7 +64646,11 @@ fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: 
     runs.get(index)
         .and_then(|run| run.field.as_ref())
         .is_some_and(|field| {
+            let saved_piece = field.cached_text.as_deref() == Some(value)
+                && field.resolved_value.as_deref() != Some(value)
+                && !field.kind.is_page_counter();
             field.source_field_id.is_some()
+                && !saved_piece
                 && !matches!(
                     field.kind.base_kind(),
                     RunFieldKind::Ref {
@@ -82613,11 +82643,10 @@ mod tests {
             },
         )
         .expect("edited");
-        assert_eq!(
-            count(model.document.as_ref().unwrap()),
-            1,
-            "commented inside"
-        );
+        // Put in with its result, it shows that result, not the clock's.
+        let painted = painted_document_text(model.document.as_ref().unwrap());
+        assert_eq!(painted.matches("2026/11/02").count(), 1, "{painted}");
+        assert_eq!(painted.matches(date).count(), 0, "{painted}");
         let reloaded = futures::executor::block_on(WordDocument::load(
             &model.export_docx().expect("export"),
             &Options::default(),
