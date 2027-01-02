@@ -15,7 +15,7 @@ fn rgb(hex: Option<&str>, fallback: [u8; 3]) -> [u8; 3] {
     let Some(hex) = hex.map(|hex| hex.trim_start_matches('#')) else {
         return fallback;
     };
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return fallback;
     }
     let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();

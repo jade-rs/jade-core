@@ -1595,7 +1595,7 @@ impl OdtReader {
                             .attr("table:number-columns-spanned")
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(1)
-                            .max(1);
+                            .clamp(1, 1_000);
                         let rows_spanned = cell
                             .attr("table:number-rows-spanned")
                             .and_then(|s| s.parse::<usize>().ok())

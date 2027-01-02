@@ -336,7 +336,7 @@ fn parse_chart(xml: &str, package: Option<(&jade_opc::OpcPackage, &str)>) -> Res
             // series' name when there is just one, as PowerPoint shows it.
             title_element
                 .filter(|_| !auto_title_deleted && series.len() == 1)
-                .and(series[0].name.clone())
+                .and_then(|_| series[0].name.clone())
         });
     let axes: Vec<ChartAxis> = plot
         .map(|area| {
@@ -689,4 +689,18 @@ fn cached_points(container: &XmlElement) -> Vec<Option<String>> {
         }
     }
     points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_automatic_title_without_a_series_is_none() {
+        let chart = parse_chart_xml(
+            r#"<c:chartSpace xmlns:c="c"><c:chart><c:title/><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>"#,
+        )
+        .unwrap();
+        assert_eq!(chart.title, None);
+    }
 }

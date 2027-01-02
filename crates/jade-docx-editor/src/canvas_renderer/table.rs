@@ -21833,7 +21833,7 @@ fn border_conflict_weight(spec: &CellBorderSpec) -> u32 {
 /// brightness passes: R+B+2G, then B+2G, then G. Lower values win.
 fn border_color_brightness(color: &str) -> Option<(u16, u16, u16)> {
     let hex = color.trim().strip_prefix('#').unwrap_or(color.trim());
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let red = u16::from_str_radix(&hex[0..2], 16).ok()?;

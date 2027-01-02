@@ -465,7 +465,7 @@ fn drawing_color(node: &Node) -> Option<DrawingColor> {
         )
     })?;
     let hex = |value: &str| -> Option<[u8; 3]> {
-        if value.len() != 6 {
+        if value.len() != 6 || !value.is_ascii() {
             return None;
         }
         Some([

@@ -88,6 +88,12 @@ pub(crate) struct ParsedSheet {
     pub(crate) around: Option<String>,
 }
 
+/// A row height or column width. `NaN` and the infinities parse as numbers
+/// but are no size.
+pub(crate) fn parse_size(value: &str) -> Option<f32> {
+    value.parse().ok().filter(|size: &f32| size.is_finite())
+}
+
 /// [`parse_sheet_with_relationships`], also saying whether the part's rows
 /// and cells were already in order, which a writer patching it can use.
 pub(crate) fn parse_sheet_noting_order(
@@ -341,10 +347,10 @@ fn parse_sheet_rows(
                     b"sheetFormatPr" => {
                         sheet.default_column_width_chars =
                             attribute_value(element, b"defaultColWidth")?
-                                .and_then(|value| value.parse().ok());
+                                .and_then(|value| parse_size(&value));
                         sheet.default_row_height_points =
                             attribute_value(element, b"defaultRowHeight")?
-                                .and_then(|value| value.parse().ok());
+                                .and_then(|value| parse_size(&value));
                         sheet.default_row_custom_height =
                             attribute_value(element, b"customHeight")?
                                 .is_some_and(|value| value != "0" && value != "false");
@@ -1078,7 +1084,7 @@ fn parse_column(element: &BytesStart<'_>) -> Result<Option<ColumnSpan>> {
                     .ok()
                     .map(|index| index.saturating_sub(1))
             }
-            b"width" => width_chars = value.parse().ok(),
+            b"width" => width_chars = parse_size(&value),
             b"customWidth" => custom_width = value != "0" && value != "false",
             b"hidden" => hidden = value != "0" && value != "false",
             b"style" => style_index = value.parse().ok(),
@@ -1127,7 +1133,7 @@ fn parse_row(element: &BytesStart<'_>, fallback_index: u32, sheet: &Sheet) -> Re
                     .ok()
                     .map(|index| index.saturating_sub(1))
             }
-            b"ht" => height_points = value.parse().ok(),
+            b"ht" => height_points = parse_size(&value),
             b"customHeight" => custom_height = value != "0" && value != "false",
             b"customFormat" => custom_format = value != "0" && value != "false",
             b"hidden" => hidden = value != "0" && value != "false",
@@ -1192,6 +1198,14 @@ fn decoded_reference(reference: &quick_xml::events::BytesRef<'_>) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_size_is_a_finite_number() {
+        assert_eq!(super::parse_size("18.75"), Some(18.75));
+        for value in ["NaN", "inf", "-infinity", "1e999", "", "あ"] {
+            assert_eq!(super::parse_size(value), None, "{value}");
+        }
+    }
+
     #[test]
     fn formula_sources_share_only_proven_legacy_array_text() {
         use super::*;
