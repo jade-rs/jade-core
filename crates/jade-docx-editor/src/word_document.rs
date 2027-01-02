@@ -39393,8 +39393,10 @@ impl WordDocument {
                             None => vec![(offset, false)],
                         };
                     for (anchor, separated) in anchors {
+                        // A floating one where the range begins inside the
+                        // text stays, as it does when nothing records.
                         if (separated || layout.kind == RunImageKind::Floating)
-                            && from <= anchor
+                            && (from < anchor || from == 0)
                             && anchor < to
                             && !self.protects_run(paragraph_index, run_index)
                         {

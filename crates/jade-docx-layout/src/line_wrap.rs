@@ -426,9 +426,13 @@ pub struct ParagraphStyle {
     pub automatic_note_separator_offset: Option<usize>,
     /// Windows' balanced cell for an explicitly matched proportional run.
     pub windows_note_separator_uses_font_average: bool,
+    /// In headers and footers the recorded Windows counter spaces use
+    /// the requested script slots to select a balanced advance.
+    pub windows_page_counter_spaces: bool,
     /// Logical UTF-8 offsets of authored ASCII spaces after inline note marks,
-    /// and of those Word for Mac balances although no East Asian neighbour
-    /// asks for it: a paragraph's first character and spaces beside a field.
+    /// and spaces balanced without an East Asian neighbour. Mac includes
+    /// paragraph starts and field edges. Windows includes spaces beside
+    /// live page counters in headers and footers.
     pub inline_note_separator_offsets: Vec<usize>,
     /// Ordered field-result ranges. Word 97 line breaking before mode 15
     /// suppresses automatic spacing on both sides. The Windows printer
@@ -628,6 +632,7 @@ impl Default for ParagraphStyle {
             oracle_advance_px_by_text_offset: None,
             automatic_note_separator_offset: None,
             windows_note_separator_uses_font_average: false,
+            windows_page_counter_spaces: false,
             inline_note_separator_offsets: Vec::new(),
             unspaced_field_results: Vec::new(),
             windows_print_boundaries: Vec::new(),
@@ -2633,17 +2638,14 @@ fn unspaced_windows_advance(
     })
 }
 
+// U+0020 at an automatic note separator or a recorded field/marker boundary.
 #[inline]
-fn automatic_note_separator_width_px(
-    grapheme: &str,
+fn marked_space_width_px(
     paragraph_style: Option<&ParagraphStyle>,
     text_offset: Option<usize>,
     font_descriptor: &str,
     style: &ResolvedRunStyle,
 ) -> Option<f64> {
-    if grapheme != " " {
-        return None;
-    }
     let paragraph = paragraph_style?;
     let offset = text_offset?;
     if paragraph.automatic_note_separator_offset != Some(offset)
@@ -2669,6 +2671,15 @@ fn automatic_note_separator_width_px(
             false,
         ) {
             return Some(2.0 * metrics.trailing_gap_px(false));
+        }
+    }
+    // Word for Windows uses the average Latin cell when both script
+    // slots request the same face. Separate slots keep the half em.
+    if paragraph.windows_page_counter_spaces && !style.has_distinct_requested_east_asia_font() {
+        if let Some(average) =
+            crate::line_metrics::word_windows_average_character_width_px(font_descriptor)
+        {
+            return Some(average);
         }
     }
     Some(half_em)
@@ -3388,8 +3399,14 @@ fn compute_grapheme_advance_for_grid<const SNAP_TO_GRID: bool>(
                     .is_some()
                 || font_descriptor
                     .and_then(crate::line_metrics::word_latin_font_line_height_pt)
-                    .is_some()))
-    {
+                    .is_some()
+                // BIZ UDPGothic has measured proportional digits and symbols.
+                // Fallback widening would add 23% again to the font's pitch.
+                || font_descriptor
+                    .and_then(crate::line_metrics::split_font_descriptor)
+                    .is_some_and(|(_, family)| {
+                        matches!(family.trim_matches(['\'', '"']), "BIZ UDPGothic" | "BIZ UDPゴシック")
+                    }))) {
         0.0
     } else {
         paragraph_style
@@ -6058,6 +6075,10 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
             && paragraph_style.is_some_and(|paragraph| {
                 paragraph.word_platform == crate::line_metrics::WordLayoutPlatform::Mac
             });
+        // Check offsets only while measuring a space. The ordinary width
+        // determines Mac tracking even when a marker overrides the advance.
+        let width =
+            marked_space_width_px(paragraph_style, text_offset, font_descriptor, style).or(width);
         (width, extra_spacing * if twice { 2.0 } else { 1.0 })
     } else {
         (None, extra_spacing)
@@ -6085,15 +6106,7 @@ fn compute_text_advance_step_with_descriptor<'a, C: LineWrapContext>(
         },
         style,
         monospace_cell,
-        automatic_note_separator_width_px(
-            grapheme,
-            paragraph_style,
-            text_offset,
-            font_descriptor,
-            style,
-        )
-        .or(space_width)
-        .or(requested_ascii_measure),
+        space_width.or(requested_ascii_measure),
     );
     if let (Some(paragraph), Some(offset)) = (paragraph_style, text_offset) {
         if !paragraph.unspaced_field_results.is_empty()
@@ -26777,6 +26790,11 @@ mod tests {
                 vec![3, 5],
                 3.0,
             ),
+            (
+                crate::line_metrics::WordLayoutPlatform::Windows,
+                vec![3, 5],
+                3.0,
+            ),
         ] {
             let paragraph = ParagraphStyle {
                 word_platform: platform,
@@ -43986,6 +44004,50 @@ mod tests {
                 .map(|segment| segment.text.as_str()),
             Some("1234")
         );
+    }
+
+    #[test]
+    fn windows_balanced_biz_udp_gothic_keeps_measured_digit_and_slash_widths() {
+        let paragraph = ParagraphStyle {
+            word_platform: crate::line_metrics::WordLayoutPlatform::Windows,
+            enable_line_break_rules: true,
+            east_asian_rules: EastAsianLineBreakingRules {
+                balance_single_byte_double_byte_width: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // The proportional face supplies both pitches. Fallback scaling
+        // would increase the digit from 55 to 68 printer dots at 10.5 pt.
+        for (text, units) in [("1", 1290.0), ("/", 1024.0)] {
+            let width = units * 14.0 / 2048.0;
+            let measure = |descriptor| {
+                compute_grapheme_advance(GraphemeAdvanceContext {
+                    paragraph_style: Some(&paragraph),
+                    grapheme: text,
+                    script: ScriptCategory::Latin,
+                    measured_glyph_width: width,
+                    measured_width_is_oracle: false,
+                    font_descriptor: Some(descriptor),
+                    text_scale_x: 1.0,
+                    extra_spacing: 0.0,
+                    kerning_adjustment: 0.0,
+                    is_line_start: false,
+                    prev_prev_grapheme: None,
+                    prev_grapheme: Some(" "),
+                    next_grapheme: Some(" "),
+                    prev_glyph_width: Some(7.0),
+                    snap_cell_width: None,
+                    snap_to_grid: false,
+                    prev_auto_space: None,
+                    run_letter_spacing: 0.0,
+                })
+            };
+            for face in ["10.5pt BIZ UDPGothic", "10.5pt 'BIZ UDPゴシック', serif"] {
+                assert_eq!(measure(face).total_advance, width);
+            }
+            assert!(measure("10.5pt Unknown").balance_extra > 0.0);
+        }
     }
 
     #[test]
