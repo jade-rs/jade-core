@@ -19,7 +19,11 @@ pub enum Node {
 }
 
 fn local(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
+    // Names are a few bytes long: too short for a substring search to pay.
+    match name.bytes().rposition(|byte| byte == b':') {
+        Some(colon) => &name[colon + 1..],
+        None => name,
+    }
 }
 
 impl Element {
@@ -147,14 +151,11 @@ pub fn parse(xml: &str) -> Result<Element, String> {
                 }
             }
             Ok(Event::Text(text)) => {
-                let decoded = text
-                    .decode()
-                    .map(|text| text.into_owned())
-                    .unwrap_or_default();
-                let text = quick_xml::escape::unescape(&decoded)
-                    .map(|text| text.into_owned())
-                    .unwrap_or(decoded);
-                push_text(&mut stack, &text);
+                let decoded = text.decode().unwrap_or_default();
+                match quick_xml::escape::unescape(&decoded) {
+                    Ok(text) => push_text(&mut stack, &text),
+                    Err(_) => push_text(&mut stack, &decoded),
+                }
             }
             Ok(Event::CData(data)) => {
                 let text = String::from_utf8_lossy(&data).into_owned();
@@ -218,10 +219,11 @@ fn element_of(start: &quick_xml::events::BytesStart<'_>) -> Element {
         .flatten()
         .map(|attribute| {
             let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
-            let raw = String::from_utf8_lossy(&attribute.value).into_owned();
-            let value = quick_xml::escape::unescape(&raw)
-                .map(|value| value.into_owned())
-                .unwrap_or(raw);
+            let raw = String::from_utf8_lossy(&attribute.value);
+            let value = match quick_xml::escape::unescape(&raw) {
+                Ok(value) => value.into_owned(),
+                Err(_) => raw.into_owned(),
+            };
             (key, value)
         })
         .collect();

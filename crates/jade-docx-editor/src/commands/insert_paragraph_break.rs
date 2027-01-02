@@ -501,6 +501,12 @@ pub(crate) fn apply_next_style_from(
     document.remove_paragraph_run_properties(paragraph_index, CHARACTER_FORMATTING_TAGS);
     document.apply_run_font_defaults_at(paragraph_index);
     sync_paragraph_style_xml(document, paragraph_index, Some(next_style.as_str()));
+    // The mark is copied with the source's `w:pPr`. Its font sets the height
+    // of the new, empty line, so it has to go like the runs' formatting.
+    super::paragraph_property_sync::sync_paragraph_mark_run_properties_xml(
+        document,
+        paragraph_index,
+    );
     if tracked_numbering {
         sync_paragraph_numbering_xml(document, paragraph_index, Some(NUMBERING_OFF), None);
     }

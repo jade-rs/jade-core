@@ -199,7 +199,11 @@ fn apply_settings(blocks: &mut [BlockChange], options: &CompareOptions) {
                 if change.kind != ChangeKind::Changed {
                     continue;
                 }
-                change.segments = resegment(&change.segments, options);
+                // An automatic number is not text of the paragraph: one that only
+                // moved to another number did not change.
+                change.segments = resegment(&change.body_segments(), options);
+                change.old_text.clone_from(&change.old_body_text);
+                change.new_text.clone_from(&change.new_body_text);
                 if change
                     .segments
                     .iter()
@@ -242,6 +246,10 @@ fn count(blocks: &[BlockChange], summary: &mut CompareSummary) {
                     match row.kind {
                         ChangeKind::Added => summary.insertions += 1,
                         ChangeKind::Removed => summary.deletions += 1,
+                        _ if row.cells_differ() => {
+                            summary.insertions += 1;
+                            summary.deletions += 1;
+                        }
                         _ => {
                             for cell in &row.cells {
                                 count(&cell.blocks, summary);
@@ -348,6 +356,7 @@ pub fn compare_documents(
         jade_docx_diff::load_document_bytes(revised, &limits).map_err(|error| error.to_string())?;
     let mut diff =
         jade_docx_diff::diff_documents("original", "revised", &old, &new, &DiffOptions::default());
+    jade_docx_diff::split_moves(&mut diff.blocks);
     apply_settings(&mut diff.blocks, options);
     let mut summary = CompareSummary::default();
     count(&diff.blocks, &mut summary);
@@ -510,6 +519,104 @@ mod tests {
     #[test]
     fn japanese_is_compared_a_character_at_a_time() {
         assert_eq!(tokens("契約 is fine"), ["契", "約", " ", "is", " ", "fine"]);
+    }
+
+    fn docx(body: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, xml) in [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_string()),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#.to_string()),
+            ("word/document.xml", format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#)),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn document_xml(package: Vec<u8>) -> String {
+        use std::io::{Cursor, Read};
+        let mut xml = String::new();
+        zip::ZipArchive::new(Cursor::new(package))
+            .unwrap()
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        xml
+    }
+
+    /// Word marks a paragraph that only moved: gone from one place, new in
+    /// the other.
+    #[test]
+    fn a_moved_paragraph_is_marked_and_counted() {
+        let paragraphs = |texts: &[&str]| {
+            let body: String = texts
+                .iter()
+                .map(|text| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"))
+                .collect();
+            docx(&body)
+        };
+        let old = paragraphs(&["first clause", "second clause", "third clause"]);
+        let new = paragraphs(&["second clause", "third clause", "first clause"]);
+        let (merged, summary) = compare_documents(
+            &old,
+            &new,
+            &CompareOptions::new("A"),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!((summary.insertions, summary.deletions), (1, 1));
+        let xml = document_xml(merged);
+        assert!(xml.contains("<w:delText>first clause"), "{xml}");
+        assert!(xml.contains("<w:t>first clause"), "{xml}");
+    }
+
+    /// The changes inside a text box are marked there, and are still there
+    /// when a formatting difference has the result written again.
+    #[test]
+    fn changes_inside_a_text_box_are_marked() {
+        let body = |boxed: &str, props: &str| {
+            docx(&format!(
+                concat!(
+                    "<w:p><w:r><w:t>Host paragraph</w:t></w:r><w:r><w:drawing>",
+                    r#"<wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">"#,
+                    r#"<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH>"#,
+                    r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="2286000" cy="457200"/><wp:wrapNone/>"#,
+                    r#"<wp:docPr id="1" name="Box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+                    r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2286000" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>"#,
+                    "<wps:txbx><w:txbxContent><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>",
+                    "</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>",
+                    "<w:p><w:r>{}<w:t>Body paragraph</w:t></w:r></w:p>",
+                ),
+                boxed, props
+            ))
+        };
+        let old = body("The term is one year", "");
+        for props in ["", "<w:rPr><w:b/></w:rPr>"] {
+            let new = body("The term is two years", props);
+            let (merged, summary) = compare_documents(
+                &old,
+                &new,
+                &CompareOptions::new("A"),
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+            assert_eq!(summary.formatting > 0, !props.is_empty());
+            assert!(summary.insertions > 0 && summary.deletions > 0);
+            let xml = document_xml(merged);
+            let start = xml.find("<w:txbxContent").unwrap();
+            let content = &xml[start..xml.find("</w:txbxContent>").unwrap()];
+            assert!(
+                content.contains("<w:ins ") && content.contains("two"),
+                "{xml}"
+            );
+            assert!(
+                content.contains("<w:del ") && content.contains("one"),
+                "{xml}"
+            );
+        }
     }
 
     #[test]

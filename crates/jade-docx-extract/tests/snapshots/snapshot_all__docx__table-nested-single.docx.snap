@@ -14,6 +14,21 @@ expression: paragraphs
   in_textbox: false
   in_shape: false
   para_id: 1E1B2383
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: true
+  table_path:
+    - table: 0
+      row: 0
+      cell: 0
+    - table: 0
+      row: 0
+      cell: 0
+  in_textbox: false
+  in_shape: false
+  para_id: 0D9459B4
 - text: "\n"
   numbering_text: ""
   accepted_text: "\n"
@@ -26,3 +41,11 @@ expression: paragraphs
   in_textbox: false
   in_shape: false
   para_id: "28E51435"
+- text: ""
+  numbering_text: ""
+  accepted_text: ""
+  accepted_numbering_text: ""
+  in_table: false
+  in_textbox: false
+  in_shape: false
+  para_id: 2A879C76

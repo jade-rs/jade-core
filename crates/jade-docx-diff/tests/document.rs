@@ -414,3 +414,47 @@ fn super_docx(document_xml: &str, numbering_xml: &str) -> Vec<u8> {
     }
     buffer
 }
+
+/// 差分のブロックや行を "=1" "-2" "+3" のような印の並びに潰す。
+fn mark(kind: ChangeKind, old: Option<usize>, new: Option<usize>) -> String {
+    let sign = match kind {
+        ChangeKind::Added => "+",
+        ChangeKind::Removed => "-",
+        ChangeKind::Changed => "~",
+        _ => "=",
+    };
+    format!("{sign}{}", new.or(old).unwrap_or_default())
+}
+
+#[test]
+fn removed_rows_stay_where_they_were() {
+    let old = table(&[&["品目A", "10"], &["品目B", "20"], &["備考欄", "なし"]]);
+    let new = table(&[&["品目A", "10"], &["備考欄", "なし"]]);
+    let diff = compare(&old, &new);
+    let rows = match &diff.blocks[0] {
+        jade_docx_diff::BlockChange::Table(table) => table
+            .rows
+            .iter()
+            .map(|row| mark(row.kind, row.old_index, row.new_index))
+            .collect::<Vec<_>>(),
+        other => panic!("表ではない: {other:?}"),
+    };
+    assert_eq!(rows, ["=1", "-2", "=2"]);
+}
+
+#[test]
+fn a_table_is_listed_between_the_paragraphs_around_it() {
+    let body = format!(
+        "{}{}{}",
+        para("前", None),
+        table(&[&["中"]]),
+        para("後", None)
+    );
+    let diff = compare(&body, &body);
+    let kinds: Vec<_> = diff
+        .blocks
+        .iter()
+        .map(|block| matches!(block, jade_docx_diff::BlockChange::Table(_)))
+        .collect();
+    assert_eq!(kinds, [false, true, false]);
+}

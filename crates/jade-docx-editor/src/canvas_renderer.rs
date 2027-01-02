@@ -35,12 +35,12 @@ use jade_docx_layout::line_metrics::resolve_line_height_points;
 use jade_docx_layout::line_metrics::{
     apply_word_east_asian_font_line_height, apply_word_font_proportional_line_height,
     collapsed_spacing_before, doc_grid_has_active_char_grid, doc_grid_has_active_line_grid,
-    resolve_line_height_points_with_default_multiplier, resolve_paragraph_snap_to_grid,
-    resolve_widow_orphan_decision, run_font_slots, word_east_asian_fe_font_size_floor,
-    word_east_asian_font_line_box_applies, word_empty_paragraph_line_height_pt,
-    word_font_lines_affect_line_height, word_grid_line_centres_text,
-    word_paragraph_between_border_extent_pt, word_paragraph_border_extent_pt,
-    word_paragraphs_share_border_box, word_run_border_extent_pt,
+    line_sizing_text, resolve_line_height_points_with_default_multiplier,
+    resolve_paragraph_snap_to_grid, resolve_widow_orphan_decision, run_font_slots,
+    word_east_asian_fe_font_size_floor, word_east_asian_font_line_box_applies,
+    word_empty_paragraph_line_height_pt, word_font_lines_affect_line_height,
+    word_grid_line_centres_text, word_paragraph_between_border_extent_pt,
+    word_paragraph_border_extent_pt, word_paragraphs_share_border_box, word_run_border_extent_pt,
     word_sizes_east_asian_lines_from_faces, word_tallest_single_line_height_pt,
     WidowOrphanDecision, WordRunFaces,
 };
@@ -579,6 +579,8 @@ where
     }
 }
 
+#[cfg(test)]
+mod added_styles_tests;
 #[cfg(test)]
 mod advance_field_tests;
 mod art_borders;
@@ -5486,6 +5488,17 @@ struct ParagraphRenderCache {
     edit_passes: Vec<(usize, u64)>,
 }
 
+// Repeated edits often leave the last seek point at the dirty paragraph.
+// Avoid splitting the tree (and allocating its right spine) for an empty suffix.
+fn discard_after<T>(cache: &mut BTreeMap<usize, T>, anchor: usize) {
+    if cache
+        .last_key_value()
+        .is_some_and(|(&last, _)| last > anchor)
+    {
+        cache.split_off(&(anchor + 1));
+    }
+}
+
 impl ParagraphRenderCache {
     /// Starts a render pass; `dirty_from` is the first paragraph an edit
     /// invalidated, if the pass follows one. Only a pass showing formatting
@@ -5708,11 +5721,9 @@ impl ParagraphRenderCache {
     }
 
     fn invalidate_from(&mut self, paragraph_index: usize) {
-        if paragraph_index < self.entries.len() {
-            for slot in &mut self.entries[paragraph_index..] {
-                *slot = None;
-            }
-        }
+        // Insertion grows the vector on demand. Keeping empty trailing slots
+        // would make every subsequent invalidation walk the same suffix.
+        self.entries.truncate(paragraph_index);
     }
 
     /// Drops cached entries whose start page falls outside the inclusive
@@ -6010,10 +6021,11 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
     }
 }
 
-/// Whether `run` prints characters that size its line: its own text, or a page
-/// counter's digits, which its text holds only once the field has been updated.
+/// Whether `run` prints characters that size its line: its own text or its
+/// field's result, or a page counter's digits, which its text holds only once
+/// the field has been updated.
 fn run_sizes_line(run: &Run) -> bool {
-    !run.text.is_empty() || jade_docx_layout::line_metrics::page_counter(run)
+    !line_sizing_text(run).is_empty() || jade_docx_layout::line_metrics::page_counter(run)
 }
 
 /// Whether nothing gives `paragraph` a height: its lines have none
@@ -17778,32 +17790,10 @@ where
     /// paragraphs are re-laid out.
     pub fn invalidate_layout_from(&mut self, paragraph_index: usize) {
         let paragraph_index = self.layout_group_owner(paragraph_index);
-        self.keep_next_group_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_join_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_layout_cache
-            .borrow_mut()
-            // Keep the pre-edit layout entry for the dirty paragraph itself as an anchor.
-            // (Hash mismatch will prevent reuse; but we can still use it to estimate its page.)
-            .invalidate_from(paragraph_index.saturating_add(1));
+        self.invalidate_layout_after_anchor(paragraph_index);
         self.paragraph_render_cache
             .borrow_mut()
             .invalidate_from(paragraph_index);
-        // Seek snapshots for later paragraphs depend on prefix state; keep the snapshot for the
-        // dirty paragraph itself (depends only on < paragraph_index), but invalidate everything
-        // after it.
-        // BTreeMap::split_off removes all entries with key > paragraph_index in O(log n).
-        self.page_start_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
-        self.invalidate_page_seek_checkpoints_after(paragraph_index);
-        self.page_column_seek_cache
-            .borrow_mut()
-            .retain(|_, snap| snap.paragraph_index <= paragraph_index);
-        self.paragraph_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
     }
 
     /// Same as `invalidate_layout_from`, but keeps the paragraph render cache intact.
@@ -17812,10 +17802,12 @@ where
     /// render cache separately to preserve downstream cache entries.
     pub fn invalidate_layout_from_keep_render_cache(&mut self, paragraph_index: usize) {
         let paragraph_index = self.layout_group_owner(paragraph_index);
-        self.keep_next_group_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
-        self.paragraph_join_surfaces
-            .split_off(&paragraph_index.saturating_add(1));
+        self.invalidate_layout_after_anchor(paragraph_index);
+    }
+
+    fn invalidate_layout_after_anchor(&mut self, paragraph_index: usize) {
+        discard_after(&mut self.keep_next_group_surfaces, paragraph_index);
+        discard_after(&mut self.paragraph_join_surfaces, paragraph_index);
         self.paragraph_layout_cache
             .borrow_mut()
             // Keep the pre-edit layout entry for the dirty paragraph itself as an anchor.
@@ -17824,16 +17816,15 @@ where
         // Seek snapshots for later paragraphs depend on prefix state; keep the snapshot for the
         // dirty paragraph itself (depends only on < paragraph_index), but invalidate everything
         // after it.
-        self.page_start_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
+        discard_after(
+            &mut self.page_start_seek_cache.borrow_mut(),
+            paragraph_index,
+        );
         self.invalidate_page_seek_checkpoints_after(paragraph_index);
         self.page_column_seek_cache
             .borrow_mut()
             .retain(|_, snap| snap.paragraph_index <= paragraph_index);
-        self.paragraph_seek_cache
-            .borrow_mut()
-            .split_off(&(paragraph_index + 1));
+        discard_after(&mut self.paragraph_seek_cache.borrow_mut(), paragraph_index);
     }
 
     /// Inserts a gap (None) into the paragraph render cache at `insert_at`,
@@ -21588,6 +21579,13 @@ where
             && self.horizontal_float_wrap_cache.get(document_rc)
             && !self.horizontal_float_wrap_cache.no_floating_tables
             && floating_table_wrap::document_may_wrap_before_floating_tables(document_rc);
+        if measure_floating_tables {
+            // An edit that keeps the paragraph's height stops the walk below
+            // it. The measuring pass has to reach the tables after it, or the
+            // text that wraps around them is laid out as if there were none.
+            self.clear_fast_replay();
+            self.preserve_completed_pagination_on_stable_edit = false;
+        }
         self.page_drawing_wrap.forget_other_documents(document_rc);
         self.floating_table_wrap =
             measure_floating_tables.then(floating_table_wrap::FloatingTableWrap::start_measurement);
@@ -26471,6 +26469,12 @@ where
                 .borrow_mut()
                 .forget(paragraph_index);
         }
+        // Everything the edited paragraph paints goes into the cleared band,
+        // also a floating object it paints after its lines and the space
+        // below them, when `current_y` is already past the band.
+        let saved_band_in_edited = self.band_redraw_in_edited_paragraph;
+        self.band_redraw_in_edited_paragraph |= self.band_redraw_plan.is_some()
+            && self.band_redraw_edited_paragraph == Some(paragraph_index);
         let result = self.render_paragraph_with_numbering_inner(
             paragraph,
             options,
@@ -26481,6 +26485,7 @@ where
             body_element_index,
             section_index,
         );
+        self.band_redraw_in_edited_paragraph = saved_band_in_edited;
         if std::mem::take(&mut self.paragraph_replayed) {
             // The replay set its own fonts and colours on the painter. Without
             // this, the next painted paragraph trusts the ones set before it,
@@ -34459,7 +34464,7 @@ where
         if word_layout_platform() == WordLayoutPlatform::Windows
             && word_grid_line_box
             && paragraph.runs.iter().all(|run| {
-                run.text.bytes().all(|byte| byte == b'\t')
+                line_sizing_text(run).bytes().all(|byte| byte == b'\t')
                     && run.image.is_none()
                     && run.text_box.is_none()
                     && run.math.is_none()
@@ -34538,17 +34543,17 @@ where
                 return None;
             }
             has_object |= run.image.is_some() || run.text_box.is_some() || run.math.is_some();
-            if run.text.is_empty() {
+            let text = line_sizing_text(run);
+            if text.is_empty() {
                 continue;
             }
             let blank = if mac {
                 text_sizes_no_line(
-                    &run.text,
+                    text,
                     jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
                 )
             } else {
-                run.text
-                    .chars()
+                text.chars()
                     .all(|ch| matches!(ch, '\t' | ' ' | '\u{a0}' | '\u{3000}'))
             };
             if !blank {
@@ -34562,7 +34567,7 @@ where
         let only_separators = paragraph
             .runs
             .iter()
-            .all(|run| windows_mark_separators(&run.text));
+            .all(|run| windows_mark_separators(line_sizing_text(run)));
         Some(
             first_blank_run
                 .filter(|_| !mac && !only_separators)
@@ -34587,7 +34592,7 @@ where
             && paragraph.runs.iter().all(|run| {
                 run.note_separator.is_none()
                     && run.math.is_none()
-                    && segment_text_is_whitespace(&run.text)
+                    && segment_text_is_whitespace(line_sizing_text(run))
             })
     }
 
@@ -34637,7 +34642,7 @@ where
         let space_for_underline = self.document_east_asian_rules.space_for_underline;
         let mut previous: Option<(Option<&RunProperties>, Rc<AppliedRunStyle>, f32, f32)> = None;
         for run in &paragraph.runs {
-            if (run.text.is_empty()
+            if (line_sizing_text(run).is_empty()
                 && run.note_separator.is_none()
                 && !jade_docx_layout::line_metrics::page_counter(run))
                 || run.suppresses_line_height_contribution()
@@ -55930,7 +55935,7 @@ where
             .bookmarks
             .iter()
             .filter_map(|bookmark| {
-                let paragraph = document.bookmark_surface_index(bookmark.start_paragraph)?;
+                let paragraph = document.bookmark_start_surface(bookmark)?;
                 let caret = self.selection.caret_metrics_at_position(TextPosition {
                     paragraph,
                     offset: bookmark.start_offset,
@@ -58784,15 +58789,10 @@ where
         }
     }
 
-    /// Installs styles that only gained or lost whole definitions since the
-    /// last sync: the first footnote, header or table of a document brings
-    /// its style along, and undo takes it out again. Every style the text
-    /// already used still resolves to the same properties, so the measured
-    /// text and the wrapped lines, which are keyed by resolved properties,
-    /// stay. Returns whether the change was one of those.
-    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
-        let only_added = self
-            .synced_layout_inputs
+    /// Whether `document` differs from what was last synced only by whole
+    /// style definitions added or removed.
+    fn only_adds_styles(&self, document: &WordDocument) -> bool {
+        self.synced_layout_inputs
             .as_ref()
             .is_some_and(|inputs| inputs.matches(document))
             && self.theme_part.as_deref() == document.loaded_theme_part().as_ref()
@@ -58801,8 +58801,29 @@ where
                     new.only_adds_styles_to(old) || old.only_adds_styles_to(new)
                 }
                 _ => false,
-            };
-        if !only_added {
+            }
+    }
+
+    /// Installs added styles that nothing in the document used before the
+    /// edit that added them: what is laid out and painted stays. Returns
+    /// whether only such definitions changed.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn take_unused_styles(&mut self, document: &WordDocument) -> bool {
+        let only_added = self.only_adds_styles(document);
+        if only_added {
+            self.styles_part = document.styles_part.clone().map(Rc::new);
+        }
+        only_added
+    }
+
+    /// Installs styles that only gained or lost whole definitions since the
+    /// last sync: the first footnote, header or table of a document brings
+    /// its style along, and undo takes it out again. Every style the text
+    /// already used still resolves to the same properties, so the measured
+    /// text and the wrapped lines, which are keyed by resolved properties,
+    /// stay. Returns whether the change was one of those.
+    fn take_added_styles(&mut self, document: &WordDocument) -> bool {
+        if !self.only_adds_styles(document) {
             return false;
         }
         self.styles_part = document.styles_part.clone().map(Rc::new);
@@ -64525,6 +64546,22 @@ fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_layout_invalidation_preserves_the_anchor_and_prefix() {
+        let mut cache = BTreeMap::from([(0, 1), (3, 2), (9, 3), (usize::MAX, 4)]);
+        discard_after(&mut cache, usize::MAX);
+        assert_eq!(cache.len(), 4);
+        for anchor in [8, 3, 3] {
+            discard_after(&mut cache, anchor);
+            assert_eq!(cache, BTreeMap::from([(0, 1), (3, 2)]));
+        }
+        discard_after(&mut cache, 0);
+        assert_eq!(cache, BTreeMap::from([(0, 1)]));
+        cache.clear();
+        discard_after(&mut cache, 0);
+        assert!(cache.is_empty());
+    }
 
     #[test]
     fn style_reference_text_filters_controls_and_preserves_unicode() {
@@ -70550,6 +70587,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             origins,
         );
+    }
+
+    #[test]
+    fn paragraphs_whose_borders_are_all_nil_stay_in_the_paint_cache() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let nil = || {
+            Some(jade_docx_reader::document::BorderEdge {
+                val: Some("nil".into()),
+                ..Default::default()
+            })
+        };
+        let mut document = doc_with_paragraph_texts(&["Hello", "World"]);
+        for element in &mut document.body.as_mut().unwrap().elements {
+            let BodyElement::Paragraph(paragraph) = element else {
+                panic!("expected a paragraph");
+            };
+            paragraph
+                .properties
+                .get_or_insert_with(Default::default)
+                .borders = Some(jade_docx_reader::document::ParagraphBorders {
+                top: nil(),
+                bottom: nil(),
+                left: nil(),
+                right: nil(),
+                between: nil(),
+                bar: nil(),
+            });
+        }
+        let before = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let (mut renderer, _) = recording_renderer();
+        renderer.render(&document, &Options::default()).unwrap();
+        let cached = renderer.paragraph_render_cache_stats().cached_entries;
+        set_word_layout_platform(before);
+        assert_eq!(cached, 2);
     }
 
     #[test]
