@@ -27,7 +27,7 @@ use diff_support::trimmed_lcs_diff;
 use docx_diff::{Segment, SegmentKind};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 use unicode_segmentation::UnicodeSegmentation;
 use zip::ZipArchive;
 
@@ -283,6 +283,10 @@ fn suppress_canonical_equivalent_changes(blocks: &mut [docx_diff::BlockChange]) 
 }
 
 fn comparison_text(text: &str) -> String {
+    // Nearly all text is composed already; checking costs less than rebuilding.
+    if !text.contains('\u{ad}') && is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        return text.to_string();
+    }
     text.chars()
         .filter(|character| *character != '\u{ad}')
         .nfc()
