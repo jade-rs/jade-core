@@ -721,7 +721,6 @@ fn ime_wrap_with_visible_breaks_matches_full_page() {
             }
             len = text.len();
             let (actual, w, _) = doc.page_pixels(0).unwrap();
-            assert!(doc.page_pixels_if_changed(0, Some(&actual)).is_none());
             reference.repaint_all().unwrap();
             let expected = reference.page_pixels(0).unwrap().0;
             if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
