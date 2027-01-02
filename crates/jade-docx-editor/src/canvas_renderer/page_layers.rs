@@ -771,7 +771,7 @@ mod tests {
                 page,
                 pending_table: None,
                 retains_edited_line: false,
-                permits_terminal_resize: false,
+                page_end: None,
                 retain_chrome: false,
                 chrome_retained: false,
                 local_top: 0.0,
