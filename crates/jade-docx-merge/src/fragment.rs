@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use anyhow::{anyhow, Result};
 
-use crate::markup::{element_end, is_spare_copy, tags, TagKind};
+use crate::markup::{content_of, element_end, is_spare_copy, tags, TagKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockId {
@@ -29,6 +29,8 @@ pub struct Body<'a> {
     ids: HashMap<usize, BlockId>,
     /// すべての段落と表の開始位置 (昇順) と終わり。
     blocks: Vec<Range<usize>>,
+    /// テキストボックスの中身の範囲。開始位置の昇順。
+    text_boxes: Vec<Range<usize>>,
 }
 
 impl<'a> Body<'a> {
@@ -42,6 +44,7 @@ impl<'a> Body<'a> {
         let mut body_end: Option<usize> = None;
         let mut section: Option<Range<usize>> = None;
 
+        let mut text_boxes: Vec<Range<usize>> = Vec::new();
         let mut skipped_to = 0usize;
 
         for tag in tags(xml) {
@@ -51,6 +54,10 @@ impl<'a> Body<'a> {
             match (tag.name, tag.kind) {
                 ("mc:Fallback", TagKind::Open) if is_spare_copy(xml, &tag) => {
                     skipped_to = element_end(xml, &tag)
+                }
+                ("w:txbxContent", TagKind::Open) => {
+                    let element = tag.start..element_end(xml, &tag);
+                    text_boxes.push(content_of(xml, &element));
                 }
                 ("w:body", TagKind::Open) => body_start = Some(tag.end),
                 ("w:body", TagKind::Close) => body_end = Some(tag.start),
@@ -108,6 +115,7 @@ impl<'a> Body<'a> {
             tables,
             ids,
             blocks,
+            text_boxes,
         })
     }
 
@@ -118,6 +126,24 @@ impl<'a> Body<'a> {
             BlockId::Table(index) => (&self.tables, index),
         };
         list.get(index.checked_sub(1)?).cloned()
+    }
+
+    /// `within` の段落が抱えるテキストボックスの中身を順に返す。
+    pub fn text_boxes(&self, within: &Range<usize>) -> Vec<Range<usize>> {
+        // 中身の最初の段落は、中身と同じ位置から始まる。
+        let first = self
+            .text_boxes
+            .partition_point(|range| range.start <= within.start);
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for range in &self.text_boxes[first..] {
+            if range.start >= within.end {
+                break;
+            }
+            if out.last().is_none_or(|last| range.start >= last.end) {
+                out.push(range.clone());
+            }
+        }
+        out
     }
 
     /// `within` の中の段落と表を、いちばん外側のものだけ順に返す。

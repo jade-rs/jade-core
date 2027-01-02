@@ -6030,6 +6030,42 @@ pub fn page_counter(run: &Run) -> bool {
         .is_some_and(|field| field.kind.is_page_counter())
 }
 
+/// The characters of `run` that size its line: its own text, or the result a
+/// field without any in its run shows. A page counter has none here
+/// ([`page_counter`]), nor has an EQ field, whose parts have their own sizes.
+#[inline]
+pub fn line_sizing_text(run: &Run) -> &str {
+    match run.field.as_ref() {
+        Some(field) if run.text.is_empty() => field_line_sizing_text(field),
+        _ => &run.text,
+    }
+}
+
+fn field_line_sizing_text(field: &jade_docx_reader::document::RunField) -> &str {
+    use jade_docx_reader::document::RunFieldKind;
+    let kind = field.kind.base_kind();
+    if kind.is_page_counter()
+        || matches!(
+            kind,
+            RunFieldKind::NonDisplay { .. }
+                | RunFieldKind::Ask { .. }
+                | RunFieldKind::Set { .. }
+                | RunFieldKind::EqDistributed { .. }
+                | RunFieldKind::EqOverstrike { .. }
+                | RunFieldKind::EqRuby { .. }
+                | RunFieldKind::EqEnclosed { .. }
+        )
+    {
+        return "";
+    }
+    // A locked field keeps its saved result.
+    let resolved = field
+        .resolved_value
+        .as_deref()
+        .filter(|_| !field.kind.is_locked());
+    resolved.or(field.cached_text.as_deref()).unwrap_or("")
+}
+
 /// Font slots used by a run, including neutral inline note rules. In East
 /// Asian documents those rules use the East Asian face's line box, even
 /// though they have no text glyphs; ordinary empty runs remain empty.
@@ -6038,7 +6074,7 @@ pub fn run_font_slots(run: &Run, east_asian_document: bool) -> (bool, bool) {
     if run.text.is_empty() && page_counter(run) {
         return (true, false);
     }
-    let slots = cached_font_slots(&run.text);
+    let slots = cached_font_slots(line_sizing_text(run));
     let latin = slots.latin || slots.spacing;
     let east_asian = slots.east_asian;
     if run.note_separator.is_none() {

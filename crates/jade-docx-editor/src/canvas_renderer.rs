@@ -35,12 +35,12 @@ use jade_docx_layout::line_metrics::resolve_line_height_points;
 use jade_docx_layout::line_metrics::{
     apply_word_east_asian_font_line_height, apply_word_font_proportional_line_height,
     collapsed_spacing_before, doc_grid_has_active_char_grid, doc_grid_has_active_line_grid,
-    resolve_line_height_points_with_default_multiplier, resolve_paragraph_snap_to_grid,
-    resolve_widow_orphan_decision, run_font_slots, word_east_asian_fe_font_size_floor,
-    word_east_asian_font_line_box_applies, word_empty_paragraph_line_height_pt,
-    word_font_lines_affect_line_height, word_grid_line_centres_text,
-    word_paragraph_between_border_extent_pt, word_paragraph_border_extent_pt,
-    word_paragraphs_share_border_box, word_run_border_extent_pt,
+    line_sizing_text, resolve_line_height_points_with_default_multiplier,
+    resolve_paragraph_snap_to_grid, resolve_widow_orphan_decision, run_font_slots,
+    word_east_asian_fe_font_size_floor, word_east_asian_font_line_box_applies,
+    word_empty_paragraph_line_height_pt, word_font_lines_affect_line_height,
+    word_grid_line_centres_text, word_paragraph_between_border_extent_pt,
+    word_paragraph_border_extent_pt, word_paragraphs_share_border_box, word_run_border_extent_pt,
     word_sizes_east_asian_lines_from_faces, word_tallest_single_line_height_pt,
     WidowOrphanDecision, WordRunFaces,
 };
@@ -6021,10 +6021,11 @@ fn eq_field_instruction(kind: &RunFieldKind) -> Option<std::borrow::Cow<'_, str>
     }
 }
 
-/// Whether `run` prints characters that size its line: its own text, or a page
-/// counter's digits, which its text holds only once the field has been updated.
+/// Whether `run` prints characters that size its line: its own text or its
+/// field's result, or a page counter's digits, which its text holds only once
+/// the field has been updated.
 fn run_sizes_line(run: &Run) -> bool {
-    !run.text.is_empty() || jade_docx_layout::line_metrics::page_counter(run)
+    !line_sizing_text(run).is_empty() || jade_docx_layout::line_metrics::page_counter(run)
 }
 
 /// Whether nothing gives `paragraph` a height: its lines have none
@@ -34468,7 +34469,7 @@ where
         if word_layout_platform() == WordLayoutPlatform::Windows
             && word_grid_line_box
             && paragraph.runs.iter().all(|run| {
-                run.text.bytes().all(|byte| byte == b'\t')
+                line_sizing_text(run).bytes().all(|byte| byte == b'\t')
                     && run.image.is_none()
                     && run.text_box.is_none()
                     && run.math.is_none()
@@ -34547,17 +34548,17 @@ where
                 return None;
             }
             has_object |= run.image.is_some() || run.text_box.is_some() || run.math.is_some();
-            if run.text.is_empty() {
+            let text = line_sizing_text(run);
+            if text.is_empty() {
                 continue;
             }
             let blank = if mac {
                 text_sizes_no_line(
-                    &run.text,
+                    text,
                     jade_docx_layout::line_metrics::WordLayoutPlatform::Mac,
                 )
             } else {
-                run.text
-                    .chars()
+                text.chars()
                     .all(|ch| matches!(ch, '\t' | ' ' | '\u{a0}' | '\u{3000}'))
             };
             if !blank {
@@ -34571,7 +34572,7 @@ where
         let only_separators = paragraph
             .runs
             .iter()
-            .all(|run| windows_mark_separators(&run.text));
+            .all(|run| windows_mark_separators(line_sizing_text(run)));
         Some(
             first_blank_run
                 .filter(|_| !mac && !only_separators)
@@ -34596,7 +34597,7 @@ where
             && paragraph.runs.iter().all(|run| {
                 run.note_separator.is_none()
                     && run.math.is_none()
-                    && segment_text_is_whitespace(&run.text)
+                    && segment_text_is_whitespace(line_sizing_text(run))
             })
     }
 
@@ -34646,7 +34647,7 @@ where
         let space_for_underline = self.document_east_asian_rules.space_for_underline;
         let mut previous: Option<(Option<&RunProperties>, Rc<AppliedRunStyle>, f32, f32)> = None;
         for run in &paragraph.runs {
-            if (run.text.is_empty()
+            if (line_sizing_text(run).is_empty()
                 && run.note_separator.is_none()
                 && !jade_docx_layout::line_metrics::page_counter(run))
                 || run.suppresses_line_height_contribution()

@@ -7,6 +7,8 @@
 //!
 //! 消えた文字の書式は旧の段落から取る。
 
+use std::ops::Range;
+
 use docx_diff::{Segment, SegmentKind};
 
 use crate::markup::{
@@ -40,7 +42,8 @@ pub fn rebuild_changed(
         })
         .unwrap_or_default();
 
-    let mut changes = Changes::new(segments);
+    let whole = whole_elements(segments, &old_elements(&old), &new_elements(new_xml));
+    let mut changes = Changes::new(whole.as_deref().unwrap_or(segments));
     let (open, close) = open_and_close(new_xml);
     let mut out = String::with_capacity(new_xml.len() + 256);
     out.push_str(&open);
@@ -92,6 +95,140 @@ pub fn rebuild_changed(
     let props = first_run_props(new_xml);
     changes.push_deleted(usize::MAX, &old, props, ids, &mut out);
     out.push_str(&close);
+    out
+}
+
+/// 1 つの要素で 2 文字以上になるもの (ルビ、記号) は割れない。一部だけが
+/// 変わったものを、要素ごと消えて入ったことにした内訳。無ければ `None`。
+fn whole_elements(
+    segments: &[Segment],
+    old_elements: &[Range<usize>],
+    new_elements: &[Range<usize>],
+) -> Option<Vec<Segment>> {
+    if old_elements.is_empty() && new_elements.is_empty() {
+        return None;
+    }
+    // 両側に残った文字の、相手の側の位置。
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let (mut old_pair, mut new_pair) = (Vec::new(), Vec::new());
+    for segment in segments {
+        for ch in segment.text.chars() {
+            let (at_old, at_new) = (old.len(), new.len());
+            let equal = segment.kind == SegmentKind::Equal;
+            if segment.kind != SegmentKind::Insert {
+                old.push(ch);
+                old_pair.push(equal.then_some(at_new));
+            }
+            if segment.kind != SegmentKind::Delete {
+                new.push(ch);
+                new_pair.push(equal.then_some(at_old));
+            }
+        }
+    }
+    // 片側の要素を外すと、その相手だった要素が欠けることがある。
+    let mut changed = false;
+    loop {
+        let again = unpair(old_elements, &mut old_pair, &mut new_pair)
+            | unpair(new_elements, &mut new_pair, &mut old_pair);
+        if !again {
+            break;
+        }
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+
+    let mut out: Vec<Segment> = Vec::new();
+    let mut push = |kind: SegmentKind, ch: char| match out.last_mut() {
+        Some(last) if last.kind == kind => last.text.push(ch),
+        _ => out.push(Segment {
+            kind,
+            text: ch.to_string(),
+        }),
+    };
+    let (mut at_old, mut at_new) = (0, 0);
+    while at_old < old.len() || at_new < new.len() {
+        if at_old < old.len() && old_pair[at_old].is_none() {
+            push(SegmentKind::Delete, old[at_old]);
+            at_old += 1;
+        } else if at_new < new.len() && new_pair[at_new].is_none() {
+            push(SegmentKind::Insert, new[at_new]);
+            at_new += 1;
+        } else {
+            push(SegmentKind::Equal, new[at_new]);
+            at_old += 1;
+            at_new += 1;
+        }
+    }
+    Some(out)
+}
+
+/// 相手の側で続きになっていない要素の文字を、残った文字から外す。
+fn unpair(
+    elements: &[Range<usize>],
+    pairs: &mut [Option<usize>],
+    others: &mut [Option<usize>],
+) -> bool {
+    let mut changed = false;
+    for element in elements {
+        let pairs = &mut pairs[element.clone()];
+        let whole = pairs[0].is_some()
+            && pairs
+                .windows(2)
+                .all(|pair| pair[1].is_some() && pair[1] == pair[0].map(|at| at + 1));
+        if whole {
+            continue;
+        }
+        for other in pairs.iter_mut().filter_map(Option::take) {
+            others[other] = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 新の段落の中で、割れない要素が占める文字の範囲。
+fn new_elements(paragraph: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let (mut at, mut from) = (0usize, 0usize);
+    while let Some(tag) = tags_from(paragraph, at).next() {
+        at = tag.end;
+        if tag.kind == TagKind::Close {
+            continue;
+        }
+        let end = element_end(paragraph, &tag);
+        match tag.name {
+            "w:pPr" | "w:txbxContent" | "w:del" | "w:moveFrom" => at = end,
+            "mc:Fallback" if is_spare_copy(paragraph, &tag) => at = end,
+            "w:ruby" | "w:sym" => {
+                at = end;
+                let len = child_text(&paragraph[tag.start..end]).chars().count();
+                if len > 1 {
+                    out.push(from..from + len);
+                }
+                from += len;
+            }
+            _ => {
+                let mut text = String::new();
+                push_tag_text(paragraph, &tag, &mut text);
+                from += text.chars().count();
+            }
+        }
+    }
+    out
+}
+
+fn old_elements(pieces: &[OldPiece]) -> Vec<Range<usize>> {
+    let mut from = 0usize;
+    let mut out = Vec::new();
+    for piece in pieces {
+        let len = piece.text.chars().count();
+        if piece.element.is_some() && len > 1 {
+            out.push(from..from + len);
+        }
+        from += len;
+    }
     out
 }
 
@@ -265,7 +402,7 @@ fn text_element(tag: &str, text: &str) -> String {
 }
 
 /// 段落の run の子 1 つが持つ文字。`jade-docx-extract` の数え方に合わせる。
-fn child_text(xml: &str) -> String {
+pub fn child_text(xml: &str) -> String {
     let mut out = String::new();
     let mut at = 0usize;
     while let Some(tag) = tags_from(xml, at).next() {
@@ -313,7 +450,7 @@ fn side(segments: &[Segment], without: SegmentKind) -> String {
 struct OldPiece {
     text: String,
     props: String,
-    /// 文字ではなく要素として書くもの (タブ、改行、記号)。
+    /// 文字ではなく要素として書くもの (タブ、改行、記号、ルビ)。
     element: Option<String>,
 }
 
@@ -337,7 +474,12 @@ fn old_pieces(paragraph: &str) -> Vec<OldPiece> {
             "mc:Fallback" if is_spare_copy(paragraph, &tag) => at = end,
             _ => {
                 let mut text = String::new();
-                push_tag_text(paragraph, &tag, &mut text);
+                if tag.name == "w:ruby" {
+                    text = child_text(&paragraph[tag.start..end]);
+                    at = end;
+                } else {
+                    push_tag_text(paragraph, &tag, &mut text);
+                }
                 if text.is_empty() {
                     continue;
                 }
@@ -366,7 +508,6 @@ fn deleted_runs(old: &[OldPiece], old_at: usize, text: &str, props: &str) -> Str
         let (start, stop) = (from.max(old_at), (from + len).min(end));
         if start < stop {
             let content = match &piece.element {
-                // 途中から消えた記号は 1 つの記号のまま消す。
                 Some(element) => element.clone(),
                 None => {
                     let part: String = piece
@@ -564,6 +705,38 @@ mod tests {
         assert!(
             out.contains(r#"<w:t xml:space="preserve">新</w:t>"#) || out.contains("<w:t>新</w:t>")
         );
+    }
+
+    #[test]
+    fn 一部だけ変わったルビは丸ごと入れ替える() {
+        let ruby = |reading: &str, base: &str| {
+            format!(
+                "<w:ruby><w:rt><w:r><w:t>{reading}</w:t></w:r></w:rt>\
+                 <w:rubyBase><w:r><w:t>{base}</w:t></w:r></w:rubyBase></w:ruby>"
+            )
+        };
+        let paragraph = |ruby: &str, after: &str| {
+            format!(
+                "<w:p><w:r><w:t>前</w:t></w:r><w:r>{ruby}</w:r><w:r><w:t>{after}</w:t></w:r></w:p>"
+            )
+        };
+        let (old, new) = (ruby("かんじ", "漢字"), ruby("かんわ", "漢和"));
+        let out = rebuild(&paragraph(&old, "後"), &paragraph(&new, "後"));
+        assert!(
+            out.contains(&format!(r#"<w:del w:id="1"><w:r>{old}</w:r></w:del>"#)),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(r#"<w:ins w:id="2"><w:r>{new}</w:r></w:ins>"#)),
+            "{out}"
+        );
+        // 変わらないルビはそのまま。
+        let out = rebuild(&paragraph(&old, "後"), &paragraph(&old, "次"));
+        assert!(out.contains(&format!("</w:r><w:r>{old}</w:r>")), "{out}");
+        assert_eq!(out.matches("<w:ruby>").count(), 1, "{out}");
+        // ルビが普通の文字になった。
+        let out = rebuild(&paragraph(&old, "後"), &paragraph("<w:t>漢字</w:t>", "後"));
+        assert!(out.contains(&format!("<w:r>{old}</w:r></w:del>")), "{out}");
     }
 
     #[test]

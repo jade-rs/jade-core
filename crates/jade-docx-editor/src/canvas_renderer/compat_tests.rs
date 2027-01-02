@@ -1997,3 +1997,36 @@ fn a_comment_on_an_inserted_field_does_not_repeat_its_result() {
         assert_eq!(shown, 1, "{name}");
     }
 }
+
+/// A field whose result is not in its run sizes its line by that result, as
+/// the same characters typed do: beside Japanese text in a shorter face, a
+/// Calibri date was cut off at the bottom of its table row.
+#[test]
+fn a_fields_result_sizes_its_line_as_typed_text_does() {
+    const FACE: &str = r#"<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="ＭＳ 明朝"/><w:sz w:val="40"/></w:rPr>"#;
+    let typed = format!(r#"<w:r>{FACE}<w:t>8/9</w:t></w:r>"#);
+    let fields = [
+        format!(r#"<w:fldSimple w:instr=" AUTHOR ">{typed}</w:fldSimple>"#),
+        format!(r#"<w:fldSimple w:instr=" AUTHOR " w:fldLock="true">{typed}</w:fldSimple>"#),
+        format!(
+            r#"<w:r>{FACE}<w:fldChar w:fldCharType="begin"/></w:r><w:r>{FACE}<w:instrText> SAVEDATE </w:instrText></w:r><w:r>{FACE}<w:fldChar w:fldCharType="separate"/></w:r>{typed}<w:r>{FACE}<w:fldChar w:fldCharType="end"/></w:r>"#
+        ),
+    ];
+    for platform in [WordLayoutPlatform::Mac, WordLayoutPlatform::Windows] {
+        let _platform = RestorePlatform::after_setting(platform);
+        for before in [format!(r#"<w:r>{FACE}<w:t>あ</w:t></w:r>"#), String::new()] {
+            let below = |content: &str| {
+                let paragraph = format!("<w:p>{before}{content}</w:p>");
+                let cell = format!(
+                    r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr>{paragraph}</w:tc></w:tr></w:tbl><w:p><w:r><w:t>Q</w:t></w:r></w:p>"#
+                );
+                let body = format!("{paragraph}<w:p><w:r><w:t>Q</w:t></w:r></w:p>");
+                [cell, body].map(|xml| legacy_option_baselines(&xml, "otherOption", 15, &["Q"])[0])
+            };
+            let wanted = below(&typed);
+            for field in &fields {
+                assert_eq!(below(field), wanted, "{platform:?} {before:?} {field}");
+            }
+        }
+    }
+}
