@@ -3132,6 +3132,60 @@ impl TextBatchScratch {
     }
 }
 
+/// During a seek the renderer appends new entries after the unmodified
+/// tables. Keep their storage live for a late, single-column text edit:
+/// on convergence only the short tail has to be put back.
+struct TableSeekRegistry<T> {
+    saved: Vec<T>,
+    retained: usize,
+}
+
+impl<T: Clone> TableSeekRegistry<T> {
+    fn take(entries: &mut Vec<T>) -> Self {
+        Self {
+            saved: std::mem::take(entries),
+            retained: 0,
+        }
+    }
+
+    fn resume(&mut self, preserve: bool, reuse: bool, in_prefix: impl Fn(&T) -> bool) -> Vec<T> {
+        if !preserve {
+            let mut entries = std::mem::take(&mut self.saved);
+            entries.retain(in_prefix);
+            return entries;
+        }
+        if reuse {
+            let end = self
+                .saved
+                .iter()
+                .take_while(|entry| in_prefix(entry))
+                .count();
+            // Handles for nested tables may interleave. Do not reorder
+            // them, or move a long tail for a short prefix.
+            if end > 0 && end >= self.saved.len() - end && !self.saved[end..].iter().any(&in_prefix)
+            {
+                let tail = self.saved.split_off(end);
+                self.retained = end;
+                return std::mem::replace(&mut self.saved, tail);
+            }
+        }
+        self.saved
+            .iter()
+            .filter(|entry| in_prefix(entry))
+            .cloned()
+            .collect()
+    }
+
+    fn restore(self, entries: &mut Vec<T>) {
+        if self.retained == 0 {
+            *entries = self.saved;
+        } else {
+            entries.truncate(self.retained);
+            entries.extend(self.saved);
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct TableLayoutInfo {
     pub index: usize,
@@ -7585,6 +7639,8 @@ struct BandRedrawPlan {
     /// An adjacent table must paint under the clip before the band can commit.
     pending_table: Option<usize>,
     retains_edited_line: bool,
+    /// A shorter final paragraph cannot displace following body or note ink.
+    permits_terminal_shrink: bool,
     retain_chrome: bool,
     chrome_retained: bool,
     /// Page-local top Y of the band (padded), clamped to `>= 0`.
@@ -18405,6 +18461,24 @@ where
         })
     }
 
+    /// Only discard paint inside a hard page-local clip. An ink estimate
+    /// cannot prove that a glyph or decoration misses a retained pixel.
+    fn clip_above_edit_band(&self, bottom: f64) -> bool {
+        self.band_redraw_clip_active
+            && !self.band_redraw_escalate
+            && !self.band_redraw_in_edited_paragraph
+            && !self.rendering_header_footer_story
+            && !self.rendering_note_story
+            && self.band_redraw_plan.is_some_and(|plan| {
+                let (band_top, _) = Self::device_aligned_vertical_clip_rect_for_dpr(
+                    plan.local_top,
+                    plan.local_bottom,
+                    self.host.device_pixel_ratio(),
+                );
+                self.current_page_number == plan.page && bottom < band_top
+            })
+    }
+
     /// A clipped, non-structural edit leaves the clean prefix on the page
     /// backing. Resume *before* the earliest affected paragraph so even an
     /// adjacent table still paints its border under the clip. The caller
@@ -19313,10 +19387,23 @@ where
                 .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
             return None;
         }
+        let permits_terminal_shrink = trailing_join.is_none()
+            && matches!(body.elements.last(), Some(BodyElement::Paragraph(last)) if std::ptr::eq(last.as_ref(), paragraph))
+            && document.sections.len() <= 1
+            && document.footnotes.is_empty()
+            && document.endnotes.is_empty()
+            && self.column_layout.count() == 1
+            && !crate::word_document::manuscript::manuscript_is_vertical(
+                self.current_text_direction,
+            )
+            && !self.any_section_valign_enabled()
+            && !self.structure.borrow().enabled
+            && self.style_ref_style_ids.borrow().is_empty();
         Some(BandRedrawPlan {
             page,
             pending_table: preceding_table,
             retains_edited_line,
+            permits_terminal_shrink,
             retain_chrome: false,
             chrome_retained: false,
             local_top,
@@ -22376,11 +22463,9 @@ where
         // A seek skips unchanged tables, so keep their IDs and editing handles.
         // Bitmap-only walks also stop early: restore their complete metadata at
         // the end instead of replacing it with the requested page's subset.
-        let mut previous_tables = Some((
-            std::mem::take(&mut self.table_layouts),
-            std::mem::take(&mut self.table_handles),
-            std::mem::take(&mut self.table_row_handles),
-        ));
+        let mut layouts = TableSeekRegistry::take(&mut self.table_layouts);
+        let mut handles = TableSeekRegistry::take(&mut self.table_handles);
+        let mut row_handles = TableSeekRegistry::take(&mut self.table_row_handles);
         self.table_counter = 0;
         self.floating_table_frames.clear();
         self.active_float_exclusions.clear();
@@ -22717,39 +22802,32 @@ where
         // those of the sections it skips, and a walk that stops early keeps
         // those of the sections it does not reach, matching the retained
         // `page_section_indices`.
+        let mut deferred_cell_prefix = None;
         if let Some(seek) = seek_snapshot.as_ref() {
             let keep = seek.table_counter;
-            let (tables, handles, row_handles) = if snapshot_authoritative_pagination {
-                // Preserve the original registry for convergence. Only the
-                // skipped prefix is needed during the render itself.
-                let (tables, handles, row_handles) = previous_tables.as_ref().unwrap();
-                (
-                    tables
+            // A validated text band resumes at a paragraph, outside any
+            // spanning table. Old paint orders cannot be targeted by a new
+            // table fragment when the skipped tables are in body order.
+            let local_edit = stable_cells.is_some() && band_page_retry.is_some() && keep > 0;
+            let reuse = local_edit
+                && layouts.saved.get(..keep).is_some_and(|prefix| {
+                    prefix
                         .iter()
-                        .filter(|table| table.index < keep)
-                        .cloned()
-                        .collect(),
-                    handles
-                        .iter()
-                        .filter(|handle| handle.table_index < keep)
-                        .cloned()
-                        .collect(),
-                    row_handles
-                        .iter()
-                        .filter(|handle| handle.table_index < keep)
-                        .cloned()
-                        .collect(),
-                )
-            } else {
-                let (mut tables, mut handles, mut row_handles) = previous_tables.take().unwrap();
-                tables.retain(|table| table.index < keep);
-                handles.retain(|handle| handle.table_index < keep);
-                row_handles.retain(|handle| handle.table_index < keep);
-                (tables, handles, row_handles)
-            };
-            self.table_layouts = tables;
-            self.table_handles = handles;
-            self.table_row_handles = row_handles;
+                        .enumerate()
+                        .all(|(index, table)| table.index == index && table.paint_order == index)
+                });
+            self.table_layouts =
+                layouts.resume(snapshot_authoritative_pagination, reuse, |table| {
+                    table.index < keep
+                });
+            self.table_handles =
+                handles.resume(snapshot_authoritative_pagination, reuse, |handle| {
+                    handle.table_index < keep
+                });
+            self.table_row_handles =
+                row_handles.resume(snapshot_authoritative_pagination, reuse, |handle| {
+                    handle.table_index < keep
+                });
             self.table_counter = keep;
             if let Some(mut cells) = terminal_cells.take() {
                 let retained = cells.try_retain_skipped_prefix(keep, seek.paragraph_index);
@@ -22769,10 +22847,20 @@ where
                         .all(|index| *index < seek.paragraph_index)
             };
             if let Some(cells) = &stable_cells {
-                // Keep the complete snapshot for stable convergence. Only
-                // cells in the actually skipped prefix need a replay copy.
-                self.selection
-                    .replay_cell_prefix(cells, keep, seek.paragraph_index);
+                // A collapsed edit needs no highlights from earlier tables.
+                // A stable pass restores the entire original registry below.
+                if local_edit
+                    && self.cell_rect_selection.is_none()
+                    && self
+                        .selection
+                        .selection_range()
+                        .is_none_or(|range| range.is_collapsed())
+                {
+                    deferred_cell_prefix = Some((keep, seek.paragraph_index));
+                } else {
+                    self.selection
+                        .replay_cell_prefix(cells, keep, seek.paragraph_index);
+                }
             } else {
                 for cell in previous_cells.drain(..).filter(is_skipped_prefix_cell) {
                     self.selection.record_table_cell_fragment(cell);
@@ -23855,6 +23943,18 @@ where
         self.valign_gap_applied = (0, 0.0);
 
         // Store shared reference to avoid cloning on every render.
+        if !self.last_fast_replay_stable {
+            if let (Some((limit, paragraph)), Some(cells)) = (deferred_cell_prefix, &stable_cells) {
+                // Reflow needs both the skipped cells and the ones just
+                // laid out. Rebuild in paint order before handing over the
+                // old registry, preserving paragraph lookups and hit IDs.
+                let rendered = self.selection.take_cell_layouts();
+                self.selection.replay_cell_prefix(cells, limit, paragraph);
+                for cell in rendered {
+                    self.selection.record_table_cell_fragment(cell);
+                }
+            }
+        }
         if !self.last_fast_replay_stable && stable_downstream_request.is_some() {
             // The edit asked for its downstream and the stable path, which
             // set it aside, did not prove it unchanged: hand it over.
@@ -23938,10 +24038,9 @@ where
         if preserve_pixel_pagination
             || (preserve_stable_edit_pagination && self.last_fast_replay_stable)
         {
-            let (layouts, handles, row_handles) = previous_tables.take().unwrap();
-            self.table_layouts = layouts;
-            self.table_handles = handles;
-            self.table_row_handles = row_handles;
+            layouts.restore(&mut self.table_layouts);
+            handles.restore(&mut self.table_handles);
+            row_handles.restore(&mut self.table_row_handles);
             self.table_counter = previous_table_counter;
             self.body_has_boxed_table = previous_body_has_boxed_table;
         } else if self.body_has_boxed_table {
@@ -33408,16 +33507,13 @@ where
             }
         }
 
-        // Band redraw verification (edited paragraph). Band mode committed to a
-        // band computed from the PRE-edit layout cache. Confirm the freshly-laid
-        // geometry of the edited paragraph is the same fixed point (same start
-        // page/column/offset AND same height). If it shifted, the pixels below the
-        // band are now wrong under the clip, so flag an escalation to a full
-        // repaint (handled at render end). This runs INDEPENDENTLY of the
-        // `fast_replay_trigger` block below because the lazy text-insert path — the
-        // primary band-mode case — deliberately does not arm fast replay.
-        if self.band_redraw_plan.is_some()
-            && self.band_redraw_edited_paragraph == Some(paragraph_index)
+        // The clip clears the old paragraph, including lines removed at the
+        // document end. A shift of *following* content would leave stale pixels.
+        // Keep the page, column, start and ink checks even for the final block.
+        // This check also runs for lazy edits without a fast replay trigger.
+        if let Some(plan) = self
+            .band_redraw_plan
+            .filter(|_| self.band_redraw_edited_paragraph == Some(paragraph_index))
         {
             const BAND_EPS: f64 = 0.001;
             let stable = match cached_layout_before.as_ref() {
@@ -33431,17 +33527,16 @@ where
                         && self.column_index == old.end_column;
                     let new_start_abs = cache_start_y + cache_start_page_offset_y;
                     let stable_start = (new_start_abs - old.start_y).abs() < BAND_EPS;
-                    same_height && stable_page && stable_column && stable_start
+                    let shrank_in_place = plan.permits_terminal_shrink
+                        && new_height >= 0.0
+                        && new_height < old_height;
+                    (same_height || shrank_in_place) && stable_page && stable_column && stable_start
                 }
                 // No pre-edit layout to compare against — cannot prove stability,
                 // so escalate to be safe.
                 None => false,
             };
-            if stable
-                && self
-                    .band_redraw_plan
-                    .is_some_and(|plan| plan.pending_table.is_none())
-            {
+            if stable && plan.pending_table.is_none() {
                 self.band_redraw_taken.set(self.band_redraw_taken.get() + 1);
             } else {
                 self.band_redraw_escalate = true;
@@ -41693,18 +41788,7 @@ where
             // The conservative band cull keeps nearby lines for marks and
             // borders. Only the glyphs below are inside this exact line clip.
             // Still record their commands for a later full-page replay.
-            let glyphs_clipped_out = self.band_redraw_clip_active
-                && !self.band_redraw_escalate
-                && !self.band_redraw_in_edited_paragraph
-                && !self.rendering_header_footer_story
-                && self.band_redraw_plan.is_some_and(|plan| {
-                    let (band_top, _) = Self::device_aligned_vertical_clip_rect_for_dpr(
-                        plan.local_top,
-                        plan.local_bottom,
-                        self.host.device_pixel_ratio(),
-                    );
-                    self.current_page_number == plan.page && clip_top + clip_height < band_top
-                });
+            let glyphs_clipped_out = self.clip_above_edit_band(clip_top + clip_height);
             let draw_enabled = self.should_draw_current_page_for_render();
             if draw_enabled {
                 context.save();
@@ -42549,7 +42633,7 @@ where
             // is what the page replays later, and a line recorded without its
             // marks would come back without them.
             if (self.mark_kinds.spaces || self.mark_kinds.tabs || self.mark_kinds.optional_hyphens)
-                && (draw_enabled || commands_out.is_some())
+                && ((draw_enabled && !glyphs_clipped_out) || commands_out.is_some())
                 && !self.measuring_keep_next
             {
                 let segments: Vec<&TextSegment> = prepared_segments
@@ -42561,6 +42645,7 @@ where
                     &line_layout,
                     baseline,
                     alignment_share.is_some(),
+                    draw_enabled && !glyphs_clipped_out,
                     commands_out.as_deref_mut(),
                 )?;
             }
@@ -54945,6 +55030,7 @@ where
         line: &SelectionLineLayout,
         baseline: f64,
         align_run_boxes: bool,
+        draw_enabled: bool,
         mut commands_out: Option<&mut Vec<DrawCommand>>,
     ) -> Result<(), JsValue> {
         use crate::draw_command::executor::{control_mark_descriptor, paint_measured_control_mark};
@@ -55019,7 +55105,7 @@ where
                 } else {
                     0.0
                 };
-            if self.should_draw_current_page_for_render() {
+            if draw_enabled {
                 let context = self.host.painter();
                 context.save();
                 let result = paint_measured_control_mark(
@@ -66688,6 +66774,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
+            permits_terminal_shrink: false,
             retain_chrome: false,
             chrome_retained: false,
             page: 1,
@@ -66747,6 +66834,7 @@ mod tests {
             renderer.band_redraw_plan = Some(BandRedrawPlan {
                 pending_table: None,
                 retains_edited_line: false,
+                permits_terminal_shrink: false,
                 retain_chrome: false,
                 chrome_retained: false,
                 page: 1,
@@ -66917,6 +67005,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
+            permits_terminal_shrink: false,
             retain_chrome: false,
             chrome_retained: false,
             page: 2,
@@ -75310,7 +75399,14 @@ mod tests {
                     painter.clear();
                     let mut commands = Vec::new();
                     renderer
-                        .draw_whitespace_marks(&segments, &line, 34.0, false, Some(&mut commands))
+                        .draw_whitespace_marks(
+                            &segments,
+                            &line,
+                            34.0,
+                            false,
+                            true,
+                            Some(&mut commands),
+                        )
                         .unwrap();
                     assert_eq!(commands, expected, "stage={stage}, mask={mask}");
                     assert_eq!(painter.count(|op| matches!(op, Op::MeasureText(_))), 0);
@@ -79074,6 +79170,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
+            permits_terminal_shrink: false,
             retain_chrome: false,
             chrome_retained: false,
             page: 2,

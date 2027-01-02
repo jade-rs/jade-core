@@ -7417,6 +7417,15 @@ where
             }
         };
         let mut clip_guard = cell_clip(x_start, cell_width);
+        // A table next to the edit still paints its borders. Only skip text
+        // inside a cell clip strictly above the band. Keep laying out the cell
+        // and capturing selection, tab leaders and ruby guides as usual.
+        let text_clipped_out = clip_guard.is_some()
+            && self.band_redraw_clip_active
+            && self
+                .band_redraw_plan
+                .is_some_and(|plan| plan.pending_table.is_some())
+            && self.clip_above_edit_band(clip_top + clip_height);
         let captured_clip = [
             x_start,
             clip_top,
@@ -7745,17 +7754,26 @@ where
                                         &decorations,
                                     )?;
                                 } else if draw_enabled {
-                                    let guides = self.draw_horizontal_line_with_run_styles(
-                                        paragraph,
-                                        line,
-                                        CellLinePlacement {
-                                            start_x: text_x,
-                                            top: line_top,
-                                            height: line_height,
-                                        },
-                                        text_color,
-                                        &decorations,
-                                    )?;
+                                    let guides = if text_clipped_out
+                                        && !paragraph.styled_runs.iter().any(|run| {
+                                            run.properties
+                                                .as_ref()
+                                                .is_some_and(|props| props.ruby.is_some())
+                                        }) {
+                                        Vec::new()
+                                    } else {
+                                        self.draw_horizontal_line_with_run_styles(
+                                            paragraph,
+                                            line,
+                                            CellLinePlacement {
+                                                start_x: text_x,
+                                                top: line_top,
+                                                height: line_height,
+                                            },
+                                            text_color,
+                                            &decorations,
+                                        )?
+                                    };
                                     let line_index = self
                                         .selection
                                         .paragraphs()
@@ -7809,7 +7827,7 @@ where
                                 (!self.measuring_notes).then_some(paragraph_index),
                             )?;
 
-                            if draw_enabled {
+                            if draw_enabled && !text_clipped_out {
                                 self.draw_table_formatting_mark(
                                     line,
                                     line.visual_end_x(text_x),
