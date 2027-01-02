@@ -3131,16 +3131,24 @@ impl WordDocument {
 
     /// The parser for stories that are laid out under `settings`.
     fn story_parser(settings: &DocumentSettings) -> DocumentParser {
+        DocumentParser::new().marking_field_results(Self::field_results_are_marked(settings))
+    }
+
+    fn field_results_are_marked(settings: &DocumentSettings) -> bool {
         use jade_docx_reader::word_platform::{word_layout_platform, WordLayoutPlatform};
         // The Windows printer also starts a fresh text matrix at both
         // edges of the result in documents that retain automatic spacing.
-        DocumentParser::new().marking_field_results(
-            word_layout_platform() == WordLayoutPlatform::Windows
-                || jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
-                    &settings.compat,
-                    settings.compatibility_mode,
-                ),
-        )
+        word_layout_platform() == WordLayoutPlatform::Windows
+            || jade_docx_reader::word_platform::word_mac_field_results_omit_auto_space(
+                &settings.compat,
+                settings.compatibility_mode,
+            )
+    }
+
+    /// Whether the runs of a field or link an edit puts in are marked as
+    /// those the document was read with.
+    fn marks_field_results(&self) -> bool {
+        Self::field_results_are_marked(&self.loaded_document_settings())
     }
 
     async fn load_with_roundtrip_xml(
@@ -19884,6 +19892,7 @@ impl WordDocument {
             .checked_sub(cached_text.len())
             .ok_or_else(|| "inserted field result is outside the target paragraph".to_string())?;
         let paragraph_index = model_end.paragraph;
+        let marks_field_results = self.marks_field_results();
         let zero_width = self.zero_width_runs(paragraph_index);
         let paragraph = self
             .paragraph_mut(paragraph_index)
@@ -19931,6 +19940,7 @@ impl WordDocument {
         // revision wrappers inside a replaced selection must not survive as
         // nested or overlapping wrappers around the new field.
         field_run.revision = None;
+        field_run.set_in_field_result(marks_field_results);
 
         let mut field_run = Some(field_run);
         for run in middle {
@@ -21232,6 +21242,7 @@ impl WordDocument {
             target_frame: None,
         });
         let zero_width = self.zero_width_runs(model_position.paragraph);
+        let marks_field_results = self.marks_field_results();
         let paragraph = self
             .paragraph_mut(model_position.paragraph)
             .ok_or_else(|| "cross-reference paragraph is unavailable".to_string())?;
@@ -21266,6 +21277,9 @@ impl WordDocument {
             has_endnote_ref: false,
             revision: None,
         });
+        if let Some(run) = paragraph.runs.last_mut() {
+            run.set_in_field_result(marks_field_results);
+        }
         paragraph.runs.extend(tail);
         self.sync_paragraph_text_preserving_drawings(model_position.paragraph);
         let after = TextPosition::new(
@@ -22598,6 +22612,7 @@ impl WordDocument {
         end: usize,
         hyperlink: Option<&RunHyperlink>,
     ) -> Result<bool, String> {
+        let marks_field_results = self.marks_field_results();
         let zero_width = self.zero_width_runs(paragraph_index);
         let paragraph = self
             .paragraph_mut(paragraph_index)
@@ -22615,6 +22630,9 @@ impl WordDocument {
             }
             changed |= run.hyperlink.as_ref() != hyperlink;
             run.hyperlink = hyperlink.cloned();
+            if marks_field_results {
+                run.set_in_field_result(hyperlink.is_some() || run.field.is_some());
+            }
             if hyperlink.is_some() {
                 run.properties.get_or_insert_with(Default::default).style =
                     Some(Rc::from("Hyperlink"));
