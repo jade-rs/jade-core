@@ -18383,9 +18383,6 @@ where
         })
     }
 
-    /// The ordinary dirty-paragraph checkpoint was recorded after adding
-    /// before-spacing and applying a page/column break. Resume at the top-level
-    /// block only when neither operation can run twice.
     fn capture_terminal_band_seek(
         &self,
         document: &Document,
@@ -18394,14 +18391,103 @@ where
         page: usize,
         options: &Options,
     ) -> Option<TerminalBandSeek> {
+        let snapshot = self.validated_band_checkpoint(
+            document,
+            survivor,
+            anchor.edited,
+            anchor.body_element_index,
+            page,
+            options,
+        )?;
+        Some(TerminalBandSeek {
+            snapshot,
+            survivor_properties: survivor.properties.clone(),
+        })
+    }
+
+    /// A clipped, non-structural edit leaves the clean prefix on the page
+    /// backing. Resume *before* the earliest affected paragraph so even an
+    /// adjacent table still paints its border under the clip. The caller
+    /// keeps the page start for a retry if pagination or ink bounds change.
+    fn validated_text_band_seek(
+        &self,
+        page_top: &PageStartSeekSnapshot,
+        document: &Document,
+        options: &Options,
+    ) -> Option<PageStartSeekSnapshot> {
+        let plan = self.band_redraw_plan?;
+        let (edited, _) = self.fast_replay_trigger?;
+        // Only a lazy band pass already committed to painting just the edit
+        // page may skip the preceding visible page. Keep the original window
+        // start for the full repaint if this tentative band cannot commit.
+        let may_skip_previous = self.band_redraw_paints_band_page_only
+            && self.edit_render_this_pass
+            && self
+                .visible_page_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&plan.page))
+            && page_top.page_number.checked_add(1) == Some(plan.page);
+        if page_top.spanning
+            || (page_top.page_number != plan.page && !may_skip_previous)
+            || page_top.column_layout.count() != 1
+            || self.band_redraw_edited_paragraph != Some(edited)
+            || document.sections.len() > 1
+            || crate::word_document::manuscript::manuscript_is_vertical(
+                page_top.current_text_direction,
+            )
+            || self.any_section_valign_enabled()
+            || self.structure.borrow().enabled
+            || !self.style_ref_style_ids.borrow().is_empty()
+        {
+            return None;
+        }
+        let (index, block) = {
+            let cache = self.paragraph_seek_cache.borrow();
+            let (&index, snapshot) = cache.range(..plan.first_repainted_paragraph).next_back()?;
+            (index, snapshot.body_element_index)
+        };
+        if index <= page_top.paragraph_index
+            || block <= page_top.body_element_index
+            || plan.pending_table.is_some_and(|table| block >= table)
+        {
+            return None;
+        }
+        let elements = &document.body.as_ref()?.elements;
+        let resume = elements.get(block)?.as_paragraph()?;
+        let prefix = elements.get(page_top.body_element_index..block)?;
+        if Self::body_element_paragraph_surface_count(prefix) != index - page_top.paragraph_index {
+            return None;
+        }
+        self.validated_band_checkpoint(
+            document,
+            resume,
+            index,
+            page_top.body_element_index,
+            plan.page,
+            options,
+        )
+    }
+
+    /// The ordinary dirty-paragraph checkpoint was recorded after adding
+    /// before-spacing and applying a page/column break. Resume at the top-level
+    /// block only when neither operation can run twice.
+    fn validated_band_checkpoint(
+        &self,
+        document: &Document,
+        resume: &Paragraph,
+        index: usize,
+        page_start: usize,
+        page: usize,
+        options: &Options,
+    ) -> Option<PageStartSeekSnapshot> {
         if options.debug
             || self.auxiliary_story_capture_mode.enabled()
             || !self.word_oracle_paragraph_advances.borrow().is_empty()
             || (options.render_comments && self.last_document_comment_anchors != Some(false))
             || !options.collapsed_blocks().is_empty()
             || self.outline_indents.is_some()
-            || self.layout_group_owner(anchor.edited) != anchor.edited
-            || survivor.properties.as_ref().is_some_and(|props| {
+            || self.layout_group_owner(index) != index
+            || resume.properties.as_ref().is_some_and(|props| {
                 props.page_break_before == Some(true)
                     || props.keep_next == Some(true)
                     || props.spacing.as_ref().is_some_and(|spacing| {
@@ -18412,8 +18498,9 @@ where
             return None;
         }
         let cache = self.paragraph_seek_cache.borrow();
-        let snapshot = cache.get(&anchor.edited)?;
-        if snapshot.paragraph_index != anchor.edited
+        let snapshot = cache.get(&index)?;
+        if snapshot.spanning
+            || snapshot.paragraph_index != index
             || snapshot.current_y - snapshot.margin_top <= 0.5
             || !self.window_seek_snapshot_is_valid(snapshot, page, options)
         {
@@ -18428,12 +18515,10 @@ where
             .elements
             .get(snapshot.body_element_index)?
             .as_paragraph()?;
-        if !std::ptr::eq(block, survivor) {
+        if !std::ptr::eq(block, resume) {
             return None;
         }
-        let prefix = body
-            .elements
-            .get(anchor.body_element_index..snapshot.body_element_index)?;
+        let prefix = body.elements.get(page_start..snapshot.body_element_index)?;
         let plain = |paragraph: &Paragraph| {
             paragraph_is_plain_for_trailing_band(paragraph)
                 && paragraph.runs.iter().all(|run| {
@@ -18463,10 +18548,7 @@ where
         {
             return None;
         }
-        Some(TerminalBandSeek {
-            snapshot: snapshot.clone(),
-            survivor_properties: survivor.properties.clone(),
-        })
+        Some(snapshot.clone())
     }
 
     fn validated_terminal_band_seek<'a>(
@@ -22481,8 +22563,14 @@ where
         } else {
             None
         };
-        let terminal_mid_page_seek = if snapshot_authoritative_pagination || float_seek_guard {
+        let mid_page_seek = if float_seek_guard || preserve_pixel_pagination {
             None
+        } else if preserve_stable_edit_pagination {
+            window_seek_snapshot
+                .as_ref()
+                .filter(|_| authoritative_layout_complete && trailing_join_band.is_none())
+                .and_then(|top| self.validated_text_band_seek(top, document, options))
+                .filter(|seek| owners_cover(seek))
         } else {
             trailing_join_band.as_ref().and_then(|candidate| {
                 self.validated_terminal_band_seek(
@@ -22494,7 +22582,7 @@ where
                 .cloned()
             })
         };
-        let (window_seek_snapshot, terminal_mid_page_retry) = match terminal_mid_page_seek {
+        let (window_seek_snapshot, band_page_retry) = match mid_page_seek {
             Some(snapshot) => (Some(snapshot), window_seek_snapshot),
             None => (window_seek_snapshot, None),
         };
@@ -22506,7 +22594,9 @@ where
                 .as_mut()
                 .zip(self.terminal_chrome.as_ref())
                 .filter(|(plan, chrome)| {
-                    terminal_mid_page_retry.is_some() && plan.page == chrome.page
+                    trailing_join_band.is_some()
+                        && band_page_retry.is_some()
+                        && plan.page == chrome.page
                 })
             {
                 plan.retain_chrome = true;
@@ -22974,11 +23064,8 @@ where
 
             // Strategy (B): if we start from a mid-page seek snapshot on a page we will draw,
             // reconstruct the prefix pixels from cached paragraph draw commands before rendering
-            // the dirty paragraph and following content. The terminal band keeps those pixels.
-            if let Some(seek) = seek_snapshot
-                .as_ref()
-                .filter(|_| terminal_mid_page_retry.is_none())
-            {
+            // the dirty paragraph and following content. A validated band keeps those pixels.
+            if let Some(seek) = seek_snapshot.as_ref().filter(|_| band_page_retry.is_none()) {
                 self.reconstruct_prefix_for_mid_page_seek(seek)?;
             }
 
@@ -23956,7 +24043,7 @@ where
             if window_seek_active {
                 // A band keeps previously painted pixels above a mid-page
                 // checkpoint; a whole-page retry has to paint them again.
-                self.band_retry_seek_once = terminal_mid_page_retry
+                self.band_retry_seek_once = band_page_retry
                     .or_else(|| seek_snapshot.clone())
                     .filter(|snapshot| {
                         edited.is_some_and(|dirty| snapshot.paragraph_index <= dirty)
@@ -64721,6 +64808,7 @@ mod tests {
     mod paragraph_render_hash_tests;
     mod revision_snapshot_histories;
     mod run_flag_histories;
+    mod text_band_seek;
     mod whitespace_mark_histories;
 
     // Vary topology and coordinates independently of the snapshot implementation.
