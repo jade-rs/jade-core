@@ -11,6 +11,7 @@ Word rendering fidelity or equivalence of all non-text XML.
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import posixpath
 import subprocess
@@ -463,9 +464,11 @@ def main() -> None:
         expected = {path.name for path in fixtures}
         failures = [f"missing edited fixture: {name}" for name in sorted(expected - generated)]
         failures += [f"unexpected edited fixture: {name}" for name in sorted(generated - expected)]
-        for fixture in fixtures:
-            if fixture.name in generated:
-                failures.extend(f"{fixture.name}: {failure}" for failure in audit(fixture, output / fixture.name))
+        audited = [fixture for fixture in fixtures if fixture.name in generated]
+        with ProcessPoolExecutor() as pool:
+            found = pool.map(audit, audited, [output / fixture.name for fixture in audited], chunksize=32)
+            for fixture, problems in zip(audited, found, strict=True):
+                failures.extend(f"{fixture.name}: {problem}" for problem in problems)
     if failures:
         raise SystemExit("\n".join(failures))
     print(f"PASS: {len(fixtures)} edited DOCX fixtures preserved package parts, content type coverage, internal relationship targets, opaque payloads, deleted text, field instructions, break/tab marker sequences and attributes, non-text structure and attributes, order outside run and property containers, unique revision IDs, run revision IDs, and expected ordinary text")
