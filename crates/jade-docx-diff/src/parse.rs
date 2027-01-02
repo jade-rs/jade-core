@@ -63,6 +63,20 @@ pub fn load_document_bytes(bytes: &[u8], limits: &Limits) -> Result<DocumentIr> 
     Ok(build(paragraphs, limits))
 }
 
+/// 取り出してある XML から読む。`document_xml` は本文の形をしていればよく、
+/// ヘッダーや脚注の中身を `w:body` に包んだものでもよい。
+pub fn load_document_parts(
+    document_xml: &str,
+    numbering_xml: Option<&str>,
+    styles_xml: Option<&str>,
+    limits: &Limits,
+) -> Result<DocumentIr> {
+    let paragraphs =
+        jade_docx_extract::extract_from_xml_parts(document_xml, numbering_xml, styles_xml)
+            .map_err(|e| anyhow!("{}", readable_error(&e.to_string())))?;
+    Ok(build(paragraphs, limits))
+}
+
 /// 平らな段落の並びを、表の入れ子ごと組み直す。
 ///
 /// 段落は文書順に並んでいるので、`table_path` の前方一致を見ていけば木に
