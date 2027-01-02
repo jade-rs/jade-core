@@ -4,6 +4,8 @@ The renderer receives DOCX bytes and font programs only, never reference positio
 This makes the regression independent of Office font installation on hosted runners.
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 import hashlib
 from pathlib import Path
 import subprocess
@@ -117,63 +119,77 @@ def require_original_font_programs_registered(directory, rendered):
             'Renderer omitted supplied original Word font programs')
 
 
-def check_windows(executable, output, root=ROOT):
+def check_windows(executable, output, root=ROOT, jobs=1):
     require(sys.platform == 'win32', 'Windows font checks require Windows')
-    for case, source, manifest, document, drawing in verify(root):
-        target = output / manifest.parent.name / case['name']
-        target.mkdir(parents=True, exist_ok=False)
-        if manifest.suffix == '.zip':
-            original_pdf = target / 'original-word.pdf'
-            with ZipFile(manifest) as bundle:
-                original_pdf.write_bytes(bundle.read(document['pdf']))
-        else:
-            original_pdf = manifest.parent / document['pdf']
-        fonts = target / 'fonts'
-        if 'font_program_source' in case:
-            from windows_xps_fonts import extract_xps_fonts
-            extract_xps_fonts(checked_file(root, case['font_program_source']), fonts)
-        else:
-            extract_fonts(original_pdf, fonts)
-        options = ['--fonts-directory', str(fonts), '--include-pdf-layout']
-        password = target / 'public-test-password.txt'
-        if case['public_test_password']:
-            password.write_text(case['public_test_password'], encoding='utf-8')
-            options += ['--password-file', str(password)]
-        try:
-            actual_path, painted_path = target / 'native.json', target / 'native.pdf'
-            subprocess.run([str(executable), str(source), str(actual_path), 'windows',
-                            str(painted_path), '--unclipped-tables', *options], check=True)
-            actual = read_json(actual_path)
-            require(actual['input_sha256'] == case['source']['sha256'], 'Wrong rendered input')
-            require_original_font_programs_registered(fonts, actual)
-            compare(drawing, actual, case['name'] + '/EMF')
-            # The printer records integer-dot EMF positions, then converts
-            # each interval to PDF text units. Even the original Word
-            # outputs can differ by over half a point on a long line.
-            # Check both native passes against their respective originals.
-            original_full = pdf_origins(original_pdf, True)
-            compare(original_full, actual['pdf_layout'], case['name'] + '/PDF-unclipped')
-            visible_path = target / 'visible.json'
-            subprocess.run([str(executable), str(source), str(visible_path), 'windows',
-                            *options], check=True)
-            visible = pdf_origins(original_pdf)
-            rendered_visible = read_json(visible_path)
-            require_original_font_programs_registered(fonts, rendered_visible)
-            compare(visible, rendered_visible['pdf_layout'], case['name'] + '/PDF-visible')
-            require(painted_path.read_bytes() != original_pdf.read_bytes(), 'Word self-comparison')
-            compare(original_full, pdf_origins(painted_path, True), case['name'] + '/painted-PDF-unclipped')
-            compare(visible, pdf_origins(painted_path), case['name'] + '/painted-PDF')
-            if case.get('no_visible_vector_ink'):
-                require(not has_visible_vector_ink(original_pdf),
-                        case['name'] + ': original Word has unexpected vector paint')
-                require(not has_visible_vector_ink(painted_path),
-                        case['name'] + ': native PDF contains extra border/guide paint')
-            if case.get('solid_paragraph_background'):
-                from paragraph_backgrounds import compare_paragraph_backgrounds
-                compare_paragraph_backgrounds(source, original_pdf, painted_path, case['name'])
-            print(case['name'], case['word_product_version'], 'five coordinate planes: PASS', flush=True)
-        finally:
-            password.unlink(missing_ok=True)
+    require(jobs >= 1, '--jobs must be at least 1')
+    cases = verify(root)
+    check = partial(check_windows_case, executable, output, root)
+    if jobs == 1:
+        for case in cases:
+            check(case)
+        return
+    # Each case has an output directory of its own.
+    with ProcessPoolExecutor(jobs) as pool:
+        checked = sum(1 for _ in pool.map(check, cases, chunksize=8))
+    require(checked == len(cases), 'Not every Windows font case was checked')
+
+
+def check_windows_case(executable, output, root, verified):
+    case, source, manifest, document, drawing = verified
+    target = output / manifest.parent.name / case['name']
+    target.mkdir(parents=True, exist_ok=False)
+    if manifest.suffix == '.zip':
+        original_pdf = target / 'original-word.pdf'
+        with ZipFile(manifest) as bundle:
+            original_pdf.write_bytes(bundle.read(document['pdf']))
+    else:
+        original_pdf = manifest.parent / document['pdf']
+    fonts = target / 'fonts'
+    if 'font_program_source' in case:
+        from windows_xps_fonts import extract_xps_fonts
+        extract_xps_fonts(checked_file(root, case['font_program_source']), fonts)
+    else:
+        extract_fonts(original_pdf, fonts)
+    options = ['--fonts-directory', str(fonts), '--include-pdf-layout']
+    password = target / 'public-test-password.txt'
+    if case['public_test_password']:
+        password.write_text(case['public_test_password'], encoding='utf-8')
+        options += ['--password-file', str(password)]
+    try:
+        actual_path, painted_path = target / 'native.json', target / 'native.pdf'
+        subprocess.run([str(executable), str(source), str(actual_path), 'windows',
+                        str(painted_path), '--unclipped-tables', *options], check=True)
+        actual = read_json(actual_path)
+        require(actual['input_sha256'] == case['source']['sha256'], 'Wrong rendered input')
+        require_original_font_programs_registered(fonts, actual)
+        compare(drawing, actual, case['name'] + '/EMF')
+        # The printer records integer-dot EMF positions, then converts
+        # each interval to PDF text units. Even the original Word
+        # outputs can differ by over half a point on a long line.
+        # Check both native passes against their respective originals.
+        original_full = pdf_origins(original_pdf, True)
+        compare(original_full, actual['pdf_layout'], case['name'] + '/PDF-unclipped')
+        visible_path = target / 'visible.json'
+        subprocess.run([str(executable), str(source), str(visible_path), 'windows',
+                        *options], check=True)
+        visible = pdf_origins(original_pdf)
+        rendered_visible = read_json(visible_path)
+        require_original_font_programs_registered(fonts, rendered_visible)
+        compare(visible, rendered_visible['pdf_layout'], case['name'] + '/PDF-visible')
+        require(painted_path.read_bytes() != original_pdf.read_bytes(), 'Word self-comparison')
+        compare(original_full, pdf_origins(painted_path, True), case['name'] + '/painted-PDF-unclipped')
+        compare(visible, pdf_origins(painted_path), case['name'] + '/painted-PDF')
+        if case.get('no_visible_vector_ink'):
+            require(not has_visible_vector_ink(original_pdf),
+                    case['name'] + ': original Word has unexpected vector paint')
+            require(not has_visible_vector_ink(painted_path),
+                    case['name'] + ': native PDF contains extra border/guide paint')
+        if case.get('solid_paragraph_background'):
+            from paragraph_backgrounds import compare_paragraph_backgrounds
+            compare_paragraph_backgrounds(source, original_pdf, painted_path, case['name'])
+        print(case['name'], case['word_product_version'], 'five coordinate planes: PASS', flush=True)
+    finally:
+        password.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
@@ -181,9 +197,10 @@ if __name__ == '__main__':
     parser.add_argument('--native-executable', type=Path)
     parser.add_argument('--output-directory', type=Path,
                         default=ROOT / 'target/windows-font-coordinates')
+    parser.add_argument('--jobs', type=int, default=1, help='Processes to share the cases between.')
     args = parser.parse_args()
     if args.native_executable:
-        check_windows(args.native_executable.resolve(), args.output_directory.resolve())
+        check_windows(args.native_executable.resolve(), args.output_directory.resolve(), jobs=args.jobs)
     else:
         cases = verify()
         print(f'Verified {len(cases)} Windows font cases / '

@@ -285,11 +285,33 @@ class NativeMacosWorkflowTest < Minitest::Test
   end
 
   def test_mac_coordinate_gate_is_unconditional_and_uses_locked_dependencies
-    step = @steps.find { |item| item["name"] == "Verify unadjusted Word for Mac probe coordinates" }
+    # word-mac-coordinates runs these tests by name. Here they are part of the
+    # whole native suite, which must not leave any of its test files out.
+    step = @steps.find { |item| item["name"] == "Verify native PDF structure and representative rendering" }
     refute_nil step
     refute step.key?("if")
     refute step.fetch("continue-on-error", false)
-    assert_includes step.fetch("run"), "--locked --test word_mac_coordinates"
+    assert_includes step.fetch("run").lines.map(&:strip),
+                    "cargo test --manifest-path crates/jade-docx-native-render/Cargo.toml --locked -- --test-threads=1"
+  end
+
+  def test_only_a_pull_request_run_is_cancelled_by_a_newer_one
+    assert_equal "${{ github.event_name == 'pull_request' }}",
+                 @workflow.fetch("concurrency").fetch("cancel-in-progress")
+  end
+
+  def test_commands_run_in_parallel_are_checked_and_still_fail_their_step
+    steps = @workflow.fetch("jobs").fetch("windows-word-baselines").fetch("steps")
+    parallel = steps.select { |step| step.fetch("run", "").include?("run_in_parallel.py") }
+    assert_equal 3, parallel.length
+    parallel.each do |step|
+      command = step.fetch("run")
+      assert_match(/\Apython scripts\/ci\/run_in_parallel\.py --jobs 4 <<'COMMANDS'\n(python .*\n)+COMMANDS$/, command)
+      refute step.key?("if")
+      refute step.fetch("continue-on-error", false)
+    end
+    assert_includes @workflow.fetch("jobs").fetch("test").fetch("steps").map { |step| step["run"] },
+                    "python3 -m unittest discover -s scripts/ci -p test_run_in_parallel.py"
   end
 
   def test_original_platform_expectations_are_required_in_every_coordinate_job
@@ -713,7 +735,7 @@ class NativeMacosWorkflowTest < Minitest::Test
     refute step.fetch("continue-on-error", false)
     assert_includes step.fetch("run"), "test_windows_numeric_spacing_probes.py"
     assert_includes step.fetch("run"), "test_windows_courier_grid_probes.py"
-    assert_includes step.fetch("run"), "check_windows_font_coordinates.py --native-executable"
+    assert_includes step.fetch("run"), "check_windows_font_coordinates.py --jobs 4 --native-executable"
   end
 
   def test_windows_source_form_hyphen_paint_requires_originals_and_rejection_checks

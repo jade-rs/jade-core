@@ -3,11 +3,14 @@
 import argparse
 from functools import partial
 from pathlib import Path
+import sys
 
 import pymupdf
 
 from check_platform_coordinates import require
-from check_windows_manual_page_breaks import CAPTURE_ROOT, WORD_VERSION, check_capture
+from check_windows_manual_page_breaks import (
+    CAPTURE_ROOT, WORD_VERSION, add_share_arguments, check_capture, check_with_jobs,
+)
 from compare_windows_borders import compare, rectangles, uncovered
 from compare_windows_dash_marks import axis_aligned_dash_rectangles, compare_dash_marks, compare_tiled_dash_marks
 from generate_windows_auto_line_fit_cases import automatic_line_fit_names
@@ -448,12 +451,7 @@ def compare_small_gap_borders(word_pdf, native_pdf, fixture):
     compare_tiled_dash_marks(word_pdf, native_pdf, fixture, ink=BORDER_INK)
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-directory', type=Path, required=True)
-    parser.add_argument('--native-executable', type=Path, required=True)
-    parser.add_argument('--system-fonts', action='store_true')
-    args = parser.parse_args()
+def check(args):
     check_capture(CAPTURE_ROOT / 'paragraph-borders' / f'word-{WORD_VERSION}.zip',
                   CAPTURE_SHA256, {name for name, *_ in variants()},
                   args.output_directory.resolve(), args.native_executable.resolve(),
@@ -704,24 +702,24 @@ if __name__ == '__main__':
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_boxes)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('default-edge-width', DEFAULT_EDGE_WIDTH_CAPTURE_SHA256, default_width_variants),
         ('extra-default-width', EXTRA_DEFAULT_WIDTH_CAPTURE_SHA256, extra_default_width_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
-                      digest, {name for _, name, _ in variants()},
+                      digest, {name for _, name, _ in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_patterned_hairlines)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('continuous-default-width', CONTINUOUS_DEFAULT_WIDTH_CAPTURE_SHA256, continuous_default_width_variants),
         ('continuous-right-width', RIGHT_CONTINUOUS_WIDTH_CAPTURE_SHA256, right_continuous_width_variants),
         ('continuous-other-width', OTHER_CONTINUOUS_WIDTH_CAPTURE_SHA256, other_continuous_width_variants),
         ('continuous-separator-width', CONTINUOUS_SEPARATOR_WIDTH_CAPTURE_SHA256, continuous_separator_width_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
-                      digest, {name for _, name, _ in variants()},
+                      digest, {name for _, name, _ in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_continuous_hairlines)
@@ -768,7 +766,7 @@ if __name__ == '__main__':
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('keep-next-width', KEEP_NEXT_WIDTH_CAPTURE_SHA256, keep_next_hairline_variants),
         ('keep-lines-width', KEEP_LINES_WIDTH_CAPTURE_SHA256, keep_lines_hairline_variants),
         ('hairline-dot-grid', HAIRLINE_DOT_GRID_CAPTURE_SHA256, hairline_dot_grid_variants),
@@ -778,19 +776,19 @@ if __name__ == '__main__':
         ('same-flow-patterns', SAME_FLOW_PATTERNS_CAPTURE_SHA256, same_flow_pattern_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
-                      digest, {name for _, name, _ in variants()},
+                      digest, {name for _, name, _ in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_patterned_border_flow)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('divider-padding', DIVIDER_PADDING_CAPTURE_SHA256, divider_padding_variants),
         ('column-padding', COLUMN_PADDING_CAPTURE_SHA256, column_padding_variants),
         ('explicit-padding', EXPLICIT_PADDING_CAPTURE_SHA256, explicit_padding_variants),
         ('omitted-padding', OMITTED_PADDING_CAPTURE_SHA256, default_padding_variants),
     ):
         check_capture(CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip',
-                      digest, {name for _, name, _ in variants()},
+                      digest, {name for _, name, _ in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=compare_hairline_divider_padding)
@@ -819,12 +817,12 @@ if __name__ == '__main__':
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_close_dash_dividers)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('close-dash-sides', CLOSE_DASH_SIDES_CAPTURE_SHA256, close_dash_side_variants),
         ('close-side-spacing', CLOSE_SIDE_SPACING_CAPTURE_SHA256, close_side_spacing_variants),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
-        check_capture(capture, digest, {name for _, name, _ in variants()},
+        check_capture(capture, digest, {name for _, name, _ in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True,
@@ -879,18 +877,18 @@ if __name__ == '__main__':
                   args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                   independent_print_layout=True, compare_vector_shapes=compare_close_box_foot)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('close-side-footer-threshold', CLOSE_SIDE_FOOTER_THRESHOLD_CAPTURE_SHA256, close_side_footer_threshold_variants),
         ('close-side-footer-fit-boundary', CLOSE_SIDE_FOOTER_BOUNDARY_CAPTURE_SHA256, close_side_footer_boundary_variants),
         ('close-side-compound', CLOSE_SIDE_COMPOUND_CAPTURE_SHA256, close_side_compound_variants),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
-        check_capture(capture, digest, {name for _, name, _ in variants()},
+        check_capture(capture, digest, {name for _, name, _ in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=partial(compare_close_dash_sides, capture))
 
-    for mode, digest, variants, first_pdf_page in (
+    for mode, digest, selected_cases, first_pdf_page in (
         ('close-resumed-pdf', CLOSE_RESUMED_PDF_CAPTURE_SHA256, close_resumed_pdf_variants, 1),
         ('close-side-column-margin', CLOSE_COLUMN_ORIGINS_CAPTURE_SHA256, close_side_column_origin_variants, 0),
         ('close-side-column-page', CLOSE_COLUMN_PAGES_CAPTURE_SHA256, close_side_column_page_variants, 0),
@@ -904,7 +902,7 @@ if __name__ == '__main__':
             (('--without-page-image', '--word-pdf-patterns'),
              partial(compare_close_resumed_pdf, first_page=first_pdf_page), args.output_directory / 'word-pdf'),
         ):
-            check_capture(capture, digest, {case[1] for case in variants()},
+            check_capture(capture, digest, {case[1] for case in selected_cases()},
                           output.resolve(), args.native_executable.resolve(),
                           args.system_fonts, options, page_size_tolerance=.05,
                           independent_print_layout=True, compare_vector_shapes=comparator)
@@ -921,7 +919,7 @@ if __name__ == '__main__':
                       args.system_fonts, options, page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=comparator)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('close-closing-tail', CLOSE_CLOSING_TAIL_CAPTURE_SHA256, close_closing_tail_variants),
         ('close-tail-width-controls', CLOSE_TAIL_WIDTH_CAPTURE_SHA256, close_tail_width_variants),
     ):
@@ -931,7 +929,7 @@ if __name__ == '__main__':
             (('--without-page-image', '--word-pdf-patterns'),
              compare_close_closing_tail_pdf, args.output_directory / 'word-pdf'),
         ):
-            check_capture(capture, digest, {case[1] for case in variants()},
+            check_capture(capture, digest, {case[1] for case in selected_cases()},
                           output.resolve(), args.native_executable.resolve(),
                           args.system_fonts, options, page_size_tolerance=.05,
                           independent_print_layout=True, compare_vector_shapes=comparator)
@@ -948,7 +946,7 @@ if __name__ == '__main__':
                       args.system_fonts, options, page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=comparator)
 
-    for mode, digest, variants, compare_sides in (
+    for mode, digest, selected_cases, compare_sides in (
         ('close-auto-column-fit', CLOSE_AUTO_COLUMN_FIT_CAPTURE_SHA256, close_auto_column_fit_variants, False),
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants, True),
         ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants, True),
@@ -963,20 +961,20 @@ if __name__ == '__main__':
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
         comparator = partial(compare_close_dash_sides, capture) if compare_sides else None
-        check_capture(capture, digest, {case[1] for case in variants()},
+        check_capture(capture, digest, {case[1] for case in selected_cases()},
                       args.output_directory.resolve(), args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image',), page_size_tolerance=.05,
                       independent_print_layout=mode not in ('pdf-paper-tie', 'auto-unbordered-fit', 'kept-auto-border-fit'), compare_vector_shapes=comparator)
 
     # Check repeated PDF masks and terminal tiles. The page-height cases also cover the leading column.
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('close-narrow-column-page', CLOSE_NARROW_COLUMN_CAPTURE_SHA256, close_narrow_column_variants),
         ('close-narrow-column-origin', CLOSE_NARROW_COLUMN_ORIGIN_CAPTURE_SHA256, close_narrow_column_origin_variants),
         ('close-narrow-terminal-phase', CLOSE_NARROW_TERMINAL_PHASE_CAPTURE_SHA256, close_narrow_terminal_phase_variants),
         ('close-narrow-terminal-paper-tie', NARROW_PAPER_TIE_CAPTURE_SHA256, close_narrow_terminal_paper_tie_variants),
     ):
         capture = CAPTURE_ROOT / f'paragraph-{mode}' / f'word-{WORD_VERSION}.zip'
-        check_capture(capture, digest, {case[1] for case in variants()},
+        check_capture(capture, digest, {case[1] for case in selected_cases()},
                       args.output_directory.resolve() / 'word-pdf', args.native_executable.resolve(),
                       args.system_fonts, ('--without-page-image', '--word-pdf-patterns'),
                       page_size_tolerance=.05, independent_print_layout=True,
@@ -995,7 +993,7 @@ if __name__ == '__main__':
                       args.system_fonts, options, page_size_tolerance=.05,
                       independent_print_layout=True, compare_vector_shapes=comparator)
 
-    for mode, digest, variants in (
+    for mode, digest, selected_cases in (
         ('legacy-bar-flow', LEGACY_BAR_FLOW_CAPTURE_SHA256, legacy_bar_flow_variants),
         ('legacy-bar-boxes', LEGACY_BAR_BOX_CAPTURE_SHA256, legacy_bar_box_variants),
         ('legacy-bar-mirrored', MIRRORED_BAR_CAPTURE_SHA256, partial(legacy_bar_box_variants, mirrored=True)),
@@ -1006,7 +1004,7 @@ if __name__ == '__main__':
             (('--without-page-image', '--word-pdf-patterns'), compare_legacy_bar_absence,
              args.output_directory / 'word-pdf'),
         ):
-            check_capture(capture, digest, {case[1] for case in variants()},
+            check_capture(capture, digest, {case[1] for case in selected_cases()},
                           output.resolve(), args.native_executable.resolve(),
                           args.system_fonts, options, page_size_tolerance=.05,
                           independent_print_layout=True, compare_vector_shapes=comparator)
@@ -1090,3 +1088,12 @@ if __name__ == '__main__':
                   {name for name, *_ in mirrored_indent_variants()}, args.output_directory.resolve(),
                   args.native_executable.resolve(), args.system_fonts, ('--without-page-image',),
                   page_size_tolerance=.05, independent_print_layout=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-directory', type=Path, required=True)
+    parser.add_argument('--native-executable', type=Path, required=True)
+    parser.add_argument('--system-fonts', action='store_true')
+    add_share_arguments(parser)
+    check_with_jobs(__file__, sys.argv[1:], parser.parse_args(), check)

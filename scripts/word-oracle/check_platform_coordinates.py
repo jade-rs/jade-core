@@ -1060,12 +1060,23 @@ def archive_reference(root, case, windows):
 def verify(root=ROOT):
     index = read_json(root / INDEX)
     require(index['schema'] == 1 and bool(index['fixtures']), 'Empty platform registry')
+    # What the registry itself can get wrong, before reading any evidence.
     names = set()
-    cases = []
     for case in index['fixtures']:
         name = case['mac_case']
         require(name not in names, 'Duplicate shared fixture')
         names.add(name)
+        for windows in case['windows']:
+            expected_context = ('independent-screen-print' if name in INDEPENDENT_OUTPUT_CASES
+                                else 'shared-screen-pdf')
+            require(windows.get('output_context', 'shared-screen-pdf') == expected_context,
+                    'Established screen/PDF coordinate assertions changed')
+            require(name not in INDEPENDENT_OUTPUT_CASES or 'archive' in windows,
+                    'Independent output contexts require original archived Word outputs')
+    require(REQUIRED_CAPTURES.keys() <= names, 'Shared fixture coverage removed')
+    cases = []
+    for case in index['fixtures']:
+        name = case['mac_case']
         directory = f'tests/word-oracle/mac-elsa-synthetic/{name}'
         source = checked_file(root, case['source'])
         require(case['source']['file'] == f'{directory}/source.docx', 'Wrong Mac source')
@@ -1084,12 +1095,6 @@ def verify(root=ROOT):
         require(bool(case['windows']), 'Missing Windows version expectations')
         captures = set()
         for windows in case['windows']:
-            expected_context = ('independent-screen-print' if name in INDEPENDENT_OUTPUT_CASES
-                                else 'shared-screen-pdf')
-            require(windows.get('output_context', 'shared-screen-pdf') == expected_context,
-                    'Established screen/PDF coordinate assertions changed')
-            require(name not in INDEPENDENT_OUTPUT_CASES or 'archive' in windows,
-                    'Independent output contexts require original archived Word outputs')
             if 'archive' in windows:
                 require('capture' not in windows and 'drawing_reference' not in windows,
                         'Ambiguous original Windows reference')
@@ -1129,7 +1134,6 @@ def verify(root=ROOT):
         if name in REQUIRED_CAPTURES:
             require(('16.0.19127.20936', REQUIRED_CAPTURES[name]) in captures,
                     'Previously asserted Word version/capture was removed')
-    require(REQUIRED_CAPTURES.keys() <= names, 'Shared fixture coverage removed')
     return cases
 
 
