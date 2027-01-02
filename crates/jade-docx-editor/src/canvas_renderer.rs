@@ -50962,10 +50962,12 @@ where
     }
 
     fn paragraph_contains_east_asian_text(paragraph: &Paragraph) -> bool {
-        paragraph
-            .runs
-            .iter()
-            .any(|run| run.text.chars().any(Self::is_east_asian_char))
+        // A field read from a file has its result beside an empty run text.
+        paragraph.runs.iter().any(|run| {
+            jade_docx_layout::line_metrics::line_sizing_text(run)
+                .chars()
+                .any(Self::is_east_asian_char)
+        })
     }
 
     fn is_east_asian_char(ch: char) -> bool {
@@ -65429,6 +65431,7 @@ mod tests {
     mod completed_pagination_objects;
     mod decoration_histories;
     mod enter_window_seek;
+    mod field_result_script;
     mod float_seek_tests;
     mod float_wrap_witness_tests;
     mod note_host_flow_tests;
