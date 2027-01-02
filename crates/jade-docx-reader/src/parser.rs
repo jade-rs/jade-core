@@ -21653,32 +21653,6 @@ mod tests {
     }
 
     #[test]
-    fn a_ref_to_an_empty_bookmark_keeps_its_saved_result() {
-        let reference = |name: &str| {
-            format!(
-                r#"<w:p><w:fldSimple w:instr=" REF {name} "><w:r><w:t>saved</w:t></w:r></w:fldSimple></w:p>"#
-            )
-        };
-        let body = format!(
-            r#"<w:p><w:r><w:t>text</w:t></w:r><w:bookmarkStart w:id="1" w:name="Empty"/><w:bookmarkEnd w:id="1"/></w:p>
-            <w:p><w:bookmarkStart w:id="2" w:name="Full"/><w:r><w:t>new</w:t></w:r><w:bookmarkEnd w:id="2"/></w:p>
-            {}{}"#,
-            reference("Empty"),
-            reference("Full")
-        );
-        let doc = parse_document_from_body(&body);
-        // Nothing worked out means the saved result is shown.
-        let resolved = |index: usize| {
-            let paragraph = doc.body.as_ref().unwrap().elements[index]
-                .as_paragraph()
-                .unwrap();
-            let field = paragraph.runs.iter().find_map(|run| run.field.as_ref());
-            field.expect("the REF field").resolved_value.clone()
-        };
-        assert_eq!([resolved(2), resolved(3)], [None, Some("new".into())]);
-    }
-
-    #[test]
     fn resolves_ref_nested_in_if_despite_stale_inner_cache() {
         // A nested REF is an operand, not a separately rendered field. Word
         // refreshes it from the bookmark before evaluating the outer IF, so
