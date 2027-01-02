@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { availableParallelism } from 'node:os';
 import { gunzipSync } from 'node:zlib';
 import { compareGlyphs, matchImageBounds } from './word_coordinate_matching.mjs';
 
@@ -478,14 +479,24 @@ for (const fixture of platformRegistry.fixtures) {
     assert(names.includes(fixture.mac_case), `shared fixture omitted from Mac assertion: ${fixture.mac_case}`);
   }
 }
-const browser = await chromium.launch();
 const failures = [];
-try {
-  const page = await browser.newPage();
+const assets = new Map();
+const left = [...names];
+
+// Pages of one browser wait for the processes they share, so each has its own.
+async function checkRemaining() {
+  const browser = await chromium.launch();
+  try {
+    await checkRemainingIn(await browser.newPage());
+  } finally {
+    await browser.close();
+  }
+}
+
+async function checkRemainingIn(page) {
   await page.route('https://word-coordinates.test/', route => route.fulfill({
     contentType: 'text/html', body: '<!doctype html><title>Word coordinate comparison</title>',
   }));
-  const assets = new Map();
   await page.route('https://word-coordinates.test/wasm/**', async route => {
     const filename = new URL(route.request().url()).pathname.slice('/wasm/'.length);
     if (!/^(jade_docx\.js|jade_docx_bg\.wasm|snippets\/[a-z0-9-]+\/[a-z0-9]+\.js)$/.test(filename)) {
@@ -498,7 +509,8 @@ try {
       contentType: filename.endsWith('.wasm') ? 'application/wasm' : 'text/javascript',
     });
   });
-  for (const name of names) {
+  while (left.length) {
+    const name = left.shift();
     try {
       if (name === tallGridName) {
         await page.goto('https://word-coordinates.test/');
@@ -565,11 +577,17 @@ try {
     } catch (error) {
       failures.push({ name, error: error.message });
       console.error(`${name}: ${error.message}`);
+    } finally {
+      checked++;
     }
   }
-} finally {
-  await browser.close();
 }
+
+let checked = 0;
+const browsers = Math.min(availableParallelism(), names.length);
+await Promise.all(Array.from({ length: browsers }, checkRemaining));
+assert.equal(checked, names.length, 'not every fixture was compared');
+failures.sort((a, b) => names.indexOf(a.name) - names.indexOf(b.name));
 console.log(`${names.length - failures.length}/${names.length} Word coordinate fixtures passed`);
 if (failures.length) {
   await mkdir(new URL('.', report), { recursive: true });

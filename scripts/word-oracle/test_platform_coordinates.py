@@ -9,6 +9,35 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import check_platform_coordinates as check
+import extract_windows_emf
+
+DECODED = {}
+
+
+def decode_once(data, page, width, height, graphics_modes=None, *, glyph_index_resolver=None):
+    """`emf_glyphs`, decoding the same original drawing once for all the tests."""
+    if glyph_index_resolver is not None:
+        return EMF_GLYPHS(data, page, width, height, graphics_modes,
+                          glyph_index_resolver=glyph_index_resolver)
+    key = data, page, width, height
+    if key not in DECODED:
+        modes = set()
+        DECODED[key] = EMF_GLYPHS(data, page, width, height, modes), modes
+    glyphs, modes = DECODED[key]
+    if graphics_modes is not None:
+        graphics_modes |= modes
+    return [glyph[:] for glyph in glyphs]
+
+
+EMF_GLYPHS = extract_windows_emf.emf_glyphs
+
+
+def setUpModule():
+    for module in (check, extract_windows_emf):
+        decoder = patch.object(module, 'emf_glyphs', decode_once)
+        decoder.start()
+        unittest.addModuleCleanup(decoder.stop)
+    unittest.addModuleCleanup(DECODED.clear)
 
 
 class PlatformCoordinates(unittest.TestCase):

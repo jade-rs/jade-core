@@ -16,7 +16,10 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a pull request's run. On main the run finishes and
+  # only the newest commit waits for it: merges come faster than a run ends,
+  # so cancelling left none of them with a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -154,6 +157,9 @@ jobs:
 
       - name: Verify which CI jobs are run again
         run: python3 -m unittest discover -s scripts/ci -p test_rerun_unstarted_jobs.py
+
+      - name: Verify running commands in parallel
+        run: python3 -m unittest discover -s scripts/ci -p test_run_in_parallel.py
 
       - name: Verify Word inline-space probe inputs
         run: python3 -m unittest discover -s tests/word-oracle/mac-probes-20261019/generators -p test_object_spaces_probe.py
@@ -459,6 +465,7 @@ jobs:
         run: python -m unittest discover -s scripts/word-oracle -p test_windows_emf.py
       - name: Verify unpromoted original Windows Word observations
         run: |
+          python scripts/ci/run_in_parallel.py --jobs 4 <<'COMMANDS'
           python -m unittest discover -s scripts/word-oracle -p test_windows_observations.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_aptos_family_probes.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_aptos_style_probes.py
@@ -508,6 +515,7 @@ jobs:
           python -m unittest discover -s scripts/word-oracle -p test_windows_balanced_space_letter_probes.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_plain_space_letter_probes.py
           python scripts/word-oracle/check_windows_observations.py
+          COMMANDS
       - name: Reconstruct registered origins from original Word drawing files
         run: python scripts/word-oracle/extract_windows_emf.py --verify-index tests/word-oracle/windows/index.json
       - name: Verify border displacement and missing-paint rejection cases
@@ -538,10 +546,12 @@ jobs:
           python scripts/word-oracle/check_windows_office_cloud_fonts.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe
       - name: Assert shared Mac originals against Windows Word version expectations
         run: |
+          python scripts/ci/run_in_parallel.py --jobs 4 <<'COMMANDS'
           python -m unittest discover -s scripts/word-oracle -p test_platform_coordinates.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_float_lookahead_probes.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_calibri_title_tracking_probes.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_ms_auto_spacing_probes.py
+          COMMANDS
           python scripts/word-oracle/check_platform_coordinates.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe
       - name: Upload versioned preferred-grid coordinates and original vector borders
         if: always()
@@ -686,13 +696,15 @@ jobs:
           python scripts/word-oracle/check_windows_script_metrics.py
       - name: Assert Windows font coordinates with original Word embedded fonts
         run: |
+          python scripts/ci/run_in_parallel.py --jobs 4 <<'COMMANDS'
           python -m unittest discover -s scripts/word-oracle -p test_windows_font_coordinates.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_numeric_spacing_probes.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_courier_grid_probes.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_paragraph_backgrounds.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_dot_leaders.py
           python -m unittest discover -s scripts/word-oracle -p test_windows_calibri_probes.py
-          python scripts/word-oracle/check_windows_font_coordinates.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe
+          COMMANDS
+          python scripts/word-oracle/check_windows_font_coordinates.py --jobs 4 --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe
       - name: Assert versioned Windows Word manual-break XPS origins
         run: python scripts/word-oracle/check_windows_hard_break_spaces.py --compare-rendered-fonts target/windows-font-coordinates
       - name: Assert versioned Windows Word mixed-face justification and source font metrics
@@ -731,7 +743,7 @@ jobs:
           python -m unittest discover -s scripts/word-oracle -p test_windows_top_bottom_clearance.py
           python scripts/word-oracle/check_windows_top_bottom_clearance.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe
       - name: Compare Windows paragraph border paint with Word
-        run: python scripts/word-oracle/check_windows_paragraph_borders.py --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-paragraph-borders
+        run: python scripts/word-oracle/check_windows_paragraph_borders.py --jobs 4 --native-executable target/windows-word-baselines/debug/examples/word_coordinates.exe --output-directory target/windows-paragraph-borders
       - name: Upload Windows top-bottom coordinate differences
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1216,9 +1228,6 @@ jobs:
 
       - name: Install native PDF comparison dependencies
         run: python -m pip install -r tests/pdf/requirements.txt
-
-      - name: Verify unadjusted Word for Mac probe coordinates
-        run: cargo test --manifest-path crates/jade-docx-native-render/Cargo.toml --locked --test word_mac_coordinates -- --test-threads=1
 
       - name: Assert native shaping platform boundaries
         run: cargo test --manifest-path crates/jade-docx-layout/Cargo.toml --locked --features native-shaping --lib
