@@ -1112,6 +1112,46 @@ const MAX_FOOTNOTE_CONTINUATION_PAGES: usize = 64;
 const REVISION_INSERTED_COLOR: &str = "#1b5e20";
 const REVISION_DELETED_COLOR: &str = "#b71c1c";
 
+/// In a Windows header or footer, a space next to a live PAGE or NUMPAGES
+/// result takes a balanced cell even between Latin characters. The same fields
+/// in the body and stored results such as SECTION keep the normal space.
+fn record_windows_counter_spaces(
+    text: &str,
+    runs: &[Run],
+    starts: &[usize],
+    offsets: &mut Vec<usize>,
+) -> bool {
+    let previous = offsets.len();
+    let mut mark = |at: usize| {
+        // A sequence of blanks already uses the face's balanced advance.
+        if text.as_bytes().get(at) == Some(&b' ')
+            && (at == 0 || text.as_bytes()[at - 1] != b' ')
+            && text.as_bytes().get(at + 1) != Some(&b' ')
+        {
+            // Two counters can share one space. Keep the offsets ordered
+            // with any note separators already recorded while building text.
+            if let Err(index) = offsets.binary_search(&at) {
+                offsets.insert(index, at);
+            }
+        }
+    };
+    for (i, run) in runs.iter().enumerate() {
+        let Some(field) = &run.field else { continue };
+        if !field.kind.live_in_windows_header_footer() {
+            continue;
+        }
+        let start = starts[i];
+        let end = starts.get(i + 1).copied().unwrap_or(text.len());
+        if start < end {
+            if let Some(before) = start.checked_sub(1) {
+                mark(before);
+            }
+            mark(end);
+        }
+    }
+    offsets.len() != previous
+}
+
 /// Whether Word for Mac sets the spaces that open a paragraph, follow a tab or
 /// a line break, or flank a field at half an em.
 fn balances_field_spaces(style: &ParagraphStyle) -> bool {
@@ -6078,7 +6118,7 @@ type InlineMaths = HashMap<usize, (usize, Rc<math::OwnedMathPlan>)>;
 
 /// A text box paragraph's inline equations and in-line pictures, by their
 /// offset in its layout text, with their run, and the offsets of the spaces
-/// [`record_balanced_field_spaces`] finds in it.
+/// beside fields that need a balanced advance when measuring a frame.
 #[derive(Default)]
 struct TextBoxInlines<'p> {
     maths: InlineMaths,
@@ -15377,6 +15417,9 @@ where
         if !paragraph_style.inline_note_separator_offsets.is_empty() {
             2_u8.hash(&mut hasher);
             paragraph_style
+                .windows_page_counter_spaces
+                .hash(&mut hasher);
+            paragraph_style
                 .inline_note_separator_offsets
                 .hash(&mut hasher);
         }
@@ -18340,9 +18383,6 @@ where
         })
     }
 
-    /// The ordinary dirty-paragraph checkpoint was recorded after adding
-    /// before-spacing and applying a page/column break. Resume at the top-level
-    /// block only when neither operation can run twice.
     fn capture_terminal_band_seek(
         &self,
         document: &Document,
@@ -18351,14 +18391,103 @@ where
         page: usize,
         options: &Options,
     ) -> Option<TerminalBandSeek> {
+        let snapshot = self.validated_band_checkpoint(
+            document,
+            survivor,
+            anchor.edited,
+            anchor.body_element_index,
+            page,
+            options,
+        )?;
+        Some(TerminalBandSeek {
+            snapshot,
+            survivor_properties: survivor.properties.clone(),
+        })
+    }
+
+    /// A clipped, non-structural edit leaves the clean prefix on the page
+    /// backing. Resume *before* the earliest affected paragraph so even an
+    /// adjacent table still paints its border under the clip. The caller
+    /// keeps the page start for a retry if pagination or ink bounds change.
+    fn validated_text_band_seek(
+        &self,
+        page_top: &PageStartSeekSnapshot,
+        document: &Document,
+        options: &Options,
+    ) -> Option<PageStartSeekSnapshot> {
+        let plan = self.band_redraw_plan?;
+        let (edited, _) = self.fast_replay_trigger?;
+        // Only a lazy band pass already committed to painting just the edit
+        // page may skip the preceding visible page. Keep the original window
+        // start for the full repaint if this tentative band cannot commit.
+        let may_skip_previous = self.band_redraw_paints_band_page_only
+            && self.edit_render_this_pass
+            && self
+                .visible_page_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&plan.page))
+            && page_top.page_number.checked_add(1) == Some(plan.page);
+        if page_top.spanning
+            || (page_top.page_number != plan.page && !may_skip_previous)
+            || page_top.column_layout.count() != 1
+            || self.band_redraw_edited_paragraph != Some(edited)
+            || document.sections.len() > 1
+            || crate::word_document::manuscript::manuscript_is_vertical(
+                page_top.current_text_direction,
+            )
+            || self.any_section_valign_enabled()
+            || self.structure.borrow().enabled
+            || !self.style_ref_style_ids.borrow().is_empty()
+        {
+            return None;
+        }
+        let (index, block) = {
+            let cache = self.paragraph_seek_cache.borrow();
+            let (&index, snapshot) = cache.range(..plan.first_repainted_paragraph).next_back()?;
+            (index, snapshot.body_element_index)
+        };
+        if index <= page_top.paragraph_index
+            || block <= page_top.body_element_index
+            || plan.pending_table.is_some_and(|table| block >= table)
+        {
+            return None;
+        }
+        let elements = &document.body.as_ref()?.elements;
+        let resume = elements.get(block)?.as_paragraph()?;
+        let prefix = elements.get(page_top.body_element_index..block)?;
+        if Self::body_element_paragraph_surface_count(prefix) != index - page_top.paragraph_index {
+            return None;
+        }
+        self.validated_band_checkpoint(
+            document,
+            resume,
+            index,
+            page_top.body_element_index,
+            plan.page,
+            options,
+        )
+    }
+
+    /// The ordinary dirty-paragraph checkpoint was recorded after adding
+    /// before-spacing and applying a page/column break. Resume at the top-level
+    /// block only when neither operation can run twice.
+    fn validated_band_checkpoint(
+        &self,
+        document: &Document,
+        resume: &Paragraph,
+        index: usize,
+        page_start: usize,
+        page: usize,
+        options: &Options,
+    ) -> Option<PageStartSeekSnapshot> {
         if options.debug
             || self.auxiliary_story_capture_mode.enabled()
             || !self.word_oracle_paragraph_advances.borrow().is_empty()
             || (options.render_comments && self.last_document_comment_anchors != Some(false))
             || !options.collapsed_blocks().is_empty()
             || self.outline_indents.is_some()
-            || self.layout_group_owner(anchor.edited) != anchor.edited
-            || survivor.properties.as_ref().is_some_and(|props| {
+            || self.layout_group_owner(index) != index
+            || resume.properties.as_ref().is_some_and(|props| {
                 props.page_break_before == Some(true)
                     || props.keep_next == Some(true)
                     || props.spacing.as_ref().is_some_and(|spacing| {
@@ -18369,8 +18498,9 @@ where
             return None;
         }
         let cache = self.paragraph_seek_cache.borrow();
-        let snapshot = cache.get(&anchor.edited)?;
-        if snapshot.paragraph_index != anchor.edited
+        let snapshot = cache.get(&index)?;
+        if snapshot.spanning
+            || snapshot.paragraph_index != index
             || snapshot.current_y - snapshot.margin_top <= 0.5
             || !self.window_seek_snapshot_is_valid(snapshot, page, options)
         {
@@ -18385,12 +18515,10 @@ where
             .elements
             .get(snapshot.body_element_index)?
             .as_paragraph()?;
-        if !std::ptr::eq(block, survivor) {
+        if !std::ptr::eq(block, resume) {
             return None;
         }
-        let prefix = body
-            .elements
-            .get(anchor.body_element_index..snapshot.body_element_index)?;
+        let prefix = body.elements.get(page_start..snapshot.body_element_index)?;
         let plain = |paragraph: &Paragraph| {
             paragraph_is_plain_for_trailing_band(paragraph)
                 && paragraph.runs.iter().all(|run| {
@@ -18420,10 +18548,7 @@ where
         {
             return None;
         }
-        Some(TerminalBandSeek {
-            snapshot: snapshot.clone(),
-            survivor_properties: survivor.properties.clone(),
-        })
+        Some(snapshot.clone())
     }
 
     fn validated_terminal_band_seek<'a>(
@@ -22438,8 +22563,14 @@ where
         } else {
             None
         };
-        let terminal_mid_page_seek = if snapshot_authoritative_pagination || float_seek_guard {
+        let mid_page_seek = if float_seek_guard || preserve_pixel_pagination {
             None
+        } else if preserve_stable_edit_pagination {
+            window_seek_snapshot
+                .as_ref()
+                .filter(|_| authoritative_layout_complete && trailing_join_band.is_none())
+                .and_then(|top| self.validated_text_band_seek(top, document, options))
+                .filter(|seek| owners_cover(seek))
         } else {
             trailing_join_band.as_ref().and_then(|candidate| {
                 self.validated_terminal_band_seek(
@@ -22451,7 +22582,7 @@ where
                 .cloned()
             })
         };
-        let (window_seek_snapshot, terminal_mid_page_retry) = match terminal_mid_page_seek {
+        let (window_seek_snapshot, band_page_retry) = match mid_page_seek {
             Some(snapshot) => (Some(snapshot), window_seek_snapshot),
             None => (window_seek_snapshot, None),
         };
@@ -22463,7 +22594,9 @@ where
                 .as_mut()
                 .zip(self.terminal_chrome.as_ref())
                 .filter(|(plan, chrome)| {
-                    terminal_mid_page_retry.is_some() && plan.page == chrome.page
+                    trailing_join_band.is_some()
+                        && band_page_retry.is_some()
+                        && plan.page == chrome.page
                 })
             {
                 plan.retain_chrome = true;
@@ -22931,11 +23064,8 @@ where
 
             // Strategy (B): if we start from a mid-page seek snapshot on a page we will draw,
             // reconstruct the prefix pixels from cached paragraph draw commands before rendering
-            // the dirty paragraph and following content. The terminal band keeps those pixels.
-            if let Some(seek) = seek_snapshot
-                .as_ref()
-                .filter(|_| terminal_mid_page_retry.is_none())
-            {
+            // the dirty paragraph and following content. A validated band keeps those pixels.
+            if let Some(seek) = seek_snapshot.as_ref().filter(|_| band_page_retry.is_none()) {
                 self.reconstruct_prefix_for_mid_page_seek(seek)?;
             }
 
@@ -23913,7 +24043,7 @@ where
             if window_seek_active {
                 // A band keeps previously painted pixels above a mid-page
                 // checkpoint; a whole-page retry has to paint them again.
-                self.band_retry_seek_once = terminal_mid_page_retry
+                self.band_retry_seek_once = band_page_retry
                     .or_else(|| seek_snapshot.clone())
                     .filter(|snapshot| {
                         edited.is_some_and(|dirty| snapshot.paragraph_index <= dirty)
@@ -29800,7 +29930,12 @@ where
                     None
                 };
                 if let Some(value) = value.or_else(|| self.resolve_run(run)) {
-                    if !is_duplicate_field_value(&paragraph.runs, previous_visible_run, run_index) {
+                    if !is_duplicate_field_value(
+                        &paragraph.runs,
+                        previous_visible_run,
+                        run_index,
+                        &value,
+                    ) {
                         segment.push_str(&value);
                         if let (Some(lengths), Some(id)) =
                             (self.rendered_field_lengths.as_ref(), run.node_id)
@@ -30145,6 +30280,20 @@ where
                 &mut paragraph_style.unspaced_field_results,
                 run,
                 run_layout_starts[run_index]..end,
+            );
+        }
+        if self.rendering_header_footer_story
+            && paragraph_style.word_platform
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+            && paragraph_style
+                .east_asian_rules
+                .balance_single_byte_double_byte_width
+        {
+            paragraph_style.windows_page_counter_spaces = record_windows_counter_spaces(
+                &layout_text,
+                &paragraph.runs,
+                &run_layout_starts,
+                &mut paragraph_style.inline_note_separator_offsets,
             );
         }
         // Runs, fields and note markers have now contributed all their
@@ -34040,12 +34189,23 @@ where
                 &mut NumberingCounter::new(),
             )?;
             format.style.unspaced_field_results = inlines.field_results;
-            if jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-            {
+            // An auto-width frame must include the spaces on either side of
+            // the displayed counter or the closing text wraps while painting.
+            let platform = jade_docx_layout::line_metrics::word_layout_platform();
+            let counters = self.rendering_header_footer_story
+                && platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
+                && !inlines.field_space_offsets.is_empty();
+            if platform == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac || counters {
                 format.style.east_asian_rules =
                     self.paragraph_east_asian_rules(paragraph.properties.as_ref(), paragraph);
-                if balances_field_spaces(&format.style) {
+                if balances_field_spaces(&format.style)
+                    || counters
+                        && format
+                            .style
+                            .east_asian_rules
+                            .balance_single_byte_double_byte_width
+                {
+                    format.style.windows_page_counter_spaces = counters;
                     format.style.inline_note_separator_offsets = inlines.field_space_offsets;
                 }
             }
@@ -46633,6 +46793,10 @@ where
         let mut pictures = HashMap::new();
         let mut field_space_offsets = Vec::new();
         let mut field_results = Vec::new();
+        let mut counter_starts = (self.rendering_header_footer_story
+            && jade_docx_layout::line_metrics::word_layout_platform()
+                == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
+            .then(|| Vec::with_capacity(paragraph.runs.len()));
         let mut follows_field = false;
         let alone = paragraph
             .runs
@@ -46648,6 +46812,9 @@ where
             == 1;
         for (run_index, run) in paragraph.runs.iter().enumerate() {
             let start = text.len();
+            if let Some(starts) = &mut counter_starts {
+                starts.push(start);
+            }
             let properties = self
                 .effective_run_properties(paragraph, run.properties.as_ref())
                 .map(Rc::new);
@@ -46709,6 +46876,7 @@ where
                         &paragraph.runs,
                         run_index.checked_sub(1),
                         run_index,
+                        &value,
                     ) {
                         text.push_str(&value);
                     }
@@ -46717,15 +46885,17 @@ where
             }
             ParagraphStyle::record_field_result(&mut field_results, run, start..text.len());
             if text.len() > start {
-                let is_field = run.field.is_some();
-                record_balanced_field_spaces(
-                    &text[..start],
-                    &text[start..],
-                    follows_field,
-                    is_field,
-                    &mut field_space_offsets,
-                );
-                follows_field = is_field;
+                if counter_starts.is_none() {
+                    let is_field = run.field.is_some();
+                    record_balanced_field_spaces(
+                        &text[..start],
+                        &text[start..],
+                        follows_field,
+                        is_field,
+                        &mut field_space_offsets,
+                    );
+                    follows_field = is_field;
+                }
                 let first_style = run_styles.len();
                 run_styles.push(RunStyle {
                     start,
@@ -46744,6 +46914,14 @@ where
                     jade_docx_layout::line_metrics::word_layout_platform(),
                 );
             }
+        }
+        if let Some(starts) = counter_starts {
+            record_windows_counter_spaces(
+                &text,
+                &paragraph.runs,
+                &starts,
+                &mut field_space_offsets,
+            );
         }
         Ok((
             text,
@@ -55982,6 +56160,7 @@ where
                                     &paragraph.runs,
                                     run_index.checked_sub(1),
                                     run_index,
+                                    &value,
                                 ) {
                                     0
                                 } else {
@@ -60633,10 +60812,23 @@ where
         {
             return None;
         }
+        self.resolve_cell_run(run)
+    }
+
+    /// [`Self::resolve_run`] for a run in a table cell.
+    fn resolve_cell_run(&self, run: &Run) -> Option<String> {
+        let field = run.field.as_ref()?;
         // A field put in with its result (a date, a citation) holds it as the
-        // run's text, which typing and deleting inside it change; the result
-        // it was given stays behind. One read from a file has no text here.
-        if matches!(field.kind, RunFieldKind::Unsupported { .. }) && !run.text.is_empty() {
+        // run's text, which typing and deleting inside it change, and a break
+        // splits; the result it was given, or the clock, would show whole in
+        // each piece. One read from a file has no text here.
+        if matches!(
+            field.kind.base_kind(),
+            RunFieldKind::Unsupported { .. }
+                | RunFieldKind::Date { .. }
+                | RunFieldKind::Time { .. }
+        ) && !run.text.is_empty()
+        {
             return None;
         }
         self.resolve_run_field(field)
@@ -62690,14 +62882,27 @@ fn windows_print_glyphs<'a>(
         .with_run_punctuation(&style.resolved)
         .with_east_asian_hint(style.resolved.font_hint == Some(FontHint::EastAsia));
     let fields = layout_start.filter(|_| !paragraph.unspaced_field_results.is_empty());
+    let counters = layout_start.filter(|_| paragraph.windows_page_counter_spaces);
     steps.iter().enumerate().map(move |(i, s)| {
         let descriptor = style.resolved.descriptor_for_slot(s.font_slot);
         let starts_run = i == 0
             || layout_start
                 .is_some_and(|start| paragraph.starts_print_record(start + s.text_start as usize))
             || !same_print_face(style, steps[i - 1].font_slot, s.font_slot);
+        let text = s.text(text);
+        let spacing = if counters.is_some_and(|start| {
+            text == " "
+                && paragraph
+                    .inline_note_separator_offsets
+                    .binary_search(&(start + s.text_start as usize))
+                    .is_ok()
+        }) {
+            spacing.with_page_counter_space()
+        } else {
+            spacing
+        };
         PrintGlyph {
-            text: s.text(text),
+            text,
             offset_px: origin + s.x_offset,
             descriptor,
             starts_run,
@@ -64511,8 +64716,14 @@ fn hf_story_is_page_independent(elements: &[BodyElement]) -> bool {
 /// result runs of the same source field. Numbered REF values are stored per run,
 /// including cached fragments, so each run paints its own part of the label. A
 /// field Jade does not evaluate, such as INDEX, shows its saved result, whose
-/// pieces are per run too.
-fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: usize) -> bool {
+/// pieces are per run too. So are those of any other field that shows `value`,
+/// its saved result, for want of a live one (a date without a clock).
+fn is_duplicate_field_value(
+    runs: &[Run],
+    previous_index: Option<usize>,
+    index: usize,
+    value: &str,
+) -> bool {
     let Some(previous) = previous_index
         .and_then(|previous| runs.get(previous))
         .and_then(|run| run.field.as_ref())
@@ -64522,7 +64733,11 @@ fn is_duplicate_field_value(runs: &[Run], previous_index: Option<usize>, index: 
     runs.get(index)
         .and_then(|run| run.field.as_ref())
         .is_some_and(|field| {
+            let saved_piece = field.cached_text.as_deref() == Some(value)
+                && field.resolved_value.as_deref() != Some(value)
+                && !field.kind.is_page_counter();
             field.source_field_id.is_some()
+                && !saved_piece
                 && !matches!(
                     field.kind.base_kind(),
                     RunFieldKind::Ref {
@@ -64593,6 +64808,7 @@ mod tests {
     mod paragraph_render_hash_tests;
     mod revision_snapshot_histories;
     mod run_flag_histories;
+    mod text_band_seek;
     mod whitespace_mark_histories;
 
     // Vary topology and coordinates independently of the snapshot implementation.
@@ -82515,11 +82731,10 @@ mod tests {
             },
         )
         .expect("edited");
-        assert_eq!(
-            count(model.document.as_ref().unwrap()),
-            1,
-            "commented inside"
-        );
+        // Put in with its result, it shows that result, not the clock's.
+        let painted = painted_document_text(model.document.as_ref().unwrap());
+        assert_eq!(painted.matches("2026/11/02").count(), 1, "{painted}");
+        assert_eq!(painted.matches(date).count(), 0, "{painted}");
         let reloaded = futures::executor::block_on(WordDocument::load(
             &model.export_docx().expect("export"),
             &Options::default(),
@@ -89825,6 +90040,57 @@ mod tests {
             assert!((actual - expected).abs() < 1e-9, "{widths:?}");
         }
         assert_eq!(serde_json::to_value(&document).unwrap(), original);
+    }
+
+    #[test]
+    fn windows_header_spaces_follow_visible_page_counters_only() {
+        let counter = |kind| {
+            let mut run = note_test_run("", None);
+            run.field = Some(RunField {
+                word_mac_body_result: None,
+                kind,
+                source_field_id: None,
+                cached_text: None,
+                resolved_value: None,
+            });
+            run
+        };
+        let runs = [
+            note_test_run("表 ", None),
+            counter(RunFieldKind::PageNumber.with_lock(true)),
+            note_test_run(" ", None),
+            counter(RunFieldKind::NumPages),
+            note_test_run(" / ", None),
+            counter(RunFieldKind::SectionNumber),
+            note_test_run(" a ", None),
+            counter(RunFieldKind::PageNumber),
+        ];
+        // The final field has no displayed result. The two visible counters
+        // share a single space and follow a three-byte character.
+        let mut offsets = vec![11];
+        assert!(record_windows_counter_spaces(
+            "表 1 2 / 3 a ",
+            &runs,
+            &[0, 4, 5, 6, 7, 10, 11, 14],
+            &mut offsets,
+        ));
+        assert_eq!(offsets, [3, 5, 7, 11]);
+
+        // A sequence spanning two runs already has a balanced advance.
+        let blanks = [
+            counter(RunFieldKind::PageNumber),
+            note_test_run(" ", None),
+            note_test_run(" ", None),
+            counter(RunFieldKind::NumPages),
+        ];
+        let mut offsets = Vec::new();
+        assert!(!record_windows_counter_spaces(
+            "1  2",
+            &blanks,
+            &[0, 1, 2, 3],
+            &mut offsets,
+        ));
+        assert!(offsets.is_empty());
     }
 
     /// Word for Mac 16.118: a balanced space that opens a paragraph or stands

@@ -4893,42 +4893,56 @@ fn column_alignment_signature(column: &[&CellIr]) -> Option<String> {
 }
 
 fn exact_cell_refs_signature(cells: &[&CellIr]) -> Option<String> {
-    if cells.iter().all(|cell| is_empty_cell(cell)) {
-        return None;
-    }
-    Some(
-        cells
-            .iter()
-            .map(|cell| exact_cell_signature(cell))
-            .collect::<Vec<_>>()
-            .join("\u{1f}"),
-    )
+    joined_cell_signatures(cells.iter().copied())
 }
 
 fn exact_cells_signature(cells: &[CellIr]) -> Option<String> {
-    if cells.iter().all(is_empty_cell) {
-        return None;
-    }
-    Some(
-        cells
-            .iter()
-            .map(exact_cell_signature)
-            .collect::<Vec<_>>()
-            .join("\u{1f}"),
-    )
+    joined_cell_signatures(cells.iter())
 }
 
-fn exact_cell_signature(cell: &CellIr) -> String {
-    format!(
-        "{:?}:{}:{}:{}",
-        cell.value_kind,
-        cell.value.len(),
-        cell.value,
-        cell.formula
-            .as_deref()
-            .map(|formula| canonical_formula(formula, None))
-            .unwrap_or_default()
-    )
+/// Every cell's signature, separated by U+001F, or `None` when all are empty.
+///
+/// Wide sheets are mostly empty cells, so this writes into one string instead
+/// of allocating one per cell.
+fn joined_cell_signatures<'a>(
+    cells: impl ExactSizeIterator<Item = &'a CellIr> + Clone,
+) -> Option<String> {
+    if cells.clone().all(is_empty_cell) {
+        return None;
+    }
+    let mut out = String::with_capacity(cells.len() * 16);
+    for (index, cell) in cells.enumerate() {
+        if index > 0 {
+            out.push('\u{1f}');
+        }
+        push_cell_signature(&mut out, cell);
+    }
+    Some(out)
+}
+
+/// `kind:value length:value:canonical formula`
+fn push_cell_signature(out: &mut String, cell: &CellIr) {
+    use std::fmt::Write as _;
+
+    out.push_str(match cell.value_kind {
+        CellValueKind::Empty => "Empty",
+        CellValueKind::String => "String",
+        CellValueKind::Number => "Number",
+        CellValueKind::Boolean => "Boolean",
+        CellValueKind::Error => "Error",
+        CellValueKind::DateTime => "DateTime",
+        CellValueKind::Duration => "Duration",
+    });
+    if cell.value.is_empty() {
+        out.push_str(":0::");
+    } else {
+        let _ = write!(out, ":{}:", cell.value.len());
+        out.push_str(&cell.value);
+        out.push(':');
+    }
+    if let Some(formula) = cell.formula.as_deref() {
+        out.push_str(&canonical_formula(formula, None));
+    }
 }
 
 fn key_signature(row: &[CellIr]) -> Option<String> {
@@ -5133,7 +5147,13 @@ fn normalize_number(value: f64) -> String {
     if value == 0.0 {
         "0".to_string()
     } else if value.fract() == 0.0 {
-        format!("{value:.0}")
+        // Integers this size are exact in both types, and formatting an
+        // integer is far cheaper than a float to a fixed precision.
+        if value.abs() < 9_007_199_254_740_992.0 {
+            (value as i64).to_string()
+        } else {
+            format!("{value:.0}")
+        }
     } else {
         value.to_string()
     }
@@ -8553,7 +8573,71 @@ mod tests {
         );
     }
 
+    /// The signature as it is defined, a string per cell joined.
+    fn reference_signature(cells: &[CellIr]) -> Option<String> {
+        (!cells.iter().all(is_empty_cell)).then(|| {
+            cells
+                .iter()
+                .map(|cell| {
+                    format!(
+                        "{:?}:{}:{}:{}",
+                        cell.value_kind,
+                        cell.value.len(),
+                        cell.value,
+                        cell.formula
+                            .as_deref()
+                            .map(|formula| canonical_formula(formula, None))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
+        })
+    }
+
     proptest! {
+        #[test]
+        fn cell_signatures_match_their_definition(
+            cells in prop::collection::vec(
+                (
+                    prop::sample::select(vec![
+                        CellValueKind::Empty, CellValueKind::String, CellValueKind::Number,
+                        CellValueKind::Boolean, CellValueKind::Error, CellValueKind::DateTime,
+                        CellValueKind::Duration,
+                    ]),
+                    prop::sample::select(vec!["", "", "a", "日本", "1:2", "\u{1f}"]),
+                    prop::option::of(prop::sample::select(vec!["", "$A$1+b2", "SUM(a1:B3)"])),
+                ),
+                0..12,
+            ),
+        ) {
+            let cells: Vec<CellIr> = cells
+                .into_iter()
+                .map(|(value_kind, value, formula)| CellIr {
+                    value: value.to_string(),
+                    value_kind,
+                    formula: formula.map(str::to_string),
+                    style_signature: String::new(),
+                })
+                .collect();
+            let borrowed: Vec<&CellIr> = cells.iter().collect();
+            prop_assert_eq!(exact_cells_signature(&cells), reference_signature(&cells));
+            prop_assert_eq!(exact_cell_refs_signature(&borrowed), reference_signature(&cells));
+        }
+
+        #[test]
+        fn whole_numbers_are_written_as_their_exact_digits(
+            value in prop_oneof![
+                any::<i64>().prop_map(|value| value as f64),
+                (-20i64..20).prop_map(|offset| 9_007_199_254_740_992.0 + offset as f64),
+                (-20i64..20).prop_map(|value| value as f64),
+                Just(1e300),
+            ],
+        ) {
+            let expected = if value == 0.0 { "0".to_string() } else { format!("{value:.0}") };
+            prop_assert_eq!(normalize_number(value), expected);
+        }
+
         #[test]
         fn cached_row_scores_match_uncached_reference(
             old in prop::collection::vec((
