@@ -4362,13 +4362,13 @@ def check_display_math_style_size(output_dir, native_executable, system_fonts):
     )
 
 
-def check_in_parallel(arguments, jobs):
-    """Runs this script `jobs` times, each on its share of the captures."""
+def check_in_parallel(script, arguments, jobs):
+    """Runs `script` `jobs` times, each on its share of the captures."""
     with tempfile.TemporaryDirectory() as directory:
         reports = [Path(directory) / f'{index}.json' for index in range(jobs)]
         workers = [
             subprocess.Popen([
-                sys.executable, '-u', __file__, *arguments, '--jobs', str(jobs),
+                sys.executable, '-u', script, *arguments, '--jobs', str(jobs),
                 '--share', str(index), '--share-report', str(report),
             ])
             for index, report in enumerate(reports)
@@ -4387,8 +4387,27 @@ def require_every_capture_checked(reports):
     print(f'{taken} captures checked by {len(reports)} processes')
 
 
-def main(arguments):
+def add_share_arguments(parser):
+    parser.add_argument('--jobs', type=int, default=1, help='Processes to share the captures between.')
+    parser.add_argument('--share', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--share-report', type=Path, help=argparse.SUPPRESS)
+
+
+def check_with_jobs(script, arguments, args, check):
+    """Calls `check(args)`, sharing its captures between `args.jobs` processes."""
     global CAPTURE_SHARE
+    require(args.jobs >= 1, '--jobs must be at least 1')
+    if args.jobs > 1 and args.share is None:
+        check_in_parallel(script, arguments, args.jobs)
+        return
+    if args.share is not None:
+        CAPTURE_SHARE = CaptureShare(args.share, args.jobs)
+    check(args)
+    if CAPTURE_SHARE is not None:
+        args.share_report.write_text(json.dumps({'seen': CAPTURE_SHARE.seen, 'taken': CAPTURE_SHARE.taken}))
+
+
+def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native-executable', type=Path)
     parser.add_argument('--output-directory', type=Path, required=True)
@@ -4397,24 +4416,17 @@ def main(arguments):
         '--picture-tab-regressions', choices=('include', 'only', 'skip'), default='include',
         help='Run only the fixed-picture tab gate or skip that gate in a full run.',
     )
-    parser.add_argument('--jobs', type=int, default=1, help='Processes to share the captures between.')
-    parser.add_argument('--share', type=int, help=argparse.SUPPRESS)
-    parser.add_argument('--share-report', type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args(arguments)
-    require(args.jobs >= 1, '--jobs must be at least 1')
-    if args.jobs > 1 and args.share is None:
-        check_in_parallel(arguments, args.jobs)
-        return
-    if args.share is not None:
-        CAPTURE_SHARE = CaptureShare(args.share, args.jobs)
+    add_share_arguments(parser)
+    check_with_jobs(__file__, arguments, parser.parse_args(arguments), check_selected)
+
+
+def check_selected(args):
     verifier = check_bordered_proportional_pictures if args.picture_tab_regressions == 'only' else check
     verifier(
         args.output_directory.resolve(),
         args.native_executable.resolve() if args.native_executable else None,
         args.system_fonts, picture_tab_mode=args.picture_tab_regressions,
     )
-    if CAPTURE_SHARE is not None:
-        args.share_report.write_text(json.dumps({'seen': CAPTURE_SHARE.seen, 'taken': CAPTURE_SHARE.taken}))
 
 
 if __name__ == '__main__':

@@ -340,8 +340,9 @@ fn strip_comment_marks(xml: &str) -> String {
     out
 }
 
-/// 文書の比較: `revised` with every difference from `original` tracked as
-/// `options.author`'s change at `date` (ISO 8601). Returns the document and
+/// 文書の比較: `revised` with every difference from `original` — in the
+/// body, its notes, headers and footers — tracked as `options.author`'s
+/// change at `date` (ISO 8601). Returns the document and
 /// what was found.
 pub fn compare_documents(
     original: &[u8],
@@ -360,8 +361,15 @@ pub fn compare_documents(
     apply_settings(&mut diff.blocks, options);
     let mut summary = CompareSummary::default();
     count(&diff.blocks, &mut summary);
-    let mut merged = docx_merge::merge_labelled(original, revised, &diff, &options.author, date)
-        .map_err(|error| error.to_string())?;
+    let mut stories = docx_merge::diff_stories(original, revised, &diff, &DiffOptions::default())
+        .map_err(|error| format!("{error:#}"))?;
+    for story in &mut stories {
+        apply_settings(&mut story.blocks, options);
+        count(&story.blocks, &mut summary);
+    }
+    let mut merged =
+        docx_merge::merge_with_stories(original, revised, &diff, &stories, &options.author, date)
+            .map_err(|error| format!("{error:#}"))?;
     if options.formatting {
         let before = load(original)?;
         let mut after = load(&merged)?;
@@ -616,6 +624,86 @@ mod tests {
                 content.contains("<w:del ") && content.contains("one"),
                 "{xml}"
             );
+        }
+    }
+
+    /// Changes in a note and a header are marked and counted, and are still
+    /// there when a formatting difference has the result written again.
+    #[test]
+    fn changes_in_notes_and_headers_are_marked() {
+        use std::io::{Cursor, Read, Write};
+        const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+        const WORD: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let package = |term: &str, props: &str| {
+            let parts = [
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{WORD}.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="{WORD}.footnotes+xml"/><Override PartName="/word/header1.xml" ContentType="{WORD}.header+xml"/></Types>"#
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{OFFICE}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{OFFICE}/footnotes" Target="footnotes.xml"/><Relationship Id="rId2" Type="{OFFICE}/header" Target="header1.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<w:document {NS}><w:body><w:p><w:r>{props}<w:t>Body</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId2"/></w:sectPr></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/footnotes.xml",
+                    format!(
+                        r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>Note {term}</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+                    ),
+                ),
+                (
+                    "word/header1.xml",
+                    format!(
+                        r#"<w:hdr {NS}><w:p><w:r><w:t>Header {term}</w:t></w:r></w:p></w:hdr>"#
+                    ),
+                ),
+            ];
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, xml) in parts {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(xml.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let old = package("one", "");
+        for props in ["", "<w:rPr><w:b/></w:rPr>"] {
+            let (merged, summary) = compare_documents(
+                &old,
+                &package("two", props),
+                &CompareOptions::new("A"),
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+            assert_eq!(summary.formatting > 0, !props.is_empty());
+            assert_eq!((summary.insertions, summary.deletions), (2, 2));
+            let mut parts = zip::ZipArchive::new(Cursor::new(merged)).unwrap();
+            for name in ["word/footnotes.xml", "word/header1.xml"] {
+                let mut xml = String::new();
+                let mut part = parts.by_name(name).unwrap();
+                part.read_to_string(&mut xml).unwrap();
+                assert!(xml.contains("<w:ins ") && xml.contains("two"), "{xml}");
+                assert!(
+                    xml.contains("<w:del ") && xml.contains(">one</w:delText>"),
+                    "{xml}"
+                );
+            }
         }
     }
 

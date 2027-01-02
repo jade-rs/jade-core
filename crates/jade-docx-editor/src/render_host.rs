@@ -241,6 +241,13 @@ pub trait CanvasRenderHost {
     /// [`Self::context`] is still there for those.
     fn painter(&self) -> Self::Painter;
 
+    /// Retained raster hosts can check that a clipped replay did not
+    /// change a glyph where it meets pixels kept from the previous pass.
+    /// The bounds are device rows, with an exclusive bottom.
+    fn band_edge_pixels(&self, _page: usize, _top: i32, _bottom: i32) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Backend failures that cannot be represented as a native `JsValue`.
     /// Native callers check this after a render before returning its output.
     fn take_render_error(&self) -> Option<String> {

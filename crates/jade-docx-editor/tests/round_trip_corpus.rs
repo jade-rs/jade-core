@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jade_docx_editor::headless_api::apply_headless_commands_to_document;
 use jade_docx_editor::word_document::WordDocument;
@@ -215,10 +216,35 @@ fn fixture_with_locked_checkbox_saves_after_typing_in_an_editable_paragraph() {
 fn every_fixture_saves_without_losing_anything() {
     let fixtures = fixtures();
     assert!(fixtures.len() >= 160, "the corpus is missing");
-    let problems: Vec<String> = fixtures
-        .iter()
-        .flat_map(|(name, bytes)| check(name, bytes))
-        .collect();
+    // Documents differ a lot in size, so each thread takes the next one left.
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |threads| threads.get());
+    let mut problems: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut problems = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((name, bytes)) = fixtures.get(index) else {
+                            return problems;
+                        };
+                        problems.extend(check(name, bytes).into_iter().map(|text| (index, text)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    problems.sort_by_key(|(index, _)| *index);
+    let problems: Vec<String> = problems.into_iter().map(|(_, text)| text).collect();
     assert!(
         problems.is_empty(),
         "{} problems across {} documents:\n{}",

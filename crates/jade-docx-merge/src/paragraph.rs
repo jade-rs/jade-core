@@ -7,6 +7,7 @@
 //!
 //! 消えた文字の書式は旧の段落から取る。
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use docx_diff::{Segment, SegmentKind};
@@ -16,17 +17,106 @@ use crate::markup::{
     text_of, Tag, TagKind,
 };
 use crate::revision::{Mode, RevisionIds};
+use crate::story::{note_key, NoteKey};
+
+/// 段落の中で入れ替わった脚注の参照。差分は文字しか見ていない。
+#[derive(Debug, Default)]
+pub struct NoteChanges {
+    /// 新の段落にだけある参照が指す脚注。
+    pub added: HashSet<NoteKey>,
+    /// 旧の段落にだけあった参照の、旧の側での文字の位置と run。
+    pub removed: Vec<(usize, String)>,
+    /// 両側に残る参照が指す新の側の脚注と、旧の側での文字の位置。消えた文字を
+    /// 参照のどちら側に置くかがこれで決まる。
+    pub kept: HashMap<NoteKey, usize>,
+}
+
+impl NoteChanges {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// 段落が抱える脚注の参照。文字の位置、run の書式、参照、指す脚注。
+pub fn note_references(paragraph: &str) -> Vec<(usize, &str, Tag<'_>, NoteKey)> {
+    let mut out = Vec::new();
+    let mut at = tags(paragraph).next().map_or(0, |tag| tag.end);
+    let (mut from, mut props) = (0usize, "");
+    while let Some(tag) = tags_from(paragraph, at).next() {
+        at = tag.end;
+        if tag.kind == TagKind::Close {
+            continue;
+        }
+        let end = element_end(paragraph, &tag);
+        match tag.name {
+            "w:r" => props = "",
+            "w:rPr" => {
+                props = &paragraph[tag.start..end];
+                at = end;
+            }
+            "w:pPr" | "w:txbxContent" | "w:del" | "w:moveFrom" => at = end,
+            "mc:Fallback" if is_spare_copy(paragraph, &tag) => at = end,
+            _ => match note_key(paragraph, &tag) {
+                Some(key) => out.push((from, props, tag, key)),
+                None => {
+                    let mut text = String::new();
+                    push_tag_text(paragraph, &tag, &mut text);
+                    from += text.chars().count();
+                }
+            },
+        }
+    }
+    out
+}
+
+/// 文字の変わらない段落の内訳。
+pub fn unchanged(new_xml: &str) -> Vec<Segment> {
+    vec![Segment {
+        kind: SegmentKind::Equal,
+        text: own_text(new_xml),
+    }]
+}
+
+/// 両側の参照 (旧の側と新の側の文字の位置) が、残った文字の間の同じ所に
+/// あるか。違えば、参照は文の中で動いている。
+pub fn stays(segments: &[Segment], old: usize, new: usize) -> bool {
+    let (mut at_old, mut at_new) = (0usize, 0usize);
+    for segment in segments {
+        let len = segment.text.chars().count();
+        match segment.kind {
+            SegmentKind::Equal => {
+                let inside = |from: usize, at: usize| at.saturating_sub(from).min(len);
+                if inside(at_old, old) != inside(at_new, new) {
+                    return false;
+                }
+                at_old += len;
+                at_new += len;
+            }
+            // 消えた文字は、新の側の 1 か所にまとまって出る。
+            SegmentKind::Delete => {
+                if (old > at_old && new < at_new) || (old < at_old + len && new > at_new) {
+                    return false;
+                }
+                at_old += len;
+            }
+            SegmentKind::Insert => at_new += len,
+        }
+    }
+    true
+}
 
 /// 変わった段落を 1 つの `w:p` に組み直す。
 pub fn rebuild_changed(
     new_xml: &str,
     old_xml: Option<&str>,
     segments: &[Segment],
+    notes: &NoteChanges,
     ids: &mut RevisionIds,
 ) -> String {
-    if segments
-        .iter()
-        .all(|segment| segment.kind == SegmentKind::Equal)
+    if notes.is_empty()
+        && segments
+            .iter()
+            .all(|segment| segment.kind == SegmentKind::Equal)
     {
         return new_xml.to_string();
     }
@@ -43,7 +133,7 @@ pub fn rebuild_changed(
         .unwrap_or_default();
 
     let whole = whole_elements(segments, &old_elements(&old), &new_elements(new_xml));
-    let mut changes = Changes::new(whole.as_deref().unwrap_or(segments));
+    let mut changes = Changes::new(whole.as_deref().unwrap_or(segments), notes);
     let (open, close) = open_and_close(new_xml);
     let mut out = String::with_capacity(new_xml.len() + 256);
     out.push_str(&open);
@@ -93,7 +183,7 @@ pub fn rebuild_changed(
         out.push_str(&new_xml[at..end]);
     }
     let props = first_run_props(new_xml);
-    changes.push_deleted(usize::MAX, &old, props, ids, &mut out);
+    changes.push_deleted(usize::MAX, usize::MAX, &old, props, ids, &mut out);
     out.push_str(&close);
     out
 }
@@ -233,53 +323,99 @@ fn old_elements(pieces: &[OldPiece]) -> Vec<Range<usize>> {
 }
 
 /// 新の側の文字の位置で引ける形にした内訳。
-struct Changes {
+struct Changes<'a> {
+    notes: &'a NoteChanges,
     /// 新の文字ごとに、入った文字か。
     inserted: Vec<bool>,
-    /// 消えた文字。新の側の位置、旧の側の位置、文字。
-    deleted: std::iter::Peekable<std::vec::IntoIter<(usize, usize, String)>>,
+    /// 消えたもの。新の側の位置、旧の側の位置、中身。
+    deleted: std::iter::Peekable<std::vec::IntoIter<(usize, usize, Deleted)>>,
     /// 次に書き出す新の文字の位置。
     at: usize,
 }
 
-impl Changes {
-    fn new(segments: &[Segment]) -> Self {
+/// 並べ替えでは、同じ位置の run を文字より先に置く。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Deleted {
+    Run(String),
+    Text(String),
+}
+
+impl<'a> Changes<'a> {
+    fn new(segments: &[Segment], notes: &'a NoteChanges) -> Self {
+        let removed = &notes.removed;
+        let mut cuts: Vec<usize> = removed.iter().map(|(at, _)| *at).collect();
+        cuts.extend(notes.kept.values());
+        cuts.sort_unstable();
+        cuts.dedup();
         let mut inserted = Vec::new();
-        let mut deleted: Vec<(usize, usize, String)> = Vec::new();
+        let mut deleted: Vec<(usize, usize, Deleted)> = Vec::new();
+        // 旧の側の位置ごとの、新の側の位置。
+        let mut at_new: Vec<usize> = Vec::new();
         let mut old_at = 0usize;
         for segment in segments {
             let len = segment.text.chars().count();
             match segment.kind {
-                SegmentKind::Delete => deleted.push((inserted.len(), old_at, segment.text.clone())),
-                SegmentKind::Equal => inserted.resize(inserted.len() + len, false),
+                SegmentKind::Delete => {
+                    at_new.resize(at_new.len() + len, inserted.len());
+                    // 消えた文字の途中にあった参照は、その間に入る。
+                    let mut text = segment.text.as_str();
+                    let mut from = old_at;
+                    for at in &cuts {
+                        if (from + 1..old_at + len).contains(at) {
+                            let cut = text.char_indices().nth(at - from);
+                            let (head, tail) = text.split_at(cut.map_or(text.len(), |cut| cut.0));
+                            deleted.push((inserted.len(), from, Deleted::Text(head.to_string())));
+                            (text, from) = (tail, *at);
+                        }
+                    }
+                    deleted.push((inserted.len(), from, Deleted::Text(text.to_string())));
+                }
+                SegmentKind::Equal => {
+                    at_new.extend(inserted.len()..inserted.len() + len);
+                    inserted.resize(inserted.len() + len, false);
+                }
                 SegmentKind::Insert => inserted.resize(inserted.len() + len, true),
             }
             if segment.kind != SegmentKind::Insert {
                 old_at += len;
             }
         }
+        if !removed.is_empty() {
+            deleted.extend(removed.iter().map(|(at, run)| {
+                let new = at_new.get(*at).copied().unwrap_or(inserted.len());
+                (new, *at, Deleted::Run(run.clone()))
+            }));
+            deleted.sort();
+        }
         Self {
+            notes,
             inserted,
             deleted: deleted.into_iter().peekable(),
             at: 0,
         }
     }
 
-    /// `until` までに消えた文字があるか。
-    fn deletes_by(&mut self, until: usize) -> bool {
-        self.deleted.peek().is_some_and(|(at, ..)| *at <= until)
+    /// 新の側の `until` までに、旧の側の `before` より前から消えたものがあるか。
+    fn deletes_by(&mut self, until: usize, before: usize) -> bool {
+        let next = self.deleted.peek();
+        next.is_some_and(|(at, old, _)| *at <= until && *old < before)
     }
 
     fn push_deleted(
         &mut self,
         until: usize,
+        before: usize,
         old: &[OldPiece],
         props: &str,
         ids: &mut RevisionIds,
         out: &mut String,
     ) {
-        while let Some((_, old_at, text)) = self.deleted.next_if(|(at, ..)| *at <= until) {
-            let runs = deleted_runs(old, old_at, &text, props);
+        let due = |(at, old, _): &(usize, usize, Deleted)| *at <= until && *old < before;
+        while let Some((_, old_at, text)) = self.deleted.next_if(due) {
+            let runs = match text {
+                Deleted::Text(text) => deleted_runs(old, old_at, &text, props),
+                Deleted::Run(run) => run,
+            };
             if !runs.is_empty() {
                 out.push_str(&ids.wrap(Mode::Delete, &runs));
             }
@@ -335,11 +471,12 @@ fn rebuild_run(
     run: &str,
     already_inserted: bool,
     instruction: &mut usize,
-    changes: &mut Changes,
+    changes: &mut Changes<'_>,
     old: &[OldPiece],
     ids: &mut RevisionIds,
     out: &mut String,
 ) {
+    let notes = changes.notes;
     let (open, _) = open_and_close(run);
     let mut writer = RunWriter {
         open: &open,
@@ -362,7 +499,16 @@ fn rebuild_run(
         let text: Vec<char> = child_text(xml).chars().collect();
         if text.is_empty() {
             // 文字を持たないものは、変わったかどうかを差分が見ていない。
-            writer.push(xml, false, ids, out);
+            let key = note_key(run, &tag);
+            if let Some(from) = key.as_ref().and_then(|key| notes.kept.get(key)) {
+                let at = changes.at;
+                if changes.deletes_by(at, *from) {
+                    writer.finish(ids, out);
+                    changes.push_deleted(at, *from, old, writer.props, ids, out);
+                }
+            }
+            let added = key.is_some_and(|key| notes.added.contains(&key));
+            writer.push(xml, added && !already_inserted, ids, out);
             continue;
         }
         if *instruction > 0 {
@@ -373,9 +519,9 @@ fn rebuild_run(
         let mut done = 0usize;
         while done < text.len() {
             let at = changes.at;
-            if changes.deletes_by(at) {
+            if changes.deletes_by(at, usize::MAX) {
                 writer.finish(ids, out);
-                changes.push_deleted(at, old, writer.props, ids, out);
+                changes.push_deleted(at, usize::MAX, old, writer.props, ids, out);
             }
             let left = text.len() - done;
             let (len, inserted) = match tag.name {
@@ -611,6 +757,7 @@ mod tests {
             new,
             Some(old),
             &segments,
+            &NoteChanges::default(),
             &mut RevisionIds::labelled("a", "d"),
         )
         .replace(r#" w:author="a" w:date="d""#, "")
@@ -764,6 +911,7 @@ mod tests {
                     text: "new".into(),
                 },
             ],
+            &NoteChanges::default(),
             &mut ids,
         );
         assert_eq!(

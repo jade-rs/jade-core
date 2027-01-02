@@ -19,17 +19,21 @@
 
 mod fragment;
 mod markup;
+mod package;
 mod paragraph;
 mod revision;
+mod story;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, Write};
 use std::ops::Range;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use docx_diff::{BlockChange, ChangeKind, DocumentDiff, RowChange, TableChange};
-use jade_docx_reader::word_namespaces::with_word_prefix;
+pub use story::{diff_stories, Story};
+use story::{part_path, NoteKey, NoteKind, Parts, Place};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -39,6 +43,7 @@ use revision::{cells_of, mark_block, mark_row, mark_table, rows_of, Carried, Mod
 
 const DOCUMENT_PART: &str = "word/document.xml";
 const RELATIONSHIPS_PART: &str = "word/_rels/document.xml.rels";
+const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
 
 /// 旧と新から、変更履歴付きの docx を組み立てる。
 pub fn merge(old_docx: &[u8], new_docx: &[u8], diff: &DocumentDiff) -> Result<Vec<u8>> {
@@ -62,27 +67,226 @@ pub fn merge_labelled(
     )
 }
 
+/// [`merge_labelled`] with the changes of the notes, headers and footers
+/// that [`diff_stories`] found marked too.
+pub fn merge_with_stories(
+    old_docx: &[u8],
+    new_docx: &[u8],
+    diff: &DocumentDiff,
+    stories: &[Story],
+    author: &str,
+    date: &str,
+) -> Result<Vec<u8>> {
+    merge_parts(
+        old_docx,
+        new_docx,
+        diff,
+        stories,
+        RevisionIds::labelled(author, date),
+    )
+}
+
 fn merge_with(
     old_docx: &[u8],
     new_docx: &[u8],
     diff: &DocumentDiff,
     ids: RevisionIds,
 ) -> Result<Vec<u8>> {
-    let mut old_parts = ZipArchive::new(Cursor::new(old_docx))?;
-    let mut new_parts = ZipArchive::new(Cursor::new(new_docx))?;
-    let old_xml = read_part(&mut old_parts, DOCUMENT_PART).context("旧の document.xml")?;
-    let new_xml = read_part(&mut new_parts, DOCUMENT_PART).context("新の document.xml")?;
+    merge_parts(old_docx, new_docx, diff, &[], ids)
+}
+
+fn merge_parts(
+    old_docx: &[u8],
+    new_docx: &[u8],
+    diff: &DocumentDiff,
+    stories: &[Story],
+    mut ids: RevisionIds,
+) -> Result<Vec<u8>> {
+    let mut old_parts = Parts::open(old_docx)?;
+    let mut new_parts = Parts::open(new_docx)?;
     // The diff numbers blocks as extraction reads them, under `w:` names.
-    let (old_xml, new_xml) = (with_word_prefix(&old_xml), with_word_prefix(&new_xml));
+    let old_xml = old_parts.read(DOCUMENT_PART).context("旧の document.xml")?;
+    let new_xml = new_parts.read(DOCUMENT_PART).context("新の document.xml")?;
+    let old_body = Body::parse(&old_xml).context("旧の本文")?;
+    let new_body = Body::parse(&new_xml).context("新の本文")?;
+    let mut carried = carried(
+        &mut old_parts.archive,
+        DOCUMENT_PART,
+        &mut new_parts.archive,
+        DOCUMENT_PART,
+    );
+
+    let note = |place: &Option<Place>| place.as_ref().and_then(|place| place.note.clone());
+    let mut kept_notes: HashMap<NoteKey, NoteKey> = stories
+        .iter()
+        .filter_map(|story| Some((note(&story.new)?, note(&story.old)?)))
+        .collect();
+    let moved = story::moved_notes(&old_body, &new_body, diff, &kept_notes);
+    kept_notes.retain(|key, _| !moved.contains(key));
+
+    // パーツごとの書き換え。新の側の範囲と、そこへ置く XML。
+    let mut edits: HashMap<String, Vec<(Range<usize>, String)>> = HashMap::new();
+    // 組ませた旧の側のパーツ。持ってきた XML の名前空間はここにある。
+    let mut sources: HashMap<String, Rc<str>> = HashMap::new();
+    let mut merged: HashMap<String, String> = HashMap::new();
+    // 新旧のパーツの組ごとの、持ってこられる参照。
+    let mut insides: HashMap<(String, String), Rc<Carried>> = HashMap::new();
+    let (mut added_notes, mut gone_notes) = (HashSet::new(), HashSet::new());
+    let mut inside = |from: &mut Parts<'_>, old: &str, to: &mut Parts<'_>, new: &str| {
+        let key = (old.to_string(), new.to_string());
+        let made = insides.entry(key).or_insert_with(|| {
+            Rc::new(self::carried(&mut from.archive, old, &mut to.archive, new))
+        });
+        Rc::clone(made)
+    };
+    let mut next_ids: HashMap<NoteKind, i64> = HashMap::new();
+    for story in stories {
+        let moved = note(&story.new).is_some_and(|key| moved.contains(&key));
+        let gone = story.old.as_ref().filter(|_| moved || story.new.is_none());
+        if let Some((place, key)) = gone.and_then(|place| Some((place, place.note.as_ref()?))) {
+            // 消えた脚注は新の側へ写し、消した参照から指す。同じ番号の脚注が
+            // 新の側にもあっても、そちらは足されたものかもしれない。
+            let inside = inside(&mut old_parts, &place.part, &mut new_parts, &place.part);
+            let old = old_parts.read(&place.part)?;
+            let new = match new_parts.read(&place.part) {
+                Ok(new) => new,
+                Err(_) => match adopt_notes(&old, key.0, &mut new_parts, &mut merged) {
+                    Some(new) => new,
+                    None => continue,
+                },
+            };
+            let (Some(range), Some(end)) = (old_parts.content(place), new.rfind("</")) else {
+                continue;
+            };
+            let part = edits.entry(place.part.clone()).or_default();
+            let next = next_ids
+                .entry(key.0)
+                .or_insert_with(|| next_note_id(&new, key.0));
+            let id = *next;
+            *next += 1;
+            let content = mark_block(&old[range], Mode::Delete, &mut ids, &inside);
+            let element = key.0.element();
+            part.push((
+                end..end,
+                format!(r#"<{element} w:id="{id}">{content}</{element}>"#),
+            ));
+            carried.note_ids.insert(key.clone(), id.to_string());
+            sources.entry(place.part.clone()).or_insert(old);
+            gone_notes.insert(key.clone());
+        }
+        let Some(place) = &story.new else { continue };
+        let new = new_parts.read(&place.part)?;
+        let Some(range) = new_parts.content(place) else {
+            continue;
+        };
+        if let Some(key) = place.note.as_ref().filter(|_| moved || story.old.is_none()) {
+            added_notes.insert(key.clone());
+            let content = mark_block(
+                &new[range.clone()],
+                Mode::Insert,
+                &mut ids,
+                &Carried::default(),
+            );
+            edits
+                .entry(place.part.clone())
+                .or_default()
+                .push((range, content));
+            continue;
+        }
+        if story
+            .blocks
+            .iter()
+            .all(|block| block.kind() == ChangeKind::Unchanged)
+        {
+            continue;
+        }
+        let old_part = story.old.as_ref().map_or("", |place| place.part.as_str());
+        let inside = inside(&mut old_parts, old_part, &mut new_parts, &place.part);
+        let mut old = story::wrap("", &(0..0));
+        if let Some(from) = &story.old {
+            let xml = old_parts.read(&from.part)?;
+            if let Some(range) = old_parts.content(from) {
+                old = story::wrap(&xml, &range);
+                sources.entry(place.part.clone()).or_insert(xml);
+            }
+        }
+        let new = story::wrap(&new, &range);
+        let mut merger = Merger {
+            old: Body::parse(&old)?,
+            new: Body::parse(&new)?,
+            carried: &inside,
+            ids,
+            added_notes: HashSet::new(),
+            gone_notes: HashSet::new(),
+            kept_notes: HashMap::new(),
+        };
+        let merged = merger.story(&story.blocks);
+        ids = merger.ids;
+        let part = edits.entry(place.part.clone()).or_default();
+        part.push((range, merged));
+    }
 
     let mut merger = Merger {
-        old: Body::parse(&old_xml).context("旧の本文")?,
-        new: Body::parse(&new_xml).context("新の本文")?,
-        carried: carried(&mut old_parts, &mut new_parts),
+        old: old_body,
+        new: new_body,
+        carried: &carried,
         ids,
+        added_notes,
+        gone_notes,
+        kept_notes,
     };
-    let merged = merger.document(&diff.blocks);
+    let document = package::with_namespaces(merger.document(&diff.blocks), &old_xml);
+    merged.insert(DOCUMENT_PART.to_string(), document);
+    for (part, mut edits) in edits {
+        let xml = new_parts.read(&part)?;
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut out = String::with_capacity(xml.len() + 256);
+        let mut at = 0usize;
+        for (range, text) in edits {
+            out.push_str(&xml[at..range.start]);
+            out.push_str(&text);
+            at = range.end;
+        }
+        out.push_str(&xml[at..]);
+        let source = sources.get(&part).map_or("", |xml| &**xml);
+        let out = package::with_namespaces(out, source);
+        merged.insert(part, out);
+    }
     repack(new_docx, &merged)
+}
+
+/// 脚注のパーツが無い新の側に、空のものを足す。
+fn adopt_notes(
+    old: &str,
+    kind: NoteKind,
+    new: &mut Parts<'_>,
+    merged: &mut HashMap<String, String>,
+) -> Option<Rc<str>> {
+    let mut current = |part: &str| match merged.get(part) {
+        Some(xml) => Some(xml.clone()),
+        None => read_part(&mut new.archive, part).ok(),
+    };
+    let types = package::declare_part(&current(CONTENT_TYPES_PART)?, kind)?;
+    let relationships = current(RELATIONSHIPS_PART).unwrap_or_else(|| {
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_string()
+    });
+    let relationships = package::relate_part(&relationships, kind)?;
+    let notes: Rc<str> = package::empty_notes(old, kind)?.into();
+    merged.insert(CONTENT_TYPES_PART.to_string(), types);
+    merged.insert(RELATIONSHIPS_PART.to_string(), relationships);
+    new.read.insert(kind.part().to_string(), Rc::clone(&notes));
+    Some(notes)
+}
+
+/// まだ使われていない脚注の番号。
+fn next_note_id(xml: &str, kind: NoteKind) -> i64 {
+    let used = tags(xml)
+        .filter(|tag| tag.name == kind.element())
+        .filter_map(|tag| attribute(xml, &tag, "w:id")?.parse::<i64>().ok())
+        .max()
+        .unwrap_or(0);
+    used.max(0) + 1
 }
 
 /// 差分を、新旧それぞれの番号から引けるようにしたもの。
@@ -111,8 +315,13 @@ impl<'c> Changes<'c> {
 struct Merger<'a> {
     old: Body<'a>,
     new: Body<'a>,
-    carried: Carried,
+    carried: &'a Carried,
     ids: RevisionIds,
+    /// 新の側で足された脚注と、旧の側から消えた脚注。
+    added_notes: HashSet<NoteKey>,
+    gone_notes: HashSet<NoteKey>,
+    /// 参照が元の所に残る脚注。新の側から旧の側を引く。
+    kept_notes: HashMap<NoteKey, NoteKey>,
 }
 
 impl<'a> Merger<'a> {
@@ -124,6 +333,51 @@ impl<'a> Merger<'a> {
         self.blocks(old, new.clone(), &Changes::new(blocks), &mut out);
         out.push_str(&xml[new.end..]);
         out
+    }
+
+    /// 本文の形に包んだ文章 1 つの中身を合成する。
+    fn story(&mut self, blocks: &[BlockChange]) -> String {
+        let (old, new) = (self.old.inner.clone(), self.new.inner.clone());
+        let mut out = String::new();
+        if self.blocks(old, new, &Changes::new(blocks), &mut out) {
+            out.push_str("<w:p/>");
+        }
+        out
+    }
+
+    /// 両側に残った段落の中で、足された参照と消えた参照。
+    fn note_changes(&self, new: &str, old: Option<&str>) -> paragraph::NoteChanges {
+        let mut changes = paragraph::NoteChanges::default();
+        if !self.added_notes.is_empty() {
+            let keys = paragraph::note_references(new).into_iter();
+            changes.added = keys
+                .map(|(.., key)| key)
+                .filter(|key| self.added_notes.contains(key))
+                .collect();
+        }
+        let Some(old) = old else { return changes };
+        if self.gone_notes.is_empty() && self.kept_notes.is_empty() {
+            return changes;
+        }
+        let mut from = HashMap::new();
+        for (at, props, tag, key) in paragraph::note_references(old) {
+            if self.gone_notes.contains(&key) {
+                if let Some(reference) = self.carried.note_reference(old, &tag) {
+                    let run = format!("<w:r>{props}{reference}</w:r>");
+                    changes.removed.push((at, run));
+                }
+            } else {
+                from.insert(key, at);
+            }
+        }
+        if !from.is_empty() {
+            for (.., key) in paragraph::note_references(new) {
+                if let Some(at) = self.kept_notes.get(&key).and_then(|old| from.get(old)) {
+                    changes.kept.insert(key, *at);
+                }
+            }
+        }
+        changes
     }
 
     /// 本文、セル 1 つ、またはテキストボックス 1 つの中身を合成する。
@@ -194,10 +448,8 @@ impl<'a> Merger<'a> {
         for (id, range) in removed {
             let xml = &self.old.xml[range.clone()];
             out.push_str(&match id {
-                BlockId::Paragraph(_) => {
-                    mark_block(xml, Mode::Delete, &mut self.ids, &self.carried)
-                }
-                BlockId::Table(_) => mark_table(xml, Mode::Delete, &mut self.ids, &self.carried),
+                BlockId::Paragraph(_) => mark_block(xml, Mode::Delete, &mut self.ids, self.carried),
+                BlockId::Table(_) => mark_table(xml, Mode::Delete, &mut self.ids, self.carried),
             });
         }
         matches!(removed.last(), Some((BlockId::Table(_), _)))
@@ -207,8 +459,8 @@ impl<'a> Merger<'a> {
     fn added(&mut self, id: BlockId, range: Range<usize>, out: &mut String) {
         let xml = &self.new.xml[range];
         out.push_str(&match id {
-            BlockId::Paragraph(_) => mark_block(xml, Mode::Insert, &mut self.ids, &self.carried),
-            BlockId::Table(_) => mark_table(xml, Mode::Insert, &mut self.ids, &self.carried),
+            BlockId::Paragraph(_) => mark_block(xml, Mode::Insert, &mut self.ids, self.carried),
+            BlockId::Table(_) => mark_table(xml, Mode::Insert, &mut self.ids, self.carried),
         });
     }
 
@@ -236,7 +488,7 @@ impl<'a> Merger<'a> {
             &self.old.xml[old_range],
             &gone,
             &mut self.ids,
-            &self.carried,
+            self.carried,
         );
 
         // 入ったテキストボックスだけの run は、run ごと挿入にする。
@@ -334,14 +586,19 @@ impl<'a> Merger<'a> {
                 let (mut xml, removed) =
                     self.text_boxes(range, old.clone().unwrap_or_default(), changes);
                 // 移動と無変更はそのまま。移動そのものは一覧と左右の枠で見える。
-                if change.kind == ChangeKind::Changed {
-                    xml = Cow::Owned(paragraph::rebuild_changed(
-                        &xml,
-                        old.map(|range| &self.old.xml[range]),
-                        &change.body_segments(),
-                        &mut self.ids,
-                    ));
-                }
+                let old = old.map(|range| &self.old.xml[range]);
+                let notes = self.note_changes(&xml, old);
+                let segments = match change.kind {
+                    ChangeKind::Changed => change.body_segments(),
+                    _ => paragraph::unchanged(&xml),
+                };
+                xml = Cow::Owned(paragraph::rebuild_changed(
+                    &xml,
+                    old,
+                    &segments,
+                    &notes,
+                    &mut self.ids,
+                ));
                 if removed.is_empty() {
                     return out.push_str(&xml);
                 }
@@ -364,7 +621,7 @@ impl<'a> Merger<'a> {
         let new_table = &self.new.xml[new_range.clone()];
         match change.kind {
             ChangeKind::Added => {
-                let marked = mark_table(new_table, Mode::Insert, &mut self.ids, &self.carried);
+                let marked = mark_table(new_table, Mode::Insert, &mut self.ids, self.carried);
                 return out.push_str(&marked);
             }
             ChangeKind::Unchanged | ChangeKind::Moved => return out.push_str(new_table),
@@ -413,16 +670,16 @@ impl<'a> Merger<'a> {
             let xml = &self.new.xml[range.clone()];
             match by_new.get(&index).copied() {
                 Some(change) if change.kind == ChangeKind::Added => {
-                    out.push_str(&mark_row(xml, Mode::Insert, &mut self.ids, &self.carried))
+                    out.push_str(&mark_row(xml, Mode::Insert, &mut self.ids, self.carried))
                 }
                 // Word の変更履歴にはセル 1 つの増減が無いので、行ごと入れ替える。
                 Some(change) if change.cells_differ() => {
                     let old = row(change.old_index).and_then(|old| old_rows.get(old));
                     if let Some(old) = old {
                         let xml = &self.old.xml[old.clone()];
-                        out.push_str(&mark_row(xml, Mode::Delete, &mut self.ids, &self.carried));
+                        out.push_str(&mark_row(xml, Mode::Delete, &mut self.ids, self.carried));
                     }
-                    out.push_str(&mark_row(xml, Mode::Insert, &mut self.ids, &self.carried))
+                    out.push_str(&mark_row(xml, Mode::Insert, &mut self.ids, self.carried))
                 }
                 Some(change) if change.kind == ChangeKind::Changed => {
                     let old = row(change.old_index).and_then(|old| old_rows.get(old).cloned());
@@ -447,7 +704,7 @@ impl<'a> Merger<'a> {
             .filter_map(|old| old_rows.get(*old))
         {
             let xml = &self.old.xml[range.clone()];
-            out.push_str(&mark_row(xml, Mode::Delete, &mut self.ids, &self.carried));
+            out.push_str(&mark_row(xml, Mode::Delete, &mut self.ids, self.carried));
         }
     }
 
@@ -499,26 +756,35 @@ fn ids_of(change: &BlockChange) -> (Option<BlockId>, Option<BlockId>) {
     }
 }
 
+/// `part` の関係。種類、指す先、外部かどうか。
+fn relationships<R: Read + Seek>(
+    parts: &mut ZipArchive<R>,
+    part: &str,
+) -> HashMap<String, (String, String, bool)> {
+    let (folder, name) = part.rsplit_once('/').unwrap_or(("", part));
+    let xml = read_part(parts, &format!("{folder}/_rels/{name}.rels")).unwrap_or_default();
+    tags(&xml)
+        .filter(|tag| tag.name.rsplit(':').next() == Some("Relationship"))
+        .filter_map(|tag| {
+            let value = |name| attribute(&xml, &tag, name).unwrap_or_default().to_string();
+            let id = value("Id");
+            let external = value("TargetMode") == "External";
+            (!id.is_empty()).then(|| (id, (value("Type"), value("Target"), external)))
+        })
+        .collect()
+}
+
 /// 旧の側から持ってきても、新の側で同じものを指す参照。
-fn carried<R: Read + Seek>(old: &mut ZipArchive<R>, new: &mut ZipArchive<R>) -> Carried {
-    let relationships = |parts: &mut ZipArchive<R>| -> HashMap<String, (String, String, bool)> {
-        let xml = read_part(parts, RELATIONSHIPS_PART).unwrap_or_default();
-        tags(&xml)
-            .filter(|tag| tag.name.rsplit(':').next() == Some("Relationship"))
-            .filter_map(|tag| {
-                let value = |name| attribute(&xml, &tag, name).unwrap_or_default().to_string();
-                let id = value("Id");
-                let external = value("TargetMode") == "External";
-                (!id.is_empty()).then(|| (id, (value("Type"), value("Target"), external)))
-            })
-            .collect()
-    };
-    let (old_relationships, new_relationships) = (relationships(old), relationships(new));
+fn carried<O: Read + Seek, N: Read + Seek>(
+    old: &mut ZipArchive<O>,
+    old_part: &str,
+    new: &mut ZipArchive<N>,
+    new_part: &str,
+) -> Carried {
+    let (old_relationships, new_relationships) =
+        (relationships(old, old_part), relationships(new, new_part));
     let mut same_part = |target: &str| {
-        let path = match target.strip_prefix('/') {
-            Some(path) => path.to_string(),
-            None => format!("word/{target}"),
-        };
+        let path = part_path(target);
         match (read_bytes(old, &path), read_bytes(new, &path)) {
             (Some(old), Some(new)) => old == new,
             _ => false,
@@ -529,13 +795,13 @@ fn carried<R: Read + Seek>(old: &mut ZipArchive<R>, new: &mut ZipArchive<R>) -> 
         .filter(|(id, old)| new_relationships.get(id) == Some(old) && (old.2 || same_part(&old.1)))
         .map(|(id, _)| id)
         .collect();
-    let notes = ["footnotes.xml", "endnotes.xml"].map(|part| {
-        let path = format!("word/{part}");
-        read_bytes(old, &path) == read_bytes(new, &path)
-    });
+    let same_notes = NoteKind::ALL
+        .iter()
+        .all(|kind| read_bytes(old, kind.part()) == read_bytes(new, kind.part()));
     Carried {
         relationships: ids,
-        notes: notes == [true, true],
+        same_notes,
+        ..Carried::default()
     }
 }
 
@@ -554,24 +820,30 @@ fn read_part<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<
     Ok(out)
 }
 
-/// 新の docx をそのまま写しつつ、document.xml だけ差し替える。
-fn repack(new_docx: &[u8], document_xml: &str) -> Result<Vec<u8>> {
+/// 新の docx をそのまま写しつつ、`changed` のパーツだけ差し替え、無いものは足す。
+fn repack(new_docx: &[u8], changed: &HashMap<String, String>) -> Result<Vec<u8>> {
     let mut archive = ZipArchive::new(Cursor::new(new_docx))?;
     let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(new_docx.len())));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut added: BTreeMap<&String, &String> = changed.iter().collect();
 
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index)?;
         if entry.is_dir() {
             continue;
         }
-        if entry.name()? == DOCUMENT_PART {
-            writer.start_file(DOCUMENT_PART, options)?;
-            writer.write_all(document_xml.as_bytes())?;
+        let name = entry.name()?.to_string();
+        if let Some(xml) = added.remove(&name) {
+            writer.start_file(name, options)?;
+            writer.write_all(xml.as_bytes())?;
         } else {
             // 変えないパーツは圧縮されたまま写す。
             writer.raw_copy_file(entry)?;
         }
+    }
+    for (name, xml) in added {
+        writer.start_file(name.as_str(), options)?;
+        writer.write_all(xml.as_bytes())?;
     }
     Ok(writer.finish()?.into_inner())
 }
@@ -995,5 +1267,290 @@ mod tests {
         let out = mark_block(&old, Mode::Delete, &mut RevisionIds::default(), &carried);
         assert!(out.contains("<w:t>箱</w:t>"), "{out}");
         assert!(!out.contains("footnoteReference"), "{out}");
+    }
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+
+    /// 脚注 (番号と中身) とヘッダーを持つ文書。
+    fn with_notes(body: &str, notes: &[(u32, &str)], header: Option<&str>) -> Vec<u8> {
+        let notes: String = notes
+            .iter()
+            .map(|(id, content)| format!(r#"<w:footnote w:id="{id}">{content}</w:footnote>"#))
+            .collect();
+        let section = header.map_or(
+            "",
+            |_| r#"<w:headerReference w:type="default" r:id="rId9"/>"#,
+        );
+        let mut parts = vec![
+            (
+                DOCUMENT_PART,
+                format!("<w:document {NS}><w:body>{body}<w:sectPr>{section}</w:sectPr></w:body></w:document>"),
+            ),
+            (
+                "word/footnotes.xml",
+                format!(r#"<w:footnotes {NS}><w:footnote w:type="separator" w:id="0">{}</w:footnote>{notes}</w:footnotes>"#, p("")),
+            ),
+        ];
+        if let Some(header) = header {
+            parts.push(("word/header1.xml", format!("<w:hdr {NS}>{header}</w:hdr>")));
+            parts.push((
+                "word/_rels/document.xml.rels",
+                r#"<Relationships><Relationship Id="rId9" Type="header" Target="header1.xml"/></Relationships>"#.to_string(),
+            ));
+        }
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, xml) in parts {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(xml.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn part(docx: &[u8], name: &str) -> String {
+        read_part(&mut ZipArchive::new(Cursor::new(docx)).unwrap(), name).unwrap_or_default()
+    }
+
+    /// 本文を、参照の所に脚注の中身を置いて読んだもの。`keep` は [`decide`] と同じ。
+    fn read_through(docx: &[u8], keep: &str) -> String {
+        let body = decide(&part(docx, DOCUMENT_PART), keep);
+        let notes = decide(&part(docx, "word/footnotes.xml"), keep);
+        let mut out = String::new();
+        let mut at = 0;
+        for tag in tags(&body).filter(|tag| tag.name == "w:footnoteReference") {
+            let id = attribute(&body, &tag, "w:id").unwrap();
+            let open = format!(r#"<w:footnote w:id="{id}">"#);
+            let note = notes.split_once(&open).expect("参照の先がある").1;
+            let note = note.split_once("</w:footnote>").unwrap().0;
+            out.push_str(&body[at..tag.start]);
+            out.push_str(&format!("<w:t>[{}]</w:t>", texts(note).concat()));
+            at = tag.end;
+        }
+        out.push_str(&body[at..]);
+        let start = out.find("<w:body>").unwrap() + "<w:body>".len();
+        texts(&out[start..out.rfind("<w:sectPr").unwrap()]).concat()
+    }
+
+    fn compared(old: &[u8], new: &[u8]) -> Vec<u8> {
+        let load = |bytes: &[u8]| load_document_bytes(bytes, &Limits::default()).unwrap();
+        let options = DiffOptions::default();
+        let mut diff = diff_documents("old", "new", &load(old), &load(new), &options);
+        docx_diff::split_moves(&mut diff.blocks);
+        let stories = diff_stories(old, new, &diff, &options).unwrap();
+        let out = merge_with_stories(old, new, &diff, &stories, "A", "").unwrap();
+        assert_eq!(
+            read_through(&out, "w:ins"),
+            read_through(new, "w:ins"),
+            "{}\n{}",
+            part(&out, DOCUMENT_PART),
+            part(&out, "word/footnotes.xml")
+        );
+        assert_eq!(
+            read_through(&out, "w:del"),
+            read_through(old, "w:ins"),
+            "{}\n{}",
+            part(&out, DOCUMENT_PART),
+            part(&out, "word/footnotes.xml")
+        );
+        out
+    }
+
+    /// 文字と脚注の参照 (`#番号`) の段落。
+    fn cited(text: &str) -> String {
+        let runs: String = text
+            .split_inclusive('#')
+            .flat_map(|piece| {
+                // 番号は 1 桁で、`#` の次の片に入っている。
+                let (id, text) = match piece.chars().next().filter(char::is_ascii_digit) {
+                    Some(id) => (Some(id), &piece[1..]),
+                    None => (None, piece),
+                };
+                let id = id.map(|id| format!(r#"<w:r><w:footnoteReference w:id="{id}"/></w:r>"#));
+                let text = text.trim_end_matches('#');
+                [
+                    id.unwrap_or_default(),
+                    format!("<w:r><w:t>{text}</w:t></w:r>"),
+                ]
+            })
+            .collect();
+        format!("<w:p>{runs}</w:p>")
+    }
+
+    #[test]
+    fn 脚注の中の変更にも印を付ける() {
+        let old = with_notes(&cited("本文#1の続き"), &[(1, &p("期間は一年とする"))], None);
+        let new = with_notes(&cited("本文#3の続き"), &[(3, &p("期間は二年とする"))], None);
+        let out = compared(&old, &new);
+        let notes = part(&out, "word/footnotes.xml");
+        assert!(notes.contains(">一</w:delText>"), "{notes}");
+        assert!(!part(&out, DOCUMENT_PART).contains("<w:ins "));
+    }
+
+    #[test]
+    fn 増えた脚注と消えた脚注は参照ごと印を付ける() {
+        let text = [(1, "甲の注"), (2, "乙の注"), (3, "丙の注")].map(|(id, t)| (id, p(t)));
+        let notes: Vec<(u32, &str)> = text.iter().map(|(id, t)| (*id, t.as_str())).collect();
+        let renumbered = [(1, notes[1].1), (2, notes[2].1)];
+        for (old, new) in [
+            // 真ん中、先頭、末尾の脚注が消える。番号は詰められる。
+            ("条文#1の前#2の後#3", "条文の前#1の後#2"),
+            // 文字も同時に変わる。
+            ("条文#1の前半#2の後#3", "条文の後半#1の後#2"),
+            // 脚注ごと文字が消える。
+            ("条文あ#1いの前#2の後#3", "条文の前#1の後#2"),
+        ] {
+            let more = with_notes(&cited(old), &notes, None);
+            let less = with_notes(&cited(new), &renumbered, None);
+            let gone = compared(&more, &less);
+            let xml = part(&gone, "word/footnotes.xml");
+            assert!(xml.contains("<w:delText>甲の注</w:delText>"), "{xml}");
+            compared(&less, &more);
+        }
+    }
+
+    #[test]
+    fn 段落ごと増減した脚注も両側に戻る() {
+        let (kept, gone) = (p("残る注"), p("消える注"));
+        let more = with_notes(
+            &[cited("消える段落の文#1"), cited("残る段落の文#2")].concat(),
+            &[(1, &gone), (2, &kept)],
+            None,
+        );
+        let less = with_notes(&cited("残る段落の文#1"), &[(1, &kept)], None);
+        compared(&more, &less);
+        compared(&less, &more);
+    }
+
+    #[test]
+    fn ヘッダーの変更にも印を付ける() {
+        let old = with_notes(&p("本文"), &[], Some(&p("第一版")));
+        let new = with_notes(&p("本文"), &[], Some(&p("第二版")));
+        let header = part(&compared(&old, &new), "word/header1.xml");
+        assert_eq!(texts(&decide(&header, "w:ins")), ["第二版"], "{header}");
+        assert_eq!(texts(&decide(&header, "w:del")), ["第一版"], "{header}");
+
+        let without = with_notes(&p("本文"), &[], None);
+        let header = part(&compared(&without, &new), "word/header1.xml");
+        assert_eq!(texts(&decide(&header, "w:ins")), ["第二版"], "{header}");
+        assert!(texts(&decide(&header, "w:del")).is_empty(), "{header}");
+        // 同じものには触らない。
+        assert!(!part(&compared(&new, &new), "word/header1.xml").contains("<w:ins"));
+    }
+
+    /// 参照の前後で文字が消えても、参照が文の中で動いても、元の所に戻る。
+    #[test]
+    fn 残る脚注の参照は旧でも同じ文字の隣にある() {
+        let note = p("注");
+        let texts = [
+            "契約#1は",
+            "契約書#1は",
+            "契約#1書は",
+            "書契約#1",
+            "契約は#1",
+            "#1契約は",
+            "約款#1",
+            "#1",
+        ];
+        for old in texts {
+            for new in texts {
+                let notes: &[(u32, &str)] = &[(1, &note)];
+                let out = compared(
+                    &with_notes(&cited(old), notes, None),
+                    &with_notes(&cited(new), notes, None),
+                );
+                if old == new {
+                    assert!(!part(&out, DOCUMENT_PART).contains("<w:ins "));
+                }
+                let count = part(&out, "word/footnotes.xml")
+                    .matches("<w:footnote ")
+                    .count();
+                let moved = (old, new) == ("契約#1は", "契約は#1");
+                if moved || (old, new) == ("契約#1は", "契約書#1は") {
+                    assert_eq!(count, if moved { 3 } else { 2 }, "{old} → {new}");
+                }
+            }
+        }
+    }
+
+    /// 脚注のパーツを持たない側からは、脚注が消えたことになる。
+    #[test]
+    fn 脚注のパーツが無い文書にも消えた脚注を残す() {
+        let old = with_notes(&cited("本文#1の続き"), &[(1, &p("消える注"))], None);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, xml) in [
+            (
+                CONTENT_TYPES_PART,
+                r#"<Types xmlns="t"></Types>"#.to_string(),
+            ),
+            (DOCUMENT_PART, format!("{HEAD}{}{TAIL}", p("本文の続き"))),
+        ] {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(xml.as_bytes()).unwrap();
+        }
+        let new = writer.finish().unwrap().into_inner();
+        let out = compared(&old, &new);
+        assert!(part(&out, CONTENT_TYPES_PART).contains(r#"PartName="/word/footnotes.xml""#));
+        assert!(part(&out, RELATIONSHIPS_PART).contains(r#"Target="footnotes.xml""#));
+        let notes = part(&out, "word/footnotes.xml");
+        assert!(notes.contains(r#"w:type="separator""#), "{notes}");
+        assert_eq!(notes.matches("<w:footnote ").count(), 2, "{notes}");
+    }
+
+    /// 持ってきた XML の接頭辞が新の側で宣言されていないと、Word が開けない。
+    #[test]
+    fn 消えた段落が使う名前空間を補う() {
+        let new = format!("{HEAD}{}{TAIL}", p("残る"));
+        let old = concat!(
+            r#"<w:document xmlns:w="w" xmlns:w14="fourteen" xmlns:w15="unused" "#,
+            r#"xmlns:mc="compat" mc:Ignorable="w14 w15"></w:document>"#
+        );
+        let out = package::with_namespaces(new.replace("<w:p>", r#"<w:p w14:paraId="1">"#), old);
+        let root = &out[..out.find("<w:body>").unwrap()];
+        assert!(root.contains(r#" xmlns:w14="fourteen""#), "{root}");
+        assert!(root.contains(r#" xmlns:mc="compat""#), "{root}");
+        assert!(root.contains(r#" mc:Ignorable="w14""#), "{root}");
+        assert!(!root.contains("w15"), "{root}");
+        assert_eq!(root.matches("xmlns:w=").count(), 1, "{root}");
+        // 要らなければ触らない。
+        assert_eq!(package::with_namespaces(new.clone(), old), new);
+    }
+
+    /// 箱の中へ移った段落は、消えて入ったものになる。その参照も同じ。
+    #[test]
+    fn テキストボックスへ移った段落の脚注も残す() {
+        let note = p("注");
+        let notes: &[(u32, &str)] = &[(1, &note)];
+        let boxed = boxed("抱える段落", &[&["箱へ移る段落"]]);
+        let inside = cited("箱へ移る段落#1");
+        let moved = boxed.replace("<w:p><w:r><w:t>箱へ移る段落</w:t></w:r></w:p>", &inside);
+        let old = with_notes(&[inside.as_str(), &p("末尾")].concat(), notes, None);
+        let new = with_notes(&[moved.as_str(), &p("末尾")].concat(), notes, None);
+        let out = compared(&old, &new);
+        let body = part(&out, DOCUMENT_PART);
+        assert_eq!(body.matches("<w:footnoteReference").count(), 2, "{body}");
+    }
+
+    /// Info-ZIP で固めた docx は、各パーツに独自の拡張情報を持つ。
+    #[test]
+    fn info_zipで固めた文書も合成する() {
+        let packed = include_bytes!("../../../public/fixtures/hyperlink.docx");
+        assert!(packed.windows(2).any(|bytes| bytes == b"ux"));
+        compared(&docx(&p("元の文")), packed);
+    }
+
+    /// 本文と同じく、際限のない入れ子はスタックを使い切る前に断る。
+    #[test]
+    fn ヘッダーの深すぎる表を断る() {
+        let (open, close) = ("<w:tbl><w:tr><w:tc>", "</w:tc></w:tr></w:tbl>");
+        let deep = format!("{}{}{}", open.repeat(300), p("底"), close.repeat(300));
+        let old = with_notes(&p("本文"), &[], Some(&p("浅い")));
+        let new = with_notes(&p("本文"), &[], Some(&deep));
+        let options = DiffOptions::default();
+        let load = |bytes: &[u8]| load_document_bytes(bytes, &Limits::default()).unwrap();
+        let diff = diff_documents("old", "new", &load(&old), &load(&new), &options);
+        assert!(diff_stories(&old, &new, &diff, &options).is_err());
     }
 }
