@@ -45,6 +45,33 @@ fn a_ruby_over_a_tracked_deletion_keeps_it() {
     }
 }
 
+/// A `w:ruby` holds no note mark: the base ends there, now as in the file.
+#[test]
+fn a_ruby_ends_at_a_note_mark() {
+    const BODY: &str = r#"<w:p><w:r><w:t>Worl</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:t>d</w:t></w:r></w:p>"#;
+    let mut session = Session::open(BODY, &[]);
+    let ruby = HeadlessRuby {
+        text: "るび".into(),
+        ..HeadlessRuby::default()
+    };
+    session.run(Box::new(SetRubyCommand::new(0, 0, 5, Some(ruby))));
+    for document in [&session.document, &session.reopened()] {
+        let bases: Vec<(String, bool)> = document
+            .paragraph(0)
+            .unwrap()
+            .runs
+            .iter()
+            .filter(|run| !run.text.is_empty())
+            .map(|run| {
+                let properties = run.properties.as_ref();
+                let ruby = properties.is_some_and(|props| props.ruby.is_some());
+                (run.text.clone(), ruby)
+            })
+            .collect();
+        assert_eq!(bases, [("Worl".into(), true), ("d".into(), false)]);
+    }
+}
+
 #[test]
 fn a_shape_inside_a_new_date_leaves_it_whole() {
     let mut session = Session::open("<w:p><w:r><w:t>ab</w:t></w:r></w:p>", &[]);

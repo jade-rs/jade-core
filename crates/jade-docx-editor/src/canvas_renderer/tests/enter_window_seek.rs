@@ -785,6 +785,22 @@ fn a_join_its_undo_and_redo_lay_out_the_pages_in_view_alone() {
     }
 }
 
+#[test]
+fn paragraphs_kept_with_the_next_after_taller_lines_match_a_full_layout() {
+    let history = [
+        (6, 0, FormattingKind::Spacing(28.190908, 0.0)),
+        (4, 3, FormattingKind::KeepNext),
+    ]
+    .map(|(paragraph, more, kind)| Formatting {
+        paragraph,
+        more,
+        kind,
+    });
+    for paint in PAINTS {
+        check_formatting(3, paint, &history);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
     #[test]

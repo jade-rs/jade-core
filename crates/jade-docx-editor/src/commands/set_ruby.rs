@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use jade_docx_headless_api::HeadlessRuby;
 
-use super::text_edit::split_runs_at_preserving_source;
+use super::text_edit::{run_carries_content, split_runs_at_preserving_source};
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::document::{RevisionKind, RubyAnnotation, Run, RunFonts};
 use crate::docx_xml::XmlNodeId;
@@ -202,8 +202,15 @@ impl Command for SetRubyCommand {
                 overstrike: None,
                 enclosure_text_first: None,
             };
-            for (index, run) in paragraph.runs[first_middle..after_middle]
+            // One ruby holds one stretch of text: a note or comment mark ends
+            // the base. Text marked behind it was written without the guide.
+            let middle = &mut paragraph.runs[first_middle..after_middle];
+            let base_start = (middle.iter())
+                .position(|run| !run.text.is_empty())
+                .unwrap_or(0);
+            for (index, run) in middle[base_start..]
                 .iter_mut()
+                .take_while(|run| !run.text.is_empty() || !run_carries_content(run))
                 .filter(|run| !run.text.is_empty())
                 .enumerate()
             {

@@ -39,9 +39,9 @@ impl Command for InsertPositionalTabCommand {
             .document
             .paragraph(index)
             .ok_or(CommandError::ParagraphUnavailable)?;
-        if paragraph.node_id.is_none() {
+        if ctx.document.paragraph_xml_element(index).is_none() {
             return Err(CommandError::Custom(
-                "a positional tab goes in the body, a header or a footer".into(),
+                "the paragraph has no XML to write a positional tab to".into(),
             ));
         }
         self.previous_properties = Some(paragraph.properties.clone());
@@ -116,6 +116,7 @@ mod tests {
     use super::*;
     use crate::commands::CommandExecutor;
     use crate::document::PositionalTabAlignment;
+    use crate::docx_xml::XmlNodeId;
     use crate::word_document::WordDocument;
     use crate::Options;
     use futures::executor;
@@ -212,5 +213,37 @@ mod tests {
         // xml:space="preserve"; the text and properties are as they were.
         let plain = |xml: String| xml.replace(r#" xml:space="preserve""#, "");
         assert_eq!(plain(xml(&document)), plain(before));
+    }
+
+    #[test]
+    fn a_tab_that_cannot_be_written_leaves_nothing_behind() {
+        let mut document = fixture();
+        let paragraph = (0..document.paragraph_count())
+            .find(|&index| {
+                document
+                    .paragraph(index)
+                    .is_some_and(|p| p.node_id.is_some())
+            })
+            .expect("a bound paragraph");
+        // As in a note: an id the body's XML does not have.
+        document.paragraph_mut(paragraph).unwrap().node_id = Some(XmlNodeId::new(u32::MAX - 1));
+        let state = |document: &WordDocument| {
+            let paragraph = document.paragraph(paragraph).unwrap();
+            let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
+            (text, format!("{:?}", paragraph.properties))
+        };
+        let before = state(&document);
+        let mut selection = None;
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        let tab = PositionalTab {
+            ordinal: 0,
+            alignment: PositionalTabAlignment::Right,
+            relative_to_indent: false,
+            leader: None,
+        };
+        InsertPositionalTabCommand::new(paragraph, 0, tab)
+            .apply(&mut ctx)
+            .expect_err("no XML to write to");
+        assert_eq!(state(&document), before);
     }
 }
