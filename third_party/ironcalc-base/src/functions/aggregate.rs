@@ -66,16 +66,16 @@ fn contains_nested_aggregate(node: &Node) -> bool {
         Node::LambdaDefKind { body: child, .. }
         | Node::Range3DKind { range: child, .. }
         | Node::ImplicitIntersection { child, .. }
-        | Node::SpillRangeOperator { child }
-        | Node::UnaryKind { right: child, .. } => contains_nested_aggregate(child),
-        Node::OpRangeKind { left, right }
-        | Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right }
-        | Node::CompareKind { left, right, .. } => {
+        | Node::SpillRangeOperator { child } => contains_nested_aggregate(child),
+        Node::OpRangeKind { left, right } => {
             contains_nested_aggregate(left) || contains_nested_aggregate(right)
         }
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => node.operands().into_iter().any(contains_nested_aggregate),
         _ => false,
     }
 }

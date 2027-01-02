@@ -82,14 +82,15 @@ fn gather_reads(node: &Node, columns: &mut Vec<AnchoredColumns>) -> bool {
             });
             true
         }
-        Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right }
-        | Node::CompareKind { left, right, .. } => {
-            gather_reads(left, columns) && gather_reads(right, columns)
-        }
-        Node::UnaryKind { right, .. } => gather_reads(right, columns),
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => node
+            .operands()
+            .into_iter()
+            .all(|operand| gather_reads(operand, columns)),
         Node::FunctionKind { kind, args } => {
             matches!(
                 kind,

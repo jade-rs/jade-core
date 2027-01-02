@@ -106,6 +106,17 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: &CellReferenceIndex,
     ) -> Option<Units> {
+        node.fold_chain(|node, operand| self.compute_units_with_operand(node, cell, operand))
+    }
+
+    /// `operand` is the result for the first operand of `node`, if known.
+    fn compute_units_with_operand(
+        &self,
+        node: &Node,
+        cell: &CellReferenceIndex,
+        operand: Option<Option<Units>>,
+    ) -> Option<Units> {
+        let first = |node: &Node| operand.unwrap_or_else(|| self.compute_node_units(node, cell));
         match node {
             Node::ReferenceKind {
                 sheet_name: _,
@@ -162,7 +173,7 @@ impl<'a> Model<'a> {
                 right,
                 ..
             } => {
-                let left_units = self.compute_node_units(left, cell);
+                let left_units = first(left);
                 let right_units = self.compute_node_units(right, cell);
                 match (&left_units, &right_units) {
                     (Some(_), None) => left_units,
@@ -178,7 +189,7 @@ impl<'a> Model<'a> {
                 }
             }
             Node::OpProductKind { kind, left, right } => {
-                let left_units = self.compute_node_units(left, cell);
+                let left_units = first(left);
                 let right_units = self.compute_node_units(right, cell);
                 match (&left_units, &right_units) {
                     (
@@ -280,7 +291,7 @@ impl<'a> Model<'a> {
             Node::FunctionKind { kind, args } => self.compute_function_units(kind, args, cell),
             Node::UnaryKind { kind: _, right } => {
                 // What happens if kind => OpUnary::Percentage?
-                self.compute_node_units(right, cell)
+                first(right)
             }
             // The rest of the nodes return None
             Node::BooleanKind(_) => None,

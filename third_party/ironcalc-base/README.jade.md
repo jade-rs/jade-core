@@ -215,8 +215,11 @@ waiting for a cell are kept in a list and evaluated again once it has its value,
 in the same order, so that values and circular references come out as before.
 The parser refuses expressions nested more than 128 deep; Excel stops at 64.
 It also refuses more than 4,096 operators, more than fit in a formula of the
-length Excel takes. Close to that many in a row (`1+1+…`) are still walked
-recursively and need a stack of several megabytes.
+length Excel takes. Operators in a row (`1+1+…`) parse to a tree as deep as
+there are operators; whatever follows formulas goes along them in a loop
+(`expressions/parser/chain.rs`) and not recursively. Only dropping a formula
+still does, in frames small enough for 1 MB. More than 128 signs or
+powers in a row are refused once written back, which brackets each of them.
 The lexer keeps the last token peeked at, which the parser used to read again
 for every precedence level. A dynamic array is no longer evaluated before every
 other one that reads only its anchor, which took a restart for each.
