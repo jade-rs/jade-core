@@ -104,8 +104,7 @@ impl RawXmlUndo {
             ));
         };
         raw.roll_back(restore)
-            .and_then(|_| raw.roll_back(edit))
-            .map(drop)
+            .and_then(|()| raw.roll_back(edit))
             .map_err(|error| CommandError::Custom(error.to_string()))
     }
 }

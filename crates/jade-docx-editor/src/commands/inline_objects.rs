@@ -4,8 +4,10 @@
 
 use super::delete_object::DeleteObjectCommand;
 use super::delete_text::{past_struck_content, DeleteDirection};
+use super::insert_text::InsertTextCommand;
 use super::paragraph_undo::ParagraphRangeUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
+use crate::document::RevisionMark;
 use crate::word_document::objects::TrackedObjectDeletion;
 use crate::word_document::{FloatingObjectTarget, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -23,82 +25,41 @@ pub fn inline_object_beside_caret(
     caret: TextPosition,
     backwards: bool,
 ) -> Option<(FloatingObjectTarget, TextPosition)> {
-    let tracked = document.revision_session().is_some();
     let direction = if backwards {
         DeleteDirection::Backward
     } else {
         DeleteDirection::Forward
     };
-    let mut at = caret;
-    let mut objects = document.inline_object_rendered_starts(at.paragraph);
-    loop {
-        // The object whose character is the next one that way.
-        let start = if backwards {
-            at.offset.checked_sub(OBJECT_CHAR_LEN)
-        } else {
-            Some(at.offset)
-        };
-        let beside = start.and_then(|start| {
-            let index = objects.partition_point(|&(_, _, offset)| offset < start);
-            objects
-                .get(index)
-                .filter(|&&(_, _, offset)| offset == start)
-        });
-        if let Some(&(object, _, start)) = beside {
-            if !(tracked && is_marked_deleted(document, object)) {
-                let after = !backwards
-                    && document.tracked_object_deletion(object)
-                        == Ok(Some(TrackedObjectDeletion::Mark));
-                let offset = if after {
-                    start + OBJECT_CHAR_LEN
-                } else {
-                    start
-                };
-                return Some((object, TextPosition::new(at.paragraph, offset)));
-            }
-            at.offset = if backwards {
-                start
-            } else {
-                start + OBJECT_CHAR_LEN
-            };
-            continue;
-        }
-        if !tracked {
-            return None;
-        }
-        let model = document.rendered_to_model_text_position(at);
-        let past = past_struck_content(document, model, direction);
-        if past == model {
-            return None;
-        }
-        // A model offset renders before the objects there; stepping back,
-        // they come before the struck text stepped over.
-        if past.paragraph != at.paragraph {
-            objects = document.inline_object_rendered_starts(past.paragraph);
-        }
-        at = document.model_to_rendered_text_position(past);
-        if backwards {
-            let after =
-                objects.partition_point(|&(_, model_offset, _)| model_offset <= past.offset);
-            if let Some(&(_, model_offset, start)) = objects[..after].last() {
-                if model_offset == past.offset {
-                    at.offset = start + OBJECT_CHAR_LEN;
-                }
-            }
-        }
+    let at = if document.revision_session().is_some() {
+        past_struck_content(document, caret, direction)
+    } else {
+        caret
+    };
+    // The object whose character is the next one that way.
+    let next = if backwards {
+        at.offset.checked_sub(OBJECT_CHAR_LEN)?
+    } else {
+        at.offset
+    };
+    let (object, _, start) = (document.inline_object_rendered_starts(at.paragraph))
+        .into_iter()
+        .find(|&(_, _, start)| start == next)?;
+    // A field that shows a picture alone is one unit, as one that shows a
+    // page number is.
+    if document.computed_field_holds(object) {
+        return None;
     }
+    let after = !backwards
+        && document.tracked_object_deletion(object) == Ok(Some(TrackedObjectDeletion::Mark));
+    let offset = if after {
+        start + OBJECT_CHAR_LEN
+    } else {
+        start
+    };
+    Some((object, TextPosition::new(at.paragraph, offset)))
 }
 
 const OBJECT_CHAR_LEN: usize = '\u{fffc}'.len_utf8();
-
-/// Whether `object`'s run is already marked deleted.
-fn is_marked_deleted(document: &WordDocument, object: FloatingObjectTarget) -> bool {
-    document
-        .paragraph(object.paragraph_index)
-        .and_then(|paragraph| paragraph.runs.get(object.run_index))
-        .and_then(|run| run.revision.as_ref())
-        .is_some_and(|mark| mark.is_deletion())
-}
 
 /// Right after the inline `object`'s character, when deleting it marks it
 /// deleted rather than removing it: where a tracked Delete leaves the caret,
@@ -129,13 +90,17 @@ pub fn inline_equation_beside_caret(
     caret: TextPosition,
     backwards: bool,
 ) -> Option<(usize, TextPosition)> {
-    if document.revision_session().is_some() {
-        return None;
-    }
-    const OBJECT_CHAR_LEN: usize = '\u{fffc}'.len_utf8();
+    // One already deleted is stepped over, as deleted text is.
+    let is_struck = |run: usize| {
+        document
+            .paragraph(caret.paragraph)
+            .and_then(|paragraph| paragraph.runs.get(run)?.revision.as_ref())
+            .is_some_and(RevisionMark::is_deletion)
+    };
     document
         .inline_equation_rendered_starts(caret.paragraph)
         .into_iter()
+        .filter(|(run, _)| !is_struck(*run))
         .find(|(_, start)| {
             if backwards {
                 start + OBJECT_CHAR_LEN == caret.offset
@@ -172,6 +137,14 @@ impl Command for DeleteInlineEquationCommand {
         "delete_inline_equation"
     }
 
+    fn is_deletion(&self) -> bool {
+        true
+    }
+
+    fn records_by_comparison(&self, _document: &crate::word_document::WordDocument) -> bool {
+        true
+    }
+
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.previous_selection = *ctx.selection;
         let present = ctx
@@ -184,7 +157,13 @@ impl Command for DeleteInlineEquationCommand {
                 "the run holds no inline equation".into(),
             ));
         }
-        let mut undo = ParagraphRangeUndo::begin(ctx, Some((self.paragraph, self.paragraph)))?;
+        let range = Some((self.paragraph, self.paragraph));
+        // A note keeps its XML in its own part.
+        let mut undo = if ctx.document.is_note_paragraph_surface(self.paragraph) {
+            ParagraphRangeUndo::begin_with_package(ctx, range)?
+        } else {
+            ParagraphRangeUndo::begin(ctx, range)?
+        };
         ctx.document
             .paragraph_mut(self.paragraph)
             .ok_or(CommandError::ParagraphUnavailable)?
@@ -209,11 +188,22 @@ impl Command for DeleteInlineEquationCommand {
 }
 
 /// An object that is one character of its line: an inline picture or text
-/// box, or (in a body paragraph) an inline equation.
+/// box, (in a body paragraph) an inline equation, or a page number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineObject {
     Drawing(FloatingObjectTarget),
-    Equation { paragraph: usize, run_index: usize },
+    Equation {
+        paragraph: usize,
+        run_index: usize,
+    },
+    /// A field whose value no run holds (`PAGE`), which takes the length of
+    /// its value.
+    Field {
+        paragraph: usize,
+        run_index: usize,
+        ordinal: usize,
+        len: usize,
+    },
 }
 
 impl InlineObject {
@@ -223,7 +213,20 @@ impl InlineObject {
             Self::Equation {
                 paragraph,
                 run_index,
+            }
+            | Self::Field {
+                paragraph,
+                run_index,
+                ..
             } => (*paragraph, *run_index),
+        }
+    }
+
+    /// Its length in document offsets.
+    fn len(&self) -> usize {
+        match self {
+            Self::Drawing(_) | Self::Equation { .. } => '\u{fffc}'.len_utf8(),
+            Self::Field { len, .. } => *len,
         }
     }
 
@@ -237,12 +240,65 @@ impl InlineObject {
                 run_index,
                 TextPosition::new(paragraph, 0),
             )),
+            Self::Field {
+                paragraph, ordinal, ..
+            } => Box::new(DeleteComputedFieldCommand {
+                paragraph,
+                ordinal,
+                undo: None,
+                previous_selection: None,
+            }),
         }
     }
 }
 
+/// Deletes one computed field, code and all.
+struct DeleteComputedFieldCommand {
+    paragraph: usize,
+    /// Its place among the paragraph's computed fields.
+    ordinal: usize,
+    undo: Option<ParagraphRangeUndo>,
+    previous_selection: Option<SelectionRange>,
+}
+
+impl Command for DeleteComputedFieldCommand {
+    fn name(&self) -> &'static str {
+        "delete_computed_field"
+    }
+
+    fn is_deletion(&self) -> bool {
+        true
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.previous_selection = *ctx.selection;
+        let range = Some((self.paragraph, self.paragraph));
+        let mut undo = if ctx.document.is_note_paragraph_surface(self.paragraph) {
+            ParagraphRangeUndo::begin_with_package(ctx, range)?
+        } else {
+            ParagraphRangeUndo::begin(ctx, range)?
+        };
+        ctx.document
+            .delete_computed_fields(self.paragraph, &[self.ordinal].into());
+        undo.finish(ctx);
+        self.undo = Some(undo);
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.undo
+            .take()
+            .ok_or_else(|| CommandError::Custom("missing field backup for undo".into()))?
+            .undo(ctx)?;
+        *ctx.selection = self.previous_selection;
+        Ok(())
+    }
+}
+
 /// The inline objects whole inside `range` (rendered offsets), pictures,
-/// text boxes and equations alike, in document order.
+/// text boxes and equations alike, in document order, without those a
+/// deletion of the range leaves as they are (already deleted with changes
+/// tracked, or hidden).
 pub fn inline_objects_in_range(
     document: &WordDocument,
     range: SelectionRange,
@@ -269,6 +325,27 @@ pub fn inline_objects_in_range(
             }
         }
     }
+    if start != end {
+        for paragraph in start.paragraph..=end.paragraph {
+            for field in document.computed_fields_within(paragraph, range) {
+                // A picture or an equation in its result goes with it.
+                objects.retain(|object| {
+                    let (at, run_index) = object.key();
+                    at != paragraph || !field.runs.contains(&run_index)
+                });
+                objects.push(InlineObject::Field {
+                    paragraph,
+                    run_index: *field.runs.start(),
+                    ordinal: field.ordinal,
+                    len: field.range.len(),
+                });
+            }
+        }
+    }
+    objects.retain(|object| {
+        let (paragraph, run_index) = object.key();
+        !document.protects_run(paragraph, run_index)
+    });
     objects.sort_by_key(InlineObject::key);
     objects
 }
@@ -281,6 +358,9 @@ pub struct DeleteInlineObjectsCommand {
     inner: Option<Box<dyn Command>>,
     inner_range: Option<SelectionRange>,
     caret: TextPosition,
+    /// An equation's deletion is recorded by comparison; a picture or a text
+    /// box is marked where it is.
+    has_equation: bool,
     previous_selection: Option<SelectionRange>,
 }
 
@@ -297,7 +377,11 @@ impl DeleteInlineObjectsCommand {
             Some((command, range)) => (Some(command), Some(range)),
             None => (None, None),
         };
+        let has_equation = objects
+            .iter()
+            .any(|object| matches!(object, InlineObject::Equation { .. }));
         Self {
+            has_equation,
             objects: objects
                 .into_iter()
                 .rev()
@@ -310,22 +394,39 @@ impl DeleteInlineObjectsCommand {
         }
     }
 
+    /// Puts `text` in the place of `range` and of the objects it holds.
+    pub(crate) fn replacing(document: &WordDocument, range: SelectionRange, text: String) -> Self {
+        let objects = inline_objects_in_range(document, range);
+        let text_range = Self::range_without(document, &objects, range);
+        let insert = InsertTextCommand::new(text_range, text, None);
+        let caret = text_range.normalized().0;
+        Self::new(objects, Some((Box::new(insert), text_range)), caret)
+    }
+
     /// The range `range` becomes once the objects among `objects` are gone:
     /// its end moves back by the object characters before it in its own
-    /// paragraph. Its start is in front of every object it holds.
-    pub fn range_without(objects: &[InlineObject], range: SelectionRange) -> SelectionRange {
-        const OBJECT_CHAR_LEN: usize = '\u{fffc}'.len_utf8();
+    /// paragraph, and by the paragraphs that were listed for text boxes. Its
+    /// start is in front of every object it holds.
+    pub fn range_without(
+        document: &WordDocument,
+        objects: &[InlineObject],
+        range: SelectionRange,
+    ) -> SelectionRange {
         let (start, end) = range.normalized();
-        let in_end = objects
+        let in_end: usize = objects
             .iter()
             .filter(|object| object.key().0 == end.paragraph)
-            .count();
+            .map(InlineObject::len)
+            .sum();
+        let listed: usize = objects
+            .iter()
+            .map(InlineObject::key)
+            .filter(|(paragraph, _)| *paragraph < end.paragraph)
+            .map(|(paragraph, run)| document.text_box_surface_count(paragraph, run))
+            .sum();
         SelectionRange::new(
             start,
-            TextPosition::new(
-                end.paragraph,
-                end.offset.saturating_sub(in_end * OBJECT_CHAR_LEN),
-            ),
+            TextPosition::new(end.paragraph - listed, end.offset.saturating_sub(in_end)),
         )
     }
 
@@ -372,6 +473,18 @@ impl DeleteInlineObjectsCommand {
 impl Command for DeleteInlineObjectsCommand {
     fn name(&self) -> &'static str {
         "delete_inline_objects"
+    }
+
+    fn is_deletion(&self) -> bool {
+        self.inner.as_ref().is_none_or(|inner| inner.is_deletion())
+    }
+
+    fn records_by_comparison(&self, document: &WordDocument) -> bool {
+        self.has_equation
+            || self
+                .inner
+                .as_ref()
+                .is_some_and(|inner| inner.records_by_comparison(document))
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {

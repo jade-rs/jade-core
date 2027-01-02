@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0dda889957e831c60495cdc80f8dea91d9571c15feae67306a1c01d5194393e2 # shrinks to operations = [ReplaceAll("a", "aa"), Undo, Insert(40, 0, "x")]
+cc 285e6a6b135e7133fdb5316e2d6d6c7d0143d269713a5f882b2c059c298c0197 # shrinks to operations = [ReplaceAll("a", "aa"), Undo, ClearSelection, Redo]

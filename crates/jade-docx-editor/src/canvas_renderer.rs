@@ -12,9 +12,9 @@ use crate::numbering::{NumberingCounter, NumberingCounterState, NumberingLevel, 
 use crate::render_host::{BoxedRenderHost, DomRenderHost, ImageCropMapping};
 use crate::theme::ThemePart;
 use crate::word_document::{
-    ExpandedTableRowSelection, FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
-    HeaderFooterRole, HeaderLine, HeaderTextRun, ImplicitHeaderStories, SectionHeaderFooters,
-    WordDocument,
+    document_notes, DocumentNotes, ExpandedTableRowSelection, FloatingObjectKind,
+    FloatingObjectTarget, FloatingObjectTransform, HeaderFooterRole, HeaderLine, HeaderTextRun,
+    ImplicitHeaderStories, SectionHeaderFooters, ShownField, WordDocument,
 };
 use crate::Options;
 use base64::{engine::general_purpose, Engine as _};
@@ -68,11 +68,12 @@ use jade_docx_layout::section_transition::{
     word_section_text_direction, SectionBreakType, SectionTransition, DEFAULT_MARGIN_PT,
     DEFAULT_PAGE_HEIGHT_PT, DEFAULT_PAGE_WIDTH_PT,
 };
-pub use jade_docx_layout::selection::CaretAffinity;
+pub use jade_docx_layout::selection::{CaretAffinity, CaretPlace};
 use jade_docx_layout::selection::{
     CaretMetrics, CaretMovement, CellLayout, CellRectSelection,
-    FragmentLayout as SelectionFragmentLayout, GlyphBox, LayoutFragmentDebug, LayoutGlyphDebug,
-    LayoutLineDebug, LineLayout as SelectionLineLayout, SelectedLineDebug, SelectionManager,
+    FragmentLayout as SelectionFragmentLayout, GlyphBox, HiddenText, LayoutFragmentDebug,
+    LayoutGlyphDebug, LayoutLineDebug, LayoutOffset, LayoutPosition, LayoutRange,
+    LineLayout as SelectionLineLayout, ParagraphLayout, SelectedLineDebug, SelectionManager,
     SelectionRange, TabLeaderLayout, TabStopLayout, TextPosition,
 };
 use jade_docx_reader::styles::StylesPart;
@@ -94,6 +95,60 @@ use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, HtmlCanvasElement, ImageBitmap,
     OffscreenCanvasRenderingContext2d, WorkerGlobalScope,
 };
+
+/// Whether `run` is a mark, or a place in a field's result with nothing in it.
+fn holds_nothing(run: &Run) -> bool {
+    run.saved_result().is_empty()
+        && run.field.as_ref().is_none_or(|field| field.continues)
+        && run.image.is_none()
+        && run.text_box.is_none()
+        && run.math.is_none()
+        && run.footnote_reference_ids.is_empty()
+        && run.endnote_reference_ids.is_empty()
+}
+
+fn previous_shown_run(runs: &[Run], index: usize) -> Option<usize> {
+    runs[..index].iter().rposition(|run| !holds_nothing(run))
+}
+
+/// Whether the value worked out for run `index` is already on `previous`, the
+/// run shown before it: a value covers a whole field and shows once over the
+/// result runs of that field. A numbered REF's is stored for each run, and
+/// what `value_of` keeps of a saved result is the run's own part of it. A run
+/// with nothing of a result that is on others shows none.
+fn is_duplicate_field_value(
+    runs: &[Run],
+    previous: Option<usize>,
+    index: usize,
+    value_of: &dyn Fn(&Run) -> Option<String>,
+) -> bool {
+    let run = &runs[index];
+    let Some(field) = run.field.as_ref() else {
+        return false;
+    };
+    if field.continues && run.saved_result().is_empty() {
+        return true;
+    }
+    let Some(previous) = previous.map(|previous| &runs[previous]) else {
+        return false;
+    };
+    let is_same_field = (field.source_field_id.is_some() || field.continues)
+        && previous.field.as_ref().is_some_and(|previous| {
+            field.kind == previous.kind && field.source_field_id == previous.source_field_id
+        });
+    let keeps_own_part = || match field.kind.base_kind() {
+        RunFieldKind::Ref {
+            numbering: true, ..
+        }
+        | RunFieldKind::Hyperlink { .. }
+        | RunFieldKind::Unsupported { .. } => true,
+        RunFieldKind::PageNumber | RunFieldKind::SectionNumber => false,
+        _ => [previous, run]
+            .iter()
+            .all(|run| value_of(run).as_deref() == Some(run.saved_result())),
+    };
+    is_same_field && !keeps_own_part()
+}
 
 fn append_style_reference_text(text: &mut String, run_text: &str) {
     // ASCII controls, DEL and the C2 prefix cover every Unicode control
@@ -271,7 +326,7 @@ impl CellSelectionTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SectionSeekGeometry {
     size_and_top: (f64, f64, f64),
     margin_left: f64,
@@ -279,6 +334,11 @@ struct SectionSeekGeometry {
     margin_bottom: f64,
     header_distance: f64,
     footer_distance: f64,
+    /// What a seek snapshot holds of its section beside the page: the section
+    /// break that sets it comes after the snapshot's paragraph.
+    columns: Option<SectionColumns>,
+    text_direction: Option<TextDirection>,
+    doc_grid: Option<DocGrid>,
 }
 
 /// See `CanvasRenderer::deferred_vertical_margins`. Lengths in px.
@@ -542,6 +602,10 @@ impl WordOracleLineXOffsets {
     }
 }
 
+#[cfg(test)]
+mod hidden_cell_output_tests;
+#[cfg(test)]
+mod hidden_text_tests;
 mod math;
 mod model_decoration_text;
 #[cfg(feature = "opentype-math")]
@@ -589,6 +653,10 @@ mod break_clear;
 #[cfg(test)]
 mod break_clear_tests;
 #[cfg(test)]
+mod caret_line_tests;
+#[cfg(test)]
+mod caret_story_tests;
+#[cfg(test)]
 mod cell_float_wrap_tests;
 mod column_balance;
 #[cfg(test)]
@@ -602,6 +670,8 @@ mod effect_extent_tests;
 mod far_paragraphs;
 #[cfg(test)]
 mod field_auto_space_tests;
+#[cfg(test)]
+mod field_edit_tests;
 #[cfg(test)]
 mod float_anchor_tests;
 mod float_lookahead;
@@ -641,6 +711,7 @@ mod page_number_table_tests;
 mod page_number_tests;
 #[cfg(test)]
 mod page_ref_tests;
+mod page_set;
 #[cfg(test)]
 mod page_total_tests;
 mod paragraph_font_cache;
@@ -656,6 +727,8 @@ mod recording_host;
 mod run_style_key;
 #[cfg(test)]
 mod section_tests;
+#[cfg(test)]
+mod shown_field_tests;
 mod structure;
 mod table;
 #[cfg(test)]
@@ -687,6 +760,7 @@ fn word_bidi_alignment(alignment: &str, bidi: bool, logical_legacy_sides: bool) 
 mod text_alignment;
 mod text_regions;
 mod windows_autofit;
+use self::page_set::PageSet;
 use self::table::{
     border_edge_to_spec, layout_paragraph as table_layout_paragraph,
     layout_vertical_paragraph_with_wrap_context as table_layout_vertical_paragraph,
@@ -1947,7 +2021,8 @@ fn shape_group_contains_text(group: &RunShapeGroup) -> bool {
 }
 
 /// What each body run shows while field codes are on: the field (by its
-/// first run) and its `{ CODE }`.
+/// first run) and its `{ CODE }`. A paragraph is in it, by its own id, when
+/// its mark is inside a field that shows its code.
 pub type FieldCodeDisplay = HashMap<XmlNodeId, (XmlNodeId, Rc<str>)>;
 
 /// フィールドの網かけ (Word 環境設定 › 表示): which fields' text is drawn on
@@ -2180,12 +2255,13 @@ struct TextRelativePictures<'a> {
 impl TextRelativePictures<'_> {
     fn record_characters(&mut self, segments: &[PreparedSegment<'_, '_>], page: usize) {
         for anchor in &mut self.characters {
+            let preceding = LayoutOffset::new(anchor.preceding);
             if let Some(fragment) = segments
                 .iter()
                 .map(|segment| &segment.fragment)
-                .find(|f| f.start <= anchor.preceding && anchor.preceding < f.end)
+                .find(|f| f.start <= preceding && preceding < f.end)
             {
-                let x = fragment.x + fragment.relative_x_for_start(anchor.preceding);
+                let x = fragment.x + fragment.relative_x_for_start(preceding);
                 anchor.position = Some((page, x));
             }
         }
@@ -5340,6 +5416,18 @@ fn should_use_dark_mode_default_text_color(requested: &str) -> bool {
     )
 }
 
+/// Whether a run is in a link of a table of contents, which goes to one of
+/// the `_Toc…` bookmarks Word keeps for them. Word draws these on the page
+/// as the entry's own text, without the colour and underline of the
+/// Hyperlink character style they have
+/// (tests/word-oracle/windows/feature-probe-w6-fields-7, toc-current).
+fn is_table_of_contents_link(run: &Run) -> bool {
+    run.hyperlink
+        .as_ref()
+        .and_then(|link| link.anchor.as_deref())
+        .is_some_and(|anchor| anchor.starts_with("_Toc"))
+}
+
 /// In dark preview mode a paragraph/cell `w:shd` whose resolved fill matches the
 /// default (white) page background would paint an opaque light rectangle over the
 /// dark page, defeating the theme. Word documents very commonly emit explicit
@@ -5357,6 +5445,16 @@ fn run_properties_are_hidden(properties: Option<&RunProperties>) -> bool {
     properties
         .map(|props| props.vanish.unwrap_or(false) || props.spec_vanish.unwrap_or(false))
         .unwrap_or(false)
+}
+
+/// Whether a view drawn with `options` leaves `run` out of its line: hidden
+/// text, and a change it does not show.
+pub(crate) fn view_leaves_out(run: &Run, options: &Options) -> bool {
+    run_is_hidden_revision(run, options.render_changes, options.render_original)
+        || (options.render_changes
+            && (run.revision.as_ref()).is_some_and(|mark| options.revision_view().drops(mark)))
+        || (!options.shown_formatting_marks().hidden_text
+            && run_properties_are_hidden(run.properties.as_ref()))
 }
 
 /// Returns `true` when a run must be dropped from the layout because it is a
@@ -5378,6 +5476,40 @@ pub(crate) fn run_is_hidden_revision(
         Some(RevisionKind::Deleted | RevisionKind::MovedFrom) => !render_original,
         None => false,
     }
+}
+
+/// How many bytes of its paragraph's document offsets `run` takes when the
+/// layout leaves it out: what [`WordDocument::rendered_paragraph_text`]
+/// counts for it. `value` is how long the value of a field that holds no text
+/// is, `marks_len` that of the note reference marks the run holds.
+fn hidden_run_document_len(run: &Run, eq_is_object: bool, value: usize, marks_len: usize) -> usize {
+    let is_object = WordDocument::is_inline_object_run(run)
+        || run.math.as_ref().is_some_and(|m| !m.elements.is_empty())
+        || eq_is_object
+            && (run.field.as_ref())
+                .is_some_and(|field| WordDocument::is_eq_equation_field(&field.kind));
+    let text_len = if is_object {
+        '\u{fffc}'.len_utf8()
+    } else if run.text.is_empty() && run.field.is_some() {
+        value
+    } else {
+        run.text.len()
+    };
+    text_len + marks_len
+}
+
+/// A range of the text being laid out.
+fn drawn_range((start, end): (usize, usize)) -> (LayoutOffset, LayoutOffset) {
+    (LayoutOffset::new(start), LayoutOffset::new(end))
+}
+
+/// The spans of `hidden` that shift the offsets after them.
+fn differing_text(hidden: &[HiddenText]) -> Vec<HiddenText> {
+    hidden
+        .iter()
+        .filter(|span| span.shown != span.len)
+        .copied()
+        .collect()
 }
 
 fn is_default_page_background_shading(color: &str) -> bool {
@@ -5455,6 +5587,7 @@ struct CachedParagraphRender {
     start_numbering_state: Option<NumberingCounterState>,
     commands: CachedDrawCommands,
     selection_text: String,
+    selection_hidden: Vec<HiddenText>,
     selection_lines: Vec<SelectionLineLayout>,
     hyperlink_regions: Vec<CachedHyperlinkRegion>,
     /// The marker `commands` draw, if the paragraph has one.
@@ -5514,6 +5647,7 @@ impl CachedParagraphRender {
         selection.append_paragraph_text_and_lines_with_y_offset(
             paragraph_index,
             &self.selection_text,
+            &self.selection_hidden,
             &self.selection_lines,
             offset,
         );
@@ -6170,27 +6304,25 @@ fn first_family(stack: &str) -> String {
         .to_string()
 }
 
+impl ShownField {
+    /// What `text` is, for a run that shows a field at a value it does not
+    /// hold.
+    fn of(index: usize, run: &Run, text: &str) -> Option<Self> {
+        if !run.text.is_empty() {
+            return None;
+        }
+        Some(Self {
+            run: index,
+            node: run.node_id,
+            kind: run.field.as_ref()?.kind.clone(),
+            text: text.to_string(),
+        })
+    }
+}
+
 /// A paragraph's inline equations by their offset in its layout text, with
 /// their run and laid-out plan.
 type InlineMaths = HashMap<usize, (usize, Rc<math::OwnedMathPlan>)>;
-
-/// A field run of a paragraph and the value it was laid out showing.
-#[derive(Clone, Debug)]
-struct ShownField {
-    run_index: usize,
-    node_id: Option<jade_docx_reader::XmlNodeId>,
-    value: Box<str>,
-}
-
-impl ShownField {
-    fn new(run_index: usize, run: &Run, value: &str) -> Self {
-        Self {
-            run_index,
-            node_id: run.node_id,
-            value: value.into(),
-        }
-    }
-}
 
 /// A text box paragraph's inline equations and in-line pictures, by their
 /// offset in its layout text, with their run, and the offsets of the spaces
@@ -6202,6 +6334,7 @@ struct TextBoxInlines<'p> {
     field_space_offsets: Vec<usize>,
     /// See [`ParagraphStyle::unspaced_field_results`].
     field_results: Vec<std::ops::Range<usize>>,
+    hidden_text: Vec<HiddenText>,
     shown_fields: Vec<ShownField>,
 }
 type AppliedRunStyleIdentityKey = (usize, Option<u64>);
@@ -6381,12 +6514,15 @@ where
     current_paragraph_keep_next: bool,
     active_keep_next_group_end: Option<usize>,
     keep_next_group_surfaces: std::collections::BTreeMap<usize, usize>,
+    /// [`Self::keep_next_group_surfaces`] as an edit found them, until the
+    /// render that follows it.
+    keep_next_groups_before_edit: std::collections::BTreeMap<usize, usize>,
     #[cfg(feature = "opentype-math")]
     math_fonts: Rc<math::MathFonts>,
     /// Where every equation was drawn at the last render, for an equation
     /// editor's caret.
     math_zones: Vec<math::MathZone>,
-    math_zone_indices: FxHashMap<(usize, usize, bool), usize>,
+    math_zone_indices: FxHashMap<(usize, LayoutOffset, bool), usize>,
     /// `m:mathPr` from the settings part.
     math_settings: jade_docx_layout::math_layout::styled::MathSettings,
     math_family: Rc<str>,
@@ -6426,7 +6562,7 @@ where
     ///
     /// - `render_full_repaint == true` means draw everything.
     /// - Otherwise, only pages in `render_dirty_pages` are considered drawable.
-    render_dirty_pages: Option<std::collections::BTreeSet<usize>>,
+    render_dirty_pages: Option<PageSet>,
     render_full_repaint: bool,
     /// Whether the render walk entered the current page at its top during this
     /// pass (a page advance or a page-top seek). A page promoted to dirty
@@ -6565,6 +6701,10 @@ where
     /// This is supplied by the editing path (we already know which paragraph changed),
     /// avoiding O(n) paragraph hash scanning to detect the first changed paragraph.
     forced_dirty_from: Option<usize>,
+    /// The block before the edited one in the layout before the edit. A
+    /// structural edit can move the edited block to the page above, and this
+    /// one with it when they share a border or spacing.
+    block_before_edit: Option<usize>,
     /// When true, skip incremental change detection for the next render pass.
     /// Used by page-bitmap rerendering to avoid full-document hash scans.
     skip_change_detection: bool,
@@ -6909,6 +7049,13 @@ where
     /// Where layout records the bytes each field run shows, for the
     /// document's caret offsets (`WordDocument::rendered_field_lengths`).
     rendered_field_lengths: Option<crate::word_document::RenderedFieldLengths>,
+    left_out: Option<crate::word_document::LeftOutOfLayout>,
+    /// Whether tracked changes are drawn, whether the original is shown
+    /// without them, and the reviewers whose changes are.
+    revision_display: (bool, bool, Rc<crate::revision_view::RevisionView>),
+    /// `document_notes` of `last_document`, read by the first paragraph of a
+    /// pass with a note reference.
+    document_notes: Option<Rc<DocumentNotes>>,
     /// Footnote numeral format (`w:footnotePr/w:numFmt`, §17.11.12) from the
     /// default section. `None` = decimal. MVP: document-wide.
     footnote_number_format: Option<String>,
@@ -6972,6 +7119,7 @@ where
     editing_mode: crate::canvas_view::EditingMode,
     current_page_number: usize,
     selection: SelectionManager,
+    selection_moves: u64,
     paragraph_counter: usize,
     page_offset_y: f64,
     /// Shared so a render handed the same comments again keeps them instead
@@ -7005,6 +7153,9 @@ where
     /// these reserved indices so following paragraphs stay aligned with the
     /// editable surface enumeration.
     footnote_surface_extras: HashMap<usize, usize>,
+    /// The body paragraph being laid out, when it holds text boxes: its index
+    /// and, for each box, its run and how many paragraphs it has.
+    text_box_host: Option<(usize, Vec<(usize, usize)>)>,
     /// Half-open surface index ranges `[start, end)` occupied by footnote
     /// bodies, used to widen edit dirty rects to the whole note block (the
     /// separator rule sits above the first note line and the block shifts as
@@ -7018,6 +7169,16 @@ where
     rendering_note_story: bool,
     /// Byte offset of the authored separator following a generated note mark.
     automatic_note_separator_offset: Option<usize>,
+    /// The mark a note's first paragraph is drawn with, being laid out: how
+    /// long it is, and how long it counts in document offsets.
+    note_own_mark: Option<(usize, usize)>,
+    /// How many more runs the note paragraph being drawn has than the
+    /// document's: a run for its number may stand in front of its text.
+    note_added_runs: isize,
+    /// The first paragraph of the note being drawn, by index, and the bytes of
+    /// its number and separator: decoration plugins are asked about the text
+    /// after them, as `listFootnotes` and `listEndnotes` give it.
+    note_number_prefix: Option<(usize, usize)>,
     /// Height reserved at the bottom of the current page's body for its
     /// footnote area (#294): the separator plus the footnotes whose reference
     /// lines are placed on the page, and any continuation carried onto it.
@@ -7181,7 +7342,7 @@ where
     /// decoration plugins are asked with the text hosts read
     /// (`documentSnapshot`). Keyed by paragraph index like
     /// `pending_change_marks`. `None` while no decoration plugin is active.
-    pending_model_decoration_text: Option<Rc<ModelDecorationText>>,
+    pending_model_decoration_text: Option<(usize, Rc<[ModelDecorationText]>)>,
     /// The rectangular cell selection this pass paints, read before the pass
     /// rebuilds the cell registry so that every pass decides alike.
     cell_rect_selection: Option<CellRectSelection>,
@@ -7252,11 +7413,11 @@ where
     word_oracle_text_advances: RefCell<FxHashMap<String, f64>>,
     word_oracle_paragraph_advances: RefCell<FxHashMap<usize, Rc<FxHashMap<usize, f64>>>>,
     word_oracle_report_x_offsets: RefCell<FxHashMap<usize, WordOracleLineXOffsets>>,
-    /// The offsets of the inline pictures' object characters in each
-    /// paragraph laid out in a table cell. Layout debug output leaves those
-    /// out but keeps the cell's equations; a body paragraph's debug text
-    /// holds object characters for its pictures alone.
-    cell_picture_offsets: FxHashMap<usize, Vec<usize>>,
+    /// The offsets of the object characters of the inline pictures, shapes and
+    /// text boxes in each paragraph laid out in a table cell. Layout debug
+    /// output leaves those out but keeps the cell's equations; a body
+    /// paragraph's debug text holds object characters for its drawings alone.
+    cell_drawing_offsets: FxHashMap<usize, Vec<usize>>,
     /// Body-element indices whose paragraph `w:spacing` before should be
     /// suppressed because of `w:contextualSpacing` against an identically
     /// styled preceding paragraph (ECMA-376 Part 1 §17.3.1.9). Rebuilt on each
@@ -7410,6 +7571,9 @@ where
     pub(crate) spelling_cache: RefCell<crate::plugins::spelling::SpellingCache>,
     spelling_export_mode: bool,
     page_export_mode: bool,
+    /// Whether a full capture laid out a field at the value Word prints, over
+    /// the saved result the screen shows.
+    captured_printed_field: Cell<bool>,
     word_pdf_close_dashes: Option<WordPdfCloseDashPass>,
     page_start_seek_cache: RefCell<BTreeMap<usize, PageStartSeekSnapshot>>,
     /// The page-start, page and column seek keys this layout pass recorded,
@@ -8389,6 +8553,7 @@ where
                 .filter(|(&page, _)| page > 1 && page <= resume_bound)
                 .filter(|(_, snapshot)| !snapshot.spanning || self.span_seek_enabled)
                 .inspect(|_| candidates += 1)
+                .filter(|(_, snapshot)| self.registrations_reach(snapshot))
                 .filter(|(_, snapshot)| {
                     if snapshot.spanning {
                         self.span_seek_snapshot_is_valid(snapshot, options)
@@ -8506,14 +8671,17 @@ where
     ///
     /// NOTE: This includes the page gap so it matches the coordinate space used by
     /// selection layouts and `ParagraphLayoutCache` (absolute Y).
-    /// Shares `lengths` with the document being laid out: layout records
+    /// Shares what a layout finds with the document being laid out: it records
     /// there the bytes each field run shows, which the document's caret
-    /// offsets count (`WordDocument::rendered_field_lengths`).
-    pub fn set_rendered_field_lengths(
-        &mut self,
-        lengths: crate::word_document::RenderedFieldLengths,
-    ) {
-        self.rendered_field_lengths = Some(lengths);
+    /// offsets count (`WordDocument::rendered_field_lengths`), and what it
+    /// leaves out.
+    pub fn share_layout_with(&mut self, document: &WordDocument) {
+        self.rendered_field_lengths = Some(document.rendered_field_lengths());
+        let left_out = document.left_out_of_layout();
+        if let Some(last) = &self.left_out {
+            left_out.set(last.hidden_text(), last.insertions());
+        }
+        self.left_out = Some(left_out);
     }
 
     /// The page box of page `page_0idx` (from 0), in CSS px, as it was laid
@@ -9002,7 +9170,7 @@ where
             .get(&page)
             .filter(|top| !top.spanning)
             .cloned()?;
-        (self.window_seek_float_state_is_current(&top)
+        (self.edit_leaves_seek_start(&top)
             && self.window_seek_snapshot_is_valid(&top, page, options))
         .then_some(top)
     }
@@ -9060,7 +9228,7 @@ where
             let valid_retry = visible_retry.as_ref().or(retry).filter(|snapshot| {
                 self.forced_dirty_from
                     .is_some_and(|dirty| snapshot.paragraph_index <= dirty)
-                    && self.window_seek_float_state_is_current(snapshot)
+                    && self.edit_leaves_seek_start(snapshot)
                     && snapshot.page_number <= start_page
                     && if snapshot.spanning {
                         self.span_seek_enabled
@@ -9145,7 +9313,7 @@ where
                     !snapshot.spanning && page < start_page
                 })
                 .filter(|(_, snapshot)| {
-                    self.window_seek_float_state_is_current(snapshot)
+                    self.edit_leaves_seek_start(snapshot)
                         && self.window_seek_snapshot_is_valid(
                             snapshot,
                             snapshot.page_number,
@@ -9247,7 +9415,7 @@ where
             })
             // All existing geometry/anchor gates must pass.
             .filter(|snapshot| {
-                let ok = self.window_seek_float_state_is_current(snapshot)
+                let ok = self.edit_leaves_seek_start(snapshot)
                     && self.span_seek_snapshot_is_valid(snapshot, options);
                 if !ok {
                     self.span_seek_rejected_geometry
@@ -9273,6 +9441,18 @@ where
             || self
                 .forced_dirty_from
                 .is_none_or(|dirty| snapshot.paragraph_index < dirty)
+    }
+
+    /// Whether the edit leaves the place a lazy-edit snapshot resumes at. A
+    /// structural edit can move the block that starts a page to the page
+    /// above, where a walk from that page would not put it, so it resumes
+    /// before the blocks it can move.
+    fn edit_leaves_seek_start(&self, snapshot: &PageStartSeekSnapshot) -> bool {
+        self.window_seek_float_state_is_current(snapshot)
+            && !(self.band_redraw_suppressed_structural
+                && self
+                    .block_before_edit
+                    .is_some_and(|block| snapshot.paragraph_index >= block))
     }
 
     fn seek_snapshot_geometry_is_valid(&self, snapshot: &PageStartSeekSnapshot) -> bool {
@@ -9345,6 +9525,14 @@ where
             "lazy-window",
             options,
         )
+    }
+
+    /// Whether every paragraph a seek skips is registered. A bounded pass
+    /// registers those it reaches and drops the ones after them, while the
+    /// snapshots of later pages can still fit the layout: skipping an
+    /// unregistered paragraph would leave it without line geometry.
+    fn registrations_reach(&self, seek: &PageStartSeekSnapshot) -> bool {
+        seek.paragraph_index <= self.selection.paragraphs().len()
     }
 
     fn try_prepare_seek_start(
@@ -9927,6 +10115,14 @@ where
                 && start.paragraph <= paragraph_index
                 && paragraph_index <= end.paragraph
         })
+    }
+
+    /// The page (1-indexed) that the last line of a laid-out paragraph is on.
+    pub(crate) fn cached_paragraph_end_page(&self, paragraph_index: usize) -> Option<usize> {
+        self.paragraph_layout_cache
+            .borrow()
+            .get_entry(paragraph_index)
+            .map(|entry| entry.end_page.saturating_add(1))
     }
 
     /// Returns the cached start page (1-indexed) for a paragraph, if present.
@@ -10514,11 +10710,18 @@ where
         }
     }
 
+    /// The first paragraph of the block laid out before the one that holds
+    /// `paragraph`; see [`Self::layout_block_owner`].
+    fn block_before(&self, paragraph: usize) -> usize {
+        self.layout_block_owner(self.layout_block_owner(paragraph).saturating_sub(1))
+    }
+
     /// Hints the renderer that the next render pass should treat this paragraph index
     /// as the first changed paragraph (dirty from here). This is used by the editor
     /// command path to avoid computing hashes for all paragraphs.
     pub fn set_incremental_dirty_from(&mut self, paragraph_index: usize) {
         self.forced_dirty_from = Some(self.layout_group_owner(paragraph_index));
+        self.block_before_edit = Some(self.block_before(paragraph_index));
         self.edit_render_pending = true;
         // Skip change detection since we know exactly which paragraph changed.
         self.skip_change_detection = true;
@@ -10579,6 +10782,22 @@ where
         }
         self.invalidate_paragraph_wrap_cache_from(dirty_from);
         self.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
+    }
+
+    /// Prepares the lazy render of an edit that changed the document from
+    /// paragraph `dirty_from` on and nothing before it: a join, a split or
+    /// their undo. The walk resumes at the visible pages and repaints through
+    /// `end_page` (1-indexed).
+    pub(crate) fn prepare_lazy_structural_edit(&mut self, dirty_from: usize, end_page: usize) {
+        // The lines below the edit move, which a band would leave in place.
+        self.set_band_redraw_suppressed_for_structural_edit(true);
+        self.prefer_visible_window_seek_once();
+        self.set_incremental_dirty_from(dirty_from);
+        // The edited block can move to the page of the one before it.
+        let from = self.block_before(dirty_from);
+        self.invalidate_layout_from(dirty_from);
+        self.invalidate_paragraph_wrap_cache_from(dirty_from);
+        self.mark_dirty_from_paragraph_to_end_bounded(from, end_page);
     }
 
     pub(crate) fn prefer_dirty_page_seek_once(&mut self) {
@@ -10902,6 +11121,133 @@ where
         self.format_note_number(number, is_footnote)
     }
 
+    fn document_notes(&mut self) -> Rc<DocumentNotes> {
+        let document = &self.last_document;
+        let notes = self.document_notes.get_or_insert_with(|| {
+            let notes = document.as_deref().map(document_notes);
+            Rc::new(notes.unwrap_or_default())
+        });
+        Rc::clone(notes)
+    }
+
+    /// How many bytes the mark of note `id` takes in document offsets.
+    fn document_note_mark_len(&mut self, is_footnote: bool, id: &str) -> usize {
+        self.document_notes()
+            .mark_lengths
+            .get(&(is_footnote, id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The paragraph indices of each endnote of `document`, in the
+    /// order of the indices.
+    fn endnote_surfaces(&mut self, document: &Document) -> Vec<(String, std::ops::Range<usize>)> {
+        let count =
+            |note: &crate::document::Note| Self::body_element_paragraph_surface_count(&note.body);
+        let mut next = Self::body_paragraph_surface_count(document)
+            + document.footnotes.values().map(count).sum::<usize>();
+        self.document_notes()
+            .endnotes
+            .iter()
+            .filter_map(|id| {
+                let start = next;
+                next += count(document.endnotes.get(id)?);
+                Some((id.clone(), start..next))
+            })
+            .collect()
+    }
+
+    /// [`Self::document_note_mark_len`] of the note shown at `number`; `None`
+    /// when more than one has the number, its numbering starting over.
+    fn note_document_mark_len(&mut self, number: usize, is_footnote: bool) -> Option<usize> {
+        let shown = if is_footnote {
+            &self.footnote_display_map
+        } else {
+            &self.endnote_display_map
+        };
+        let mut ids = shown.iter().filter(|(_, shown)| **shown == number);
+        let id = ids.next()?.0.clone();
+        if ids.next().is_some() {
+            return None;
+        }
+        Some(self.document_note_mark_len(is_footnote, &id))
+    }
+
+    /// Whether the view being laid out leaves `run`, whose resolved properties
+    /// are `properties`, out: hidden text and changes it does not show.
+    fn leaves_out(&self, run: &Run, properties: Option<&RunProperties>) -> bool {
+        let (changes, original, reviewers) = &self.revision_display;
+        run_is_hidden_revision(run, *changes, *original)
+            || (*changes
+                && run
+                    .revision
+                    .as_ref()
+                    .is_some_and(|mark| reviewers.drops(mark)))
+            || (!self.mark_kinds.hidden_text && run_properties_are_hidden(properties))
+    }
+
+    /// Notes that the layout leaves the run at `index` of `runs` out at
+    /// layout offset `at`.
+    fn note_hidden_run(
+        &mut self,
+        paragraph: usize,
+        runs: &[Run],
+        index: usize,
+        at: usize,
+        hidden: &mut Vec<HiddenText>,
+    ) {
+        let run = &runs[index];
+        // The caret passes the notes only a hidden reference has: they are
+        // not drawn.
+        for id in &run.footnote_reference_ids {
+            if self.footnote_display_map.contains_key(id) {
+                continue;
+            }
+            let Some(&base) = self.footnote_surface_bases.get(id) else {
+                continue;
+            };
+            let count = self
+                .last_document
+                .as_deref()
+                .and_then(|document| document.footnotes.get(id))
+                .map_or(0, |note| {
+                    Self::body_element_paragraph_surface_count(&note.body)
+                });
+            for paragraph in base..base + count {
+                self.selection.set_paragraph_selectable(paragraph, false);
+            }
+        }
+        let mut marks_len = 0;
+        if !self.rendering_header_footer_story && !self.rendering_note_story {
+            for (ids, is_footnote) in [
+                (&run.footnote_reference_ids, true),
+                (&run.endnote_reference_ids, false),
+            ] {
+                for id in ids {
+                    marks_len += self.document_note_mark_len(is_footnote, id);
+                }
+            }
+        }
+        // A field counts at the value it would show, as in the other views.
+        let value = self
+            .resolve_run(run)
+            .filter(|_| {
+                let previous = previous_shown_run(runs, index);
+                !is_duplicate_field_value(runs, previous, index, &|run| self.resolve_run(run))
+            })
+            .unwrap_or_default();
+        self.record_shown_fields(paragraph, ShownField::of(index, run, &value));
+        let value = self.shown_run_document_len(paragraph, index, run, &value);
+        let len = hidden_run_document_len(run, true, value, marks_len);
+        if len > 0 {
+            hidden.push(HiddenText {
+                at: LayoutOffset::new(at),
+                shown: 0,
+                len,
+            });
+        }
+    }
+
     fn render_notes_section(
         &mut self,
         document: &Document,
@@ -10983,18 +11329,20 @@ where
             }
         }
         let mut captured_paragraphs = Vec::new();
-        let mut surface = note_paragraph_index;
         if !is_footnote {
-            for id in order_ids.iter().skip(start_index) {
-                let count = document
-                    .endnotes
-                    .get(id)
-                    .map(|note| Self::body_element_paragraph_surface_count(&note.body).max(1))
-                    .unwrap_or(0);
-                if selected_endnotes.is_none_or(|ids| ids.contains(id)) {
-                    captured_paragraphs.extend(surface..surface + count);
+            for (id, surfaces) in self.endnote_surfaces(document) {
+                let shown = order_ids.iter().position(|shown| *shown == id);
+                if shown.is_none() {
+                    // As for a footnote only a hidden reference has.
+                    for paragraph in surfaces {
+                        self.selection.set_paragraph_selectable(paragraph, false);
+                    }
+                } else if shown >= Some(start_index)
+                    && selected_endnotes.is_none_or(|ids| ids.contains(&id))
+                {
+                    captured_paragraphs
+                        .extend(surfaces.start..surfaces.end.max(surfaces.start + 1));
                 }
-                surface += count;
             }
         }
         let spacing = if is_footnote {
@@ -11123,9 +11471,10 @@ where
                     column_width / 3.0
                 };
                 let y = (self.current_y + separator_height * 0.5).floor() + 0.5;
+                let color = self.resolve_text_fill_color("auto");
                 let context = self.host.painter();
                 context.save();
-                context.set_stroke_style_str("#000000");
+                context.set_stroke_style_str(&color);
                 context.set_line_width(1.0);
                 context.begin_path();
                 context.move_to(left, y);
@@ -11150,6 +11499,7 @@ where
         let saved_paragraph_counter = self.paragraph_counter;
         let saved_rendering_note_story = self.rendering_note_story;
         self.rendering_note_story = true;
+        let saved_joined_render = self.joined_render.take();
         if !is_footnote {
             self.paragraph_counter = note_paragraph_index;
         }
@@ -11217,6 +11567,7 @@ where
             }
             self.paragraph_counter = saved_paragraph_counter;
         }
+        self.joined_render = saved_joined_render;
         self.rendering_note_story = saved_rendering_note_story;
         self.current_text_direction = previous_direction;
         let next_note_paragraph_index = result?;
@@ -11247,7 +11598,7 @@ where
             painter.save();
             let x = right + points_to_px(5.4);
             let bottom = (top + points_to_px(144.0)).min(self.effective_body_bottom());
-            painter.set_stroke_style_str("#000000");
+            painter.set_stroke_style_str(&self.resolve_text_fill_color("auto"));
             painter.set_line_width(points_to_px(0.5));
             painter.begin_path();
             painter.move_to(x, top);
@@ -11450,6 +11801,12 @@ where
         order_ids: &[String],
         selected_endnotes: Option<&HashSet<String>>,
     ) -> Result<usize, JsValue> {
+        // Endnotes with a hidden reference keep their paragraph indices.
+        let endnotes: HashMap<_, _> = if is_footnote {
+            HashMap::new()
+        } else {
+            self.endnote_surfaces(document).into_iter().collect()
+        };
         for (order_index, id) in order_ids.iter().enumerate().skip(start_index) {
             if self.layout_limit_reached() {
                 self.last_layout_complete = false;
@@ -11493,6 +11850,9 @@ where
 
             let Some(note) = note else { continue };
             if !is_footnote {
+                if let Some(surfaces) = endnotes.get(id) {
+                    note_paragraph_index = surfaces.start;
+                }
                 if selected_endnotes.is_some_and(|ids| !ids.contains(id)) {
                     note_paragraph_index +=
                         Self::body_element_paragraph_surface_count(&note.body).max(1);
@@ -11600,6 +11960,7 @@ where
             return self.render_prepared_note_paragraph(
                 &element,
                 Some(marker_text.len()),
+                None,
                 options,
                 numbering_part,
                 numbering_counter,
@@ -11660,6 +12021,7 @@ where
         &mut self,
         element: &BodyElement,
         separator_offset: Option<usize>,
+        own_mark: Option<(usize, usize)>,
         options: &Options,
         numbering_part: Option<&NumberingPart>,
         numbering_counter: &mut NumberingCounter,
@@ -11667,6 +12029,7 @@ where
     ) -> Result<(), JsValue> {
         let previous = self.automatic_note_separator_offset;
         self.automatic_note_separator_offset = separator_offset;
+        self.note_own_mark = own_mark;
         let result = self.render_body_element(
             element,
             options,
@@ -11677,6 +12040,7 @@ where
             usize::MAX,
         );
         self.automatic_note_separator_offset = previous;
+        self.note_own_mark = None;
         result
     }
 
@@ -11699,6 +12063,10 @@ where
                     let mut clone = paragraph.as_ref().clone();
                     let marker_text =
                         self.format_note_number_for_section(number, is_footnote, note_section);
+                    let number_prefix = first_paragraph.then(|| {
+                        let separator = WordDocument::note_opens_with_separator(paragraph);
+                        marker_text.len() + usize::from(separator)
+                    });
                     Self::prepare_note_paragraph(
                         &mut clone,
                         &marker_text,
@@ -11725,17 +12093,28 @@ where
                             .filter(|run| run.text.starts_with(' '))
                             .map(|_| 0)
                     };
+                    let own_mark = first_paragraph.then(|| {
+                        let len = self.note_document_mark_len(number, is_footnote);
+                        (marker_text.len(), len.unwrap_or(marker_text.len()))
+                    });
+                    self.note_added_runs =
+                        clone.runs.len() as isize - paragraph.runs.len() as isize;
                     let element = BodyElement::Paragraph(Box::new(clone));
                     let paragraph_index = *note_paragraph_index;
                     *note_paragraph_index += 1;
-                    self.render_prepared_note_paragraph(
+                    self.note_number_prefix = number_prefix.map(|bytes| (paragraph_index, bytes));
+                    let rendered = self.render_prepared_note_paragraph(
                         &element,
                         separator_offset,
+                        own_mark,
                         options,
                         numbering_part,
                         numbering_counter,
                         paragraph_index,
-                    )?;
+                    );
+                    self.note_added_runs = 0;
+                    self.note_number_prefix = None;
+                    rendered?;
                     *first_paragraph = false;
                 }
                 BodyElement::Table(table) => {
@@ -12831,6 +13210,7 @@ where
         // Furniture registers nothing per surface: no selection, layout or
         // render cache entry under the placeholder index.
         self.rendering_page_furniture = true;
+        let saved_joined_render = self.joined_render.take();
         self.selection.freeze();
         if !draw {
             self.render_skip_draw = true;
@@ -12856,6 +13236,7 @@ where
         self.paragraph_counter = saved_counter;
         self.skip_layout_cache_update = saved_skip_cache;
         self.rendering_page_furniture = false;
+        self.joined_render = saved_joined_render;
         if !saved_frozen {
             self.selection.unfreeze();
         }
@@ -13695,6 +14076,7 @@ where
             current_paragraph_keep_next: false,
             active_keep_next_group_end: None,
             keep_next_group_surfaces: std::collections::BTreeMap::new(),
+            keep_next_groups_before_edit: std::collections::BTreeMap::new(),
             #[cfg(feature = "opentype-math")]
             math_fonts: Rc::default(),
             math_zones: Vec::new(),
@@ -13755,6 +14137,7 @@ where
             paragraph_break_pending: false,
             prefix_replay_until: None,
             forced_dirty_from: None,
+            block_before_edit: None,
             skip_change_detection: false,
             skip_layout_cache_update: false,
             preserve_pagination_for_pixel_rerender: false,
@@ -13877,6 +14260,9 @@ where
             edit_downstream_request: None,
             edit_downstream: None,
             rendered_field_lengths: None,
+            left_out: None,
+            revision_display: (true, false, Rc::default()),
+            document_notes: None,
             footnote_number_format: None,
             footnote_number_restart: NoteRestart::Continuous,
             section_footnote_numbering: Vec::new(),
@@ -13905,6 +14291,7 @@ where
             editing_mode: crate::canvas_view::EditingMode::Body,
             current_page_number: 1,
             selection: SelectionManager::new(),
+            selection_moves: 0,
             paragraph_counter: 0,
             page_offset_y: 0.0,
             comment_store: Rc::default(),
@@ -13921,6 +14308,7 @@ where
             footnote_order: Vec::new(),
             footnote_surface_bases: HashMap::new(),
             footnote_surface_extras: HashMap::new(),
+            text_box_host: None,
             footnote_surface_ranges: Vec::new(),
             unanchored_footnote_body_count: None,
             rendered_footnote_count: 0,
@@ -13948,6 +14336,9 @@ where
             note_measure_layouts: 0,
             rendering_note_story: false,
             automatic_note_separator_offset: None,
+            note_own_mark: None,
+            note_added_runs: 0,
+            note_number_prefix: None,
             endnote_counter: 0,
             endnote_display_map: HashMap::new(),
             endnote_section_map: HashMap::new(),
@@ -14038,7 +14429,7 @@ where
             word_oracle_text_advances: RefCell::new(FxHashMap::default()),
             word_oracle_paragraph_advances: RefCell::new(FxHashMap::default()),
             word_oracle_report_x_offsets: RefCell::new(FxHashMap::default()),
-            cell_picture_offsets: FxHashMap::default(),
+            cell_drawing_offsets: FxHashMap::default(),
             contextual_suppress_before: ElementIndexSet::default(),
             contextual_suppress_after: ElementIndexSet::default(),
             paragraph_border_box_continues: ElementIndexSet::default(),
@@ -14108,6 +14499,7 @@ where
             spelling_cache: RefCell::new(crate::plugins::spelling::SpellingCache::default()),
             spelling_export_mode: false,
             page_export_mode: false,
+            captured_printed_field: Cell::new(false),
             word_pdf_close_dashes: None,
             page_start_seek_cache: RefCell::new(BTreeMap::new()),
             seek_pass_record: RefCell::new(SeekPassRecord::default()),
@@ -14514,16 +14906,30 @@ where
         layout_text: &str,
         paragraph_index: usize,
     ) -> Vec<crate::plugins::DecoratedRange> {
-        match self
-            .pending_model_decoration_text
-            .as_ref()
-            .filter(|model| model.paragraph_index == paragraph_index && model.text != layout_text)
-        {
-            Some(model) => {
-                model.to_layout(self.decorations_for_paragraph_text(&model.text, paragraph_index))
+        match &self.pending_model_decoration_text {
+            Some((index, models))
+                if *index == paragraph_index
+                    && (models.len() > 1 || models[0].text != layout_text) =>
+            {
+                self.decorations_for_model_texts(models, paragraph_index)
             }
-            None => self.decorations_for_paragraph_text(layout_text, paragraph_index),
+            _ => self.decorations_for_paragraph_text(layout_text, paragraph_index),
         }
+    }
+
+    /// Plugin decorations for the model texts drawn as paragraph
+    /// `paragraph_index`, on layout offsets.
+    fn decorations_for_model_texts(
+        &self,
+        models: &[ModelDecorationText],
+        paragraph_index: usize,
+    ) -> Vec<crate::plugins::DecoratedRange> {
+        models
+            .iter()
+            .flat_map(|model| {
+                model.to_layout(self.decorations_for_paragraph_text(&model.text, paragraph_index))
+            })
+            .collect()
     }
 
     pub(crate) fn spelling_decorations<'a>(
@@ -16351,15 +16757,27 @@ where
                     plan.local_bottom,
                     dpr,
                 );
-                self.last_edit_band_rows = Some((
-                    (clip_top * dpr).floor() as u32,
-                    ((clip_top + clip_height) * dpr).ceil() as u32,
-                ));
                 let context = self.host.painter();
                 context.save();
                 context.begin_path();
                 context.rect(0.0, clip_top, self.page_width, clip_height);
+                // A canvas may skip a glyph whose outline misses the bounds of
+                // the clip, then draw it on a baseline rounded to a device
+                // pixel. A neighbour's glyph that ends just short of the band
+                // could so reach into it when the page was painted, and not
+                // when the band is. One device pixel past each edge, at the
+                // side of the page, widens the bounds past that rounding.
+                let pixel = Some(dpr)
+                    .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+                    .map_or(1.0, f64::recip);
+                context.rect(0.0, clip_top - pixel, pixel, pixel);
+                context.rect(0.0, clip_top + clip_height, pixel, pixel);
                 context.clip();
+                let (clear_top, clear_height) = (clip_top - pixel, clip_height + 2.0 * pixel);
+                self.last_edit_band_rows = Some((
+                    (clear_top * dpr).floor() as u32,
+                    ((clear_top + clear_height) * dpr).ceil() as u32,
+                ));
                 // Use the actual device clip, including any retained prefix.
                 let top = (clip_top * dpr).round() as i32;
                 let bottom = ((clip_top + clip_height) * dpr).round() as i32;
@@ -16373,11 +16791,11 @@ where
                 // old pixels are erased before it repaints. Refill the band with
                 // the page background color when present (same policy as a full
                 // clear).
-                context.clear_rect(0.0, clip_top, self.page_width, clip_height);
+                context.clear_rect(0.0, clear_top, self.page_width, clear_height);
                 if let Some(color) = self.page_background_color.as_deref() {
                     if !(self.dark_mode_text && is_default_page_background_shading(color)) {
                         context.set_fill_style_str(color);
-                        context.fill_rect(0.0, clip_top, self.page_width, clip_height);
+                        context.fill_rect(0.0, clear_top, self.page_width, clear_height);
                     }
                 }
                 self.draw_page_fill()?;
@@ -17753,7 +18171,7 @@ where
                     }
                 };
                 field_tag.hash(&mut hasher);
-                field.cached_text.hash(&mut hasher);
+                field.saved_aside().hash(&mut hasher);
                 field.resolved_value.hash(&mut hasher);
                 // DATE/TIME resolve against the clock snapshot; fold it in so a
                 // changed clock invalidates the cached paragraph render.
@@ -18718,7 +19136,7 @@ where
         retained: Option<Box<TerminalTextPrefix>>,
     ) -> Option<Box<TerminalTextPrefix>> {
         let text = self.selection.paragraphs().get(edited)?;
-        if !(2..=64).contains(&text.lines.len()) || text.text.len() > 8192 {
+        if !(2..=64).contains(&text.lines.len()) || text.text.as_str().len() > 8192 {
             return None;
         }
         let (last, lines) = text.lines.split_last()?;
@@ -19611,7 +20029,7 @@ where
                 .iter()
                 .map(|run| run.text.len())
                 .sum::<usize>();
-            let growth = bytes.saturating_sub(old.text.len());
+            let growth = bytes.saturating_sub(old.text.as_str().len());
             if before_break && growth > 4 {
                 let bottom = end_local + 4.0 * (line.height + extra_height) + BAND_PAD_PX;
                 local_bottom = local_bottom.max(bottom.min(self.page_height - self.margin_bottom));
@@ -19619,7 +20037,7 @@ where
                 && ((-BAND_PAD_PX..=1.5 * line.height).contains(&remaining)
                 // A change of script can pick a taller fallback font even
                 // without wrapping. Its ascent is known only after shaping.
-                || (before_break && (extra_height > 0.01 || growth > 1 && old.text.is_ascii())))
+                || (before_break && (extra_height > 0.01 || growth > 1 && old.text.as_str().is_ascii())))
             {
                 let next_line = end_local + line.height + extra_height + BAND_PAD_PX;
                 if next_line <= self.page_height {
@@ -20609,6 +21027,7 @@ where
     /// need to clone. After mutation, call `render_with_numbering_rc` to re-establish
     /// the cache with the updated document.
     pub fn drop_document_cache(&mut self) {
+        self.selection.set_out_of_date();
         self.invalidate_page_layers_document();
         self.horizontal_float_wrap_cache = HorizontalFloatWrapCache {
             last_render_wrapped: self.horizontal_float_wrap_cache.last_render_wrapped,
@@ -20618,11 +21037,15 @@ where
         self.auxiliary_story_base_cache = RefCell::new(AuxiliaryStoryBaseCache::default());
         self.unanchored_footnote_body_count = None;
         self.keep_next_measurer = None;
-        self.keep_next_group_surfaces.clear();
+        let groups = std::mem::take(&mut self.keep_next_group_surfaces);
+        if !groups.is_empty() {
+            self.keep_next_groups_before_edit = groups;
+        }
         // Joins stay: the edit that follows maps its paragraph to the first
         // member through them (`set_incremental_dirty_from`).
         self.table_autofit_cache.borrow_mut().forget_document();
         self.last_document = None;
+        self.document_notes = None;
         self.last_document_comment_anchors = None;
         self.last_document_deleted_runs = None;
         self.footnote_surface_layout_document = std::rc::Weak::new();
@@ -20993,6 +21416,13 @@ where
     /// For an edit that dropped the cache and then failed before its render
     /// re-established it. Commands validate before mutating and roll back on
     /// failure, so this is normally the document the renderer last laid out.
+    pub fn restore_document_cache_unchanged(&mut self, document: Rc<Document>) {
+        self.restore_document_cache(document);
+        self.selection.set_up_to_date();
+    }
+
+    /// Points the renderer at the changed `document`, for its next pass to lay
+    /// out.
     pub fn restore_document_cache(&mut self, document: Rc<Document>) {
         self.invalidate_paragraph_content_hash_cache();
         self.last_document_comment_anchors = None;
@@ -21500,7 +21930,7 @@ where
         &self,
         crossing: Option<&ExpandedTableRowSelection>,
     ) -> Vec<SelectionRect> {
-        let Some(range) = self.selection.selection_range() else {
+        let Some(range) = self.selection.layout_selection() else {
             return Vec::new();
         };
 
@@ -22543,6 +22973,7 @@ where
             }
         }
         self.last_document = Some(Rc::clone(&document_rc));
+        self.document_notes = None;
         self.last_options = Some(options.clone());
         self.store_numbering_part(numbering_part);
 
@@ -22579,11 +23010,10 @@ where
             self.render_dirty_pages = None;
         } else {
             self.render_dirty_pages = Some(
-                self.dirty_regions()
-                    .into_iter()
+                (self.dirty_region_tracker.borrow().dirty_regions().iter())
                     // DirtyRect.page is 0-indexed, while `current_page_number` is 1-indexed.
                     .map(|r| r.page + 1)
-                    .collect::<std::collections::BTreeSet<_>>(),
+                    .collect(),
             );
         }
 
@@ -22639,6 +23069,17 @@ where
         }
         self.dark_mode_text = options.dark_mode();
         self.mark_kinds = options.shown_formatting_marks();
+        self.revision_display = (
+            options.render_changes,
+            options.render_original,
+            Rc::clone(options.revision_view_rc()),
+        );
+        if let Some(left_out) = &self.left_out {
+            left_out.set(
+                !self.mark_kinds.hidden_text,
+                !options.render_changes && options.render_original,
+            );
+        }
 
         let context = self.host.painter();
         context.set_font("12pt 'Times New Roman', serif");
@@ -22742,8 +23183,9 @@ where
                     page_origins,
                 }
             });
-        let defer_selection_reset = self.render_full_repaint && band_retry_seek.is_some();
-        if !defer_selection_reset {
+        // Without a dirty point, the paragraphs that keep their registration
+        // are those a seek skips, known once it is chosen below.
+        if incremental_dirty_from.is_some() {
             self.selection
                 .begin_render_incremental(incremental_dirty_from);
         }
@@ -22788,42 +23230,6 @@ where
         let preserved_page_regions =
             preserve_pixel_pagination.then(|| PixelRerenderRegions::take(self));
         self.comment_annotations.clear();
-        // The stable-edit exit leaves the paragraphs after the edited one
-        // unwalked, so set their regions aside with the selection tail rather
-        // than dropping them; PDF export reads them per page.
-        // Ordered by paragraph around the edit, as a walk registers them, the
-        // regions are set aside whole instead, without moving any.
-        self.hyperlinks_aside = None;
-        let mut hyperlink_suffix = None;
-        if let Some(&(from, _)) = selection_suffix.as_ref() {
-            let kept_before = incremental_dirty_from.map_or(0, |dirty_from| dirty_from.min(from));
-            self.hyperlinks_aside =
-                HyperlinksAside::set_aside(&mut self.hyperlink_regions, kept_before, from);
-            if self.hyperlinks_aside.is_none() {
-                let (kept, suffix) = std::mem::take(&mut self.hyperlink_regions)
-                    .into_iter()
-                    .partition(|region| region.paragraph < from);
-                self.hyperlink_regions = kept;
-                hyperlink_suffix = Some((from, suffix));
-            }
-        }
-        // Incremental hyperlink region update: keep regions for paragraphs
-        // before the dirty point, only rebuild from dirty_from onwards.
-        if let Some(dirty_from) = incremental_dirty_from {
-            self.hyperlink_regions
-                .retain(|region| region.paragraph < dirty_from);
-        } else {
-            self.hyperlink_regions.clear();
-        }
-        // Paragraphs before the dirty point keep their regions; a replay of
-        // one this render must not register them a second time.
-        self.hyperlink_retained = RetainedHyperlinks::capture(
-            incremental_dirty_from,
-            self.hyperlinks_aside
-                .as_ref()
-                .map_or(&self.hyperlink_regions, HyperlinksAside::kept),
-        );
-        self.invalidate_hyperlink_regions_js_cache();
         self.adopt_comment_store(if options.render_comments {
             comments
         } else {
@@ -23066,9 +23472,11 @@ where
         // footers and page numbers): such a seek is not taken, and the walk
         // starts from the top. A pixel-only pass restores the authoritative
         // list at its end.
-        let owners_cover = |seek: &PageStartSeekSnapshot| {
+        // The same goes for the line geometry of the paragraphs it skips.
+        let owners_cover = |renderer: &Self, seek: &PageStartSeekSnapshot| {
             preserve_pixel_pagination
                 || previous_page_sections.len() >= seek.page_number.saturating_sub(1)
+                    && renderer.registrations_reach(seek)
         };
         let window_seek_snapshot = if self.prefer_visible_window_seek_once && !explicit_disable {
             if let Some(snapshot) = band_retry_seek.as_ref() {
@@ -23076,7 +23484,7 @@ where
             } else {
                 self.try_prepare_visible_window_page_seek(options)
             }
-            .filter(|seek| owners_cover(seek))
+            .filter(|seek| owners_cover(self, seek))
         } else {
             None
         };
@@ -23106,7 +23514,7 @@ where
                     .as_ref()
                     .or(first_page_retry.as_ref())
                     .and_then(|top| self.validated_text_band_seek(top, document, options))
-                    .filter(|seek| owners_cover(seek))
+                    .filter(|seek| owners_cover(self, seek))
             } else {
                 None
             }
@@ -23168,7 +23576,7 @@ where
             None
         } else {
             self.forced_seek_snapshot.take().filter(|snapshot| {
-                owners_cover(snapshot)
+                owners_cover(self, snapshot)
                     && self.seek_snapshot_geometry_is_valid(snapshot)
                     && self.seek_snapshot_notes_are_current(snapshot, options)
             })
@@ -23219,16 +23627,52 @@ where
         };
         // Filtered before `walks_from_start`: a seek rejected here walks
         // from the top.
-        let seek_snapshot = seek_snapshot.filter(|seek| owners_cover(seek));
-        if defer_selection_reset {
-            // A band retry repaints visible canvases. A confirmed window seek
-            // skips the unchanged prefix, whose selection geometry is still valid.
-            let retained_prefix = seek_snapshot
-                .as_ref()
-                .filter(|seek| window_seek_active && !seek.spanning)
-                .map(|seek| seek.paragraph_index);
-            self.selection.begin_render_incremental(retained_prefix);
+        let seek_snapshot = seek_snapshot.filter(|seek| owners_cover(self, seek));
+        // The paragraphs before this one keep what they registered: line
+        // geometry, which a caret, hit testing and `paragraph_layout_origin`
+        // read, and hyperlink regions. The walk does not reach the ones a seek
+        // skips, whether an edit or change detection asked for it.
+        let kept_before = incremental_dirty_from
+            .or_else(|| seek_snapshot.as_ref().map(|seek| seek.paragraph_index));
+        if incremental_dirty_from.is_none() {
+            self.selection.begin_render_incremental(kept_before);
         }
+        // The stable-edit exit leaves the paragraphs after the edited one
+        // unwalked, so set their regions aside with the selection tail rather
+        // than dropping them; PDF export reads them per page.
+        // Ordered by paragraph around the edit, as a walk registers them, the
+        // regions are set aside whole instead, without moving any.
+        self.hyperlinks_aside = None;
+        let mut hyperlink_suffix = None;
+        if let Some(&(from, _)) = selection_suffix.as_ref() {
+            let kept_before_suffix = kept_before.map_or(0, |index| index.min(from));
+            self.hyperlinks_aside =
+                HyperlinksAside::set_aside(&mut self.hyperlink_regions, kept_before_suffix, from);
+            if self.hyperlinks_aside.is_none() {
+                let (kept, suffix) = std::mem::take(&mut self.hyperlink_regions)
+                    .into_iter()
+                    .partition(|region| region.paragraph < from);
+                self.hyperlink_regions = kept;
+                hyperlink_suffix = Some((from, suffix));
+            }
+        }
+        // Incremental hyperlink region update: keep regions for paragraphs
+        // before that point, only rebuild from there onwards.
+        if let Some(kept_before) = kept_before {
+            self.hyperlink_regions
+                .retain(|region| region.paragraph < kept_before);
+        } else {
+            self.hyperlink_regions.clear();
+        }
+        // Those paragraphs keep their regions; a replay of one this render must
+        // not register them a second time.
+        self.hyperlink_retained = RetainedHyperlinks::capture(
+            kept_before,
+            self.hyperlinks_aside
+                .as_ref()
+                .map_or(&self.hyperlink_regions, HyperlinksAside::kept),
+        );
+        self.invalidate_hyperlink_regions_js_cache();
         // Neither skipped nor replayed from cache: every table and header
         // this pass reaches records itself again.
         let walks_from_start = seek_snapshot.is_none() && self.prefix_replay_until.is_none();
@@ -24662,7 +25106,7 @@ where
                 let skipped = self
                     .render_dirty_pages
                     .iter()
-                    .flatten()
+                    .flat_map(PageSet::iter)
                     .copied()
                     .filter(|&dirty| {
                         dirty != plan.page
@@ -24752,6 +25196,8 @@ where
         self.clear_shift_replay();
         self.prefix_replay_until = None;
         self.forced_dirty_from = None;
+        self.block_before_edit = None;
+        self.keep_next_groups_before_edit.clear();
         self.edit_render_pending = false;
         self.edit_render_this_pass = false;
         self.forced_seek_snapshot = None;
@@ -24896,7 +25342,8 @@ where
             BodyElement::Paragraph(paragraph) => {
                 let paragraph_index = self.paragraph_counter;
                 self.paragraph_counter += 1;
-                self.selection.ensure_paragraph(paragraph_index);
+                // Laying the paragraph out registers it in the selection. The
+                // ways out of here that do not lay it out register it too.
                 if (body_element_index == usize::MAX || section_index == usize::MAX)
                     && !self.rendering_note_story
                 {
@@ -24904,6 +25351,10 @@ where
                     // Note stories share the main selection manager and remain editable.
                     self.selection
                         .set_paragraph_selectable(paragraph_index, false);
+                } else if self.rendering_note_story {
+                    // Its reference may have been hidden before.
+                    self.selection
+                        .set_paragraph_selectable(paragraph_index, true);
                 }
                 // Only a document with joins, now or in the last render, pays
                 // for the call.
@@ -24912,6 +25363,7 @@ where
                     && (self.paragraph_join_last.is_some()
                         || !self.paragraph_join_surfaces.is_empty())
                 {
+                    self.selection.ensure_paragraph(paragraph_index);
                     if let Some(result) = self.render_paragraph_join_member(
                         options,
                         numbering_part,
@@ -24924,7 +25376,15 @@ where
                         return result;
                     }
                 }
+                let in_body = body_element_index != usize::MAX
+                    && section_index != usize::MAX
+                    && !self.rendering_header_footer_story;
+                // Few paragraphs hold a text box or sit in one.
+                let outer_host = (self.text_box_host.is_some()
+                    || in_body && paragraph.runs.iter().any(|run| run.text_box.is_some()))
+                .then(|| self.enter_text_box_host(paragraph, paragraph_index, in_body));
                 if let Some(frame) = self.body_paragraph_frame(paragraph, body_element_index) {
+                    self.selection.ensure_paragraph(paragraph_index);
                     let result = self.render_framed_paragraph(
                         paragraph,
                         frame,
@@ -24936,6 +25396,9 @@ where
                         body_element_index,
                         section_index,
                     );
+                    if let Some(outer) = outer_host {
+                        self.leave_text_box_host(paragraph, outer);
+                    }
                     if !self.rendering_header_footer_story
                         && !self.footnote_surface_extras.is_empty()
                     {
@@ -24959,6 +25422,10 @@ where
                     section_index,
                     options,
                 ) {
+                    self.selection.ensure_paragraph(paragraph_index);
+                    if let Some(outer) = outer_host {
+                        self.leave_text_box_host(paragraph, outer);
+                    }
                     return Ok(());
                 }
                 let entry_page = self.current_page_number;
@@ -25007,6 +25474,9 @@ where
                             );
                         }
                     }
+                }
+                if let Some(outer) = outer_host {
+                    self.leave_text_box_host(paragraph, outer);
                 }
                 // A first-referencing host paragraph is followed by its
                 // footnote's surfaces in the editable enumeration. Skip those
@@ -25549,7 +26019,7 @@ where
         let line_height = line_box.height;
         self.record_math_zone(math::MathZone {
             paragraph: paragraph_index,
-            offset: 0,
+            offset: LayoutOffset::ZERO,
             run_index: None,
             display: true,
             page: self.current_page_number,
@@ -25569,13 +26039,13 @@ where
             .iter()
             .map(|glyph| SelectionFragmentLayout {
                 baseline_shift_px: glyph.baseline,
-                start: glyph.text_range.start,
-                end: glyph.text_range.end,
+                start: LayoutOffset::new(glyph.text_range.start),
+                end: LayoutOffset::new(glyph.text_range.end),
                 x: math_x + glyph.x,
                 width: glyph.width,
                 glyphs: Rc::from([GlyphBox {
-                    start: glyph.text_range.start,
-                    end: glyph.text_range.end,
+                    start: LayoutOffset::new(glyph.text_range.start),
+                    end: LayoutOffset::new(glyph.text_range.end),
                     x: 0.0,
                     width: glyph.width,
                 }]),
@@ -25756,6 +26226,14 @@ where
                     footer_distance: points_to_px(
                         settings.and_then(|s| s.footer_distance).unwrap_or(36.0),
                     ),
+                    columns: Self::resolve_section_columns(section.properties.as_ref(), document)
+                        .cloned(),
+                    text_direction: Self::resolve_section_text_direction(
+                        section.properties.as_ref(),
+                        document,
+                    ),
+                    doc_grid: Self::resolve_section_doc_grid(section.properties.as_ref(), document)
+                        .cloned(),
                 };
                 if let Some(view) = self.view_geometry {
                     geometry.size_and_top = (view.page_width, view.page_height, view.margin_top);
@@ -30025,6 +30503,15 @@ where
         let mut follows_field = false;
         // Where the changes the layout leaves out stood, for change bars.
         let mut dropped_change_offsets: Vec<usize> = Vec::new();
+        // The document text the layout leaves out, for the selection.
+        let mut hidden_text: Vec<HiddenText> = Vec::new();
+        if let Some((shown, len)) = self.note_own_mark.take() {
+            hidden_text.push(HiddenText {
+                at: LayoutOffset::ZERO,
+                shown,
+                len,
+            });
+        }
         // Where formatting changes (`w:rPrChange`) lie, for change bars.
         let mut format_change_ranges: Vec<(usize, usize)> = Vec::new();
         let mut format_change_from: Option<usize> = None;
@@ -30076,7 +30563,11 @@ where
                 format_change_from = Some(current_pos);
             }
             if let Some(joined) = self.joined_render.as_mut() {
-                if joined.record_run_start(run_index, layout_text.len()) {
+                if joined.record_run_start(
+                    run_index,
+                    layout_text.len(),
+                    differing_text(&hidden_text).len(),
+                ) {
                     paragraph_style.record_windows_print_boundary(layout_text.len());
                 }
             }
@@ -30134,6 +30625,13 @@ where
             let resolved_run_properties =
                 if run_properties_are_hidden(resolved_run_properties.as_deref()) {
                     if !self.mark_kinds.hidden_text {
+                        self.note_hidden_run(
+                            paragraph_index,
+                            &paragraph.runs,
+                            run_index,
+                            current_pos,
+                            &mut hidden_text,
+                        );
                         continue;
                     }
                     let mut shown = resolved_run_properties
@@ -30210,13 +30708,22 @@ where
                 {
                     dropped_change_offsets.push(current_pos);
                 }
+                self.note_hidden_run(
+                    paragraph_index,
+                    &paragraph.runs,
+                    run_index,
+                    current_pos,
+                    &mut hidden_text,
+                );
                 continue;
             }
 
             // A hidden first result run has not drawn the field's value. Compare
             // against the previous visible run, including across hidden runs.
             let previous_visible_run = previous_visible_run_index;
-            previous_visible_run_index = Some(run_index);
+            if !holds_nothing(run) {
+                previous_visible_run_index = Some(run_index);
+            }
 
             // An EQ field is drawn as its switches lay out (`\f` a fraction,
             // `\r` a radical …), in place of its saved result.
@@ -30231,9 +30738,10 @@ where
                 })
             {
                 let start_pos = current_pos;
-                if debug_text.is_none() {
-                    debug_text = Some(layout_text.clone());
-                }
+                // As an inline text box's (below).
+                debug_text
+                    .get_or_insert_with(|| layout_text.clone())
+                    .push('\u{fffc}');
                 let plan = self.eq_field_plan(&elements, resolved_run_properties.as_deref())?;
                 layout_text.push('\u{fffc}');
                 current_pos = layout_text.len();
@@ -30258,9 +30766,10 @@ where
             // dimensions, as tall and as deep as its structure.
             if let Some(math) = run.math.as_ref().filter(|m| !m.elements.is_empty()) {
                 let start_pos = current_pos;
-                if debug_text.is_none() {
-                    debug_text = Some(layout_text.clone());
-                }
+                // As an inline text box's (below).
+                debug_text
+                    .get_or_insert_with(|| layout_text.clone())
+                    .push('\u{fffc}');
                 // An equation alone in its paragraph is in display mode, as
                 // Word shows one on its own line.
                 let alone = *math_is_alone.get_or_insert_with(|| {
@@ -30514,25 +31023,35 @@ where
                     None
                 };
                 if let Some(value) = value.or_else(|| self.resolve_run(run)) {
+                    // The first run of the field shows all of it.
                     if !is_duplicate_field_value(
                         &paragraph.runs,
                         previous_visible_run,
                         run_index,
-                        &value,
+                        &|run| self.resolve_run(run),
                     ) {
                         segment.push_str(&value);
-                        self.record_shown_fields(
-                            paragraph_index,
-                            &[ShownField::new(run_index, run, &value)],
-                        );
                     }
                 } else if !run.text.is_empty() {
                     segment.push_str(&run.text);
                 }
+                self.record_shown_fields(paragraph_index, ShownField::of(run_index, run, &segment));
             } else if !run.text.is_empty() {
                 segment.push_str(&run.text);
             }
 
+            // Where the field or the marks count for more or less than they show.
+            if run.field.is_some() {
+                let len = self.shown_run_document_len(paragraph_index, run_index, run, &segment);
+                if len != segment.len() {
+                    hidden_text.push(HiddenText {
+                        at: LayoutOffset::new(current_pos),
+                        shown: segment.len(),
+                        len,
+                    });
+                }
+            }
+            let mut mark_lengths: Vec<(usize, usize)> = Vec::new();
             if options.render_footnotes {
                 for id in &run.footnote_reference_ids {
                     let fresh =
@@ -30541,6 +31060,7 @@ where
                     if fresh {
                         fresh_footnotes.push((id.clone(), note_marker_text.len(), marker.clone()));
                     }
+                    mark_lengths.push((marker.len(), self.document_note_mark_len(true, id)));
                     note_marker_text.push_str(&marker);
                 }
             }
@@ -30548,6 +31068,7 @@ where
             if options.render_endnotes {
                 for id in &run.endnote_reference_ids {
                     let marker = self.register_note_reference(false, id);
+                    mark_lengths.push((marker.len(), self.document_note_mark_len(false, id)));
                     note_marker_text.push_str(&marker);
                 }
             }
@@ -30627,7 +31148,21 @@ where
                 // Keep the cached identity for ordinary text; isolate any
                 // property changes made for rendering decorations.
                 let mut effective_props = resolved_run_properties;
-                if run.hyperlink.is_some() {
+                if is_table_of_contents_link(run) {
+                    let unstyled = run.properties.as_ref().map(|properties| RunProperties {
+                        style: None,
+                        ..properties.clone()
+                    });
+                    let own = self.effective_run_properties_rc(paragraph, unstyled.as_ref());
+                    let props = Rc::make_mut(effective_props.get_or_insert_with(Rc::default));
+                    let own = own.as_deref().cloned().unwrap_or_default();
+                    props.color = own.color;
+                    props.theme_color = own.theme_color;
+                    props.underline = own.underline;
+                    props.underline_kind = own.underline_kind;
+                    props.underline_color = own.underline_color;
+                    props.underline_theme_color = own.underline_theme_color;
+                } else if run.hyperlink.is_some() && !is_plain_reference(run) {
                     let props = Rc::make_mut(effective_props.get_or_insert_with(Rc::default));
                     if props.underline.is_none() {
                         props.underline = Some(true);
@@ -30810,6 +31345,17 @@ where
             }
 
             if !note_marker_text.is_empty() {
+                if !self.rendering_header_footer_story && !self.rendering_note_story {
+                    let mut at = current_pos;
+                    for &(shown, len) in &mark_lengths {
+                        hidden_text.push(HiddenText {
+                            at: LayoutOffset::new(at),
+                            shown,
+                            len,
+                        });
+                        at += shown;
+                    }
+                }
                 // Word renders note references with the FootnoteReference
                 // character style, i.e. superscript. Emit the marker as its own
                 // styled chunk so it does not inherit the full-size baseline of
@@ -30851,6 +31397,45 @@ where
                 });
             }
         }
+        // Before the lines are painted: the selection is drawn on them.
+        self.selection
+            .set_hidden_text(paragraph_index, &differing_text(&hidden_text));
+        // Comments are painted on the lines too. Their offsets count the runs'
+        // text alone.
+        let shown_comment_ranges: Vec<CommentRange>;
+        let shown_comment_markers: Vec<CommentMarker>;
+        let (comment_ranges, comment_markers) =
+            if hidden_text.is_empty() || comment_ranges.is_empty() && comment_markers.is_empty() {
+                (comment_ranges, comment_markers)
+            } else {
+                let shown = |offset: usize| {
+                    let mut start = 0;
+                    for (run, &layout) in paragraph.runs.iter().zip(&run_layout_starts) {
+                        if offset < start + run.text.len() {
+                            let is_shown = layout_text[layout..].starts_with(run.text.as_str());
+                            return layout + if is_shown { offset - start } else { 0 };
+                        }
+                        start += run.text.len();
+                    }
+                    layout_text.len()
+                };
+                shown_comment_ranges = comment_ranges
+                    .iter()
+                    .map(|range| CommentRange {
+                        start: shown(range.start),
+                        end: shown(range.end),
+                        ..range.clone()
+                    })
+                    .collect();
+                shown_comment_markers = comment_markers
+                    .iter()
+                    .map(|marker| CommentMarker {
+                        position: shown(marker.position),
+                        ..marker.clone()
+                    })
+                    .collect();
+                (&shown_comment_ranges[..], &shown_comment_markers[..])
+            };
         let run_layout_end = layout_text.len();
         for (run_index, run) in paragraph.runs.iter().enumerate() {
             let end = run_layout_starts
@@ -31055,15 +31640,33 @@ where
                 &jade_docx_reader::PAGE_BREAK_STR.repeat(promoted_fixed_columns),
             );
         }
-        let model_decoration_text = self.has_active_decoration_plugins().then(|| {
-            Rc::new(ModelDecorationText::from_runs(
-                paragraph_index,
-                paragraph.runs.iter().map(|run| run.text.as_str()),
-                &run_layout_starts,
-                run_layout_end,
-                &layout_text,
-            ))
-        });
+        let model_decoration_text: Option<Rc<[_]>> =
+            self.has_active_decoration_plugins().then(|| {
+                let joined = self.joined_render.as_ref();
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(joined.into_iter().flat_map(|joined| joined.member_runs()))
+                    .collect();
+                starts
+                    .iter()
+                    .enumerate()
+                    .map(|(member, &from)| {
+                        let to = starts.get(member + 1).copied();
+                        let to = to.unwrap_or(paragraph.runs.len()).max(from);
+                        let text = ModelDecorationText::from_runs(
+                            paragraph.runs[from..to].iter().map(|run| run.text.as_str()),
+                            &run_layout_starts[from..to],
+                            run_layout_starts.get(to).copied().unwrap_or(run_layout_end),
+                            &layout_text,
+                        );
+                        match self.note_number_prefix {
+                            Some((index, bytes)) if index == paragraph_index && member == 0 => {
+                                text.without_prefix(bytes)
+                            }
+                            _ => text,
+                        }
+                    })
+                    .collect()
+            });
 
         let mut drop_cap_floor = None;
         if let Some(drop_cap) = paragraph
@@ -33210,7 +33813,9 @@ where
                 }
                 let wrap_style = adjusted_style.as_ref().unwrap_or(&paragraph_style);
                 self.pending_change_marks = (paragraph_index, Vec::new());
-                self.pending_model_decoration_text = model_decoration_text.clone();
+                self.pending_model_decoration_text = model_decoration_text
+                    .clone()
+                    .map(|texts| (paragraph_index, texts));
                 if revision_view.change_bar.is_some() {
                     let start = if resuming { resume_from } else { 0 };
                     self.pending_change_marks.1 = run_styles
@@ -33407,6 +34012,21 @@ where
                     &mut paragraph_style.unspaced_field_results,
                     &mut self.unplaced_footnote_refs,
                 );
+                for (offset, _, _, mark) in restart.splices.iter().rev() {
+                    // Last to first, so that the earlier offsets hold.
+                    let Some(index) = hidden_text
+                        .iter()
+                        .position(|span| span.shown > 0 && span.at.get() == *offset)
+                    else {
+                        continue;
+                    };
+                    let old = std::mem::replace(&mut hidden_text[index].shown, mark.len());
+                    for span in &mut hidden_text[index + 1..] {
+                        span.at = span.at + mark.len() - old;
+                    }
+                }
+                self.selection
+                    .set_hidden_text(paragraph_index, &differing_text(&hidden_text));
                 resume_from = restart.offset;
                 first_line_positioned = false;
                 if restarts > MAX_FOOTNOTE_CONTINUATION_PAGES {
@@ -33974,6 +34594,7 @@ where
                         start_numbering_state: cache_numbering_state.clone(),
                         commands: cache_commands.into(),
                         selection_text: cache_selection_text,
+                        selection_hidden: differing_text(&hidden_text),
                         selection_lines: cache_selection_lines,
                         hyperlink_regions: cache_hyperlink_regions,
                         numbering_region: self
@@ -41325,8 +41946,8 @@ where
                     .tab_stops
                     .iter()
                     .map(|tab| TabStopLayout {
-                        start_offset: tab.start_offset,
-                        end_offset: tab.end_offset,
+                        start_offset: LayoutOffset::new(tab.start_offset),
+                        end_offset: LayoutOffset::new(tab.end_offset),
                         start_x: tab.start_x,
                         end_x: tab.end_x,
                     })
@@ -41424,7 +42045,7 @@ where
                     absolute_content_top: absolute_top,
                     content_height: line_height,
                     fragments: empty_line_fragments(),
-                    break_range: wrapped_line.break_range,
+                    break_range: wrapped_line.break_range.map(drawn_range),
                     tab_leaders,
                     tab_stops,
                     column_index: self.column_index,
@@ -41748,13 +42369,13 @@ where
                                 let width = object.width.max(1.0);
                                 inline_object_fragments.push(SelectionFragmentLayout {
                                     baseline_shift_px: object_bottom + object_shift,
-                                    start: cluster.start,
-                                    end: cluster.end,
+                                    start: LayoutOffset::new(cluster.start),
+                                    end: LayoutOffset::new(cluster.end),
                                     x: cursor_x,
                                     width,
                                     glyphs: vec![GlyphBox {
-                                        start: cluster.start,
-                                        end: cluster.end,
+                                        start: LayoutOffset::new(cluster.start),
+                                        end: LayoutOffset::new(cluster.end),
                                         x: 0.0,
                                         width,
                                     }]
@@ -42325,7 +42946,7 @@ where
                 }
                 self.record_math_zone(math::MathZone {
                     paragraph: paragraph_index,
-                    offset: *offset,
+                    offset: LayoutOffset::new(*offset),
                     run_index: Some(*run_index),
                     display: false,
                     page: self.current_page_number,
@@ -43300,7 +43921,7 @@ where
             // legitimately extend beyond the clipping edge; clamping only the
             // cursor left selection and layout-debug geometry inconsistent.
             line_layout.cursor_end_x = cursor_x;
-            line_layout.break_range = wrapped_line.break_range;
+            line_layout.break_range = wrapped_line.break_range.map(drawn_range);
             self.render_text_anchored_pictures(
                 paragraph_index,
                 text_anchored_pictures,
@@ -43472,12 +44093,13 @@ where
             .iter_mut()
             .filter(|picture| !picture.painted)
         {
+            let offset = LayoutOffset::new(picture.offset);
             let text_anchor = if let Some(line) = line {
                 let on_break = line
                     .break_range
-                    .is_some_and(|(start, end)| (start..end).contains(&picture.offset));
+                    .is_some_and(|(start, end)| (start..end).contains(&offset));
                 let on_text = !line.fragments.is_empty()
-                    && source_range.is_some_and(|(_, end)| picture.offset <= end);
+                    && source_range.is_some_and(|(_, end)| offset <= end);
                 if !on_break && !on_text {
                     continue;
                 }
@@ -43488,7 +44110,8 @@ where
                         self.current_page_number,
                     )
                     .unwrap_or_else(|| {
-                        line.floating_character_x(picture.offset, picture.preceding_offset)
+                        let preceding = LayoutOffset::new(picture.preceding_offset);
+                        line.floating_character_x(offset, preceding)
                     }),
                     line.top,
                 ))
@@ -43546,7 +44169,7 @@ where
         let mut index = 0;
         while let Some(drawing) = anchors.drawings.get(index) {
             let held = self.page_layers_hold_drawing(drawing.object.layout().behind_doc);
-            if drawing.object.anchor_offset() > end || !held {
+            if drawing.object.anchor_offset() > end.get() || !held {
                 index += 1;
                 continue;
             }
@@ -46724,6 +47347,48 @@ where
         result.map(|_| ())
     }
 
+    /// Notes the text boxes of the body paragraph about to be laid out;
+    /// returns what [`Self::leave_text_box_host`] puts back after it.
+    fn enter_text_box_host(
+        &mut self,
+        paragraph: &Paragraph,
+        paragraph_index: usize,
+        in_body: bool,
+    ) -> Option<(usize, Vec<(usize, usize)>)> {
+        let boxes: Vec<(usize, usize)> = (paragraph.runs.iter().enumerate())
+            .filter(|_| in_body)
+            .filter_map(|(index, run)| {
+                let blocks = &run.text_box.as_ref()?.blocks;
+                Some((index, Self::body_element_paragraph_surface_count(blocks)))
+            })
+            .collect();
+        let host = (!boxes.is_empty()).then_some((paragraph_index, boxes));
+        std::mem::replace(&mut self.text_box_host, host)
+    }
+
+    /// Passes the paragraphs of every text box of the paragraph just laid
+    /// out: the model numbers them whether or not the view shows the box.
+    fn leave_text_box_host(
+        &mut self,
+        paragraph: &Paragraph,
+        outer: Option<(usize, Vec<(usize, usize)>)>,
+    ) {
+        let Some((host, boxes)) = std::mem::replace(&mut self.text_box_host, outer) else {
+            return;
+        };
+        let mut next = host + 1;
+        for (run_index, count) in boxes {
+            let run = &paragraph.runs[run_index];
+            let properties = self.effective_run_properties_rc(paragraph, run.properties.as_ref());
+            let shown = !self.leaves_out(run, properties.as_deref());
+            for index in next..next + count {
+                self.selection.set_paragraph_selectable(index, shown);
+            }
+            next += count;
+        }
+        self.paragraph_counter = self.paragraph_counter.max(next);
+    }
+
     fn render_floating_text_box_inner(
         &mut self,
         text_box: &RunTextBox,
@@ -46732,6 +47397,13 @@ where
         transform: FloatingObjectTransform,
         _render_changes: bool,
     ) -> Result<Option<f64>, JsValue> {
+        if let Some((_, boxes)) =
+            (self.text_box_host.as_ref()).filter(|(host, _)| *host == paragraph_index)
+        {
+            let before = boxes.iter().take_while(|(index, _)| *index < run_index);
+            let before: usize = before.map(|(_, count)| count).sum();
+            self.paragraph_counter = paragraph_index + 1 + before;
+        }
         let first_captured_line = self.auxiliary_story_debug_lines.len();
         let draw_x = transform.x;
         let draw_y = transform.y;
@@ -47340,7 +48012,9 @@ where
         let saved_revisions = self.revision_debug_regions.borrow().len();
         let saved_numbering = self.numbering_debug_regions.borrow().len();
         let saved_overflows = self.line_overflow_debug_regions.borrow().len();
+        let saved_fields = self.rendered_field_lengths.take();
         let result = paint(self);
+        self.rendered_field_lengths = saved_fields;
         self.paragraph_counter = saved_counter;
         self.selection = saved_selection;
         self.table_counter = saved_table_counter;
@@ -47395,6 +48069,7 @@ where
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows)
             .then(|| Vec::with_capacity(paragraph.runs.len()));
         let mut follows_field = false;
+        let mut hidden_text = Vec::new();
         let alone = paragraph
             .runs
             .iter()
@@ -47415,6 +48090,16 @@ where
             let properties = self
                 .effective_run_properties(paragraph, run.properties.as_ref())
                 .map(Rc::new);
+            if self.leaves_out(run, properties.as_deref()) {
+                let value = self.resolve_run(run).unwrap_or_default();
+                shown_fields.extend(ShownField::of(run_index, run, &value));
+                hidden_text.push(HiddenText {
+                    at: LayoutOffset::new(start),
+                    shown: 0,
+                    len: hidden_run_document_len(run, false, value.len(), 0),
+                });
+                continue;
+            }
             if let Some(math) = run.math.as_ref().filter(|math| !math.elements.is_empty()) {
                 let plan = self.inline_math_plan(
                     &math.elements,
@@ -47471,17 +48156,22 @@ where
                 Some(value) => {
                     if !is_duplicate_field_value(
                         &paragraph.runs,
-                        run_index.checked_sub(1),
+                        previous_shown_run(&paragraph.runs, run_index),
                         run_index,
-                        &value,
+                        &|run| self.resolve_run(run),
                     ) {
                         text.push_str(&value);
-                        shown_fields.push(ShownField::new(run_index, run, &value));
                     }
                 }
                 None => text.push_str(&run.text),
             }
+            hidden_text.push(HiddenText {
+                at: LayoutOffset::new(start),
+                shown: text.len() - start,
+                len: hidden_run_document_len(run, false, text.len() - start, 0),
+            });
             ParagraphStyle::record_field_result(&mut field_results, run, start..text.len());
+            shown_fields.extend(ShownField::of(run_index, run, &text[start..]));
             if text.len() > start {
                 if counter_starts.is_none() {
                     let is_field = run.field.is_some();
@@ -47529,32 +48219,10 @@ where
                 pictures,
                 field_space_offsets,
                 field_results,
+                hidden_text: differing_text(&hidden_text),
                 shown_fields,
             },
         ))
-    }
-
-    /// Tells the document what the fields of paragraph `paragraph_index` show
-    /// (`WordDocument::rendered_field_lengths`).
-    fn record_shown_fields(&self, paragraph_index: usize, fields: &[ShownField]) {
-        if fields.is_empty() {
-            return;
-        }
-        let Some(Ok(mut shown)) = self.rendered_field_lengths.as_ref().map(|it| it.lock()) else {
-            return;
-        };
-        for field in fields {
-            // A header's or footer's paragraphs count from 0 as the body's do.
-            if field.node_id.is_none() && self.rendering_header_footer_story {
-                continue;
-            }
-            let key = crate::word_document::FieldRunKey::new(
-                paragraph_index,
-                field.run_index,
-                field.node_id,
-            );
-            shown.insert(key, field.value.to_string());
-        }
     }
 
     /// Text-box lines consume the shared requested-face font box and spacing
@@ -48132,6 +48800,10 @@ where
                     format.style.unspaced_field_results =
                         std::mem::take(&mut inline_maths.field_results);
                     format.preceding_spacing_after_px = preceding_after;
+                    self.record_shown_fields(
+                        self.paragraph_counter,
+                        std::mem::take(&mut inline_maths.shown_fields),
+                    );
                     preceding_after = self.render_text_box_paragraph(
                         &text,
                         &run_styles,
@@ -48274,14 +48946,14 @@ where
                 .glyphs
                 .iter()
                 .map(|glyph| SelectionFragmentLayout {
-                    start: glyph.text_range.start,
-                    end: glyph.text_range.end,
+                    start: LayoutOffset::new(glyph.text_range.start),
+                    end: LayoutOffset::new(glyph.text_range.end),
                     x: x + glyph.x,
                     width: glyph.width,
                     baseline_shift_px: glyph.baseline,
                     glyphs: Rc::from([GlyphBox {
-                        start: glyph.text_range.start,
-                        end: glyph.text_range.end,
+                        start: LayoutOffset::new(glyph.text_range.start),
+                        end: LayoutOffset::new(glyph.text_range.end),
                         x: 0.0,
                         width: glyph.width,
                     }]),
@@ -48347,7 +49019,7 @@ where
         // re-entry (lazy page, re-laid-out anchor) replaces it.
         self.selection.reset_paragraph_registration(paragraph_index);
         self.selection.append_paragraph_text(paragraph_index, text);
-        self.record_shown_fields(paragraph_index, &inlines.shown_fields);
+        (self.selection).set_hidden_text(paragraph_index, &inlines.hidden_text);
         let spelling = self.spelling_decorations(
             text,
             run_styles
@@ -48592,13 +49264,13 @@ where
                     let shift = alignment_shift_for(*top, *bottom, 0.0);
                     fragments.push(SelectionFragmentLayout {
                         baseline_shift_px: bottom + shift,
-                        start: *offset,
-                        end: *offset + '\u{fffc}'.len_utf8(),
+                        start: LayoutOffset::new(*offset),
+                        end: LayoutOffset::new(*offset + '\u{fffc}'.len_utf8()),
                         x: *x,
                         width: *width,
                         glyphs: vec![GlyphBox {
-                            start: *offset,
-                            end: *offset + '\u{fffc}'.len_utf8(),
+                            start: LayoutOffset::new(*offset),
+                            end: LayoutOffset::new(*offset + '\u{fffc}'.len_utf8()),
                             x: 0.0,
                             width: *width,
                         }]
@@ -48609,13 +49281,13 @@ where
                     let shift = alignment_shift_for(*top, *bottom, 0.0);
                     fragments.push(SelectionFragmentLayout {
                         baseline_shift_px: bottom + shift,
-                        start: *offset,
-                        end: *offset + '\u{fffc}'.len_utf8(),
+                        start: LayoutOffset::new(*offset),
+                        end: LayoutOffset::new(*offset + '\u{fffc}'.len_utf8()),
                         x: *x,
                         width: plan.metrics.width.max(1.0),
                         glyphs: vec![GlyphBox {
-                            start: *offset,
-                            end: *offset + '\u{fffc}'.len_utf8(),
+                            start: LayoutOffset::new(*offset),
+                            end: LayoutOffset::new(*offset + '\u{fffc}'.len_utf8()),
                             x: 0.0,
                             width: plan.metrics.width.max(1.0),
                         }]
@@ -48747,7 +49419,7 @@ where
                     absolute_content_top: self.page_offset_y + content_top,
                     content_height,
                     fragments: fragments.into(),
-                    break_range: wrapped_line.break_range,
+                    break_range: wrapped_line.break_range.map(drawn_range),
                     tab_leaders: empty_tab_leaders(),
                     tab_stops: empty_tab_stops(),
                     column_index: self.column_index,
@@ -48803,7 +49475,7 @@ where
                     }
                     self.record_math_zone(math::MathZone {
                         paragraph: paragraph_index,
-                        offset: *offset,
+                        offset: LayoutOffset::new(*offset),
                         run_index: Some(*run_index),
                         display: false,
                         page: self.current_page_number,
@@ -51127,13 +51799,13 @@ where
         starts.extend(inline_text_boxes.keys().copied());
         starts.sort_unstable();
 
-        let map_offset = |offset: usize| -> usize {
+        let map_offset = |offset: LayoutOffset| -> LayoutOffset {
             let consumed = starts
                 .iter()
-                .filter(|start| **start < offset)
+                .filter(|start| **start < offset.get())
                 .count()
                 .saturating_mul('\u{fffc}'.len_utf8());
-            offset.saturating_sub(consumed)
+            LayoutOffset::new(offset.get().saturating_sub(consumed))
         };
 
         let mut fragments = line.fragments.to_vec();
@@ -51226,8 +51898,8 @@ where
             if let Some(object) = cluster.inline_object {
                 if let Some(slots) = glyph_slots.as_deref_mut() {
                     slots[cluster_i].write(GlyphBox {
-                        start: cluster.start,
-                        end: cluster.end,
+                        start: LayoutOffset::new(cluster.start),
+                        end: LayoutOffset::new(cluster.end),
                         x: cursor,
                         width: object.width.max(1.0),
                     });
@@ -51270,8 +51942,8 @@ where
             let text_end = local_end as u32;
             if let Some(slots) = glyph_slots.as_deref_mut() {
                 slots[cluster_i].write(GlyphBox {
-                    start: cluster.start,
-                    end: cluster.end,
+                    start: LayoutOffset::new(cluster.start),
+                    end: LayoutOffset::new(cluster.end),
                     x: cursor,
                     width: layout.glyph_box_width,
                 });
@@ -51332,8 +52004,8 @@ where
         // drop the MaybeUninit slice without observing a partially initialized value.
         let fragment = SelectionFragmentLayout {
             baseline_shift_px: style.baseline_shift_px,
-            start: segment.start,
-            end: segment.end,
+            start: LayoutOffset::new(segment.start),
+            end: LayoutOffset::new(segment.end),
             x: 0.0,
             width: cursor,
             glyphs: match glyphs {
@@ -51487,8 +52159,8 @@ where
                     + step.advance.snap_leading;
                 if VISUALS {
                     glyphs.push(GlyphBox {
-                        start: glyph_start,
-                        end: glyph_end,
+                        start: LayoutOffset::new(glyph_start),
+                        end: LayoutOffset::new(glyph_end),
                         x: cursor,
                         width: step.advance.glyph_box_width,
                     });
@@ -51538,8 +52210,8 @@ where
 
         let fragment = SelectionFragmentLayout {
             baseline_shift_px: style.baseline_shift_px,
-            start: segment.start,
-            end: segment.end,
+            start: LayoutOffset::new(segment.start),
+            end: LayoutOffset::new(segment.end),
             x: 0.0,
             width: cursor,
             glyphs: glyphs.into(),
@@ -51568,7 +52240,8 @@ where
         line: &SelectionLineLayout,
         comment_ranges: &[CommentRange],
     ) -> Result<(), JsValue> {
-        if !self.should_draw_current_page_for_render() {
+        // Without the comment, its mark means nothing on paper.
+        if self.page_export_mode || !self.should_draw_current_page_for_render() {
             return Ok(());
         }
         let rects = Self::compute_comment_highlight_rects(line, comment_ranges);
@@ -51701,7 +52374,7 @@ where
             return Ok(());
         }
 
-        let Some(range) = self.selection.selection_range() else {
+        let Some(range) = self.selection.layout_selection() else {
             return Ok(());
         };
 
@@ -51742,7 +52415,7 @@ where
         &self,
         paragraph_index: usize,
         line: &SelectionLineLayout,
-        range: &SelectionRange,
+        range: &LayoutRange,
     ) -> Result<(), JsValue> {
         let rects = self.compute_selection_rects(&self.selection, paragraph_index, line, range);
 
@@ -51773,7 +52446,7 @@ where
         selection: &SelectionManager,
         paragraph_index: usize,
         line: &SelectionLineLayout,
-        range: &SelectionRange,
+        range: &LayoutRange,
     ) -> Vec<(f64, f64)> {
         let (start, end) = range.normalized();
         if paragraph_index < start.paragraph || paragraph_index > end.paragraph {
@@ -51783,12 +52456,12 @@ where
         let sel_start = if paragraph_index == start.paragraph {
             start.offset
         } else {
-            0
+            LayoutOffset::ZERO
         };
         let sel_end = if paragraph_index == end.paragraph {
             end.offset
         } else {
-            usize::MAX
+            LayoutOffset::MAX
         };
 
         if sel_start == sel_end {
@@ -51798,11 +52471,13 @@ where
         let mut rects: Vec<(f64, f64)> = Vec::new();
 
         if line.fragments.is_empty() {
-            let paragraph_len = selection.paragraph_text_len(paragraph_index);
+            let paragraph_len = selection.paragraph_end(paragraph_index);
             let is_selected = if start.paragraph == end.paragraph {
-                paragraph_index == start.paragraph && sel_start == 0 && sel_end >= paragraph_len
+                paragraph_index == start.paragraph
+                    && sel_start == LayoutOffset::ZERO
+                    && sel_end >= paragraph_len
             } else if paragraph_index == start.paragraph {
-                sel_start == 0 && paragraph_index < end.paragraph
+                sel_start == LayoutOffset::ZERO && paragraph_index < end.paragraph
             } else if paragraph_index == end.paragraph {
                 sel_end >= paragraph_len && paragraph_index > start.paragraph
             } else {
@@ -51963,7 +52638,7 @@ where
         if self.inline_table_row_selection.is_some() {
             return self.paint_crossed_vertical_merge_row(target);
         }
-        let Some(range) = self.selection.selection_range() else {
+        let Some(range) = self.selection.layout_selection() else {
             return Ok(());
         };
         let cells = self.selection.cell_layouts();
@@ -52000,9 +52675,8 @@ where
                 let (start, end) = range.normalized();
                 match (owner.paragraphs.first(), owner.paragraphs.last()) {
                     (Some(&first), Some(&last)) => {
-                        start <= TextPosition::new(first, 0)
-                            && end
-                                >= TextPosition::new(last, self.selection.paragraph_text_len(last))
+                        start <= LayoutPosition::start(first)
+                            && end >= LayoutPosition::new(last, self.selection.paragraph_end(last))
                     }
                     _ => false,
                 }
@@ -52057,15 +52731,15 @@ where
                 matches!(frames.last(), Some(CellSelectionFrame::Defer(_))),
             )
         };
-        let Some(range) = self.selection.selection_range() else {
+        let Some(range) = self.selection.layout_selection() else {
             self.deferred_cell_selection.borrow_mut().truncate(marker);
             return Ok(());
         };
         let (start, end) = range.normalized();
         let whole = match (paragraphs.iter().min(), paragraphs.iter().max()) {
             (Some(&first), Some(&last)) => {
-                start <= TextPosition::new(first, 0)
-                    && end >= TextPosition::new(last, self.selection.paragraph_text_len(last))
+                start <= LayoutPosition::start(first)
+                    && end >= LayoutPosition::new(last, self.selection.paragraph_end(last))
                     // The head of a cell split over a break shares the whole
                     // cell's paragraph list. A last paragraph painted only on
                     // a later fragment has no length yet in a full pass (and
@@ -52151,21 +52825,24 @@ where
 
         let mut rects = Vec::new();
         for range in comment_ranges {
-            if range.start >= range.end {
+            // Already moved to the drawn text.
+            let (range_start, range_end) =
+                (LayoutOffset::new(range.start), LayoutOffset::new(range.end));
+            if range_start >= range_end {
                 continue;
             }
 
             let mut current_start: Option<f64> = None;
             let mut current_end: Option<f64> = None;
             for fragment in line.fragments.iter() {
-                if range.end <= fragment.start {
+                if range_end <= fragment.start {
                     break;
                 }
-                if range.start >= fragment.end {
+                if range_start >= fragment.end {
                     continue;
                 }
-                let overlap_start = range.start.max(fragment.start);
-                let overlap_end = range.end.min(fragment.end);
+                let overlap_start = range_start.max(fragment.start);
+                let overlap_end = range_end.min(fragment.end);
                 if overlap_start >= overlap_end {
                     continue;
                 }
@@ -52199,15 +52876,16 @@ where
     fn compute_comment_marker_x(line: &SelectionLineLayout, marker: &CommentMarker) -> Option<f64> {
         let first = line.fragments.first()?;
         let last = line.fragments.last()?;
-        if marker.position < first.start || marker.position > last.end {
+        let position = LayoutOffset::new(marker.position);
+        if position < first.start || position > last.end {
             return None;
         }
 
         for fragment in line.fragments.iter() {
-            if marker.position > fragment.end {
+            if position > fragment.end {
                 continue;
             }
-            let x = fragment.x + fragment.relative_x_for_end(marker.position);
+            let x = fragment.x + fragment.relative_x_for_end(position);
             return Some(x);
         }
 
@@ -54116,7 +54794,7 @@ where
             plan.fragment.glyphs = glyphs.into();
         }
         plan.width += suffix.width;
-        plan.fragment.end = text.len();
+        plan.fragment.end = LayoutOffset::new(text.len());
         plan.fragment.width = plan.width;
         plan.top_offset = plan.top_offset.min(suffix.top_offset);
         plan.bottom_offset = plan.bottom_offset.max(suffix.bottom_offset);
@@ -54618,9 +55296,9 @@ where
                                 .glyphs
                                 .iter()
                                 .map(|glyph| LayoutGlyphDebug {
-                                    start: glyph.start,
-                                    end: glyph.end,
-                                    text: text[glyph.start..glyph.end].to_string(),
+                                    start: glyph.start.get(),
+                                    end: glyph.end.get(),
+                                    text: text[glyph.text_range()].to_string(),
                                     x: glyph.x,
                                     width: glyph.width,
                                 })
@@ -55580,12 +56258,12 @@ where
         let mut segment_lookup = WhitespaceSegmentLookup::new(segments);
         for fragment in line.fragments.iter() {
             for glyph in fragment.glyphs.iter() {
-                let Some(segment) = segment_lookup.get(glyph.start) else {
+                let Some(segment) = segment_lookup.get(glyph.start.get()) else {
                     continue;
                 };
                 let ch = segment
                     .text
-                    .get(glyph.start - segment.start..)
+                    .get(glyph.start.get() - segment.start..)
                     .and_then(|rest| rest.chars().next());
                 let symbol = match ch {
                     Some(' ') | Some('\u{00A0}') if self.mark_kinds.spaces => "\u{00B7}",
@@ -56035,6 +56713,7 @@ where
     pub fn set_selection_range(&mut self, range: Option<SelectionRange>) -> bool {
         let previous = self.selection.selection_range();
         let changed = self.selection.set_selection(range);
+        self.selection_moves += u64::from(changed);
         self.invalidate_inline_selection_paint(previous, changed);
         changed
     }
@@ -56044,8 +56723,15 @@ where
     pub fn set_selection_range_for_render(&mut self, range: Option<SelectionRange>) -> bool {
         let previous = self.selection.selection_range();
         let changed = self.selection.set_selection_for_render(range);
+        self.selection_moves += u64::from(changed);
         self.invalidate_inline_selection_paint(previous, changed);
         changed
+    }
+
+    /// Changes whenever the selection does: the same caret with the same
+    /// count has not been anywhere else in between.
+    pub(crate) fn selection_moves(&self) -> u64 {
+        self.selection_moves
     }
 
     /// Sets the native paint selection along with any whole rows it covers.
@@ -56091,13 +56777,6 @@ where
         self.selection.selection_text()
     }
 
-    pub(crate) fn selection_paragraph_text(&self, index: usize) -> Option<&str> {
-        self.selection
-            .paragraphs()
-            .get(index)
-            .map(|p| p.text.as_str())
-    }
-
     pub fn paragraph_debug_texts(&self) -> Vec<String> {
         self.selection.paragraph_debug_texts()
     }
@@ -56113,14 +56792,23 @@ where
         self.selection.caret_metrics_at_position(position)
     }
 
-    /// Which line a caret on a soft wrap is drawn on — the end of the line
-    /// above (the default) or the start of the line below.
+    /// Which line the selection's focus is on where it is on a soft wrap: the
+    /// end of the line above or the start of the line below (the default).
     pub fn set_caret_affinity(&mut self, affinity: CaretAffinity) {
         self.selection.set_caret_affinity(affinity);
     }
 
+    pub fn caret_affinity(&self) -> CaretAffinity {
+        self.selection.caret_affinity()
+    }
+
     pub fn hit_test_position(&self, x: f64, y: f64) -> Option<TextPosition> {
         self.selection.hit_test(x, y)
+    }
+
+    /// [`Self::hit_test_position`], with the line that was hit.
+    pub fn caret_at_point(&self, x: f64, y: f64) -> Option<CaretPlace> {
+        self.selection.caret_at_point(x, y, |_| true)
     }
 
     pub fn hit_test_body_position(
@@ -56138,9 +56826,9 @@ where
         x: f64,
         y: f64,
         document: &WordDocument,
-    ) -> Option<TextPosition> {
+    ) -> Option<CaretPlace> {
         self.selection
-            .hit_test_matching(x, y, |index| document.paragraph(index).is_some())
+            .caret_at_point(x, y, |index| document.paragraph(index).is_some())
     }
 
     pub fn hit_test_body_anchor_paragraph(
@@ -56387,6 +57075,8 @@ where
     }
 
     /// Rebuilds diagnostics from page one with no lazy limit or seek replay.
+    /// The capture is compared with what Word prints, so fields are laid out
+    /// at the values Word prints; the screen's layout is put back after it.
     /// This is deliberately expensive and should only run for release captures.
     pub fn capture_full_layout_debug(&mut self) -> Result<FullLayoutDebugSnapshot, JsValue> {
         self.capture_full_layout_debug_with_table_projection(true, false)
@@ -56586,6 +57276,10 @@ where
         if !saved_capture.enabled() {
             self.auxiliary_story_debug_lines.clear();
         }
+        if self.captured_printed_field.take() {
+            self.mark_full_repaint();
+            self.rerender_with_cached_state()?;
+        }
         snapshot
     }
 
@@ -56602,32 +57296,31 @@ where
         paragraph_indices: impl IntoIterator<Item = usize>,
     ) -> Vec<LayoutLineDebug> {
         let mut lines = Vec::new();
-        let paragraphs = self.selection.paragraphs();
         let report_x_offsets = self.word_oracle_report_x_offsets.borrow();
 
         for paragraph_index in paragraph_indices {
-            let Some(paragraph) = paragraphs.get(paragraph_index) else {
+            let Some(paragraph) = self.selection.laid_out(paragraph_index) else {
                 continue;
             };
-            let paragraph_len = paragraph.text.len();
+            let paragraph_len = paragraph.text.end();
             for (line_index, line) in paragraph.lines.iter().enumerate() {
                 let (start, end) = Self::line_text_range(line, paragraph_len);
-                // An inline picture's object character in a body paragraph is
-                // the caret's, not text the line shows.
-                let cell_pictures = self.cell_picture_offsets.get(&paragraph_index);
-                let is_picture = |offset: usize| {
+                // An inline drawing's object character is the caret's, not
+                // text the line shows.
+                let cell_drawings = self.cell_drawing_offsets.get(&paragraph_index);
+                let is_drawing = |offset: LayoutOffset| {
                     paragraph
                         .text
-                        .get(offset..)
+                        .get(offset..paragraph_len)
                         .is_some_and(|rest| rest.starts_with('\u{fffc}'))
-                        && cell_pictures.is_none_or(|pictures| pictures.contains(&offset))
+                        && cell_drawings.is_none_or(|drawings| drawings.contains(&offset.get()))
                 };
                 let text: String = paragraph
                     .text
                     .get(start..end)
                     .unwrap_or("")
                     .char_indices()
-                    .filter(|(offset, _)| !is_picture(start + offset))
+                    .filter(|(offset, _)| !is_drawing(start + *offset))
                     .map(|(_, ch)| ch)
                     .collect();
                 let page = self.page_for_y(line.absolute_content_top);
@@ -56640,14 +57333,17 @@ where
                         .unwrap_or_default()
                         .for_line(line_index)
                 };
+                // Reported in document offsets, as a caret or a match is.
+                let span = |start, end| paragraph.document_span(start, end);
+                let line_span = span(start, end);
                 lines.push(LayoutLineDebug {
                     paragraph: paragraph_index,
                     line: line_index,
                     page,
                     column_index: line.column_index,
                     vertical: line.vertical,
-                    start,
-                    end,
+                    start: line_span.start,
+                    end: line_span.end,
                     text,
                     top: line.content_top,
                     absolute_top: line.absolute_content_top,
@@ -56663,21 +57359,23 @@ where
                     fragments: line
                         .fragments
                         .iter()
-                        .map(|fragment| LayoutFragmentDebug {
-                            start: fragment.start,
-                            end: fragment.end,
+                        .map(|fragment| (fragment, span(fragment.start, fragment.end)))
+                        .map(|(fragment, range)| LayoutFragmentDebug {
+                            start: range.start,
+                            end: range.end,
                             x: fragment.x + report_x_offset,
                             width: fragment.width,
                             baseline: line.baseline + fragment.baseline_shift_px,
                             glyphs: fragment
                                 .glyphs
                                 .iter()
-                                .map(|glyph| LayoutGlyphDebug {
-                                    start: glyph.start,
-                                    end: glyph.end,
-                                    // A picture's object character is no
+                                .map(|glyph| (glyph, span(glyph.start, glyph.end)))
+                                .map(|(glyph, range)| LayoutGlyphDebug {
+                                    start: range.start,
+                                    end: range.end,
+                                    // A drawing's object character is no
                                     // glyph of the line's text.
-                                    text: if is_picture(glyph.start) {
+                                    text: if is_drawing(glyph.start) {
                                         String::new()
                                     } else {
                                         paragraph
@@ -56693,7 +57391,7 @@ where
                         })
                         .collect(),
                     tab_leaders: line.tab_leaders.to_vec(),
-                    tab_stops: line.tab_stops.to_vec(),
+                    tab_stops: paragraph.tab_stops_in_document(&line.tab_stops),
                 });
             }
         }
@@ -56701,7 +57399,10 @@ where
         lines
     }
 
-    fn line_text_range(line: &SelectionLineLayout, paragraph_len: usize) -> (usize, usize) {
+    fn line_text_range(
+        line: &SelectionLineLayout,
+        paragraph_len: LayoutOffset,
+    ) -> (LayoutOffset, LayoutOffset) {
         let (start, end) = line
             .logical_source_range()
             .unwrap_or((paragraph_len, paragraph_len));
@@ -56788,36 +57489,10 @@ where
                 paragraph_links.push(Vec::new());
                 continue;
             };
-            let mut offset = 0usize;
             let mut links = Vec::new();
-            for (run_index, run) in paragraph.runs.iter().enumerate() {
-                let start = offset;
-                // Field result text is stored outside `run.text`: complex and
-                // simple fields keep Word's displayed value in `cached_text`
-                // (or a renderer-resolved value). Count the same visible text
-                // used by paragraph layout, otherwise HYPERLINK field runs
-                // collapse to a zero-width interaction region.
-                if run.field.is_some() {
-                    offset = offset.saturating_add(
-                        self.resolve_run(run)
-                            .map(|value| {
-                                if is_duplicate_field_value(
-                                    &paragraph.runs,
-                                    run_index.checked_sub(1),
-                                    run_index,
-                                    &value,
-                                ) {
-                                    0
-                                } else {
-                                    value.len()
-                                }
-                            })
-                            .unwrap_or(run.text.len()),
-                    );
-                } else {
-                    offset = offset.saturating_add(run.text.len());
-                }
-                let end = offset;
+            let ranges = document.rendered_run_ranges(paragraph_index);
+            for (run, range) in paragraph.runs.iter().zip(ranges) {
+                let (start, end) = (range.start, range.end);
                 if start < end {
                     if let Some(link) = run.hyperlink.as_ref() {
                         links.push((start, end, link.clone()));
@@ -56828,7 +57503,10 @@ where
         }
 
         let mut regions = Vec::new();
-        for (paragraph_index, paragraph_layout) in self.selection.paragraphs().iter().enumerate() {
+        for paragraph_index in 0..self.selection.paragraphs().len() {
+            let Some(paragraph_layout) = self.selection.laid_out(paragraph_index) else {
+                continue;
+            };
             let Some(links) = paragraph_links.get(paragraph_index) else {
                 continue;
             };
@@ -56838,9 +57516,11 @@ where
             for line in &paragraph_layout.lines {
                 let page = self.page_for_y(line.absolute_content_top);
                 for (link_start, link_end, link) in links {
+                    let link_start = paragraph_layout.layout_offset(*link_start);
+                    let link_end = paragraph_layout.layout_offset(*link_end);
                     for fragment in line.fragments.iter() {
-                        let start = (*link_start).max(fragment.start);
-                        let end = (*link_end).min(fragment.end);
+                        let start = link_start.max(fragment.start);
+                        let end = link_end.min(fragment.end);
                         if start >= end {
                             continue;
                         }
@@ -56854,11 +57534,12 @@ where
                         if width <= 0.0 {
                             continue;
                         }
+                        let range = paragraph_layout.document_span(start, end);
                         regions.push(HyperlinkRegion {
                             page,
                             paragraph: paragraph_index,
-                            start,
-                            end,
+                            start: range.start,
+                            end: range.end,
                             x: x0,
                             y: line.absolute_content_top,
                             width,
@@ -56876,7 +57557,10 @@ where
         regions
     }
 
-    fn fragment_x_at_offset(fragment: &SelectionFragmentLayout, offset: usize) -> Option<f64> {
+    fn fragment_x_at_offset(
+        fragment: &SelectionFragmentLayout,
+        offset: LayoutOffset,
+    ) -> Option<f64> {
         if offset <= fragment.start {
             return Some(fragment.x);
         }
@@ -56891,7 +57575,7 @@ where
                 return Some(fragment.x + glyph.x + glyph.width);
             }
             if glyph.start < offset && offset < glyph.end {
-                let span = glyph.end.saturating_sub(glyph.start);
+                let span = glyph.end - glyph.start;
                 if span == 0 {
                     return Some(fragment.x + glyph.x);
                 }
@@ -57996,35 +58680,64 @@ where
         self.selection.move_right(position)
     }
 
+    /// Moves the caret as a key does. It stays in its story, whatever other
+    /// stories are laid out beside it ([`WordDocument::caret_moves_between`]).
     pub fn navigate_selection(
         &mut self,
+        document: &WordDocument,
         current_range: Option<SelectionRange>,
         movement: CaretMovement,
         extend: bool,
         preferred_x: Option<f64>,
     ) -> (SelectionRange, Option<f64>) {
+        let from = current_range.map_or(0, |range| range.focus.paragraph);
+        // A selection is of one story: of one note, which the document's ends
+        // are the ends of too, so that selecting all of it selects a note.
+        let one_story = extend
+            || matches!(
+                movement,
+                CaretMovement::DocumentStart | CaretMovement::DocumentEnd
+            );
         self.selection
-            .navigate(current_range, movement, extend, preferred_x)
+            .navigate_within(current_range, movement, extend, preferred_x, &|index| {
+                if one_story {
+                    document.paragraphs_share_a_story(from, index)
+                } else {
+                    document.caret_moves_between(from, index)
+                }
+            })
     }
 
-    pub fn move_up(&self, position: TextPosition, preferred_x: Option<f64>) -> (TextPosition, f64) {
-        self.selection.move_up(position, preferred_x)
-    }
-
-    pub fn move_down(
-        &self,
-        position: TextPosition,
+    /// Moves the caret a screen away, to the line at a point, as Page Up and
+    /// Page Down do ([`SelectionManager::navigate_to_point`]).
+    pub fn navigate_selection_to_point(
+        &mut self,
+        document: &WordDocument,
+        current_range: Option<SelectionRange>,
+        point: (f64, f64),
+        extend: bool,
         preferred_x: Option<f64>,
-    ) -> (TextPosition, f64) {
-        self.selection.move_down(position, preferred_x)
-    }
-
-    pub fn caret_x_for_position(&self, position: TextPosition) -> Option<f64> {
-        self.selection.caret_x_for_position(position)
+    ) -> (SelectionRange, Option<f64>) {
+        let current = current_range.unwrap_or_default();
+        let from = current.focus.paragraph;
+        self.selection
+            .navigate_to_point(current, point, extend, preferred_x, &|index| {
+                if extend {
+                    document.paragraphs_share_a_story(from, index)
+                } else {
+                    document.caret_moves_between(from, index)
+                }
+            })
     }
 
     pub fn clamp_text_position(&self, position: TextPosition) -> TextPosition {
         self.selection.clamp_position(position)
+    }
+
+    /// `range` without the hidden text at its edges
+    /// ([`SelectionManager::shown_range`]).
+    pub fn shown_selection_range(&self, range: SelectionRange) -> SelectionRange {
+        self.selection.shown_range(range)
     }
 
     fn windows_no_wrap_picture_uses_text_anchor(layout: &RunImageLayout) -> bool {
@@ -58062,10 +58775,12 @@ where
         paragraph_index: usize,
         offset: usize,
     ) -> Option<(f64, f64)> {
-        let (x, line) = self.selection.floating_anchor_at_position(TextPosition {
-            paragraph: paragraph_index,
-            offset,
-        })?;
+        let (x, line) = self
+            .selection
+            .floating_anchor_in_layout(LayoutPosition::new(
+                paragraph_index,
+                LayoutOffset::new(offset),
+            ))?;
         // A paragraph may finish on another page. Its earlier lines cannot
         // be painted into the current page as if they were local coordinates.
         ((line.absolute_top - line.top - self.page_offset_y).abs() < 0.01).then_some((x, line.top))
@@ -59571,6 +60286,7 @@ where
 
     /// Installs the document's styles and theme, dropping every cache.
     pub(crate) fn install_style_context(&mut self, document: &WordDocument) {
+        self.share_layout_with(document);
         self.set_style_context(
             document.styles_part.clone().map(Rc::new),
             document.loaded_theme_part().map(Rc::new),
@@ -59582,6 +60298,7 @@ where
     /// them. While they, the font table, the numbering and the settings equal
     /// what was last installed, the text measurements and wrapped lines stay.
     pub(crate) fn refresh_style_context(&mut self, document: &WordDocument) {
+        self.share_layout_with(document);
         let unchanged = self
             .synced_layout_inputs
             .as_ref()
@@ -59682,7 +60399,6 @@ where
             }
         }
         crate::canvas_view::install_document_font_substitutes(document);
-        self.rendered_field_lengths = Some(document.rendered_field_lengths());
         self.refresh_style_context(document);
         self.sync_document_header_footer_stories(document);
         self.set_document_bookmarks(document, document.bookmark_render_map());
@@ -59776,6 +60492,18 @@ where
             }
         }
         self.section_index_for_page(page)
+    }
+
+    /// Which pages show headers and footers of their own: the odd and even
+    /// pages, and the first page of each section.
+    pub(crate) fn header_footer_page_rules(&self) -> (bool, Vec<bool>) {
+        let sections = self.section_header_footers.iter();
+        (
+            self.even_and_odd_headers,
+            std::iter::once(self.title_page)
+                .chain(sections.map(|section| section.title_page))
+                .collect(),
+        )
     }
 
     /// Installs the per-section header/footer stories. Pass an empty vector
@@ -60382,25 +61110,71 @@ where
         expected_text: &str,
     ) -> Option<CaretMetrics> {
         let mut layout = self.hf_story_layouts.get(&(page, is_header))?.borrow_mut();
-        if layout.paragraphs().get(position.paragraph)?.text != expected_text {
+        if !layout
+            .paragraphs()
+            .get(position.paragraph)?
+            .is_layout_of(expected_text)
+        {
             return None;
         }
         layout.set_selection(Some(SelectionRange::collapsed(position)));
         layout.caret_metrics()
     }
 
+    /// The place in the story a pointer puts the caret at, which stays on the
+    /// line that was hit.
     pub(crate) fn hf_story_hit_test(
         &self,
         page: usize,
         is_header: bool,
         x: f64,
         absolute_y: f64,
-        mut include: impl FnMut(usize, &str) -> bool,
+        mut include: impl FnMut(usize, &ParagraphLayout) -> bool,
     ) -> Option<TextPosition> {
-        let layout = self.hf_story_layouts.get(&(page, is_header))?.borrow();
-        layout.hit_test_matching(x, absolute_y, |index| {
-            include(index, &layout.paragraphs()[index].text)
-        })
+        let mut layout = self.hf_story_layouts.get(&(page, is_header))?.borrow_mut();
+        let place = layout.caret_at_point(x, absolute_y, |index| {
+            include(index, &layout.paragraphs()[index])
+        })?;
+        layout.set_selection(Some(SelectionRange::collapsed(place.position)));
+        layout.set_caret_affinity(place.affinity);
+        Some(place.position)
+    }
+
+    /// [`Self::delete_origin`] in the story of `page`'s header or footer, or
+    /// `position` when `expected_text` is not what it was laid out from.
+    pub(crate) fn hf_story_delete_origin(
+        &self,
+        page: usize,
+        is_header: bool,
+        position: TextPosition,
+        backward: bool,
+        expected_text: &str,
+    ) -> TextPosition {
+        self.hf_story_layouts
+            .get(&(page, is_header))
+            .map(|layout| layout.borrow())
+            .filter(|layout| {
+                layout
+                    .paragraphs()
+                    .get(position.paragraph)
+                    .is_some_and(|paragraph| paragraph.is_layout_of(expected_text))
+            })
+            .map(|layout| layout.delete_origin(position, backward))
+            .filter(|origin| origin.paragraph == position.paragraph)
+            .unwrap_or(position)
+    }
+
+    /// [`Self::shown_selection_range`] in the story of `page`'s header or
+    /// footer.
+    pub(crate) fn hf_story_shown_range(
+        &self,
+        page: usize,
+        is_header: bool,
+        range: SelectionRange,
+    ) -> SelectionRange {
+        self.hf_story_layouts
+            .get(&(page, is_header))
+            .map_or(range, |layout| layout.borrow().shown_range(range))
     }
 
     pub(crate) fn hf_story_navigate_selection(
@@ -60420,7 +61194,7 @@ where
                 .paragraphs()
                 .iter()
                 .zip(expected_texts)
-                .any(|(paragraph, text)| paragraph.text != *text)
+                .any(|(paragraph, text)| !paragraph.is_layout_of(text))
         {
             return None;
         }
@@ -60446,7 +61220,9 @@ where
         if start.paragraph != end.paragraph {
             return None;
         }
-        self.hf_story_range_selection_rects(page, is_header, range, |_, text| text == expected_text)
+        self.hf_story_range_selection_rects(page, is_header, range, |_, paragraph| {
+            paragraph.is_layout_of(expected_text)
+        })
     }
 
     pub(crate) fn hf_story_range_selection_rects(
@@ -60454,7 +61230,7 @@ where
         page: usize,
         is_header: bool,
         range: SelectionRange,
-        matches_text: impl Fn(usize, &str) -> bool,
+        matches_text: impl Fn(usize, &ParagraphLayout) -> bool,
     ) -> Option<Vec<SelectionRect>> {
         let layout = self.hf_story_layouts.get(&(page, is_header))?.borrow();
         let (start, end) = range.normalized();
@@ -60463,10 +61239,11 @@ where
         if selected
             .iter()
             .enumerate()
-            .any(|(relative, paragraph)| !matches_text(start.paragraph + relative, &paragraph.text))
+            .any(|(relative, paragraph)| !matches_text(start.paragraph + relative, paragraph))
         {
             return None;
         }
+        let range = layout.layout_range(range);
         let mut rects = Vec::new();
         for (relative, paragraph) in selected.iter().enumerate() {
             for line in &paragraph.lines {
@@ -60716,6 +61493,22 @@ where
     /// Lays out an installed header/footer story without drawing it and
     /// returns its height. A page-independent story is laid out once per
     /// page box and section; later pages reuse that height.
+    /// Whether the current page's header or footer is laid out even when the
+    /// page is not drawn, because it is the story being edited. The caret walks
+    /// the lines of that layout, and a render that keeps the page's pixels
+    /// still starts with no story layouts.
+    fn lays_out_story_being_edited(&self, is_header: bool) -> bool {
+        let edited = if is_header {
+            crate::canvas_view::EditingMode::Header
+        } else {
+            crate::canvas_view::EditingMode::Footer
+        };
+        self.editing_mode == edited
+            && !self.render_skip_draw
+            && (self.visible_page_range.as_ref())
+                .is_none_or(|pages| pages.contains(&self.current_page_number))
+    }
+
     fn measure_header_footer_story(
         &mut self,
         story: &Rc<Body>,
@@ -60745,6 +61538,9 @@ where
         draw: bool,
         capture_story: Option<&'static str>,
     ) -> Result<f64, JsValue> {
+        let keeps_layout = draw
+            || capture_story
+                .is_some_and(|story| self.lays_out_story_being_edited(story == "header"));
         let saved_current_y = self.current_y;
         let saved_note_separator_offset = self.automatic_note_separator_offset.take();
         let saved_last_line_baseline = self.last_line_baseline;
@@ -60829,6 +61625,9 @@ where
             compute_paragraph_border_box_continuations(&body.elements);
         self.spacing_scan_from_story = true;
         self.rendering_header_footer_story = true;
+        // A page break inside joined paragraphs draws this story while they
+        // are laid out. Its paragraphs are not theirs.
+        let saved_joined_render = self.joined_render.take();
         self.render_skip_draw = saved_render_skip_draw || !draw;
 
         let options = self.last_options.clone().unwrap_or_default();
@@ -60878,8 +61677,8 @@ where
             }
         }
 
-        if result.is_ok() && draw {
-            if let Some(story @ ("header" | "footer")) = capture_story {
+        if let Some(story @ ("header" | "footer")) = capture_story {
+            if result.is_ok() && keeps_layout {
                 let page = self.current_page_number.saturating_sub(1);
                 if self.painted_story_spans.len() <= page {
                     self.painted_story_spans.resize(page + 1, [None, None]);
@@ -60927,6 +61726,7 @@ where
         self.line_number_counter = saved_line_number_counter;
         self.line_number_page = saved_line_number_page;
         self.render_skip_draw = saved_render_skip_draw;
+        self.joined_render = saved_joined_render;
         self.rendering_header_footer_story = saved_rendering_story;
         (
             self.rendering_collapsed_section_mark,
@@ -61115,8 +61915,10 @@ where
                 let paragraph_base = self.auxiliary_story_paragraph_base();
                 let start_y = self.header_edit_content_top();
                 // An undrawn page only needs the header's height, unless its
-                // lines are being captured.
-                let content_height = if draw_enabled || self.auxiliary_story_capture_mode.enabled()
+                // lines are being captured or the caret is in it.
+                let content_height = if draw_enabled
+                    || self.auxiliary_story_capture_mode.enabled()
+                    || self.lays_out_story_being_edited(true)
                 {
                     self.render_header_footer_body_at(
                         &body,
@@ -61304,7 +62106,10 @@ where
             return Ok(());
         }
         let draw_enabled = self.should_draw_current_page_for_render();
-        if !draw_enabled && !self.auxiliary_story_capture_mode.enabled() {
+        if !draw_enabled
+            && !self.auxiliary_story_capture_mode.enabled()
+            && !self.lays_out_story_being_edited(false)
+        {
             self.footer_drawn = true;
             return Ok(());
         }
@@ -61470,43 +62275,139 @@ where
                 .any(|key| key.eq_ignore_ascii_case(name))
     }
 
-    /// The value that replaces `run`'s saved field result, or `None` to show
-    /// the run's own text. Word for Mac 16 lays out and prints a body PAGEREF
-    /// at its saved result: a contents table whose entries all say 1 keeps
-    /// them over a 26-page document.
+    /// The value shown in place of `run`'s text, or `None` to show the text.
+    ///
+    /// Word shows a field's saved result until the field is updated, and so
+    /// does the page here: a run that holds a result shows it, and offsets
+    /// count what is shown. Only what no run holds is worked out: the fields
+    /// that follow the page or the clock (`RunFieldKind::shows_saved_result`)
+    /// and a result nobody has saved yet. Word works the others out where it
+    /// prints a page and in a header or footer, which has offsets of its own.
     fn resolve_run(&self, run: &Run) -> Option<String> {
         let field = run.field.as_ref()?;
-        if matches!(field.kind, RunFieldKind::PageRef { .. })
+        // A date put in with its result holds it as the run's text, which
+        // typing and deleting inside it change, and a break splits: the clock
+        // would show whole in each piece, on the page and in print. One read
+        // from a file has no text here.
+        if run.holds_written_date() {
+            return None;
+        }
+        if !run.text.is_empty() && !self.rendering_header_footer_story {
+            // Word for Mac 16 prints a body PAGEREF at its saved result: a
+            // contents table whose entries all say 1 keeps them over a
+            // 26-page document.
+            let printed_as_saved = matches!(field.kind, RunFieldKind::PageRef { .. })
+                && jade_docx_layout::line_metrics::word_layout_platform()
+                    == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac;
+            // A host with a reference printer lays out what Word prints, and
+            // a full capture is compared with it.
+            let captures = self.auxiliary_story_capture_mode == AuxiliaryStoryCaptureMode::Full;
+            let prints = self.spelling_export_mode
+                || captures
+                || self
+                    .host
+                    .windows_print_page(self.page_width, self.page_height)
+                    .is_some();
+            if !prints || printed_as_saved {
+                return None;
+            }
+            let printed = self.resolve_run_field(run);
+            if captures && printed.as_ref().is_some_and(|value| *value != run.text) {
+                self.captured_printed_field.set(true);
+            }
+            return printed;
+        }
+        // So does a citation put in.
+        if matches!(field.kind.base_kind(), RunFieldKind::Unsupported { .. })
             && !run.text.is_empty()
-            && !self.rendering_header_footer_story
-            && jade_docx_layout::line_metrics::word_layout_platform()
-                == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
         {
             return None;
         }
-        self.resolve_cell_run(run)
+        self.resolve_run_field(run)
     }
 
-    /// [`Self::resolve_run`] for a run in a table cell.
-    fn resolve_cell_run(&self, run: &Run) -> Option<String> {
+    /// Tells the document what the fields of surface `paragraph` show, which
+    /// is what its offsets count for them. Every story's layout ends here.
+    fn record_shown_fields(&self, paragraph: usize, shown: impl IntoIterator<Item = ShownField>) {
+        // A header's or footer's paragraphs are not the document's surfaces,
+        // and one measured off the page has not got its own number.
+        if self.rendering_header_footer_story || self.measuring_notes {
+            return;
+        }
+        let mut shown = shown
+            .into_iter()
+            .filter_map(|mut shown| {
+                let (paragraph, run) = self.document_run(paragraph, shown.run)?;
+                shown.run = run;
+                Some((paragraph, shown))
+            })
+            .peekable();
+        if shown.peek().is_none() {
+            return;
+        }
+        if let Some(mut fields) = self
+            .rendered_field_lengths
+            .as_ref()
+            .and_then(|fields| fields.lock().ok())
+        {
+            shown.for_each(|(paragraph, shown)| fields.record(paragraph, shown));
+        }
+    }
+
+    /// The document's paragraph and run that run `run` of the paragraph laid
+    /// out as `paragraph` is.
+    fn document_run(&self, paragraph: usize, run: usize) -> Option<(usize, usize)> {
+        let run = run.checked_add_signed(-self.note_added_runs)?;
+        let firsts = (self.joined_render.iter()).flat_map(|joined| joined.member_runs());
+        let member = (firsts.enumerate())
+            .take_while(|&(_, first)| first <= run)
+            .last();
+        Some(member.map_or((paragraph, run), |(member, first)| {
+            (paragraph + 1 + member, run - first)
+        }))
+    }
+
+    /// How many bytes of the document's offsets `run` takes, which the layout
+    /// shows as `shown`.
+    fn shown_run_document_len(
+        &self,
+        paragraph: usize,
+        index: usize,
+        run: &Run,
+        shown: &str,
+    ) -> usize {
+        let Some(field) = run.field.as_ref().filter(|_| run.text.is_empty()) else {
+            return run.text.len();
+        };
+        if self.rendering_header_footer_story || self.measuring_notes {
+            return shown.len();
+        }
+        let Some(fields) = self.rendered_field_lengths.as_ref() else {
+            return shown.len();
+        };
+        self.document_run(paragraph, index)
+            .and_then(|(paragraph, index)| {
+                let fields = fields.lock().ok()?;
+                Some(
+                    fields
+                        .value(paragraph, index, run.node_id, &field.kind)?
+                        .len(),
+                )
+            })
+            .unwrap_or(0)
+    }
+
+    fn resolve_run_field(&self, run: &Run) -> Option<String> {
         let field = run.field.as_ref()?;
-        // A field put in with its result (a date, a citation) holds it as the
-        // run's text, which typing and deleting inside it change, and a break
-        // splits; the result it was given, or the clock, would show whole in
-        // each piece. One read from a file has no text here.
-        if matches!(
-            field.kind.base_kind(),
-            RunFieldKind::Unsupported { .. }
-                | RunFieldKind::Date { .. }
-                | RunFieldKind::Time { .. }
-        ) && !run.text.is_empty()
-        {
-            return None;
-        }
-        self.resolve_run_field(field)
-    }
-
-    fn resolve_run_field(&self, field: &RunField) -> Option<String> {
+        // What the run's own text does not hold of the saved result. `None`
+        // leaves the run its text.
+        let aside = || {
+            field
+                .saved_aside()
+                .or_else(|| field.check_box())
+                .map(str::to_string)
+        };
+        let has_saved_result = !run.saved_result().is_empty();
         // Mac leaves a saved page total in the main story until fields
         // are updated. Windows repaginates these counters on opening as
         // well as on printing. Locked body counters keep their cache.
@@ -61515,11 +62416,11 @@ where
             RunFieldKind::NumPages | RunFieldKind::SectionPages
         ) && !self.rendering_header_footer_story
             && !self.spelling_export_mode
-            && field.cached_text.is_some()
+            && has_saved_result
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
         {
-            return field.cached_text.clone();
+            return aside();
         }
         let kind = match &field.kind {
             RunFieldKind::Locked { kind }
@@ -61544,7 +62445,7 @@ where
                 } else if kind.keeps_result_in_run_text() {
                     None
                 } else {
-                    Some(field.cached_text.clone().unwrap_or_default())
+                    aside().or_else(|| run.text.is_empty().then(String::new))
                 }
             }
             RunFieldKind::Formatted { kind, instruction } => {
@@ -61552,7 +62453,7 @@ where
                     RunFieldKind::PageNumber => {
                         Some(self.page_number_value(self.current_page_number))
                     }
-                    RunFieldKind::NumPages => Some(self.shown_total_page_count(field)),
+                    RunFieldKind::NumPages => Some(self.shown_total_page_count(run)),
                     RunFieldKind::SectionPages => self.shown_section_page_count(),
                     RunFieldKind::SectionNumber => Some(self.section_field_value()),
                     _ => None,
@@ -61568,7 +62469,7 @@ where
                 })
             }
             RunFieldKind::PageNumber => Some(self.displayed_page_number(self.current_page_number)),
-            RunFieldKind::NumPages => Some(self.shown_total_page_count(field).to_string()),
+            RunFieldKind::NumPages => Some(self.shown_total_page_count(run).to_string()),
             RunFieldKind::SectionPages => self
                 .shown_section_page_count()
                 .map(|pages| pages.to_string()),
@@ -61581,7 +62482,7 @@ where
                         .unwrap_or_default(),
                 )
             }
-            RunFieldKind::StyleRef { .. } => field.cached_text.clone(),
+            RunFieldKind::StyleRef { .. } => aside(),
             // Word for Mac re-evaluates these when it lays out a header or
             // footer, but prints a body, table or text box field's saved
             // result: `document-property-fields`, `document-variable-fields`
@@ -61593,9 +62494,9 @@ where
                 if !self.rendering_header_footer_story
                     && jade_docx_layout::line_metrics::word_layout_platform()
                         == jade_docx_layout::line_metrics::WordLayoutPlatform::Mac
-                    && field.cached_text.is_some() =>
+                    && has_saved_result =>
             {
-                field.cached_text.clone()
+                aside()
             }
             // A body IF is evaluated, but with a nested COMPARE or IF at its
             // saved result (`RunField::word_mac_body_result`).
@@ -61637,7 +62538,7 @@ where
             RunFieldKind::PageRef {
                 relative_position: true,
                 ..
-            } => field.cached_text.clone(),
+            } => aside(),
             RunFieldKind::PageRef { name, .. } => {
                 // Resolve to the number the bookmark's first page displays:
                 // its section's `w:pgNumType` start and format applied, as a
@@ -61652,7 +62553,7 @@ where
                     .and_then(|&paragraph| self.cached_bookmark_page(name, paragraph))
                     .map(|page| self.page_reference_number(page))
                     .or_else(|| self.print_bookmark_labels.get(name).cloned())
-                    .or_else(|| field.cached_text.clone())
+                    .or_else(&aside)
             }
             RunFieldKind::NoteRef {
                 name,
@@ -61660,7 +62561,7 @@ where
                 ..
             } => {
                 if *relative_position {
-                    field.cached_text.clone()
+                    aside()
                 } else {
                     self.bookmark_note_targets
                         .get(name)
@@ -61693,17 +62594,17 @@ where
             | RunFieldKind::EqOverstrike { text, .. }
             | RunFieldKind::EqRuby { text, .. }
             | RunFieldKind::EqEnclosed { text, .. } => Some(text.clone()),
-            RunFieldKind::Hyperlink { .. } => field.cached_text.clone(),
+            RunFieldKind::Hyperlink { .. } => aside(),
             // Jade intentionally does not invent a value for an unsupported
             // instruction. Word's last saved result remains the safest visual
             // representation until a dedicated evaluator is implemented.
-            RunFieldKind::Unsupported { .. } => field.cached_text.clone(),
+            RunFieldKind::Unsupported { .. } => aside(),
             // Non-displaying fields have no visible result. Return
             // directly so the common cached-result fallback below cannot leak
             // a stale producer-authored result into the document.
             RunFieldKind::NonDisplay { .. } => return None,
         }
-        .or_else(|| field.cached_text.clone())
+        .or_else(aside)
     }
 
     /// A combined-characters run (`w:eastAsianLayout w:combine`, ECMA-376
@@ -61793,6 +62694,8 @@ where
         paragraphs: HashMap<String, usize>,
     ) {
         self.set_bookmark_paragraphs(paragraphs);
+        // Every render of a document comes through here first.
+        self.share_layout_with(document);
         if jade_docx_layout::line_metrics::word_layout_platform()
             == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
         {
@@ -61837,11 +62740,11 @@ where
         }
         let consumed = first
             .logical_source_range()
-            .and_then(|(offset, _)| layout.text.as_bytes().get(..offset))
+            .and_then(|(offset, _)| layout.text.get(LayoutOffset::ZERO..offset))
             .map_or(0, |prefix| {
                 prefix
-                    .iter()
-                    .take_while(|&&b| b == PAGE_BREAK_CHAR as u8)
+                    .bytes()
+                    .take_while(|&b| b == PAGE_BREAK_CHAR as u8)
                     .count()
             });
         start.checked_add(breaks.saturating_sub(consumed))
@@ -61945,6 +62848,15 @@ where
         display.get(&run.node_id?).cloned()
     }
 
+    /// Whether a body paragraph's mark is inside a field that shows its
+    /// code, which hides the field's result.
+    fn field_code_hides_mark(&self, paragraph: &Paragraph) -> bool {
+        self.field_code_display
+            .as_ref()
+            .zip(paragraph.node_id)
+            .is_some_and(|(display, id)| display.contains_key(&id))
+    }
+
     /// The page count a `NUMPAGES` field shows during this pass.
     ///
     /// Word shows a header's or footer's `NUMPAGES` at the final count, which
@@ -61967,13 +62879,10 @@ where
     /// as shown. On the first pass, Word's saved result is a better guess
     /// than the pages laid out so far, except for a PDF export, whose host
     /// passes the count.
-    fn shown_total_page_count(&self, field: &RunField) -> usize {
+    fn shown_total_page_count(&self, run: &Run) -> usize {
         let mut pages = self.resolved_total_page_count();
         if self.settled_page_totals.is_none() && !self.spelling_export_mode {
-            let saved = field
-                .cached_text
-                .as_deref()
-                .and_then(|text| text.trim().parse().ok());
+            let saved = run.saved_result().trim().parse().ok();
             pages = pages.max(saved.unwrap_or(0));
         }
         self.show_page_total(None, pages)
@@ -64424,6 +65333,17 @@ fn page_break_before_requires_advance(enabled: bool, current_y: f64, body_top: f
 
 /// A STYLEREF a header or footer drew: the page (1-based), the story (by
 /// address), the style id and `\l`.
+/// Whether a run is a cross-reference's result. Its `\h` makes it follow
+/// its target when clicked; Word sets it as the text around it, not as a link.
+/// A table of contents' page numbers go with their entry's link.
+fn is_plain_reference(run: &Run) -> bool {
+    match run.field.as_ref().map(|field| field.kind.base_kind()) {
+        Some(RunFieldKind::Ref { .. } | RunFieldKind::NoteRef { .. }) => true,
+        Some(RunFieldKind::PageRef { name, .. }) => !name.starts_with("_Toc"),
+        _ => false,
+    }
+}
+
 type StyleRefShown = (usize, usize, String, bool);
 
 /// What a bounded edit pass drops for the paragraphs after the edited one;
@@ -65384,51 +66304,15 @@ fn hf_story_is_page_independent(elements: &[BodyElement]) -> bool {
     })
 }
 
-/// Most computed values cover a whole field and should appear once across the
-/// result runs of the same source field. Numbered REF values are stored per run,
-/// including cached fragments, so each run paints its own part of the label. A
-/// field Jade does not evaluate, such as INDEX, shows its saved result, whose
-/// pieces are per run too. So are those of any other field that shows `value`,
-/// its saved result, for want of a live one (a date without a clock).
-fn is_duplicate_field_value(
-    runs: &[Run],
-    previous_index: Option<usize>,
-    index: usize,
-    value: &str,
-) -> bool {
-    let Some((previous, previous_has_text)) = previous_index
-        .and_then(|previous| runs.get(previous))
-        .and_then(|run| Some((run.field.as_ref()?, !run.text.is_empty())))
-    else {
-        return false;
-    };
-    runs.get(index)
-        .and_then(|run| run.field.as_ref())
-        .is_some_and(|field| {
-            let saved_piece = field.cached_text.as_deref() == Some(value)
-                && field.resolved_value.as_deref() != Some(value)
-                && !field.kind.is_page_counter();
-            // A result held as text shows there. A run of the field without
-            // any, such as a comment's reference mark, adds nothing.
-            let has_own_value = !previous_has_text
-                && (saved_piece
-                    || matches!(
-                        field.kind.base_kind(),
-                        RunFieldKind::Ref {
-                            numbering: true,
-                            ..
-                        } | RunFieldKind::Unsupported { .. }
-                    ));
-            field.source_field_id.is_some()
-                && !has_own_value
-                && field.kind == previous.kind
-                && field.source_field_id == previous.source_field_id
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field_run(field: &RunField) -> Run {
+        let mut run: Run = serde_json::from_str(r#"{"text":""}"#).unwrap();
+        run.field = Some(field.clone());
+        run
+    }
 
     #[test]
     fn repeated_layout_invalidation_preserves_the_anchor_and_prefix() {
@@ -65468,6 +66352,7 @@ mod tests {
     }
 
     mod cell_break_run_tests;
+    mod cell_decoration_tests;
     mod cell_highlight_tests;
     mod completed_pagination_objects;
     mod decoration_histories;
@@ -67359,7 +68244,7 @@ mod tests {
         renderer.page_width = 600.0;
         renderer.page_height = 800.0;
         renderer.render_full_repaint = false;
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1, 2]));
+        renderer.render_dirty_pages = Some(PageSet::from([1, 2]));
         renderer.visible_page_range = Some(1..=2);
         renderer.current_page_number = 1;
         renderer.band_redraw_plan = Some(BandRedrawPlan {
@@ -67385,6 +68270,36 @@ mod tests {
             "band clip installed on page 1"
         );
         (renderer, pages)
+    }
+
+    /// A canvas skips a glyph whose outline misses the clip bounds, although
+    /// rounding its baseline to a device pixel can move its ink half a pixel
+    /// into the band. The band clip has to look one device pixel larger than
+    /// the rows it clears, or that ink is erased and not drawn again.
+    #[test]
+    fn the_band_clip_bounds_reach_a_pixel_past_the_rows_it_repaints() {
+        use jade_painter::recording::Op;
+        let (_, pages) = renderer_with_band_clip_on_page_one();
+        let ops = pages[0].ops();
+        let clip = ops.iter().position(|op| matches!(op, Op::Clip)).unwrap();
+        let rects: Vec<_> = ops[..clip]
+            .iter()
+            .filter_map(|op| match op {
+                Op::Rect(x, y, width, height) => Some((*x, *y, *width, *height)),
+                _ => None,
+            })
+            .collect();
+        let (wide, small): (Vec<_>, Vec<_>) = rects.iter().partition(|rect| rect.2 > 1.0);
+        let [(0.0, top, 600.0, height)] = wide[..] else {
+            panic!("one full-width band: {rects:?}");
+        };
+        assert!(small.iter().all(|rect| rect.2 <= 1.0 && rect.3 <= 1.0));
+        let bounds = small
+            .iter()
+            .fold((top, top + height), |(first, last), rect| {
+                (first.min(rect.1), last.max(rect.1 + rect.3))
+            });
+        assert_eq!(bounds, (top - 1.0, top + height + 1.0));
     }
 
     /// A keystroke's band clear spans the page width, so it erases its slice
@@ -67419,7 +68334,7 @@ mod tests {
                 ..Default::default()
             });
             renderer.render_full_repaint = false;
-            renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
+            renderer.render_dirty_pages = Some(PageSet::from([1]));
             renderer.visible_page_range = Some(1..=1);
             renderer.current_page_number = 1;
             renderer.band_redraw_plan = Some(BandRedrawPlan {
@@ -67645,7 +68560,7 @@ mod tests {
             )
             .unwrap();
         renderer.set_incremental_dirty_from(0);
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
+        renderer.render_dirty_pages = Some([1].into_iter().collect());
         let plan = || renderer.compute_band_redraw_plan(document, Some(&model), None);
         let original =
             plan().unwrap_or_else(|| panic!("plain line: {:?}", renderer.band_redraw_stats()));
@@ -74834,7 +75749,8 @@ mod tests {
                     .iter()
                     .find(|line| {
                         line.fragments.iter().any(|f| {
-                            f.start == zone.offset && f.end == zone.offset + '\u{fffc}'.len_utf8()
+                            f.start == zone.offset.get()
+                                && f.end == zone.offset.get() + '\u{fffc}'.len_utf8()
                         })
                     })
                     .expect("equation must have a caret fragment");
@@ -75179,9 +76095,9 @@ mod tests {
                 .find(|zone| zone.plan.text.contains(glyph))
                 .unwrap();
             assert!(zone.display);
-            assert_eq!(zone.offset, 0);
+            assert_eq!(zone.offset, LayoutOffset::new(0));
             assert_eq!(
-                renderer.selection.paragraph_text_len(zone.paragraph),
+                renderer.selection.paragraph_end(zone.paragraph).get(),
                 zone.plan.text.len()
             );
             assert!(ops.iter().any(|op| {
@@ -75972,16 +76888,16 @@ mod tests {
         let text = " \u{00a0}\u{3000}\u{00ad}x";
         let line = SelectionLineLayout {
             fragments: Rc::from([SelectionFragmentLayout {
-                start: 0,
-                end: text.len(),
+                start: LayoutOffset::new(0),
+                end: LayoutOffset::new(text.len()),
                 x: 10.0,
                 width: 100.0,
                 glyphs: text
                     .char_indices()
                     .enumerate()
                     .map(|(i, (start, ch))| GlyphBox {
-                        start,
-                        end: start + ch.len_utf8(),
+                        start: LayoutOffset::new(start),
+                        end: LayoutOffset::new(start + ch.len_utf8()),
                         x: i as f64 * 20.0,
                         // NonCanvasHost measures one mark as 10px.
                         width: 14.0,
@@ -76497,15 +77413,15 @@ mod tests {
                     renderer.render(&document, &Options::default()).unwrap();
                     let lines = &renderer.selection.paragraphs()[0].lines;
                     let line = &lines[0];
-                    let mut glyphs =
-                        line.fragments
-                            .iter()
-                            .flat_map(|fragment| {
-                                fragment.glyphs.iter().map(move |glyph| {
-                                    (glyph.start, fragment.x + glyph.x, glyph.width)
-                                })
+                    let mut glyphs = line
+                        .fragments
+                        .iter()
+                        .flat_map(|fragment| {
+                            fragment.glyphs.iter().map(move |glyph| {
+                                (glyph.start.get(), fragment.x + glyph.x, glyph.width)
                             })
-                            .collect::<Vec<_>>();
+                        })
+                        .collect::<Vec<_>>();
                     glyphs.sort_by_key(|glyph| glyph.0);
                     let visible = glyphs
                         .iter()
@@ -78698,36 +79614,30 @@ mod tests {
                     props.caps = (case == 8).then_some(true);
                 }
                 9..=13 => {
-                    run.field = Some(RunField {
-                        kind: match case {
-                            9 | 10 => RunFieldKind::EqDistributed {
-                                text: "Abc Z".into(),
-                                guide: if case == 9 { "longer guide" } else { "\t" }.into(),
-                            },
-                            11 => RunFieldKind::EqEnclosed {
-                                text: "秘".into(),
-                                enclosure: "○".into(),
-                                formats: None,
-                            },
-                            12 => RunFieldKind::EqRuby {
-                                text: "漢字".into(),
-                                guide: "かんじ".into(),
-                                align: Some("center".into()),
-                                size_half_points: Some(12),
-                                raise_points: 12,
-                            },
-                            _ => RunFieldKind::EqEnclosed {
-                                text: "秘".into(),
-                                enclosure: "○".into(),
-                                formats: None,
-                            }
-                            .with_lock(true),
+                    run.field = Some(RunField::new(match case {
+                        9 | 10 => RunFieldKind::EqDistributed {
+                            text: "Abc Z".into(),
+                            guide: if case == 9 { "longer guide" } else { "\t" }.into(),
                         },
-                        word_mac_body_result: None,
-                        cached_text: None,
-                        source_field_id: None,
-                        resolved_value: None,
-                    });
+                        11 => RunFieldKind::EqEnclosed {
+                            text: "秘".into(),
+                            enclosure: "○".into(),
+                            formats: None,
+                        },
+                        12 => RunFieldKind::EqRuby {
+                            text: "漢字".into(),
+                            guide: "かんじ".into(),
+                            align: Some("center".into()),
+                            size_half_points: Some(12),
+                            raise_points: 12,
+                        },
+                        _ => RunFieldKind::EqEnclosed {
+                            text: "秘".into(),
+                            enclosure: "○".into(),
+                            formats: None,
+                        }
+                        .with_lock(true),
+                    }));
                 }
                 _ => {
                     run.properties.as_mut().unwrap().east_asian_layout =
@@ -79661,6 +80571,36 @@ mod tests {
         assert!((body.baseline - guide.baseline - points_to_px(10.0)).abs() < 1e-6);
     }
 
+    /// Word prints no character for an inline shape, whether it is alone in
+    /// its table cell or beside text.
+    #[test]
+    fn a_shape_in_a_table_cell_is_no_glyph_of_the_capture() {
+        let shape = r#"<w:r><w:drawing><wp:inline><wp:extent cx="127000" cy="127000"/><wp:docPr id="1" name="Box"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="127000" cy="127000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+        for (cell, shown) in [
+            (shape.to_string(), ""),
+            (
+                format!("<w:r><w:t>ab</w:t></w:r>{shape}<w:r><w:t>cd</w:t></w:r>"),
+                "abcd",
+            ),
+        ] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:tbl><w:tblGrid><w:gridCol w:w="3600"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr><w:p>{cell}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#
+            );
+            let document = jade_docx_reader::DocumentParser::new()
+                .parse_document_xml(&xml)
+                .unwrap();
+            let (mut renderer, _painter) = recording_renderer();
+            renderer.render(&document, &Options::default()).unwrap();
+            let snapshot = renderer.capture_full_layout_debug().unwrap();
+            let glyphs: String = (snapshot.body_lines.iter())
+                .flat_map(|line| &line.fragments)
+                .flat_map(|fragment| &fragment.glyphs)
+                .map(|glyph| glyph.text.as_str())
+                .collect();
+            assert_eq!(glyphs, shown);
+        }
+    }
+
     #[test]
     fn full_capture_records_painted_tab_leaders_without_changing_source_tabs() {
         use jade_painter::recording::Op;
@@ -79817,7 +80757,7 @@ mod tests {
         let (mut renderer, events) = touch_tracking_renderer();
         renderer.pageless_mode = false;
         renderer.render_full_repaint = false;
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1, 2, 3]));
+        renderer.render_dirty_pages = Some(PageSet::from([1, 2, 3]));
         renderer.visible_page_range = Some(1..=3);
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
@@ -79845,7 +80785,7 @@ mod tests {
 
         // A cache miss promotes the preceding page while walking to the band.
         // TouchTrackingHost rejects any attempt to flush into its painter.
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([2, 3]));
+        renderer.render_dirty_pages = Some(PageSet::from([2, 3]));
         renderer.deferred_cached_draw_page = 1;
         renderer
             .deferred_cached_draw_commands
@@ -81304,7 +82244,7 @@ mod tests {
         let reference = |first_byte: usize, count: usize| {
             let mut renderer = test_renderer();
             let mut line = sample_line();
-            Rc::make_mut(&mut line.fragments)[0].start = first_byte;
+            Rc::make_mut(&mut line.fragments)[0].start = LayoutOffset::new(first_byte);
             let text = format!("{PAGE_BREAK_CHAR}{PAGE_BREAK_CHAR}abc");
             renderer.selection.ensure_paragraph(0);
             renderer.selection.append_paragraph_text(0, &text);
@@ -81537,16 +82477,16 @@ mod tests {
     pub fn sample_line() -> SelectionLineLayout {
         let glyphs: Vec<GlyphBox> = (0..5)
             .map(|i| GlyphBox {
-                start: i,
-                end: i + 1,
+                start: LayoutOffset::new(i),
+                end: LayoutOffset::new(i + 1),
                 x: i as f64 * 10.0,
                 width: 10.0,
             })
             .collect();
         let fragment = SelectionFragmentLayout {
             baseline_shift_px: 0.0,
-            start: 0,
-            end: 5,
+            start: LayoutOffset::new(0),
+            end: LayoutOffset::new(5),
             x: 10.0,
             width: 50.0,
             glyphs: glyphs.into(),
@@ -81607,15 +82547,9 @@ mod tests {
                 matches!(kind, RunFieldKind::Formatted { .. }),
                 "{instruction}"
             );
-            let field = RunField {
-                word_mac_body_result: None,
-                kind,
-                source_field_id: None,
-                cached_text: Some("stale".to_string()),
-                resolved_value: None,
-            };
+            let field = RunField::new(kind).with_saved_aside(Some("stale".to_string()));
             assert_eq!(
-                renderer.resolve_run_field(&field).as_deref(),
+                renderer.resolve_run_field(&field_run(&field)).as_deref(),
                 Some(expected),
                 "{instruction}"
             );
@@ -81637,34 +82571,30 @@ mod tests {
             (RunFieldKind::NumPages, "2"),
             (RunFieldKind::SectionPages, ""),
         ] {
-            let field = RunField {
-                word_mac_body_result: None,
-                kind: kind.with_lock(true),
-                source_field_id: None,
-                cached_text: Some(saved.to_string()),
-                resolved_value: Some("stale live".to_string()),
-            };
-            assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some(saved));
+            let field = RunField::new(kind.with_lock(true))
+                .with_saved_aside(Some(saved.to_string()))
+                .with_resolved_value(Some("stale live".to_string()));
+            assert_eq!(
+                renderer.resolve_run_field(&field_run(&field)).as_deref(),
+                Some(saved)
+            );
         }
-        let empty = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::NumPages.with_lock(true),
-            source_field_id: None,
-            cached_text: None,
-            resolved_value: None,
-        };
-        assert_eq!(renderer.resolve_run_field(&empty).as_deref(), Some(""));
-        let hidden = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::NonDisplay {
+        let empty = RunField::new(RunFieldKind::NumPages.with_lock(true));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&empty)).as_deref(),
+            Some("")
+        );
+        let hidden = RunField::new(
+            RunFieldKind::NonDisplay {
                 instruction: "PRIVATE".into(),
             }
             .with_lock(true),
-            source_field_id: None,
-            cached_text: Some("opaque".into()),
-            resolved_value: None,
-        };
-        assert_eq!(renderer.resolve_run_field(&hidden).as_deref(), Some(""));
+        )
+        .with_saved_aside(Some("opaque".into()));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&hidden)).as_deref(),
+            Some("")
+        );
     }
 
     #[test]
@@ -81691,19 +82621,18 @@ mod tests {
     #[test]
     fn noteref_uses_layout_note_ordinals_and_retains_relative_position_cache() {
         let mut renderer = test_renderer();
-        let mut field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::NoteRef {
-                name: "note".into(),
-                hyperlink: true,
-                formatted: false,
-                relative_position: false,
-            },
-            cached_text: Some("cached".into()),
-            source_field_id: None,
-            resolved_value: Some("model".into()),
-        };
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("model"));
+        let mut field = RunField::new(RunFieldKind::NoteRef {
+            name: "note".into(),
+            hyperlink: true,
+            formatted: false,
+            relative_position: false,
+        })
+        .with_saved_aside(Some("cached".into()))
+        .with_resolved_value(Some("model".into()));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("model")
+        );
         renderer.set_bookmark_note_targets(
             [("note".into(), (true, "42".into()))].into_iter().collect(),
         );
@@ -81711,7 +82640,10 @@ mod tests {
         renderer.footnote_section_map.insert("42".into(), 0);
         renderer.footnote_number_format = Some("upperroman".into());
         renderer.footnote_number_start = Some(8);
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("IX"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("IX")
+        );
         // Conversion keeps the bookmark while moving the marker into the other story.
         renderer.set_bookmark_note_targets(
             [("note".into(), (false, "7".into()))].into_iter().collect(),
@@ -81720,7 +82652,10 @@ mod tests {
         renderer.endnote_section_map.insert("7".into(), 0);
         renderer.endnote_number_format = Some("lowerletter".into());
         renderer.endnote_number_start = Some(3);
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("c"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("c")
+        );
         if let RunFieldKind::NoteRef {
             relative_position, ..
         } = &mut field.kind
@@ -81728,7 +82663,7 @@ mod tests {
             *relative_position = true;
         }
         assert_eq!(
-            renderer.resolve_run_field(&field).as_deref(),
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
             Some("cached")
         );
     }
@@ -81744,20 +82679,18 @@ mod tests {
         let mut renderer = test_renderer();
         renderer.set_bookmark_paragraphs([("_Ref42".to_string(), 3usize)].into_iter().collect());
 
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::PageRef {
-                name: "_Ref42".to_string(),
-                hyperlink: false,
-                relative_position: false,
-            },
-            cached_text: Some("9".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::PageRef {
+            name: "_Ref42".to_string(),
+            hyperlink: false,
+            relative_position: false,
+        })
+        .with_saved_aside(Some("9".to_string()));
 
         // Before the target paragraph is laid out, fall back to the cached text.
-        assert_eq!(renderer.resolve_run_field(&field), Some("9".to_string()));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)),
+            Some("9".to_string())
+        );
 
         // Seed a layout entry placing paragraph 3 on page index 4 (0-based) =>
         // cached_paragraph_start_page returns 5.
@@ -81777,7 +82710,10 @@ mod tests {
                 20.0,
             ),
         );
-        assert_eq!(renderer.resolve_run_field(&field), Some("5".to_string()));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)),
+            Some("5".to_string())
+        );
 
         // Word for Mac keeps the saved result, and has none to keep for a
         // field that was never updated.
@@ -81796,18 +82732,16 @@ mod tests {
         assert_eq!(unsaved, Some("5".to_string()));
 
         // An unknown bookmark still falls back to the cached result.
-        let unknown = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::PageRef {
-                name: "missing".to_string(),
-                hyperlink: false,
-                relative_position: false,
-            },
-            cached_text: Some("12".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
-        assert_eq!(renderer.resolve_run_field(&unknown), Some("12".to_string()));
+        let unknown = RunField::new(RunFieldKind::PageRef {
+            name: "missing".to_string(),
+            hyperlink: false,
+            relative_position: false,
+        })
+        .with_saved_aside(Some("12".to_string()));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&unknown)),
+            Some("12".to_string())
+        );
     }
 
     /// `format_word_date` token replacement covers the common Word date/time
@@ -81864,50 +82798,33 @@ mod tests {
             weekday: 6,
         }));
 
-        let date_field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Date {
-                format: Some("yyyy/MM/dd".to_string()),
-            },
-            cached_text: Some("stale".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let date_field = RunField::new(RunFieldKind::Date {
+            format: Some("yyyy/MM/dd".to_string()),
+        })
+        .with_saved_aside(Some("stale".to_string()));
         assert_eq!(
-            renderer.resolve_run_field(&date_field),
+            renderer.resolve_run_field(&field_run(&date_field)),
             Some("2026/05/30".to_string())
         );
 
         // No picture => default date format.
-        let default_date = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Date { format: None },
-            cached_text: None,
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let default_date = RunField::new(RunFieldKind::Date { format: None });
         assert_eq!(
-            renderer.resolve_run_field(&default_date),
+            renderer.resolve_run_field(&field_run(&default_date)),
             Some("2026/05/30".to_string())
         );
 
         // TIME default picture is a 12-hour clock with meridiem.
-        let time_field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Time { format: None },
-            cached_text: None,
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let time_field = RunField::new(RunFieldKind::Time { format: None });
         assert_eq!(
-            renderer.resolve_run_field(&time_field),
+            renderer.resolve_run_field(&field_run(&time_field)),
             Some("9:05 AM".to_string())
         );
 
         // Without a clock snapshot, fall back to the cached result text.
         renderer.set_current_datetime(None);
         assert_eq!(
-            renderer.resolve_run_field(&date_field),
+            renderer.resolve_run_field(&field_run(&date_field)),
             Some("stale".to_string())
         );
     }
@@ -83033,60 +83950,47 @@ mod tests {
         let renderer = test_renderer();
 
         // REF resolved to its bookmark text.
-        let ref_field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Ref {
-                name: "greeting".to_string(),
-                case_format: None,
-                numbering: false,
-                hyperlink: false,
-            },
-            cached_text: Some("old".to_string()),
-            source_field_id: None,
-            resolved_value: Some("World".to_string()),
-        };
+        let ref_field = RunField::new(RunFieldKind::Ref {
+            name: "greeting".to_string(),
+            case_format: None,
+            numbering: false,
+            hyperlink: false,
+        })
+        .with_saved_aside(Some("old".to_string()))
+        .with_resolved_value(Some("World".to_string()));
         assert_eq!(
-            renderer.resolve_run_field(&ref_field),
+            renderer.resolve_run_field(&field_run(&ref_field)),
             Some("World".to_string())
         );
 
         // Unresolved REF falls back to the cached result.
-        let unresolved_ref = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Ref {
-                name: "missing".to_string(),
-                case_format: None,
-                numbering: false,
-                hyperlink: false,
-            },
-            cached_text: Some("cached".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let unresolved_ref = RunField::new(RunFieldKind::Ref {
+            name: "missing".to_string(),
+            case_format: None,
+            numbering: false,
+            hyperlink: false,
+        })
+        .with_saved_aside(Some("cached".to_string()));
         assert_eq!(
-            renderer.resolve_run_field(&unresolved_ref),
+            renderer.resolve_run_field(&field_run(&unresolved_ref)),
             Some("cached".to_string())
         );
 
         // SEQ renders its assigned number.
-        let seq_field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Seq {
-                identifier: "Figure".to_string(),
-                restart_at: None,
-                repeat_previous: false,
-                hide_result: false,
-                restart_after_heading: None,
-                bookmark: None,
-                number_format: None,
-                case_format: None,
-            },
-            cached_text: Some("9".to_string()),
-            source_field_id: None,
-            resolved_value: Some("3".to_string()),
-        };
+        let seq_field = RunField::new(RunFieldKind::Seq {
+            identifier: "Figure".to_string(),
+            restart_at: None,
+            repeat_previous: false,
+            hide_result: false,
+            restart_after_heading: None,
+            bookmark: None,
+            number_format: None,
+            case_format: None,
+        })
+        .with_saved_aside(Some("9".to_string()))
+        .with_resolved_value(Some("3".to_string()));
         assert_eq!(
-            renderer.resolve_run_field(&seq_field),
+            renderer.resolve_run_field(&field_run(&seq_field)),
             Some("3".to_string())
         );
     }
@@ -83094,43 +83998,37 @@ mod tests {
     #[test]
     fn resolve_run_field_if_and_compare_prefer_recomputed_values() {
         let renderer = test_renderer();
-        let if_field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::If {
-                left: "OrderTotal".to_string(),
-                left_is_quoted: false,
-                operator: crate::document::FieldComparisonOperator::GreaterOrEqual,
-                right: "100".to_string(),
-                right_is_quoted: false,
-                true_text: "Approved".to_string(),
-                false_text: Some("Denied".to_string()),
-            },
-            cached_text: Some("Stale IF result".to_string()),
-            source_field_id: None,
-            resolved_value: Some("Approved".to_string()),
-        };
-        let compare_field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Compare {
-                left: "Tokyo Branch".to_string(),
-                left_is_quoted: true,
-                operator: crate::document::FieldComparisonOperator::Equal,
-                right: "Tokyo*".to_string(),
-                right_is_quoted: true,
-            },
-            cached_text: Some("0".to_string()),
-            source_field_id: None,
-            resolved_value: Some("1".to_string()),
-        };
+        let if_field = RunField::new(RunFieldKind::If {
+            left: "OrderTotal".to_string(),
+            left_is_quoted: false,
+            operator: crate::document::FieldComparisonOperator::GreaterOrEqual,
+            right: "100".to_string(),
+            right_is_quoted: false,
+            true_text: "Approved".to_string(),
+            false_text: Some("Denied".to_string()),
+        })
+        .with_saved_aside(Some("Stale IF result".to_string()))
+        .with_resolved_value(Some("Approved".to_string()));
+        let compare_field = RunField::new(RunFieldKind::Compare {
+            left: "Tokyo Branch".to_string(),
+            left_is_quoted: true,
+            operator: crate::document::FieldComparisonOperator::Equal,
+            right: "Tokyo*".to_string(),
+            right_is_quoted: true,
+        })
+        .with_saved_aside(Some("0".to_string()))
+        .with_resolved_value(Some("1".to_string()));
 
         // The parser's structural pass already evaluated these instructions;
         // the Canvas path must not resurrect Word's deliberately stale cache.
         assert_eq!(
-            renderer.resolve_run_field(&if_field).as_deref(),
+            renderer.resolve_run_field(&field_run(&if_field)).as_deref(),
             Some("Approved")
         );
         assert_eq!(
-            renderer.resolve_run_field(&compare_field).as_deref(),
+            renderer
+                .resolve_run_field(&field_run(&compare_field))
+                .as_deref(),
             Some("1")
         );
     }
@@ -83141,16 +84039,14 @@ mod tests {
         let mut prefix = build_run(None);
         prefix.text = "Textbox channel: ".to_string();
         let mut variable = build_run(None);
-        variable.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::DocumentVariable {
+        variable.field = Some(
+            RunField::new(RunFieldKind::DocumentVariable {
                 name: "Release Channel".to_string(),
                 case_format: None,
-            },
-            cached_text: Some("Stale Textbox Channel".to_string()),
-            source_field_id: None,
-            resolved_value: Some("Beta & Preview".to_string()),
-        });
+            })
+            .with_saved_aside(Some("Stale Textbox Channel".to_string()))
+            .with_resolved_value(Some("Beta & Preview".to_string())),
+        );
         let paragraph = Paragraph {
             runs: vec![prefix, variable],
             properties: None,
@@ -83171,9 +84067,19 @@ mod tests {
         painted_document_text_with_options(document, &Options::default())
     }
 
+    /// The text as printed, which is where Word updates references.
+    fn printed_document_text(document: &Document) -> String {
+        document_text(document, &Options::default(), true)
+    }
+
     fn painted_document_text_with_options(document: &Document, options: &Options) -> String {
+        document_text(document, options, false)
+    }
+
+    fn document_text(document: &Document, options: &Options, printing: bool) -> String {
         use jade_painter::recording::Op;
         let (mut renderer, painter) = recording_renderer();
+        renderer.set_spelling_export_mode(printing);
         renderer.set_current_datetime(Some(FieldDateTime {
             year: 2026,
             month: 5,
@@ -83318,6 +84224,9 @@ mod tests {
             let saved_result =
                 format!("{saved_result} (deferred XML: {deferred_xml}, simple: {simple})");
             let (mut renderer, painter) = recording_renderer();
+            renderer.share_layout_with(&model);
+            // Printing updates the reference; the screen shows it as saved.
+            renderer.set_spelling_export_mode(true);
             renderer
                 .render(model.document.as_ref().unwrap(), &Options::default())
                 .unwrap();
@@ -83351,7 +84260,12 @@ mod tests {
                 .unwrap();
             assert_eq!(text, format!("See {label}end"));
 
-            let link_start = "See ".len() + label.len();
+            // In the document's offsets, whatever length the page shows.
+            let link_start = (model.rendered_paragraph_text(0).find("end")).expect("the link");
+            let x = |offset| {
+                let caret = renderer.caret_metrics_at(TextPosition::new(0, offset));
+                caret.expect("caret").x
+            };
             let links = renderer.derive_hyperlink_regions_from_document(&model);
             assert!(
                 links.iter().any(|link| {
@@ -83359,6 +84273,7 @@ mod tests {
                         && link.anchor.as_deref() == Some("_Ref1")
                         && link.start == link_start
                         && link.end == link_start + "end".len()
+                        && (link.x - x(link.start)).abs() < 0.01
                 }),
                 "saved {saved_result}: link after the complete field"
             );
@@ -83394,7 +84309,7 @@ mod tests {
                         .len(),
                     repeats
                 );
-                assert!(painted_document_text(model.document.as_ref().unwrap())
+                assert!(printed_document_text(model.document.as_ref().unwrap())
                     .contains(&format!("See {label}end")));
             }
         }
@@ -83413,7 +84328,7 @@ mod tests {
                 }
             })
             .expect("load scroll-offset fixture");
-            let painted = painted_document_text(model.document.as_ref().unwrap());
+            let painted = printed_document_text(model.document.as_ref().unwrap());
             assert!(
                 painted.contains("第４５条第２項に定める懲戒解雇"),
                 "deferred XML: {deferred_xml}"
@@ -83496,15 +84411,14 @@ mod tests {
     fn text_typed_in_an_inserted_fields_result_shows() {
         let (renderer, _) = recording_renderer();
         let mut run = build_run(None);
-        run.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Unsupported {
-                instruction: "CITATION Abe".into(),
-            },
-            cached_text: Some("(Abe)".into()),
-            source_field_id: None,
-            resolved_value: Some("(Abe)".into()),
-        });
+        let citation = RunFieldKind::Unsupported {
+            instruction: "CITATION Abe".into(),
+        };
+        run.field = Some(
+            RunField::new(citation)
+                .with_saved_aside("(Abe)".to_string())
+                .with_resolved_value("(Abe)".to_string()),
+        );
         // Read from a file: the result is in the field only.
         run.text.clear();
         assert_eq!(renderer.resolve_run(&run).as_deref(), Some("(Abe)"));
@@ -83623,81 +84537,59 @@ mod tests {
     #[test]
     fn resolve_run_field_mergefield_does_not_duplicate_editable_result_text() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::MergeField {
-                name: "Customer Name".to_string(),
-            },
-            // Be defensive about models produced before MERGEFIELD adopted the
-            // editable-run contract: even a legacy cache must not be appended
-            // beside the same result already held in `Run::text`.
-            cached_text: Some("Ada Lovelace".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::MergeField {
+            name: "Customer Name".to_string(),
+        })
+        .with_saved_aside(Some("Ada Lovelace".to_string()));
 
-        assert_eq!(renderer.resolve_run_field(&field), None);
+        assert_eq!(renderer.resolve_run_field(&field_run(&field)), None);
     }
 
     #[test]
     fn resolve_run_field_fillin_does_not_duplicate_editable_response() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::FillIn {
-                prompt: Some("Enter client name:".to_string()),
-                default: Some("Anonymous User".to_string()),
-                ask_once: true,
-            },
-            cached_text: Some("Ada Lovelace".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::FillIn {
+            prompt: Some("Enter client name:".to_string()),
+            default: Some("Anonymous User".to_string()),
+            ask_once: true,
+        })
+        .with_saved_aside(Some("Ada Lovelace".to_string()));
 
         // Passive rendering shows `Run::text`; it must not open a prompt or
         // append a legacy cached answer beside the editable response.
-        assert_eq!(renderer.resolve_run_field(&field), None);
+        assert_eq!(renderer.resolve_run_field(&field_run(&field)), None);
     }
 
     #[test]
     fn resolve_run_field_ask_never_displays_saved_response_at_field_position() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Ask {
-                bookmark: "ClientName".to_string(),
-                prompt: Some("Enter client name:".to_string()),
-                default: None,
-                ask_once: false,
-            },
-            cached_text: Some("Ada Lovelace".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::Ask {
+            bookmark: "ClientName".to_string(),
+            prompt: Some("Enter client name:".to_string()),
+            default: None,
+            ask_once: false,
+        })
+        .with_saved_aside(Some("Ada Lovelace".to_string()));
 
         // The response belongs to the named bookmark. Only a REF should draw
         // it; the common cached-result fallback must be bypassed for ASK.
-        assert_eq!(renderer.resolve_run_field(&field), None);
+        assert_eq!(renderer.resolve_run_field(&field_run(&field)), None);
     }
 
     #[test]
     fn resolve_run_field_quote_prefers_instruction_literal_over_saved_result() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Quote {
-                text: "Current contractual term".to_string(),
-                case_format: None,
-            },
-            cached_text: Some("Stale term".to_string()),
-            source_field_id: None,
-            resolved_value: Some("Current contractual term".to_string()),
-        };
+        let field = RunField::new(RunFieldKind::Quote {
+            text: "Current contractual term".to_string(),
+            case_format: None,
+        })
+        .with_saved_aside(Some("Stale term".to_string()))
+        .with_resolved_value(Some("Current contractual term".to_string()));
 
         // A QUOTE instruction can be edited without refreshing fields before
         // save. Draw the structurally resolved literal, not Word's old cache.
         assert_eq!(
-            renderer.resolve_run_field(&field).as_deref(),
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
             Some("Current contractual term")
         );
     }
@@ -83705,42 +84597,36 @@ mod tests {
     #[test]
     fn resolve_run_field_symbol_prefers_valid_character_over_saved_result() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Symbol {
-                code_point: 0x20ac,
-                character_set: crate::document::SymbolCharacterSet::Unicode,
-                font: Some("Segoe UI Symbol".to_string()),
-                font_size_points: Some(14),
-                preserve_line_height: false,
-            },
-            cached_text: Some("?".to_string()),
-            source_field_id: None,
-            resolved_value: Some("€".to_string()),
-        };
+        let field = RunField::new(RunFieldKind::Symbol {
+            code_point: 0x20ac,
+            character_set: crate::document::SymbolCharacterSet::Unicode,
+            font: Some("Segoe UI Symbol".to_string()),
+            font_size_points: Some(14),
+            preserve_line_height: false,
+        })
+        .with_saved_aside(Some("?".to_string()))
+        .with_resolved_value(Some("€".to_string()));
 
         // Body rendering must follow the semantic character operand, not a
         // stale result saved before the SYMBOL instruction was edited.
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("€"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("€")
+        );
     }
 
     #[test]
     fn resolve_run_field_set_never_displays_saved_assignment() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Set {
-                bookmark: "ClientName".to_string(),
-                value: "Ada Lovelace".to_string(),
-            },
-            cached_text: Some("Leaked assignment".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::Set {
+            bookmark: "ClientName".to_string(),
+            value: "Ada Lovelace".to_string(),
+        })
+        .with_saved_aside(Some("Leaked assignment".to_string()));
 
         // SET mutates the bookmark environment. Its cache is structural state,
         // not visible content, so bypass the common cached-result fallback.
-        assert_eq!(renderer.resolve_run_field(&field), None);
+        assert_eq!(renderer.resolve_run_field(&field_run(&field)), None);
     }
 
     #[test]
@@ -83769,28 +84655,22 @@ mod tests {
             ..Default::default()
         }));
         run.text = "印".into();
-        run.field = Some(RunField {
-            kind: RunFieldKind::EqEnclosed {
-                text: "印".into(),
-                enclosure: "○".into(),
-                formats: Some(Box::new(EqEnclosedFormats {
-                    text_first: false,
-                    text: EqArgumentFormat {
-                        size: Some(21),
-                        ..Default::default()
-                    },
-                    enclosure: EqArgumentFormat {
-                        size: Some(31),
-                        position: Some(-4),
-                        ..Default::default()
-                    },
-                })),
-            },
-            word_mac_body_result: None,
-            cached_text: None,
-            source_field_id: None,
-            resolved_value: None,
-        });
+        run.field = Some(RunField::new(RunFieldKind::EqEnclosed {
+            text: "印".into(),
+            enclosure: "○".into(),
+            formats: Some(Box::new(EqEnclosedFormats {
+                text_first: false,
+                text: EqArgumentFormat {
+                    size: Some(21),
+                    ..Default::default()
+                },
+                enclosure: EqArgumentFormat {
+                    size: Some(31),
+                    position: Some(-4),
+                    ..Default::default()
+                },
+            })),
+        }));
         para.runs = vec![run];
         renderer
             .render(
@@ -83820,38 +84700,31 @@ mod tests {
     #[test]
     fn resolve_run_field_eq_distributed_uses_instruction_text() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::EqDistributed {
-                text: "契約".to_string(),
-                guide: "　　".to_string(),
-            },
-            cached_text: Some("stale".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::EqDistributed {
+            text: "契約".to_string(),
+            guide: "　　".to_string(),
+        })
+        .with_saved_aside(Some("stale".to_string()));
 
-        assert_eq!(renderer.resolve_run_field(&field), Some("契約".to_string()));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)),
+            Some("契約".to_string())
+        );
     }
 
     #[test]
     fn resolve_run_field_unsupported_uses_word_cached_result() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Unsupported {
-                instruction: "INCLUDETEXT \"appendix.docx\"".to_string(),
-            },
-            cached_text: Some("Saved appendix text".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::Unsupported {
+            instruction: "INCLUDETEXT \"appendix.docx\"".to_string(),
+        })
+        .with_saved_aside(Some("Saved appendix text".to_string()));
 
         // An evaluator that guesses at an external dependency can replace
         // valid Word content with a plausible but incorrect value. Until Jade
         // supports this instruction, the cached result is authoritative.
         assert_eq!(
-            renderer.resolve_run_field(&field).as_deref(),
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
             Some("Saved appendix text")
         );
     }
@@ -83859,20 +84732,15 @@ mod tests {
     #[test]
     fn resolve_run_field_non_display_never_exposes_cached_storage() {
         let renderer = test_renderer();
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::NonDisplay {
-                instruction: "PRIVATE vendor-payload".to_string(),
-            },
-            cached_text: Some("Leaked private cache".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field = RunField::new(RunFieldKind::NonDisplay {
+            instruction: "PRIVATE vendor-payload".to_string(),
+        })
+        .with_saved_aside(Some("Leaked private cache".to_string()));
 
         // PRIVATE data belongs to the field container rather than the
         // visible document. Bypass the common cache fallback just like SET and
         // ASK, while retaining the cache in the model for round-trip fidelity.
-        assert_eq!(renderer.resolve_run_field(&field), None);
+        assert_eq!(renderer.resolve_run_field(&field_run(&field)), None);
     }
 
     #[test]
@@ -84468,7 +85336,11 @@ mod tests {
             let objects = renderer.object_debug_regions.borrow();
             assert_eq!(objects.len(), 2);
             let line = &renderer.selection.paragraphs()[0].lines[0];
-            let picture_fragments: Vec<_> = line.fragments.iter().filter(|f| f.start > 0).collect();
+            let picture_fragments: Vec<_> = line
+                .fragments
+                .iter()
+                .filter(|f| f.start > LayoutOffset::new(0))
+                .collect();
             assert_eq!(picture_fragments.len(), 2);
             for (object, fragment) in objects.iter().zip(picture_fragments) {
                 assert!(
@@ -84742,7 +85614,11 @@ mod tests {
                     assert_eq!(line.fragments.len(), 4);
                     assert!((line.top - 50.0).abs() < 1e-6);
                     for (offset, y) in [(0, positions[0]), (1, positions[1]), (6, positions[2])] {
-                        let fragment = line.fragments.iter().find(|f| f.start == offset).unwrap();
+                        let fragment = line
+                            .fragments
+                            .iter()
+                            .find(|f| f.start == LayoutOffset::new(offset))
+                            .unwrap();
                         assert!((line.baseline + fragment.baseline_shift_px - y).abs() < 1e-6);
                     }
                 } else {
@@ -84844,7 +85720,11 @@ mod tests {
                     let line = &renderer.selection.paragraphs()[0].lines[0];
                     assert_eq!(line.fragments.len(), 3, "same-box bb must remain together");
                     for (offset, y) in [(0, latin_y), (1, japanese_y), (4, latin_y)] {
-                        let fragment = line.fragments.iter().find(|f| f.start == offset).unwrap();
+                        let fragment = line
+                            .fragments
+                            .iter()
+                            .find(|f| f.start == LayoutOffset::new(offset))
+                            .unwrap();
                         assert!(
                             (line.baseline + fragment.baseline_shift_px - y).abs() < 1e-6,
                             "selection {alignment} offset {offset}"
@@ -84961,7 +85841,7 @@ mod tests {
                     let fragment = line
                         .fragments
                         .iter()
-                        .find(|fragment| fragment.start == offset)
+                        .find(|fragment| fragment.start == LayoutOffset::new(offset))
                         .unwrap();
                     assert!(
                         (line.baseline + fragment.baseline_shift_px - y_for(text)).abs() < 1e-6,
@@ -85796,6 +86676,7 @@ mod tests {
             .render_prepared_note_paragraph(
                 &element,
                 Some(1),
+                None,
                 &Options::default(),
                 None,
                 &mut NumberingCounter::default(),
@@ -87587,7 +88468,7 @@ mod tests {
                     + fragment
                         .glyphs
                         .iter()
-                        .find(|glyph| glyph.start == 5)
+                        .find(|glyph| glyph.start == LayoutOffset::new(5))
                         .unwrap()
                         .x;
                 let ops = painter.ops();
@@ -87666,7 +88547,8 @@ mod tests {
                     .iter()
                     .filter(|line| {
                         let fragment = &line.fragments[0];
-                        fragment.start >= 5 && fragment.end <= 11
+                        fragment.start >= LayoutOffset::new(5)
+                            && fragment.end <= LayoutOffset::new(11)
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(origins.len(), decorated.len());
@@ -87690,7 +88572,7 @@ mod tests {
                 let prefix_advance: f64 = paragraph
                     .lines
                     .iter()
-                    .filter(|line| line.fragments[0].end <= 5)
+                    .filter(|line| line.fragments[0].end <= LayoutOffset::new(5))
                     .map(|line| line.fragments[0].width)
                     .sum();
                 let ops = painter.ops();
@@ -87854,7 +88736,7 @@ mod tests {
                     .lines
                     .iter()
                     .flat_map(|line| line.fragments.iter())
-                    .filter(|fragment| fragment.start == 0)
+                    .filter(|fragment| fragment.start == LayoutOffset::new(0))
                     .count(),
                 1,
                 "repeat must not append selectable lines"
@@ -88126,7 +89008,7 @@ mod tests {
             let mark = line
                 .fragments
                 .iter()
-                .find(|fragment| fragment.start == 2)
+                .find(|fragment| fragment.start == LayoutOffset::new(2))
                 .unwrap();
             assert!(
                 (mark.baseline_shift_px - expected_shift).abs() < 1e-6,
@@ -90795,13 +91677,7 @@ mod tests {
     fn windows_header_spaces_follow_visible_page_counters_only() {
         let counter = |kind| {
             let mut run = note_test_run("", None);
-            run.field = Some(RunField {
-                word_mac_body_result: None,
-                kind,
-                source_field_id: None,
-                cached_text: None,
-                resolved_value: None,
-            });
+            run.field = Some(RunField::new(kind));
             run
         };
         let runs = [
@@ -90856,13 +91732,7 @@ mod tests {
                 .as_paragraph_mut()
                 .unwrap();
             let mut page = note_test_run("", None);
-            page.field = Some(RunField {
-                word_mac_body_result: None,
-                kind: RunFieldKind::PageNumber,
-                source_field_id: None,
-                cached_text: None,
-                resolved_value: None,
-            });
+            page.field = Some(RunField::new(RunFieldKind::PageNumber));
             paragraph.runs = vec![
                 note_test_run(" A - ", None),
                 page,
@@ -91587,7 +92457,7 @@ mod tests {
             },
         );
         renderer.prefer_dirty_page_seek_once();
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([6]));
+        renderer.render_dirty_pages = Some(PageSet::from([6]));
         renderer.forced_dirty_from = Some(51);
         assert_eq!(
             renderer
@@ -91619,7 +92489,7 @@ mod tests {
             5
         );
         renderer.forced_dirty_from = Some(51);
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([5, 6]));
+        renderer.render_dirty_pages = Some(PageSet::from([5, 6]));
         assert_eq!(
             renderer
                 .try_prepare_visible_window_page_seek(&options)
@@ -92481,8 +93351,9 @@ mod tests {
     {
         let mut renderer = test_renderer();
         renderer.pageless_mode = false;
-        // The laid-out pages' owners, which a resumed walk keeps.
+        // The laid-out pages' owners and paragraphs, which a resumed walk keeps.
         renderer.page_section_indices = vec![0; 60];
+        renderer.selection.ensure_paragraph(600);
         // Pages 1..=40 were laid out under limit 40; page 41 is where the next
         // chunk (limit 42) starts. Snapshots exist for pages 2, 30 and 41, plus a
         // later one (50, stale from a shrunk limit) that must not be chosen, and
@@ -92547,8 +93418,9 @@ mod tests {
     fn prepare_layout_extension_seek_consumes_spanning_snapshot_when_it_resumes_nearer() {
         let mut renderer = test_renderer();
         renderer.pageless_mode = false;
-        // The laid-out pages' owners, which a resumed walk keeps.
+        // The laid-out pages' owners and paragraphs, which a resumed walk keeps.
         renderer.page_section_indices = vec![0; 60];
+        renderer.selection.ensure_paragraph(600);
         assert!(renderer.span_seek_enabled());
         // Page-top snapshot far back (page 30) and a spanning snapshot keyed at
         // page 41 whose paragraph starts on page 40: the spanning one resumes
@@ -92894,8 +93766,9 @@ mod tests {
     fn prepare_layout_extension_seek_snapshots_carry_the_table_counter() {
         let mut renderer = test_renderer();
         renderer.pageless_mode = false;
-        // The laid-out pages' owners, which a resumed walk keeps.
+        // The laid-out pages' owners and paragraphs, which a resumed walk keeps.
         renderer.page_section_indices = vec![0; 60];
+        renderer.selection.ensure_paragraph(600);
         let mut snapshot = page_top_snapshot(&renderer, 41);
         snapshot.table_counter = 3;
         renderer
@@ -92918,8 +93791,9 @@ mod tests {
     fn prepare_layout_extension_seek_falls_back_when_not_an_extension_or_no_valid_snapshot() {
         let mut renderer = test_renderer();
         renderer.pageless_mode = false;
-        // The laid-out pages' owners, which a resumed walk keeps.
+        // The laid-out pages' owners and paragraphs, which a resumed walk keeps.
         renderer.page_section_indices = vec![0; 60];
+        renderer.selection.ensure_paragraph(600);
         renderer
             .page_start_seek_cache_by_page
             .borrow_mut()
@@ -94349,7 +95223,7 @@ mod tests {
         let offsets: Vec<_> = renderer.selection.paragraphs()[0]
             .lines
             .iter()
-            .flat_map(|line| line.fragments.iter().map(|fragment| fragment.start))
+            .flat_map(|line| line.fragments.iter().map(|fragment| fragment.start.get()))
             .collect();
         assert_eq!(
             offsets,
@@ -95569,6 +96443,7 @@ mod tests {
             start_numbering_state: None,
             commands: Vec::new().into(),
             selection_text: "p9".to_string(),
+            selection_hidden: Vec::new(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
             numbering_region: None,
@@ -96101,7 +96976,7 @@ mod tests {
 
         // Pretend we're in a partial repaint pass with a dirty page set.
         renderer.render_full_repaint = false;
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1, 2]));
+        renderer.render_dirty_pages = Some(PageSet::from([1, 2]));
 
         // Limit drawing to only page 2 (1-indexed).
         renderer.visible_page_range = Some(2..=2);
@@ -96117,7 +96992,7 @@ mod tests {
             .expect("promote page 1");
         assert_eq!(
             renderer.render_dirty_pages.as_ref().unwrap(),
-            &std::collections::BTreeSet::from([1, 2])
+            &PageSet::from([1, 2])
         );
 
         // Promotion of a visible page should remain effective (no-op here since it's already dirty).
@@ -96126,7 +97001,7 @@ mod tests {
             .expect("promote page 2");
         assert_eq!(
             renderer.render_dirty_pages.as_ref().unwrap(),
-            &std::collections::BTreeSet::from([1, 2])
+            &PageSet::from([1, 2])
         );
     }
 
@@ -96244,7 +97119,7 @@ mod tests {
         // A partial repaint with only page 1 dirty and pages 1-2 visible: the
         // walk reaches page 2 through the no-touch advance.
         renderer.render_full_repaint = false;
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
+        renderer.render_dirty_pages = Some(PageSet::from([1]));
         renderer.visible_page_range = Some(1..=2);
         renderer.current_page_number = 1;
         (renderer, events)
@@ -96326,7 +97201,7 @@ mod tests {
         // A replayed (cached) paragraph never paints, so its page break keeps
         // the no-touch advance.
         renderer.drawing_uncached_paragraph = false;
-        renderer.render_dirty_pages = Some(std::collections::BTreeSet::from([1]));
+        renderer.render_dirty_pages = Some(PageSet::from([1]));
         renderer
             .begin_next_page_backing(2, None)
             .expect("advance to page 2");
@@ -96409,7 +97284,7 @@ mod tests {
             renderer.last_line_baseline = 220.0;
             renderer.trailing_spacing_after = None;
             renderer.render_full_repaint = false;
-            renderer.render_dirty_pages = Some(std::collections::BTreeSet::new());
+            renderer.render_dirty_pages = Some(PageSet::default());
             renderer.visible_page_range = Some(1..=1);
             if unchecked {
                 renderer.shift_replay_from = Some(0);
@@ -96578,6 +97453,7 @@ mod tests {
             start_numbering_state: None,
             commands: Vec::new().into(),
             selection_text: String::new(),
+            selection_hidden: Vec::new(),
             selection_lines: Vec::new(),
             hyperlink_regions: Vec::new(),
             numbering_region: None,
@@ -96893,6 +97769,81 @@ mod tests {
         assert_eq!(story_lines[0].fragments[0].glyphs[0].x, 0.0);
     }
 
+    /// Opening a header or footer changes no page, so its render keeps the
+    /// pixels. The caret still needs the wrapped lines of that story.
+    #[test]
+    fn a_story_opened_for_editing_has_lines_though_its_page_is_not_repainted() {
+        use jade_painter::recording::{Op, RecordingPainter};
+        let painter = RecordingPainter::new();
+        let mut renderer = CanvasRenderer::with_host(
+            Box::new(NonCanvasHost {
+                painter: painter.clone(),
+            }),
+            false,
+        )
+        .expect("paged recording renderer");
+        let document = Document {
+            body: Some(Body {
+                elements: vec![BodyElement::from_paragraph(note_test_paragraph(
+                    "body", None,
+                ))],
+            }),
+            ..Default::default()
+        };
+        let text = "word ".repeat(80);
+        let story = Rc::new(Body {
+            elements: vec![BodyElement::from_paragraph(note_test_paragraph(
+                &text, None,
+            ))],
+        });
+        renderer.header_body = Some(Rc::clone(&story));
+        renderer.footer_body = Some(story);
+        renderer
+            .render(&document, &Options::default())
+            .expect("first paint");
+        for mode in [
+            crate::canvas_view::EditingMode::Header,
+            crate::canvas_view::EditingMode::Footer,
+        ] {
+            renderer.set_editing_mode(mode);
+            renderer.set_visible_page_range(Some(1..=1));
+            renderer.clear_dirty_regions();
+            painter.clear();
+            renderer
+                .render(&document, &Options::default())
+                .expect("open the story");
+            assert!(
+                !(painter.ops().iter()).any(|op| matches!(op, Op::FillText(..))),
+                "the page keeps its pixels"
+            );
+            let page_story = (0, mode == crate::canvas_view::EditingMode::Header);
+            let lines = renderer
+                .hf_story_layouts
+                .get(&page_story)
+                .expect("lines of the open story")
+                .borrow()
+                .paragraphs()[0]
+                .lines
+                .clone();
+            assert!(lines.len() > 2, "the story wraps");
+            let mut range = SelectionRange::collapsed(TextPosition::new(0, 0));
+            let mut goal = None;
+            for line in &lines[1..] {
+                (range, goal) = renderer
+                    .hf_story_navigate_selection(
+                        page_story,
+                        range,
+                        CaretMovement::Down,
+                        false,
+                        goal,
+                        &[&text],
+                    )
+                    .expect("step down one line");
+                assert_eq!(range.focus.offset, line.fragments[0].start.get());
+            }
+        }
+    }
+
     #[test]
     fn page_bitmap_rerenders_preserve_other_pages_story_geometry() {
         let mut renderer = CanvasRenderer::with_host(
@@ -97121,7 +98072,7 @@ mod tests {
                 // at a soft-wrap boundary.
                 let glyph = &line.fragments[0].glyphs[1];
                 let glyph_x = line.fragments[0].x + glyph.x;
-                let position = TextPosition::new(0, glyph.start);
+                let position = TextPosition::new(0, glyph.start.get());
                 let caret = renderer
                     .hf_story_caret_metrics(1, is_header, position, &text)
                     .expect("story caret");
@@ -97139,14 +98090,14 @@ mod tests {
                         is_header,
                         caret.x + 0.1,
                         caret.absolute_top + caret.height / 2.0,
-                        |_, expected| expected == text,
+                        |_, paragraph| paragraph.is_layout_of(&text),
                     ),
                     Some(position),
                 );
             }
             assert!((lines[0].fragments[0].x - lines[1].fragments[0].x - 24.0).abs() < 1e-6);
             assert!((lines[1].top - lines[0].top - 48.0).abs() < 1e-6);
-            let position = TextPosition::new(0, lines[0].fragments[0].glyphs[7].start);
+            let position = TextPosition::new(0, lines[0].fragments[0].glyphs[7].start.get());
             let (down, goal) = renderer
                 .hf_story_navigate_selection(
                     (1, is_header),
@@ -97174,10 +98125,10 @@ mod tests {
                 .expect("return to preferred x");
             assert_eq!(up, SelectionRange::collapsed(position));
             for (movement, offset) in [
-                (CaretMovement::LineStart, lines[1].fragments[0].start),
+                (CaretMovement::LineStart, lines[1].fragments[0].start.get()),
                 (
                     CaretMovement::LineEnd,
-                    lines[1].fragments.last().unwrap().end,
+                    lines[1].fragments.last().unwrap().end.get(),
                 ),
             ] {
                 let (selection, _) = renderer
@@ -97247,7 +98198,7 @@ mod tests {
                     1,
                     story == "header",
                     SelectionRange::new(start, end),
-                    |index, text| text == texts[index],
+                    |index, paragraph| paragraph.is_layout_of(texts[index]),
                 )
                 .unwrap();
             let reverse = renderer
@@ -97255,7 +98206,7 @@ mod tests {
                     1,
                     story == "header",
                     SelectionRange::new(end, start),
-                    |index, text| text == texts[index],
+                    |index, paragraph| paragraph.is_layout_of(texts[index]),
                 )
                 .unwrap();
             assert!(forward.len() >= 3);
@@ -97271,7 +98222,7 @@ mod tests {
                     1,
                     story == "header",
                     SelectionRange::new(start, TextPosition::new(2, 0)),
-                    |index, text| text == texts[index],
+                    |index, paragraph| paragraph.is_layout_of(texts[index]),
                 )
                 .unwrap();
             assert!(before_last.len() < forward.len());
@@ -97280,7 +98231,7 @@ mod tests {
                     1,
                     story == "header",
                     SelectionRange::new(start, end),
-                    |index, text| index != 1 && text == texts[index],
+                    |index, paragraph| index != 1 && paragraph.is_layout_of(texts[index]),
                 )
                 .is_none());
             assert!(renderer
@@ -97682,7 +98633,7 @@ mod tests {
                     }
                     let paragraphs = renderer.selection.paragraphs();
                     let paragraph_storage = paragraphs.as_ptr();
-                    let text_storage = paragraphs[0].text.as_ptr();
+                    let text_storage = paragraphs[0].text.as_str().as_ptr();
                     let line_storage = paragraphs[0].lines.as_ptr();
                     let body = Body {
                         elements: vec![BodyElement::from_paragraph(note_test_paragraph(
@@ -97694,7 +98645,7 @@ mod tests {
                         .expect("isolated rich story");
                     let paragraphs = renderer.selection.paragraphs();
                     assert_eq!(paragraphs.as_ptr(), paragraph_storage);
-                    assert_eq!(paragraphs[0].text.as_ptr(), text_storage);
+                    assert_eq!(paragraphs[0].text.as_str().as_ptr(), text_storage);
                     assert_eq!(paragraphs[0].lines.as_ptr(), line_storage);
                     assert_eq!(paragraphs[0].text, "body storage must survive");
                     assert_eq!(renderer.selection.selection_range(), Some(range));
@@ -97925,13 +98876,7 @@ mod tests {
         let mut footer = framed_paragraph_document(frame, "After").body.unwrap();
         footer.elements.remove(1);
         let mut page = note_test_run("", None);
-        page.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::PageNumber,
-            source_field_id: None,
-            cached_text: None,
-            resolved_value: None,
-        });
+        page.field = Some(RunField::new(RunFieldKind::PageNumber));
         footer.elements[0].as_paragraph_mut().unwrap().runs =
             vec![note_test_run("- ", None), page, note_test_run(" -", None)];
         let footer = Rc::new(footer);
@@ -99544,7 +100489,10 @@ mod tests {
             );
             for (index, text) in [(3, "Note 1"), (4, "Note 2"), (5, "Note 3")] {
                 assert!(
-                    renderer.selection.paragraphs()[index].text.contains(text),
+                    renderer.selection.paragraphs()[index]
+                        .text
+                        .as_str()
+                        .contains(text),
                     "note surface index is stable"
                 );
             }
@@ -99613,9 +100561,16 @@ mod tests {
             );
             assert!(renderer.selection.paragraphs()[1]
                 .text
+                .as_str()
                 .starts_with("Second section"));
-            assert!(renderer.selection.paragraphs()[2].text.contains("Note 1"));
-            assert!(renderer.selection.paragraphs()[3].text.contains("Note 2"));
+            assert!(renderer.selection.paragraphs()[2]
+                .text
+                .as_str()
+                .contains("Note 1"));
+            assert!(renderer.selection.paragraphs()[3]
+                .text
+                .as_str()
+                .contains("Note 2"));
             let snapshot = renderer.capture_full_layout_debug().expect("full capture");
             assert!(snapshot.complete);
             let first_body = snapshot
@@ -99852,19 +100807,17 @@ mod tests {
             font_size: Some(48.0),
             ..RunProperties::default()
         }));
-        symbol.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Symbol {
+        symbol.field = Some(
+            RunField::new(RunFieldKind::Symbol {
                 code_point: 0x2605,
                 character_set: crate::document::SymbolCharacterSet::Unicode,
                 font: None,
                 font_size_points: Some(48),
                 preserve_line_height: true,
-            },
-            cached_text: Some("★".to_string()),
-            source_field_id: None,
-            resolved_value: Some("★".to_string()),
-        });
+            })
+            .with_saved_aside(Some("★".to_string()))
+            .with_resolved_value(Some("★".to_string())),
+        );
         let paragraph = Paragraph {
             runs: vec![body, symbol],
             properties: None,
@@ -102366,10 +103319,10 @@ mod tests {
         );
         assert_eq!(planned.glyph_steps[1].font_slot, ResolvedFontSlot::EastAsia);
         assert_eq!(planned.fragment.glyphs.len(), 2);
-        assert_eq!(planned.fragment.glyphs[0].start, 10);
-        assert_eq!(planned.fragment.glyphs[0].end, 11);
-        assert_eq!(planned.fragment.glyphs[1].start, 11);
-        assert_eq!(planned.fragment.glyphs[1].end, 14);
+        assert_eq!(planned.fragment.glyphs[0].start, LayoutOffset::new(10));
+        assert_eq!(planned.fragment.glyphs[0].end, LayoutOffset::new(11));
+        assert_eq!(planned.fragment.glyphs[1].start, LayoutOffset::new(11));
+        assert_eq!(planned.fragment.glyphs[1].end, LayoutOffset::new(14));
 
         let extent = renderer
             .build_fragment_layout_from_clusters_with_visuals::<false>(
@@ -102475,8 +103428,8 @@ mod tests {
         const GLYPHS: usize = 64;
 
         let glyph = |index: usize| GlyphBox {
-            start: index,
-            end: index + 1,
+            start: LayoutOffset::new(index),
+            end: LayoutOffset::new(index + 1),
             x: index as f64 * 8.0,
             width: 8.0,
         };
@@ -103268,6 +104221,7 @@ mod tests {
                 start_numbering_state: None,
                 commands: Vec::new().into(),
                 selection_text: String::new(),
+                selection_hidden: Vec::new(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
                 numbering_region: None,
@@ -103342,6 +104296,7 @@ mod tests {
                 start_numbering_state: None,
                 commands: Vec::new().into(),
                 selection_text: "AAA".to_string(),
+                selection_hidden: Vec::new(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
                 numbering_region: None,
@@ -103365,6 +104320,7 @@ mod tests {
                 start_numbering_state: None,
                 commands: Vec::new().into(),
                 selection_text: "BBB".to_string(),
+                selection_hidden: Vec::new(),
                 selection_lines: Vec::new(),
                 hyperlink_regions: Vec::new(),
                 numbering_region: None,
@@ -103501,6 +104457,7 @@ mod tests {
                     start_numbering_state: None,
                     commands: Vec::new().into(),
                     selection_text: format!("p{idx}"),
+                    selection_hidden: Vec::new(),
                     selection_lines: Vec::new(),
                     hyperlink_regions: Vec::new(),
                     numbering_region: None,
@@ -104783,19 +105740,17 @@ mod tests {
         renderer.page_section_indices = vec![0, 0, 1, 1, 1];
         renderer.current_page_number = 4;
         renderer.active_section_index = 1;
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::SectionPages,
-            cached_text: Some("99".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field =
+            RunField::new(RunFieldKind::SectionPages).with_saved_aside(Some("99".to_string()));
 
         // In a header or footer, page 4 belongs to section 1, which owns
         // three physical pages. The stale Word cache is intentionally
         // different to prove live layout wins.
         renderer.rendering_header_footer_story = true;
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("3")
+        );
         // Windows also refreshes the main story on opening. Mac keeps
         // the saved text there until the print pass.
         use jade_docx_layout::line_metrics::{
@@ -104804,11 +105759,20 @@ mod tests {
         let previous = word_layout_platform();
         renderer.rendering_header_footer_story = false;
         set_word_layout_platform(WordLayoutPlatform::Windows);
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("3")
+        );
         set_word_layout_platform(WordLayoutPlatform::Mac);
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("99"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("99")
+        );
         renderer.spelling_export_mode = true;
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("3")
+        );
         set_word_layout_platform(previous);
     }
 
@@ -104850,17 +105814,15 @@ mod tests {
     fn section_run_field_resolves_one_based_active_section_index() {
         let mut renderer = test_renderer();
         renderer.active_section_index = 2;
-        let field = RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::SectionNumber,
-            cached_text: Some("99".to_string()),
-            source_field_id: None,
-            resolved_value: None,
-        };
+        let field =
+            RunField::new(RunFieldKind::SectionNumber).with_saved_aside(Some("99".to_string()));
 
         // Internal section indices are zero-based, while Word displays the
         // first section as 1. Live layout must replace the stale saved result.
-        assert_eq!(renderer.resolve_run_field(&field).as_deref(), Some("3"));
+        assert_eq!(
+            renderer.resolve_run_field(&field_run(&field)).as_deref(),
+            Some("3")
+        );
     }
 
     #[test]
@@ -107948,7 +108910,6 @@ mod tests {
         );
         set_word_layout_platform(WordLayoutPlatform::Mac);
         let citation = model.paragraph(8).unwrap();
-        assert!(citation.runs.iter().all(|run| run.text.is_empty()));
         let cached = citation
             .runs
             .iter()
@@ -108061,19 +109022,13 @@ mod tests {
         let mut empty = first.clone();
         empty.text.clear();
         let mut symbol = first.clone();
-        symbol.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Symbol {
-                code_point: 0x2605,
-                character_set: crate::document::SymbolCharacterSet::Unicode,
-                font: None,
-                font_size_points: Some(48),
-                preserve_line_height: true,
-            },
-            cached_text: None,
-            source_field_id: None,
-            resolved_value: None,
-        });
+        symbol.field = Some(RunField::new(RunFieldKind::Symbol {
+            code_point: 0x2605,
+            character_set: crate::document::SymbolCharacterSet::Unicode,
+            font: None,
+            font_size_points: Some(48),
+            preserve_line_height: true,
+        }));
         let mut paragraph = Paragraph {
             runs: vec![first, last, empty, symbol],
             properties: None,

@@ -1,7 +1,12 @@
 use super::insert_paragraph_break::InsertParagraphBreakCommand;
 use super::insert_text::InsertTextCommand;
 use super::snapshot_edit::{EditCheckpoint, EditScope};
-use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
+use super::text_edit::run_carries_content;
+use super::{
+    Command, CommandContext, CommandError, CommandExecutor, CommandResult, HistoryRenderFootprint,
+};
+use crate::document::Run;
+use crate::headless_api::apply_headless_text_replacement;
 use crate::word_document::WordDocument;
 use jade_docx_headless_api::HeadlessCommand;
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
@@ -96,10 +101,29 @@ impl InsertManualPageBreakCommand {
         } else {
             *ctx.selection = Some(self.range);
             if !self.range.is_collapsed() {
-                self.run(InsertTextCommand::new(self.range, String::new(), None), ctx)?;
+                // With the notes, equations and pictures it holds.
+                let range = self.range;
+                let (start, end) = range.normalized();
+                *ctx.selection = self.edit(ctx, EditScope::Document, |document| {
+                    apply_headless_text_replacement(
+                        document,
+                        &mut CommandExecutor::new(),
+                        Some(range),
+                        &HeadlessCommand::ReplaceRange {
+                            start_paragraph: start.paragraph,
+                            start_offset: start.offset,
+                            end_paragraph: end.paragraph,
+                            end_offset: end.offset,
+                            text: String::new(),
+                        },
+                    )
+                    .map_err(|error| error.to_string())
+                })?;
             }
             let caret = ctx.selection.ok_or(CommandError::InvalidSelection)?.focus;
-            if caret.offset == 0 {
+            // Behind only recorded deletions is the start of the paragraph:
+            // a split there leaves an empty one when they are accepted.
+            if only_deletions_before(ctx.document, caret) {
                 caret.paragraph
             } else {
                 self.run(
@@ -139,6 +163,45 @@ impl InsertManualPageBreakCommand {
         }
         Ok(())
     }
+}
+
+/// Whether everything in the paragraph of `caret` in front of it is recorded
+/// as deleted, and in those that go into it without their deleted marks. An
+/// object at a caret that is not at the start counts as in front of it.
+fn only_deletions_before(document: &WordDocument, caret: TextPosition) -> bool {
+    let is_at_start = caret.offset == 0;
+    let caret = document.rendered_to_model_text_position(caret);
+    let is_deleted = |run: &Run| {
+        run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
+            || (run.text.is_empty() && !run_carries_content(run))
+    };
+    let mut start = 0;
+    let is_first = is_at_start
+        || document
+            .paragraph(caret.paragraph)
+            .is_some_and(|paragraph| {
+                paragraph
+                    .runs
+                    .iter()
+                    .take_while(|run| {
+                        let is_before =
+                            start < caret.offset || (start == caret.offset && run.text.is_empty());
+                        start += run.text.len();
+                        is_before
+                    })
+                    .all(is_deleted)
+            });
+    is_first
+        && (0..caret.paragraph)
+            .rev()
+            .filter(|&index| !document.is_note_paragraph_surface(index))
+            .map_while(|index| document.paragraph(index))
+            .take_while(|paragraph| {
+                (paragraph.properties.as_ref())
+                    .and_then(|properties| properties.mark_revision.as_ref())
+                    .is_some_and(|mark| mark.is_deletion())
+            })
+            .all(|paragraph| paragraph.runs.iter().all(is_deleted))
 }
 
 impl Command for InsertManualPageBreakCommand {

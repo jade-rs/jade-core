@@ -350,24 +350,46 @@ pub trait WordClipboard: WordSession {
             let Some(snapshot) = paragraph_content_snapshot(document, index) else {
                 continue;
             };
+            // The snapshot counts the runs' text alone.
+            let in_snapshot = |offset| {
+                document
+                    .rendered_to_model_text_position(jade_selection::TextPosition::new(
+                        index, offset,
+                    ))
+                    .offset
+            };
             let from = if !whole && index == start.paragraph {
-                start.offset
+                in_snapshot(start.offset)
             } else {
                 0
             };
             let to = if !whole && index == end.paragraph {
-                end.offset
+                in_snapshot(end.offset)
             } else {
                 snapshot.text.len()
+            };
+            let hidden: Vec<_> = self
+                .hidden_text(index)
+                .into_iter()
+                .map(|gap| in_snapshot(gap.start)..in_snapshot(gap.end))
+                .collect();
+            let shown = |from: usize, to: usize| -> Option<String> {
+                let mut text = String::new();
+                let mut at = from;
+                for hidden in &hidden {
+                    text.push_str(snapshot.text.get(at..hidden.start.clamp(at, to.max(at)))?);
+                    at = at.max(hidden.end.min(to));
+                }
+                text.push_str(snapshot.text.get(at..to)?);
+                Some(text)
             };
             let mut runs: Vec<ClipRun> = snapshot
                 .runs
                 .iter()
                 .filter_map(|run| {
-                    let (run_start, run_end) = (run.start_offset.max(from), run.end_offset.min(to));
-                    let text = snapshot.text.get(run_start..run_end)?;
+                    let text = shown(run.start_offset.max(from), run.end_offset.min(to))?;
                     (!text.is_empty()).then(|| ClipRun {
-                        text: text.to_string(),
+                        text,
                         style: run.style.clone(),
                     })
                 })
@@ -376,10 +398,10 @@ pub trait WordClipboard: WordSession {
             // its text.
             let covered: usize = runs.iter().map(|run| run.text.len()).sum();
             if covered == 0 {
-                if let Some(text) = snapshot.text.get(from..to.max(from)) {
+                if let Some(text) = shown(from, to.max(from)) {
                     if !text.is_empty() {
                         runs.push(ClipRun {
-                            text: text.to_string(),
+                            text,
                             style: HeadlessRunStyle::default(),
                         });
                     }

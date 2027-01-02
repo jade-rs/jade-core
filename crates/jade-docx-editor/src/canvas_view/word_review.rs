@@ -11,7 +11,10 @@ use super::*;
 use crate::commands::insert_image::InsertImageCommand;
 use crate::commands::insert_signature_line::InsertSignatureLineCommand;
 use crate::commands::snapshot_edit::{EditScope, SnapshotEditCommand};
-use crate::fields::{self, DocumentProperties, FieldCommand, FieldEnvironment, FieldScope};
+use crate::fields::{
+    self, DocumentProperties, FieldCommand, FieldEnvironment, FieldScope, FieldUpdate,
+};
+use crate::word::references::toc;
 use crate::word_document::{
     AltText, EditingKind, EditingRestriction, PasswordHash, WriteProtection,
 };
@@ -284,10 +287,18 @@ impl OffscreenDocumentView {
     }
 
     /// F9: updates the fields of `scope` (`selection` or `document`), with
-    /// `answers` (`{ key: text }`) for its ASK and FILLIN prompts.
+    /// `answers` (`{ key: text }`) for its ASK and FILLIN prompts. The tables
+    /// of contents among them are made again, or, with `page_numbers_only`,
+    /// keep their entries. The page numbers written are those of the document
+    /// as the update leaves it. One undo step, and none when nothing changes.
     #[wasm_bindgen(js_name = updateFields)]
-    pub fn update_fields(&self, scope: String, answers: JsValue) -> Result<JsValue, JsValue> {
-        let scope = field_scope(&scope, self.current_selection())?;
+    pub fn update_fields(
+        &self,
+        scope: String,
+        answers: JsValue,
+        page_numbers_only: Option<bool>,
+    ) -> Result<JsValue, JsValue> {
+        let within = |view: &Self| field_scope(&scope, view.current_selection());
         let answers: HashMap<String, String> = if answers.is_null() || answers.is_undefined() {
             HashMap::new()
         } else {
@@ -300,8 +311,39 @@ impl OffscreenDocumentView {
         if self.document_commands_allowed() {
             self.complete_layout()?;
         }
-        let env = self.field_environment(answers);
-        self.apply_document_command(move |_| Box::new(FieldCommand::update(scope, env)))
+        let revision = || self.state.borrow().command_executor.history_revision();
+        let since = revision();
+        let mut env = self.field_environment(answers.clone());
+        if page_numbers_only == Some(true) {
+            env.update = FieldUpdate::TablePageNumbers;
+        }
+        let range = within(self)?;
+        let tables = |range| {
+            (self.state.borrow().word_doc.as_ref())
+                .map(|document| fields::tables_of_contents_in_scope(document, range))
+                .unwrap_or_default()
+        };
+        let tables = tables(range);
+        let mut payload =
+            self.apply_document_command(move |_| Box::new(FieldCommand::update(range, env)))?;
+        for _ in 0..toc::MAX_TOC_PASSES {
+            payload = self.settle_tables_of_contents(payload, None, tables.clone(), since)?;
+            if revision() == since {
+                break;
+            }
+            // The rest of the update can have moved what a PAGEREF names.
+            let range = within(self)?;
+            let mut env = self.field_environment(answers.clone());
+            env.update = FieldUpdate::PageNumbers;
+            let before = revision();
+            let repainted =
+                self.apply_document_command(move |_| Box::new(FieldCommand::update(range, env)))?;
+            if revision() == before {
+                break;
+            }
+            payload = self.join_repaint(payload, repainted, before)?;
+        }
+        Ok(payload)
     }
 
     /// ⌘F11 / ⌘⇧F11: locks or unlocks the fields of `scope`.

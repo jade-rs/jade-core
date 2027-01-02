@@ -1639,7 +1639,7 @@ pub fn consumes_final_manual_page_break(
             .is_some_and(|body| body.elements.len() == next_index);
         let ends_section = document
             .sections
-            .get(section_index + 1)
+            .get(section_index.saturating_add(1))
             .is_some_and(|next| {
                 next.start == next_index
                     && next
@@ -1652,7 +1652,7 @@ pub fn consumes_final_manual_page_break(
     }
     document
         .sections
-        .get(section_index + 1)
+        .get(section_index.saturating_add(1))
         .is_some_and(|next| next.start == next_index)
         && !splits_page_break_and_mark(document)
 }
@@ -4176,6 +4176,14 @@ fn effective_run_properties(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A paragraph drawn outside the body is in no section.
+    #[test]
+    fn a_page_break_in_no_section_adds_its_page() {
+        let document = Document::default();
+        assert!(!consumes_final_manual_page_break(&document, 0, usize::MAX));
+    }
+
     #[test]
     fn ruler_character_unit_matches_indent_font_and_section_grid() {
         let document = Document::default();
@@ -6869,19 +6877,17 @@ mod tests {
             font_size: Some(48.0),
             ..RunProperties::default()
         });
-        symbol.field = Some(RunField {
-            word_mac_body_result: None,
-            kind: RunFieldKind::Symbol {
+        symbol.field = Some(
+            RunField::new(RunFieldKind::Symbol {
                 code_point: 0x2605,
                 character_set: SymbolCharacterSet::Unicode,
                 font: None,
                 font_size_points: Some(48),
                 preserve_line_height: true,
-            },
-            cached_text: Some("★".to_string()),
-            source_field_id: None,
-            resolved_value: Some("★".to_string()),
-        });
+            })
+            .with_saved_aside(Some("★".to_string()))
+            .with_resolved_value(Some("★".to_string())),
+        );
         let paragraph = Paragraph {
             runs: vec![plain_run("Body"), symbol.clone()],
             properties: None,

@@ -1086,10 +1086,7 @@ fn covers_document<S: WordSession + ?Sized>(session: &S, range: SelectionRange) 
     };
     let document = session.word_document();
     let last = document.paragraph_count().saturating_sub(1);
-    let last_length = document
-        .paragraph(last)
-        .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
-        .unwrap_or(0);
+    let last_length = document.rendered_paragraph_len(last);
     start == TextPosition::new(0, 0) && end.paragraph >= last && end.offset >= last_length
 }
 
@@ -1159,6 +1156,7 @@ pub trait WordFields: WordSession {
             page_labels,
             page_labels_from_layout: self.has_page_labels(),
             prompt_answers: answers,
+            update: Default::default(),
             read_file,
             japanese: host.japanese,
             merge: host.merge.clone(),
@@ -1189,8 +1187,14 @@ pub trait WordFields: WordSession {
         // Every page's number first; a page the session cannot lay out
         // keeps its fields' results.
         self.complete_layout();
+        let tables = fields::tables_of_contents_in_scope(self.word_document(), scope);
         let environment = self.field_environment(host, answers);
-        self.execute_command(Box::new(FieldCommand::update(scope, environment)), true)
+        self.execute_command(Box::new(FieldCommand::update(scope, environment)), true)?;
+        if !tables.is_empty() {
+            use super::references::toc::WordToc;
+            self.settle_toc_page_numbers(&tables)?;
+        }
+        Ok(())
     }
 
     /// The fields the selection touches.

@@ -2,10 +2,13 @@ use super::*;
 use crate::commands::resize_table_column::{
     fit_nested_columns_to_content, shrink_nested_text_to_frame, NestedColumnResizeGeometry,
 };
+use crate::commands::text_edit::HiddenText as HiddenRuns;
 use crate::document::{
     resolve_cell_margin_edge_points, TableRowAlignment, TableStyleCellFormat,
     TableStyleCellPosition, TextDirection, DEFAULT_VERTICAL_CELL_MARGIN_PT,
 };
+pub(super) use crate::word_document::hidden_text::table_row_is_hidden;
+use crate::word_document::hidden_text::ROW_REVISION_VIEW;
 use crate::word_document::DEFAULT_HORIZONTAL_CELL_MARGIN_PT as CELL_HORIZONTAL_PADDING_PT;
 use jade_docx_layout::font_resolver::{resolve_run_style_for_wrap, ResolvedRunStyle};
 use jade_docx_layout::layout_cache::{TextMeasureCache, TextMeasurer};
@@ -417,12 +420,12 @@ impl LineLayout {
             && self
                 .glyphs
                 .first()
-                .is_some_and(|glyph| glyph.end == self.end)
+                .is_some_and(|glyph| glyph.end.get() == self.end)
         {
             let spaces = self.text.bytes().take_while(|&byte| byte == b' ').count();
             self.glyphs
                 .iter()
-                .take_while(|glyph| self.end.saturating_sub(glyph.start) <= spaces)
+                .take_while(|glyph| self.end.saturating_sub(glyph.start.get()) <= spaces)
                 .map(|glyph| glyph.width)
                 .sum::<f64>()
         } else {
@@ -438,10 +441,11 @@ impl LineLayout {
                     self.break_kind
                 },
                 self.glyphs.iter().rev().map(|glyph| {
-                    let text = glyph
+                    let range = glyph.text_range();
+                    let text = range
                         .start
                         .checked_sub(self.start)
-                        .zip(glyph.end.checked_sub(self.start))
+                        .zip(range.end.checked_sub(self.start))
                         .and_then(|(start, end)| self.text.get(start..end))
                         .unwrap_or("");
                     (text, glyph.x, glyph.width)
@@ -749,7 +753,11 @@ struct CellParagraphAnchors {
     /// Paragraph surfaces of the paragraph's text boxes, numbered by the
     /// model right after the paragraph's own.
     text_box_surfaces: usize,
-    fields: Vec<super::ShownField>,
+    /// The document text the paragraph's text leaves out.
+    hidden_text: Vec<HiddenText>,
+    shown_fields: Vec<ShownField>,
+    /// The text hosts read, where the cell does not show it as it is.
+    model_text: Option<Rc<ModelDecorationText>>,
 }
 
 impl CellParagraphAnchors {
@@ -758,18 +766,24 @@ impl CellParagraphAnchors {
             objects: floating,
             text_box_surfaces,
             field_results: _,
-            shown_fields: fields,
+            hidden_text,
+            shown_fields,
+            model_text,
         } = floats;
-        let any = !notes.is_empty()
+        (!notes.is_empty()
             || !floating.is_empty()
             || text_box_surfaces > 0
-            || !fields.is_empty();
-        any.then(|| {
+            || !hidden_text.is_empty()
+            || !shown_fields.is_empty()
+            || model_text.is_some())
+        .then(|| {
             Box::new(Self {
                 notes,
                 floating,
                 text_box_surfaces,
-                fields,
+                hidden_text,
+                shown_fields,
+                model_text,
             })
         })
     }
@@ -783,7 +797,11 @@ struct CollectedCellFloats {
     text_box_surfaces: usize,
     /// See [`ParagraphStyle::unspaced_field_results`].
     field_results: Vec<std::ops::Range<usize>>,
-    shown_fields: Vec<super::ShownField>,
+    /// The document text the collected text leaves out.
+    hidden_text: Vec<HiddenText>,
+    shown_fields: Vec<ShownField>,
+    /// See [`CellParagraphAnchors::model_text`].
+    model_text: Option<Rc<ModelDecorationText>>,
 }
 
 #[derive(Clone, Debug)]
@@ -897,17 +915,13 @@ impl CellParagraph {
                         objects: floating,
                         text_box_surfaces: anchors.text_box_surfaces,
                         field_results: Vec::new(),
-                        shown_fields: anchors.fields.clone(),
+                        hidden_text: anchors.hidden_text.clone(),
+                        shown_fields: anchors.shown_fields.clone(),
+                        model_text: anchors.model_text.clone(),
                     },
                 )
             }),
         }
-    }
-
-    fn shown_fields(&self) -> &[super::ShownField] {
-        self.anchors
-            .as_ref()
-            .map_or(&[], |anchors| anchors.fields.as_slice())
     }
 
     fn note_anchors(&self) -> &[TableNoteAnchor] {
@@ -925,6 +939,12 @@ impl CellParagraph {
         self.anchors
             .as_ref()
             .map_or(0, |anchors| anchors.text_box_surfaces)
+    }
+
+    fn hidden_text(&self) -> &[HiddenText] {
+        self.anchors
+            .as_ref()
+            .map_or(&[], |anchors| anchors.hidden_text.as_slice())
     }
 
     fn floating_objects(&self) -> &[CellFloatingObject] {
@@ -2646,9 +2666,16 @@ pub(super) struct NoteMarkers {
     endnotes: FxHashMap<String, String>,
     footnote_ordinals: FxHashMap<String, usize>,
     endnote_ordinals: FxHashMap<String, usize>,
+    /// Empty while no mark is drawn.
+    document_notes: Rc<crate::word_document::DocumentNotes>,
     /// Only the table's provisional plan needs source-order ordinals. Actual
     /// registrations need text marks; each-page ordinals are never retained.
     retain_ordinals: bool,
+    /// The view leaves out text formatted as hidden.
+    leaves_out_hidden_text: bool,
+    /// The notes referenced from that text, by kind and id. The page shows
+    /// neither their marks nor their text.
+    hidden_notes: rustc_hash::FxHashSet<(bool, String)>,
 }
 
 /// Note numbering state a trial registration can roll back.
@@ -2668,6 +2695,43 @@ struct NoteRegistrationState {
 }
 
 impl NoteMarkers {
+    fn hides_note(&self, footnote: bool, id: &str) -> bool {
+        !self.hidden_notes.is_empty() && self.hidden_notes.contains(&(footnote, id.to_owned()))
+    }
+
+    /// Adds the notes that the text the view leaves out of `table` references.
+    fn hide_notes_of(&mut self, table: &Table, styles: Option<&StylesPart>) {
+        let row_count = visible_row_count(table);
+        let mut row_index = 0;
+        for row in &table.rows {
+            for (cell_index, cell) in row.cells.iter().enumerate() {
+                let format = table.table_style_cell_format(table_style_cell_position(
+                    row, row_index, row_count, cell_index,
+                ));
+                let switches =
+                    styles.is_some_and(|styles| styles.table_switches_hidden_text(&format));
+                for block in &cell.blocks {
+                    match block {
+                        BodyElement::Paragraph(paragraph) => {
+                            let hidden = HiddenRuns::formatted_in(paragraph, styles, switches);
+                            for run in paragraph.runs.iter().filter(|run| hidden.hides(run)) {
+                                let footnotes = run.footnote_reference_ids.iter();
+                                let endnotes = run.endnote_reference_ids.iter();
+                                self.hidden_notes
+                                    .extend(footnotes.map(|id| (true, id.clone())));
+                                self.hidden_notes
+                                    .extend(endnotes.map(|id| (false, id.clone())));
+                            }
+                        }
+                        BodyElement::Table(nested) => self.hide_notes_of(nested, styles),
+                        BodyElement::Math(_) => {}
+                    }
+                }
+            }
+            row_index += usize::from(!table_row_is_hidden(row));
+        }
+    }
+
     /// Marker text for every note `run` references, in run order. Empty when
     /// the run references nothing or note rendering is off.
     fn marker_text_for_run(&self, run: &Run) -> String {
@@ -2684,9 +2748,42 @@ impl NoteMarkers {
         }
         text
     }
+
+    /// The drawn and the document length of each mark of `run`.
+    fn mark_lengths<'a>(&'a self, run: &'a Run) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let mark = |footnote: bool, id: &String| {
+            let marks = if footnote {
+                &self.footnotes
+            } else {
+                &self.endnotes
+            };
+            let shown = marks.get(id).map_or(0, String::len);
+            let len = self
+                .document_notes
+                .mark_lengths
+                .get(&(footnote, id.clone()));
+            (shown, len.copied().unwrap_or(shown))
+        };
+        run.footnote_reference_ids
+            .iter()
+            .map(move |id| (true, id))
+            .chain(run.endnote_reference_ids.iter().map(|id| (false, id)))
+            .map(move |(footnote, id)| mark(footnote, id))
+    }
 }
 
 impl LayoutConfig {
+    /// The text of `paragraph` formatted as hidden that the view leaves out,
+    /// in a cell that the table's style gives `cell`.
+    fn hidden_text_in(&self, paragraph: &Paragraph, cell: &TableStyleCellFormat) -> HiddenRuns {
+        if !self.note_markers.leaves_out_hidden_text {
+            return HiddenRuns::default();
+        }
+        let styles = self.styles_part.as_deref();
+        let switches = styles.is_some_and(|styles| styles.table_switches_hidden_text(cell));
+        HiddenRuns::formatted_in(paragraph, styles, switches)
+    }
+
     /// The line height a cell paragraph gets from the shared resolution, or
     /// the empty-paragraph line when the prepass did not see it.
     fn line_height_for(&self, paragraph: &Paragraph) -> f64 {
@@ -3416,6 +3513,9 @@ where
                     for run in &paragraph.runs {
                         if options.render_footnotes {
                             for id in &run.footnote_reference_ids {
+                                if markers.hides_note(true, id) {
+                                    continue;
+                                }
                                 let text = self.register_note_reference(true, id);
                                 if markers.retain_ordinals
                                     && self
@@ -3431,6 +3531,9 @@ where
                         }
                         if options.render_endnotes {
                             for id in &run.endnote_reference_ids {
+                                if markers.hides_note(false, id) {
+                                    continue;
+                                }
                                 let text = self.register_note_reference(false, id);
                                 if markers.retain_ordinals
                                     && self
@@ -3467,6 +3570,7 @@ where
     fn provisional_table_note_markers(&mut self, table: &Table, options: &Options) -> NoteMarkers {
         let mut markers = NoteMarkers {
             retain_ordinals: true,
+            leaves_out_hidden_text: !options.shown_formatting_marks().hidden_text,
             ..NoteMarkers::default()
         };
         if (!options.render_footnotes && !options.render_endnotes)
@@ -3474,6 +3578,10 @@ where
         {
             return markers;
         }
+        if markers.leaves_out_hidden_text {
+            markers.hide_notes_of(table, self.styles_part.as_deref());
+        }
+        markers.document_notes = self.document_notes();
         let saved = self.note_registration_state();
         for row in &table.rows {
             for cell in &row.cells {
@@ -3523,13 +3631,13 @@ where
         row: &TableRow,
         options: &Options,
         row_height: f64,
+        markers: &NoteMarkers,
     ) -> Result<bool, JsValue> {
         if !self.tracks_footnote_placement() || self.at_page_body_top() {
             return Ok(false);
         }
         let saved = self.note_registration_state();
-        let mut trial = NoteMarkers::default();
-        self.register_table_row_notes(row, options, &mut trial);
+        self.register_table_row_notes(row, options, &mut markers.clone());
         let decision = self.reserve_footnote_area(row_height)?;
         self.restore_note_registration_state(saved);
         Ok(decision == NoteAreaReserve::MoveReference)
@@ -3547,7 +3655,10 @@ where
         options: &Options,
         markers: &mut NoteMarkers,
     ) -> bool {
-        let mut registered = NoteMarkers::default();
+        let mut registered = NoteMarkers {
+            hidden_notes: markers.hidden_notes.clone(),
+            ..NoteMarkers::default()
+        };
         for cell in &row.cells {
             self.register_block_note_markers(&cell.blocks, options, &mut registered);
         }
@@ -3743,7 +3854,10 @@ where
             available_width: width,
             render_changes: options.is_some_and(|options| options.render_changes),
             render_original: options.is_some_and(|options| options.render_original),
-            note_markers: NoteMarkers::default(),
+            note_markers: NoteMarkers {
+                leaves_out_hidden_text: !self.mark_kinds.hidden_text,
+                ..NoteMarkers::default()
+            },
             paragraph_numbering: FxHashMap::default(),
             doc_grid: grid,
             spacing_grid_pitch_pt: doc_grid_line_unit_pitch_pt(
@@ -3803,7 +3917,7 @@ where
             table,
             width,
             &config,
-            &|run| self.resolve_cell_run(run),
+            &|run| self.resolve_run(run),
             None,
         )?;
         Ok(TextBoxTablePlan {
@@ -4503,7 +4617,7 @@ where
                         .as_ref()
                         .map(|document| (document, body_element_index)),
                 }),
-                &|run| self.resolve_cell_run(run),
+                &|run| self.resolve_run(run),
                 Some(&layout_config),
                 rtl_merged_percentage_grid,
                 windows_frame,
@@ -4520,7 +4634,7 @@ where
                     &column_widths,
                     padding_x,
                     &|paragraph| layout_config.line_height_for(paragraph),
-                    &|run| self.resolve_cell_run(run),
+                    &|run| self.resolve_run(run),
                     Some(&layout_config),
                     false,
                 )?
@@ -4868,7 +4982,7 @@ where
                     total_row_count,
                     &mut natural_paragraph_layouts,
                     None,
-                    &|run| self.resolve_cell_run(run),
+                    &|run| self.resolve_run(run),
                 )?
             };
 
@@ -5549,7 +5663,7 @@ where
                             total_row_count,
                             &mut natural_layouts,
                             None,
-                            &|run| renderer.resolve_cell_run(run),
+                            &|run| renderer.resolve_run(run),
                         )?;
                         replace_prepared_cell_layouts(cells, fresh);
                     }
@@ -5818,7 +5932,12 @@ where
                         self.restore_note_registration_state(saved);
                         decision == NoteAreaReserve::MoveReference
                     } else {
-                        self.table_row_moves_for_its_notes(row, options, pending_height)?
+                        self.table_row_moves_for_its_notes(
+                            row,
+                            options,
+                            pending_height,
+                            &layout_config.note_markers,
+                        )?
                     };
                 if !self.pageless_mode {
                     // Rows stop above the page's footnote area (#294).
@@ -5974,7 +6093,7 @@ where
                                         visible_index,
                                         total_row_count,
                                         &mut pending_cells,
-                                        &|run| self.resolve_cell_run(run),
+                                        &|run| self.resolve_run(run),
                                     )?;
                                 }
                                 if decision == NoteAreaReserve::MoveReference {
@@ -6025,7 +6144,7 @@ where
                                         visible_index,
                                         total_row_count,
                                         &mut pending_cells,
-                                        &|run| self.resolve_cell_run(run),
+                                        &|run| self.resolve_run(run),
                                     )?;
                                 }
                                 continue;
@@ -6350,7 +6469,7 @@ where
                             visible_index,
                             total_row_count,
                             &mut pending_cells,
-                            &|run| self.resolve_cell_run(run),
+                            &|run| self.resolve_run(run),
                         )?;
                     }
                 }
@@ -6404,7 +6523,7 @@ where
                                 total_row_count,
                                 &mut natural_paragraph_layouts,
                                 None,
-                                &|run| self.resolve_cell_run(run),
+                                &|run| self.resolve_run(run),
                             )?;
                             replace_prepared_cell_layouts(&mut render_cells, fresh);
                         }
@@ -7540,17 +7659,22 @@ where
                         }
                     };
 
-                    self.cell_picture_offsets.insert(
+                    self.cell_drawing_offsets.insert(
                         paragraph_index,
                         paragraph
                             .styled_runs
                             .iter()
                             .filter(|run| {
-                                matches!(run.inline_object, Some(CellInlineObject::Picture(_)))
+                                run.inline_object
+                                    .as_ref()
+                                    .is_some_and(CellInlineObject::is_drawing)
                             })
                             .map(|run| run.start)
                             .collect(),
                     );
+                    if let Some(anchors) = paragraph.anchors.as_ref() {
+                        self.record_shown_fields(paragraph_index, anchors.shown_fields.clone());
+                    }
                     if !paragraph.is_continuation {
                         self.selection.reset_paragraph_registration(paragraph_index);
                         self.selection
@@ -7559,26 +7683,16 @@ where
                         self.selection.continue_paragraph_registration(
                             paragraph_index,
                             &paragraph.text,
-                            paragraph.segment_start,
+                            LayoutOffset::new(paragraph.segment_start),
                         );
                     }
-                    self.record_shown_fields(paragraph_index, paragraph.shown_fields());
+                    self.selection
+                        .set_hidden_text(paragraph_index, paragraph.hidden_text());
 
                     // プラグインの装飾。本文の段落と同じ手順で引く。
                     // 表の中も文書の一部なので、ここを飛ばすと「表の中の変更
                     // だけ塗られない」ことになる。
-                    let mut decorations =
-                        self.decorations_for_paragraph_text(&paragraph.text, paragraph_index);
-                    decorations.extend(
-                        self.spelling_decorations(
-                            &paragraph.text,
-                            paragraph
-                                .styled_runs
-                                .iter()
-                                .map(|r| (r.start, r.end, r.properties.as_ref())),
-                            paragraph_index,
-                        ),
-                    );
+                    let decorations = self.cell_paragraph_decorations(paragraph, paragraph_index);
 
                     if let Some(direction) = cell.text_direction {
                         // The cell's fill set the painter's colour; vertical
@@ -7699,7 +7813,7 @@ where
                             absolute_content_top: absolute_top,
                             content_height: line_height,
                             fragments: Rc::from([]),
-                            break_range: Some((0, 0)),
+                            break_range: Some((LayoutOffset::ZERO, LayoutOffset::ZERO)),
                             tab_leaders: Rc::from([]),
                             tab_stops: Rc::from([]),
                             column_index: self.column_index,
@@ -7868,7 +7982,7 @@ where
                                 absolute_content_top: absolute_top,
                                 content_height: line_height,
                                 fragments: Rc::from([]),
-                                break_range: line.break_range,
+                                break_range: line.break_range.map(drawn_range),
                                 tab_leaders: Rc::from([]),
                                 tab_stops: Rc::from([]),
                                 column_index: self.column_index,
@@ -7876,7 +7990,13 @@ where
                                 vertical_reversed: false,
                             };
 
-                            if line.text.is_empty() {
+                            // An object character is in the line's range, not in
+                            // its text.
+                            let holds_object = paragraph.styled_runs.iter().any(|run| {
+                                run.inline_object.is_some()
+                                    && (line.start..line.end).contains(&run.start)
+                            });
+                            if line.text.is_empty() && !holds_object {
                                 selection_line.start_x = x_start;
                                 selection_line.cursor_end_x =
                                     (x_start + cell_width).max(selection_line.start_x + 1.0);
@@ -7896,7 +8016,7 @@ where
                             // Layout offsets: an inline picture keeps its object
                             // character, so the caret can sit either side of it.
                             selection_line.fragments = fragments.into();
-                            selection_line.break_range = line.break_range;
+                            selection_line.break_range = line.break_range.map(drawn_range);
 
                             if self.auxiliary_story_capture_mode == AuxiliaryStoryCaptureMode::Full
                                 && cell.text_direction == Some(TextDirection::LrTbV)
@@ -8273,7 +8393,7 @@ where
                         default_color,
                         decorations,
                     )?;
-                    self.draw_table_line_squiggles(
+                    self.draw_table_line_underlines(
                         &line,
                         CellLinePlacement {
                             start_x: 0.0,
@@ -8506,7 +8626,7 @@ where
                             .rotate(FRAC_PI_2)
                             .map_err(PainterError::into_js_value)?;
                     }
-                    self.draw_table_line_squiggles(
+                    self.draw_table_line_underlines(
                         line,
                         CellLinePlacement {
                             start_x: 0.0,
@@ -8547,8 +8667,8 @@ where
                     content_height: line_advance,
                     fragments: Rc::from([SelectionFragmentLayout {
                         baseline_shift_px: 0.0,
-                        start: line.start.saturating_add(base_offset),
-                        end: line.end.saturating_add(base_offset),
+                        start: LayoutOffset::new(line.start.saturating_add(base_offset)),
+                        end: LayoutOffset::new(line.end.saturating_add(base_offset)),
                         x: draw_text_x,
                         width: visual_width,
                         glyphs: Rc::from(
@@ -8556,8 +8676,8 @@ where
                                 .iter()
                                 .enumerate()
                                 .map(|(glyph_index, glyph)| GlyphBox {
-                                    start: glyph.start.saturating_add(base_offset),
-                                    end: glyph.end.saturating_add(base_offset),
+                                    start: glyph.start + base_offset,
+                                    end: glyph.end + base_offset,
                                     x: if turned_angle.is_some() { 0.0 } else { glyph.x },
                                     width: if line.glyphs.len() == 1 && glyph_index == 0 {
                                         visual_width
@@ -8569,8 +8689,8 @@ where
                         ),
                     }]),
                     break_range: Some((
-                        line.start.saturating_add(base_offset),
-                        line.end.saturating_add(base_offset),
+                        LayoutOffset::new(line.start.saturating_add(base_offset)),
+                        LayoutOffset::new(line.end.saturating_add(base_offset)),
                     )),
                     tab_leaders: Rc::from([]),
                     tab_stops: Rc::from([]),
@@ -8584,8 +8704,8 @@ where
                 if line.text.is_empty() {
                     selection_line.fragments = Rc::from([]);
                     selection_line.break_range = Some((
-                        line.start.saturating_add(base_offset),
-                        line.end.saturating_add(base_offset),
+                        LayoutOffset::new(line.start.saturating_add(base_offset)),
+                        LayoutOffset::new(line.end.saturating_add(base_offset)),
                     ));
                 }
 
@@ -8921,6 +9041,37 @@ where
         Ok(())
     }
 
+    /// Plugin and spelling decorations of a cell paragraph, on offsets into its
+    /// layout text. Plugins are asked with the text hosts read, as for body
+    /// paragraphs (see `model_decoration_text`).
+    fn cell_paragraph_decorations(
+        &self,
+        paragraph: &CellParagraph,
+        paragraph_index: usize,
+    ) -> Vec<crate::plugins::DecoratedRange> {
+        let model_text = paragraph
+            .anchors
+            .as_ref()
+            .and_then(|anchors| anchors.model_text.as_deref());
+        let mut decorations = match model_text {
+            Some(model) => {
+                self.decorations_for_model_texts(std::slice::from_ref(model), paragraph_index)
+            }
+            None => self.decorations_for_paragraph_text(&paragraph.text, paragraph_index),
+        };
+        decorations.extend(
+            self.spelling_decorations(
+                &paragraph.text,
+                paragraph
+                    .styled_runs
+                    .iter()
+                    .map(|run| (run.start, run.end, run.properties.as_ref())),
+                paragraph_index,
+            ),
+        );
+        decorations
+    }
+
     /// Paints a repeated header cell with the ordinary glyph primitives and
     /// prepared layout, without recording another editable copy of the text.
     #[allow(clippy::too_many_arguments)]
@@ -9091,21 +9242,11 @@ where
                 );
                 let line_height = paragraph.line_height;
                 let align = paragraph.align.unwrap_or(cell.align);
-                // 繰り返しの見出し行にも装飾を乗せる。段落番号はここでは
-                // 割り当てられないので、キャッシュへの記録用に 0 を渡す。
-                // 引くのは本文テキストなので、それで正しく当たる。
-                let mut repeat_decorations =
-                    self.decorations_for_paragraph_text(&paragraph.text, 0);
-                repeat_decorations.extend(
-                    self.spelling_decorations(
-                        &paragraph.text,
-                        paragraph
-                            .styled_runs
-                            .iter()
-                            .map(|r| (r.start, r.end, r.properties.as_ref())),
-                        0,
-                    ),
-                );
+                // 繰り返しの見出し行にも装飾を乗せる。
+                // The copy has no paragraph index of its own. The header's own
+                // cell asks about the same text under its index, and that
+                // repaints every visible page when the answer comes.
+                let repeat_decorations = self.cell_paragraph_decorations(paragraph, 0);
                 if let Some(direction) = cell
                     .text_direction
                     .filter(|direction| direction_requires_vertical_stack(*direction))
@@ -9285,8 +9426,8 @@ where
                                     fragments: fragments
                                         .iter()
                                         .map(|fragment| LayoutFragmentDebug {
-                                            start: fragment.start,
-                                            end: fragment.end,
+                                            start: fragment.start.get(),
+                                            end: fragment.end.get(),
                                             x: fragment.x,
                                             width: fragment.width,
                                             baseline: baseline + fragment.baseline_shift_px,
@@ -9294,11 +9435,11 @@ where
                                                 .glyphs
                                                 .iter()
                                                 .map(|glyph| LayoutGlyphDebug {
-                                                    start: glyph.start,
-                                                    end: glyph.end,
+                                                    start: glyph.start.get(),
+                                                    end: glyph.end.get(),
                                                     text: paragraph
                                                         .text
-                                                        .get(glyph.start..glyph.end)
+                                                        .get(glyph.text_range())
                                                         .unwrap_or("")
                                                         .to_string(),
                                                     x: glyph.x,
@@ -9332,7 +9473,7 @@ where
                                 absolute_content_top: self.page_offset_y + line_top,
                                 content_height: line_height,
                                 fragments: fragments.into(),
-                                break_range: line.break_range,
+                                break_range: line.break_range.map(drawn_range),
                                 tab_leaders: Rc::from([]),
                                 tab_stops: Rc::from([]),
                                 column_index: self.column_index,
@@ -9553,7 +9694,7 @@ where
         Ok(())
     }
 
-    fn draw_table_line_squiggles(
+    fn draw_table_line_underlines(
         &self,
         line: &LineLayout,
         placement: CellLinePlacement,
@@ -9568,14 +9709,17 @@ where
         let context = &painter;
         // The shared cell layout supplies every advance; painting does not measure spelling ranges.
         for decoration in decorations {
-            let (color, double) = match &decoration.style {
-                crate::plugins::DecorationStyle::Squiggly { color } => (color, false),
-                crate::plugins::DecorationStyle::DoubleUnderline { color } => (color, true),
-                _ => continue,
+            let (color, straight) = match &decoration.style {
+                crate::plugins::DecorationStyle::Squiggly { color } => (color, None),
+                crate::plugins::DecorationStyle::Underline { color, .. } => (color, Some("single")),
+                crate::plugins::DecorationStyle::DoubleUnderline { color } => {
+                    (color, Some("double"))
+                }
+                crate::plugins::DecorationStyle::Highlight { .. } => continue,
             };
             let mut spans: Vec<(f64, f64)> = Vec::new();
             for glyph in &line.glyphs {
-                if glyph.end <= decoration.start || glyph.start >= decoration.end {
+                if glyph.end.get() <= decoration.start || glyph.start.get() >= decoration.end {
                     continue;
                 }
                 let x0 = start_x + glyph.x;
@@ -9589,7 +9733,7 @@ where
                 spans.push((x0, x1));
             }
             for (x0, x1) in spans {
-                if double {
+                if straight.is_some() {
                     crate::draw_command::executor::execute_underline(
                         context,
                         x0,
@@ -9597,7 +9741,7 @@ where
                         x1 - x0,
                         12.0,
                         color,
-                        Some("double"),
+                        straight,
                     )
                     .map_err(PainterError::into_js_value)?;
                     continue;
@@ -9784,11 +9928,11 @@ where
                 }
                 while spans
                     .get(span_index)
-                    .is_some_and(|span| span.end <= glyph.start)
+                    .is_some_and(|span| span.end <= glyph.start.get())
                 {
                     span_index += 1;
                 }
-                let text = paragraph.text.get(glyph.start..glyph.end).unwrap_or("");
+                let text = paragraph.text.get(glyph.text_range()).unwrap_or("");
                 if active_span != Some(span_index) {
                     let span = spans.get(span_index);
                     let props = span
@@ -9831,8 +9975,8 @@ where
                     )
                 {
                     glyphs.push(LayoutGlyphDebug {
-                        start: glyph.start,
-                        end: glyph.end,
+                        start: glyph.start.get(),
+                        end: glyph.end.get(),
                         text: String::new(),
                         x: 0.0,
                         width: 0.0,
@@ -9866,14 +10010,14 @@ where
         let height = selection_line.content_height;
         let mut fragments = Vec::with_capacity(line.glyphs.len());
         for glyph in &line.glyphs {
-            let text = paragraph.text.get(glyph.start..glyph.end).unwrap_or("");
+            let text = paragraph.text.get(glyph.text_range()).unwrap_or("");
             if text.starts_with(CELL_INLINE_OBJECT_CHAR)
-                && cell_inline_math_at(&paragraph.styled_runs, glyph.start)
+                && cell_inline_math_at(&paragraph.styled_runs, glyph.start.get())
             {
                 // The math plan supplies ink and keeps this layout slot editable.
                 continue;
             }
-            let font = paragraph_range_font_descriptor(paragraph, glyph.start, glyph.end, text);
+            let font = paragraph_range_font_descriptor(paragraph, glyph.text_range(), text);
             let descriptor = font.as_deref().unwrap_or(TABLE_FONT);
             painter.set_font(descriptor);
             let turned = glyph_has_east_asian(text);
@@ -9921,14 +10065,14 @@ where
                 }
             }
             fragments.push(LayoutFragmentDebug {
-                start: glyph.start,
-                end: glyph.end,
+                start: glyph.start.get(),
+                end: glyph.end.get(),
                 x,
                 width: glyph.width,
                 baseline: y,
                 glyphs: vec![LayoutGlyphDebug {
-                    start: glyph.start,
-                    end: glyph.end,
+                    start: glyph.start.get(),
+                    end: glyph.end.get(),
                     text: text.into(),
                     x: 0.0,
                     width: glyph.width,
@@ -10036,7 +10180,7 @@ where
         let line_top = placement.top;
         let painter = self.host.painter();
         let _line_clip = self.clip_exact_cell_line(&painter, paragraph, line, placement);
-        self.draw_table_line_squiggles(line, placement, decorations)?;
+        self.draw_table_line_underlines(line, placement, decorations)?;
         let context = &painter;
         // Table text otherwise hangs from the line top (`textBaseline` "top").
         let text_y = match line.word_baseline_offset {
@@ -10180,7 +10324,11 @@ where
             let Some(drawing) = run.inline_object.as_ref().filter(|item| item.is_drawing()) else {
                 continue;
             };
-            let Some(glyph) = line.glyphs.iter().find(|glyph| glyph.start == run.start) else {
+            let Some(glyph) = line
+                .glyphs
+                .iter()
+                .find(|glyph| glyph.start.get() == run.start)
+            else {
                 continue;
             };
             let position = run
@@ -10189,7 +10337,7 @@ where
                 .and_then(|properties| properties.text_position)
                 .filter(|position| position.is_finite())
                 .map_or(0.0, points_to_px);
-            let origin = baseline + line.text_alignment_shift(glyph.start) - position;
+            let origin = baseline + line.text_alignment_shift(glyph.start.get()) - position;
             let picture = match drawing {
                 CellInlineObject::Picture(picture) => picture,
                 CellInlineObject::Math(_) => continue,
@@ -10290,7 +10438,10 @@ where
                     return None;
                 };
                 let plan = math.plan.as_ref()?;
-                let glyph = line.glyphs.iter().find(|glyph| glyph.start == run.start)?;
+                let glyph = line
+                    .glyphs
+                    .iter()
+                    .find(|glyph| glyph.start.get() == run.start)?;
                 Some((math.run_index, plan, glyph))
             })
             .peekable();
@@ -10305,7 +10456,7 @@ where
         let baseline = placement.top + line.word_baseline_offset.unwrap_or(placement.height);
         for (run_index, plan, glyph) in objects {
             let x = placement.start_x + glyph.x;
-            let baseline = baseline + line.text_alignment_shift(glyph.start);
+            let baseline = baseline + line.text_alignment_shift(glyph.start.get());
             if draw_enabled {
                 plan.paint_with_automatic_color(&painter, x, baseline, color.as_ref())
                     .map_err(PainterError::into_js_value)?;
@@ -10345,8 +10496,8 @@ where
         {
             return vec![SelectionFragmentLayout {
                 baseline_shift_px: 0.0,
-                start: line.start,
-                end: line.end,
+                start: LayoutOffset::new(line.start),
+                end: LayoutOffset::new(line.end),
                 x: text_x,
                 width: line.visual_width(),
                 glyphs: line.glyphs.clone().into(),
@@ -10362,15 +10513,15 @@ where
                 let glyphs: Vec<_> = line
                     .glyphs
                     .iter()
-                    .filter(|glyph| glyph.start >= span.start && glyph.end <= span.end)
+                    .filter(|glyph| glyph.start.get() >= span.start && glyph.end.get() <= span.end)
                     .cloned()
                     .collect();
                 let origin = glyphs.first().map_or(0.0, |glyph| glyph.x);
                 SelectionFragmentLayout {
                     baseline_shift_px: self.table_run_baseline_shift(line, properties)
                         + line.text_alignment_shift(span.start),
-                    start: span.start,
-                    end: span.end,
+                    start: LayoutOffset::new(span.start),
+                    end: LayoutOffset::new(span.end),
                     x: text_x + origin,
                     width: line_range_width(line, span.start, span.end),
                     glyphs: glyphs
@@ -10493,8 +10644,8 @@ where
         let mut previous = None;
         let mut previous_end = line.start;
         for glyph in &line.glyphs {
-            let text = paragraph.text.get(glyph.start..glyph.end)?;
-            let i = spans.partition_point(|span| span.end <= glyph.start);
+            let text = paragraph.text.get(glyph.start.get()..glyph.end.get())?;
+            let i = spans.partition_point(|span| span.end <= glyph.start.get());
             let style = styles.get(i)?;
             let slot = style.font_slot_for_grapheme(text, classify_script(text));
             let descriptor = style.descriptor_for_slot(slot);
@@ -10506,8 +10657,10 @@ where
                 // but Word starts a new print record after it, even inside
                 // one run. The skipped control is a gap in the byte ranges.
                 starts_run: previous != Some((i, descriptor))
-                    || (previous_end < glyph.start
-                        && is_page_or_column_break(&paragraph.text[previous_end..glyph.start])),
+                    || (previous_end < glyph.start.get()
+                        && is_page_or_column_break(
+                            &paragraph.text[previous_end..glyph.start.get()],
+                        )),
                 spacing: spacing
                     .for_run(
                         style.letter_spacing_px,
@@ -10520,7 +10673,7 @@ where
                     .with_east_asian_hint(style.font_hint == Some(FontHint::EastAsia)),
             });
             previous = Some((i, descriptor));
-            previous_end = glyph.end;
+            previous_end = glyph.end.get();
         }
         let left = cell_start + line.left_inset;
         let available =
@@ -10590,7 +10743,7 @@ where
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .find(|tab| tab.end_offset == line.glyphs[first].start)
+                .find(|tab| tab.end_offset == line.glyphs[first].start.get())
                 .and_then(|tab| tab.print_stop);
             // The wrapper has already aligned the decimal point, the glyph
             // after the first number or the end of the field in logical
@@ -10776,7 +10929,7 @@ where
             let span_glyphs: Vec<&GlyphBox> = line
                 .glyphs
                 .iter()
-                .filter(|glyph| glyph.start >= span.start && glyph.end <= span.end)
+                .filter(|glyph| glyph.start.get() >= span.start && glyph.end.get() <= span.end)
                 .collect();
             let x = span_glyphs.first().map_or(pen_x, |glyph| start_x + glyph.x);
             pen_x = x + self.draw_line_text_span(
@@ -10934,7 +11087,7 @@ where
             let glyphs = line
                 .glyphs
                 .iter()
-                .filter(|glyph| glyph.start >= run.start && glyph.end <= base_end)
+                .filter(|glyph| glyph.start.get() >= run.start && glyph.end.get() <= base_end)
                 .collect::<Vec<_>>();
             if glyphs.is_empty() {
                 continue;
@@ -10969,13 +11122,13 @@ where
                 };
                 let steps = glyphs
                     .iter()
-                    .filter(|g| g.start >= start && g.end <= end)
+                    .filter(|g| g.start.get() >= start && g.end.get() <= end)
                     .map(|g| PlannedGlyphLayoutStep {
-                        text_start: (g.start - start) as u32,
-                        text_end: (g.end - start) as u32,
+                        text_start: (g.start.get() - start) as u32,
+                        text_end: (g.end.get() - start) as u32,
                         font_slot: applied.resolved.font_slot_for_grapheme(
-                            &paragraph.text[g.start..g.end],
-                            classify_script(&paragraph.text[g.start..g.end]),
+                            &paragraph.text[g.text_range()],
+                            classify_script(&paragraph.text[g.text_range()]),
                         ),
                         x_offset: g.x - left,
                     })
@@ -11035,7 +11188,7 @@ where
         let run_props = paragraph
             .styled_runs
             .iter()
-            .find(|run| run.start <= last.start && last.start < run.end)
+            .find(|run| run.start <= last.start.get() && last.start.get() < run.end)
             .and_then(|run| run.properties.as_ref());
         let font = table_font_descriptor_for_text(run_props, "-");
         context.set_font(font.as_deref().unwrap_or(TABLE_FONT));
@@ -11051,8 +11204,8 @@ where
         let x = start_x + last.x + (last.width - hyphen).max(0.0);
         let y = text_y
             + self.table_run_baseline_shift(line, run_props)
-            + line.text_alignment_shift(last.start);
-        if paragraph.text.get(last.start..last.end) != Some("\u{ad}") {
+            + line.text_alignment_shift(last.start.get());
+        if paragraph.text.get(last.text_range()) != Some("\u{ad}") {
             self.capture_line_hyphen(x, y);
         }
         context
@@ -11523,9 +11676,9 @@ where
         }
 
         for glyph in &line.glyphs {
-            let glyph_text = &paragraph.text[glyph.start..glyph.end];
+            let glyph_text = &paragraph.text[glyph.text_range()];
             if glyph_text.starts_with(CELL_INLINE_OBJECT_CHAR)
-                && cell_inline_math_at(&paragraph.styled_runs, glyph.start)
+                && cell_inline_math_at(&paragraph.styled_runs, glyph.start.get())
             {
                 // The math plan supplies ink and keeps this layout slot editable.
                 continue;
@@ -11533,14 +11686,13 @@ where
             let width = glyph.width.max(1.0);
             let is_east_asian = glyph_has_east_asian(glyph_text);
             let glyph_x = start_x + glyph.x;
-            let font =
-                paragraph_range_font_descriptor(paragraph, glyph.start, glyph.end, glyph_text);
+            let font = paragraph_range_font_descriptor(paragraph, glyph.text_range(), glyph_text);
             let descriptor = font.as_deref().unwrap_or(TABLE_FONT);
             context.set_font(descriptor);
             let run_props = paragraph
                 .styled_runs
                 .iter()
-                .find(|run| run.start <= glyph.start && glyph.start < run.end)
+                .find(|run| run.start <= glyph.start.get() && glyph.start.get() < run.end)
                 .and_then(|run| run.properties.as_ref());
             let background = table_run_background(run_props);
             if let Some(background) = background.as_deref() {
@@ -11582,7 +11734,7 @@ where
                     .map_err(PainterError::into_js_value)?;
             }
         }
-        self.draw_table_line_squiggles(line, placement, decorations)?;
+        self.draw_table_line_underlines(line, placement, decorations)?;
         Ok(line.visual_end_x(start_x))
     }
     #[allow(clippy::too_many_arguments)]
@@ -11620,7 +11772,7 @@ where
                 end: 0,
                 glyphs: Vec::new(),
                 break_kind: LineBreakKind::ParagraphEnd,
-                break_range: Some((0, 0)),
+                break_range: Some((LayoutOffset::ZERO.get(), LayoutOffset::ZERO.get())),
                 break_properties: None,
                 word_baseline_offset: None,
                 text_alignment_shifts: Vec::new(),
@@ -11682,8 +11834,8 @@ where
                 content_height: (line_bottom - line_top).max(1.0),
                 fragments: Rc::from([]),
                 break_range: Some((
-                    line.start.saturating_add(base_offset),
-                    line.end.saturating_add(base_offset),
+                    LayoutOffset::new(line.start.saturating_add(base_offset)),
+                    LayoutOffset::new(line.end.saturating_add(base_offset)),
                 )),
                 tab_leaders: Rc::from([]),
                 tab_stops: Rc::from([]),
@@ -16165,7 +16317,7 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
             cache.prepare_style_context(config);
             cache.source(table, request.body)?
         };
-        table_autofit_cache_signature_from_source(
+        let mut signature = table_autofit_cache_signature_from_source(
             source,
             table,
             column_widths,
@@ -16173,7 +16325,14 @@ fn apply_table_layout_width_for_table_with_content<C: TableAutofitContext>(
             default_padding_x,
             line_height_for,
             field_value_for,
-        )
+        )?;
+        // In the key, so that showing the formatting marks and hiding them
+        // again finds the widths of both views.
+        let leaves_out_hidden_text =
+            config.is_some_and(|config| config.note_markers.leaves_out_hidden_text);
+        signature.bytes.push(u8::from(leaves_out_hidden_text));
+        signature.hash ^= u64::from(leaves_out_hidden_text);
+        Some(signature)
     });
     let cached = cache
         .zip(cache_signature.as_ref())
@@ -17312,13 +17471,18 @@ fn autofit_content_widths<C: TableAutofitContext>(
                 let BodyElement::Paragraph(paragraph) = block else {
                     continue;
                 };
-                let (mut text, mut styled_runs, _) = collect_paragraph_text(
+                let hidden_text = config.map_or_else(HiddenRuns::default, |config| {
+                    config.hidden_text_in(paragraph, &style_format)
+                });
+                let (mut text, mut styled_runs, _, _) = collect_paragraph_text_and_floats(
                     paragraph,
                     true,
                     false,
                     &NoteMarkers::default(),
+                    &hidden_text,
                     field_value_for,
                     math_config.is_some(),
+                    false,
                 );
                 let windows_floor = windows_parent && shaped_minimum;
                 let indents =
@@ -17687,7 +17851,7 @@ fn windows_paragraph_demand(
         let mut piece = first;
         let mut previous = None;
         for glyph in &line.glyphs {
-            while glyph.start >= run_end {
+            while glyph.start.get() >= run_end {
                 let Some(run) = runs.next() else {
                     cells = WindowsAutofitCells::default();
                     run_end = usize::MAX;
@@ -17696,7 +17860,7 @@ fn windows_paragraph_demand(
                 run_end = run.end;
                 cells = WindowsAutofitCells::for_run(run);
             }
-            let grapheme = text.get(glyph.start..glyph.end).unwrap_or("");
+            let grapheme = text.get(glyph.text_range()).unwrap_or("");
             let mut chars = grapheme.chars();
             match (chars.next(), chars.next()) {
                 (Some('\u{a0}' | '\u{202f}'), None) => piece += glyph.width,
@@ -17776,7 +17940,7 @@ fn mac_widest_east_asian_unit(
         let mut unit = 0.0;
         let mut previous = None;
         for glyph in &line.glyphs {
-            let grapheme = text.get(glyph.start..glyph.end).unwrap_or("");
+            let grapheme = text.get(glyph.text_range()).unwrap_or("");
             if grapheme.trim().is_empty() || classify_script(grapheme) != ScriptCategory::EastAsia {
                 previous = None;
                 continue;
@@ -17851,7 +18015,10 @@ fn longest_unbreakable_width<C: LineWrapContext>(
         let mut origin = f64::INFINITY;
         let mut ink_right = f64::NEG_INFINITY;
         for glyph in &line.glyphs {
-            if equations.peek().is_some_and(|run| run.start == glyph.start) {
+            if equations
+                .peek()
+                .is_some_and(|run| run.start == glyph.start.get())
+            {
                 // The wrapper can break on either side of the equation; only
                 // its own advance is indivisible.
                 equations.next();
@@ -17861,7 +18028,7 @@ fn longest_unbreakable_width<C: LineWrapContext>(
                 ink_right = f64::NEG_INFINITY;
                 continue;
             }
-            let grapheme = text.get(glyph.start..glyph.end).unwrap_or("");
+            let grapheme = text.get(glyph.text_range()).unwrap_or("");
             let whitespace = grapheme.chars().all(char::is_whitespace);
             let breakable = grapheme.is_empty()
                 || whitespace
@@ -17878,9 +18045,9 @@ fn longest_unbreakable_width<C: LineWrapContext>(
             let overhang = if include_ink {
                 // Retain the resolved style across adjacent glyphs.
                 let index = run_styles
-                    .partition_point(|style| style.start <= glyph.start)
+                    .partition_point(|style| style.start <= glyph.start.get())
                     .checked_sub(1)
-                    .filter(|index| glyph.start < run_styles[*index].end);
+                    .filter(|index| glyph.start.get() < run_styles[*index].end);
                 if cached_style
                     .as_ref()
                     .is_none_or(|(previous, _)| *previous != index)
@@ -19261,7 +19428,8 @@ fn windows_shared_table_rule(upper: &Table, lower: &Table, mode: Option<u32>) ->
         let (row_index, row) = if side == TableBorderSide::Top {
             (0, visible().next()?)
         } else {
-            (row_count - 1, visible().next_back()?)
+            // A table whose rows are all hidden has none.
+            (row_count.checked_sub(1)?, visible().next_back()?)
         };
         if row_uses_separate_cell_borders(row, table)
             || side == TableBorderSide::Bottom
@@ -19768,31 +19936,9 @@ fn add_row_border_extents(
     bottom
 }
 
-thread_local! {
-    /// The table being drawn shows the markup (`.0`), or else the original
-    /// (`.1`) or the final text: set where a table's drawing starts, read by
-    /// the row checks that have no options to hand.
-    static ROW_REVISION_VIEW: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, false)) };
-}
-
 /// Word's colours for inserted and deleted table cells.
 const INSERTED_ROW_FILL: &str = "#CCE4F7";
 const DELETED_ROW_FILL: &str = "#F9D2DC";
-
-/// A row a tracked change takes out of the view shown: a deleted row in the
-/// final text, an inserted one in the original.
-fn row_revision_hides(row: &TableRow) -> bool {
-    let Some(mark) = row.revision.as_deref() else {
-        return false;
-    };
-    let (changes, original) = ROW_REVISION_VIEW.with(std::cell::Cell::get);
-    !changes
-        && if original {
-            mark.insertion_layer().is_some()
-        } else {
-            mark.is_deletion()
-        }
-}
 
 pub(super) fn visible_row_count(table: &Table) -> usize {
     table
@@ -19800,48 +19946,6 @@ pub(super) fn visible_row_count(table: &Table) -> usize {
         .iter()
         .filter(|row| !table_row_is_hidden(row))
         .count()
-}
-
-/// `w:hidden` hides the row-end marker, not visible cell content.
-/// A row collapses only when its content and paragraph markers are hidden too.
-pub(super) fn table_row_is_hidden(row: &TableRow) -> bool {
-    if row_revision_hides(row) {
-        return true;
-    }
-    row.style
-        .get("hidden")
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        && row.cells.iter().all(|cell| {
-            cell.blocks.iter().all(|block| match block {
-                BodyElement::Paragraph(paragraph) => {
-                    let hides_content = |properties: Option<&RunProperties>| {
-                        properties.is_some_and(|props| {
-                            props.vanish == Some(true) || props.spec_vanish == Some(true)
-                        })
-                    };
-                    hides_content(
-                        paragraph
-                            .properties
-                            .as_ref()
-                            .and_then(|props| props.mark_run_properties.as_ref()),
-                    ) && paragraph.runs.iter().all(|run| {
-                        hides_content(run.properties.as_ref())
-                            || (run.text.is_empty()
-                                && run.image.is_none()
-                                && run.text_box.is_none()
-                                && run.math.is_none()
-                                && run.field.is_none()
-                                && run.note_separator.is_none()
-                                && run.footnote_reference_ids.is_empty()
-                                && run.endnote_reference_ids.is_empty()
-                                && !run.has_footnote_ref
-                                && !run.has_endnote_ref)
-                    })
-                }
-                BodyElement::Table(table) => table.rows.iter().all(table_row_is_hidden),
-                BodyElement::Math(_) => false,
-            })
-        })
 }
 
 /// Whether the row stays with the one below it. Word for Windows reads
@@ -20683,7 +20787,12 @@ fn collect_cell_paragraph_indices(cell: &PreparedCell) -> Vec<usize> {
 /// drawn — silently dropping them caused every non-`single` border to look
 /// identical in earlier revisions.
 pub(super) fn parse_border_kind(style: Option<&String>) -> BorderKind {
-    match normalize_border_style(style).as_str() {
+    normalized_border_kind(&normalize_border_style(style))
+}
+
+/// [`parse_border_kind`] for what [`normalize_border_style`] returned.
+fn normalized_border_kind(style: &str) -> BorderKind {
+    match style {
         "none" | "nil" | "hidden" => BorderKind::None,
         // "solid" is the CSS-ish token emitted by older revisions of this
         // parser; keep it working so we don't regress on cached documents.
@@ -20746,7 +20855,7 @@ fn resolve_border_spec(
 ) -> CellBorderSpec {
     let conflict_style = normalize_border_style(style);
     let (conflict_number, conflict_precedence) = border_conflict_rank(&conflict_style);
-    let kind = parse_border_kind(style);
+    let kind = normalized_border_kind(&conflict_style);
     if matches!(kind, BorderKind::None) {
         return CellBorderSpec::hidden();
     }
@@ -20771,10 +20880,7 @@ fn resolve_border_spec(
 pub(super) fn border_edge_to_spec(edge: &crate::document::BorderEdge) -> CellBorderSpec {
     let conflict_style = normalize_border_style(edge.val.as_ref());
     let (conflict_number, conflict_precedence) = border_conflict_rank(&conflict_style);
-    let kind = match edge.val.as_deref() {
-        Some(val) => parse_border_kind(Some(&val.to_string())),
-        None => BorderKind::Single,
-    };
+    let kind = normalized_border_kind(&conflict_style);
     if matches!(kind, BorderKind::None) {
         return CellBorderSpec::hidden();
     }
@@ -21016,7 +21122,50 @@ fn apply_cell_run_styles(
         }
     }
     apply_paragraph_style_runs(styled_runs, paragraph, styles);
+    apply_mac_cell_ligatures(styled_runs, paragraph, styles);
     apply_table_style_conditional_runs(styled_runs, style_format);
+}
+
+/// Gives cell runs the `w14:ligatures` they inherit: the character style's,
+/// else the paragraph style's (the default one too), else the document's.
+/// Word for Mac shapes cell text with them as it does body text.
+fn apply_mac_cell_ligatures(
+    styled_runs: &mut [StyledRunRange],
+    paragraph: &Paragraph,
+    styles: Option<&StylesPart>,
+) {
+    let Some(styles) = styles else {
+        return;
+    };
+    let ligatures = |properties: &RunProperties| {
+        (properties.text_effects.as_ref()).and_then(|effects| effects.ligatures.clone())
+    };
+    let inherited = (paragraph.properties.as_ref())
+        .and_then(|props| props.style.as_deref())
+        .or_else(|| styles.default_paragraph_style_id())
+        .and_then(|id| styles.resolve_run_properties(id))
+        .as_ref()
+        .and_then(ligatures)
+        .or_else(|| styles.doc_default_run_properties().and_then(ligatures));
+    for run in styled_runs {
+        let properties = run.properties.as_ref();
+        if properties.and_then(ligatures).is_some() {
+            continue;
+        }
+        let value = properties
+            .and_then(|props| props.style.as_deref())
+            .and_then(|id| styles.resolve_character_run_properties(id))
+            .as_ref()
+            .and_then(ligatures)
+            .or_else(|| inherited.clone());
+        if value.is_some() {
+            run.properties
+                .get_or_insert_with(RunProperties::default)
+                .text_effects
+                .get_or_insert_with(Default::default)
+                .ligatures = value;
+        }
+    }
 }
 
 /// Windows Word's cascade in a table cell: document defaults, table style,
@@ -22622,9 +22771,10 @@ fn resolve_cell_border_side(
     } else {
         [is_top_row, is_bottom_row, is_left_col, is_right_col]
     };
-    let cell_spec = if cell_border_property(cell, table, side_name, "style").is_some() {
+    let cell_style = cell_border_property(cell, table, side_name, "style");
+    let cell_spec = if cell_style.is_some() {
         Some(resolve_border_spec(
-            cell_border_property(cell, table, side_name, "style"),
+            cell_style,
             cell_border_property(cell, table, side_name, "width"),
             cell_border_property(cell, table, side_name, "color"),
         ))
@@ -23328,6 +23478,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                                 config.render_changes,
                                 config.render_original,
                                 &config.note_markers,
+                                &config.hidden_text_in(paragraph, &style_format),
                                 field_value_for,
                                 math_context.is_some(),
                                 true,
@@ -23335,6 +23486,7 @@ fn prepare_row_cells<P: Painter<Error: PainterError>>(
                         if takes_no_height {
                             text.clear();
                             styled_runs.clear();
+                            floats.model_text = None;
                         }
                         resolve_cell_join_control_sizing(
                             &mut paragraph_style,
@@ -25125,6 +25277,7 @@ fn layout_nested_table<P: Painter<Error: PainterError>>(
     })
 }
 
+#[cfg(test)]
 fn collect_paragraph_text(
     paragraph: &Paragraph,
     render_changes: bool,
@@ -25138,6 +25291,7 @@ fn collect_paragraph_text(
         render_changes,
         render_original,
         note_markers,
+        &HiddenRuns::default(),
         field_value_for,
         include_inline_math,
         false,
@@ -25147,11 +25301,13 @@ fn collect_paragraph_text(
 
 /// [`collect_paragraph_text`], plus the floating objects the paragraph
 /// anchors: zero-width, so the text and its runs are the same either way.
+#[allow(clippy::too_many_arguments)]
 fn collect_paragraph_text_and_floats(
     paragraph: &Paragraph,
     render_changes: bool,
     render_original: bool,
     note_markers: &NoteMarkers,
+    hidden_text: &HiddenRuns,
     field_value_for: &dyn Fn(&Run) -> Option<String>,
     include_inline_math: bool,
     collect_floats: bool,
@@ -25164,9 +25320,26 @@ fn collect_paragraph_text_and_floats(
     let mut note_anchors = Vec::new();
     let mut text = String::new();
     let mut styled_runs = Vec::new();
-    let mut previous_shown = None;
     let mut floats = CollectedCellFloats::default();
+    let mut run_starts = Vec::with_capacity(if collect_floats {
+        paragraph.runs.len()
+    } else {
+        0
+    });
+    let field_value = |run_index: usize, run: &Run| {
+        run.field.as_ref()?;
+        let value = field_value_for(run)?;
+        let previous = previous_shown_run(&paragraph.runs, run_index);
+        if is_duplicate_field_value(&paragraph.runs, previous, run_index, field_value_for) {
+            Some(String::new())
+        } else {
+            Some(value)
+        }
+    };
     for (run_index, run) in paragraph.runs.iter().enumerate() {
+        if collect_floats {
+            run_starts.push(text.len());
+        }
         // The model numbers every text box's paragraphs, shown or not.
         let surface_offset = floats.text_box_surfaces;
         if collect_floats {
@@ -25175,23 +25348,19 @@ fn collect_paragraph_text_and_floats(
                     <CanvasRenderer>::body_element_paragraph_surface_count(&text_box.blocks);
             }
         }
-        if !render_changes {
-            let hidden = match run.revision.as_ref().map(|mark| &mark.kind) {
-                Some(RevisionKind::Inserted | RevisionKind::MovedTo) => render_original,
-                Some(RevisionKind::Deleted | RevisionKind::MovedFrom) => !render_original,
-                None => false,
-            };
-            if hidden {
-                continue;
+        if run_is_hidden_revision(run, render_changes, render_original) || hidden_text.hides(run) {
+            let marks_len: usize = note_markers.mark_lengths(run).map(|(_, len)| len).sum();
+            let value = field_value(run_index, run).unwrap_or_default();
+            (floats.shown_fields).extend(ShownField::of(run_index, run, &value));
+            let len = hidden_run_document_len(run, false, value.len(), marks_len);
+            if len > 0 {
+                floats.hidden_text.push(HiddenText {
+                    at: LayoutOffset::new(text.len()),
+                    shown: 0,
+                    len,
+                });
             }
-        }
-        let previous = previous_shown;
-        if run
-            .properties
-            .as_ref()
-            .is_none_or(|properties| properties.vanish != Some(true))
-        {
-            previous_shown = Some(run_index);
+            continue;
         }
         if collect_floats {
             floats.objects.extend(cell_floating_object(
@@ -25248,35 +25417,29 @@ fn collect_paragraph_text_and_floats(
             continue;
         }
         let marker = note_markers.marker_text_for_run(run);
-        let field_text = run.field.as_ref().and_then(|_| field_value_for(run));
-        // The value shows once across the runs of one saved result.
-        let duplicate = field_text.as_deref().is_some_and(|value| {
-            super::is_duplicate_field_value(&paragraph.runs, previous, run_index, value)
-        });
-        if run.text.is_empty()
-            && field_text.as_deref().is_none_or(str::is_empty)
-            && marker.is_empty()
-        {
+        let field_text = field_value(run_index, run);
+        let shown = field_text.as_deref().unwrap_or(&run.text);
+        floats
+            .shown_fields
+            .extend(ShownField::of(run_index, run, shown));
+        if shown.is_empty() && marker.is_empty() {
             continue;
         }
-        if !duplicate
-            && (!run.text.is_empty() || field_text.as_deref().is_some_and(|text| !text.is_empty()))
-        {
+        if !shown.is_empty() {
             let start = text.len();
             // As in body paragraphs: a field's result lives in `run.text`
             // once authored or brought up to date, and a resolved value
             // replaces it — appended, a field in a cell drew twice.
-            match field_text.as_deref().filter(|value| !value.is_empty()) {
-                Some(value) => {
-                    text.push_str(value);
-                    if collect_floats {
-                        let field = super::ShownField::new(run_index, run, value);
-                        floats.shown_fields.push(field);
-                    }
-                }
-                None => text.push_str(&run.text),
-            }
+            text.push_str(shown);
             let end = text.len();
+            let len = hidden_run_document_len(run, false, shown.len(), 0);
+            if end - start != len {
+                floats.hidden_text.push(HiddenText {
+                    at: LayoutOffset::new(start),
+                    shown: end - start,
+                    len,
+                });
+            }
             ParagraphStyle::record_field_result(&mut floats.field_results, run, start..end);
             let mut properties = run.properties.clone();
             if let Some(ruby) = run
@@ -25315,6 +25478,17 @@ fn collect_paragraph_text_and_floats(
             }
             properties.note_reference = true;
             let start = text.len();
+            let mut at = start;
+            for (shown, len) in note_markers.mark_lengths(run) {
+                if shown != len {
+                    floats.hidden_text.push(HiddenText {
+                        at: LayoutOffset::new(at),
+                        shown,
+                        len,
+                    });
+                }
+                at += shown;
+            }
             let mut marker_offset = start;
             for (footnote, ids, marks, ordinals) in [
                 (
@@ -25352,6 +25526,11 @@ fn collect_paragraph_text_and_floats(
                 revision: run.revision.clone(),
             });
         }
+    }
+    if collect_floats {
+        floats.model_text =
+            ModelDecorationText::unless_shown_as_is(&paragraph.runs, &run_starts, &text)
+                .map(Rc::new);
     }
     (text, styled_runs, note_anchors, floats)
 }
@@ -25851,12 +26030,12 @@ fn table_text_steps(
     let mut steps: Vec<PlannedGlyphLayoutStep> = Vec::with_capacity(glyphs.len());
     let mut previous_complex = false;
     for glyph in glyphs {
-        let text = &paragraph_text[glyph.start..glyph.end];
+        let text = &paragraph_text[glyph.text_range()];
         let script = classify_script(text);
         let slot = style.font_slot_for_grapheme(text, script);
         let complex = join_complex && script == ScriptCategory::Complex;
-        let start = (glyph.start - span_start) as u32;
-        let end = (glyph.end - span_start) as u32;
+        let start = (glyph.start.get() - span_start) as u32;
+        let end = (glyph.end.get() - span_start) as u32;
         if complex && previous_complex {
             if let Some(previous) = steps.last_mut() {
                 if previous.font_slot == slot
@@ -25999,14 +26178,13 @@ fn paragraph_line_font_descriptor(paragraph: &CellParagraph, line: &LineLayout) 
 
 fn paragraph_range_font_descriptor(
     paragraph: &CellParagraph,
-    start: usize,
-    end: usize,
+    range: std::ops::Range<usize>,
     text: &str,
 ) -> Option<Rc<str>> {
     let run = paragraph
         .styled_runs
         .iter()
-        .find(|run| run.properties.is_some() && run.start <= start && end <= run.end)?;
+        .find(|run| run.properties.is_some() && run.start <= range.start && range.end <= run.end)?;
     table_font_descriptor_for_text(run.properties.as_ref(), text)
 }
 
@@ -26018,6 +26196,8 @@ fn line_range_width(line: &LineLayout, start: usize, end: usize) -> f64 {
     line.glyphs
         .iter()
         .filter_map(|glyph| {
+            let width = glyph.width;
+            let glyph = glyph.text_range();
             if glyph.end <= start || glyph.start >= end {
                 return None;
             }
@@ -26028,14 +26208,14 @@ fn line_range_width(line: &LineLayout, start: usize, end: usize) -> f64 {
                 return None;
             }
 
-            let glyph_span = glyph.end.saturating_sub(glyph.start);
+            let glyph_span = glyph.end - glyph.start;
             if glyph_span == 0 {
                 return Some(0.0);
             }
 
             let overlap = overlap_end.saturating_sub(overlap_start);
             let ratio = overlap as f64 / glyph_span as f64;
-            Some(glyph.width * ratio)
+            Some(width * ratio)
         })
         .sum()
 }
@@ -26080,8 +26260,8 @@ fn build_line_layout_from_wrapped_line(line: &WrappedLine) -> LineLayout {
             // Keep it, or the cursor stays correct but this glyph is shifted.
             .min(width);
         glyphs.push(GlyphBox {
-            start: cluster.start,
-            end: cluster.end,
+            start: LayoutOffset::new(cluster.start),
+            end: LayoutOffset::new(cluster.end),
             x: cursor + leading,
             width: width - leading,
         });
@@ -27229,8 +27409,8 @@ fn horizontal_cell_paragraph_from_wrapped_lines(
     for line in &mut lines {
         if line.glyphs.is_empty() {
             line.glyphs.push(GlyphBox {
-                start: line.start,
-                end: line.end,
+                start: LayoutOffset::new(line.start),
+                end: LayoutOffset::new(line.end),
                 x: 0.0,
                 width: 0.0,
             });
@@ -27291,13 +27471,13 @@ fn empty_cell_paragraph(line_height: f64) -> CellParagraph {
             start: 0,
             end: 0,
             glyphs: vec![GlyphBox {
-                start: 0,
-                end: 0,
+                start: LayoutOffset::ZERO,
+                end: LayoutOffset::ZERO,
                 x: 0.0,
                 width: 0.0,
             }],
             break_kind: LineBreakKind::ParagraphEnd,
-            break_range: Some((0, 0)),
+            break_range: Some((LayoutOffset::ZERO.get(), LayoutOffset::ZERO.get())),
             break_properties: None,
             word_baseline_offset: None,
             text_alignment_shifts: Vec::new(),
@@ -27422,21 +27602,17 @@ fn turned_em_origin(x: f64, top: f64, pitch: f64, advance: f64, ascent: f64) -> 
 /// Parses a CSS-like length string and converts it into device pixels. Supports `pt`, `px`,
 /// absolute numbers (assumed to be pixels), and returns `None` for unknown formats.
 fn parse_length_to_px(value: &str) -> Option<f64> {
-    let trimmed = value.trim().to_ascii_lowercase();
-    if trimmed.ends_with("pt") {
-        let number = trimmed.trim_end_matches("pt").trim();
-        if let Ok(v) = number.parse::<f32>() {
-            return Some(points_to_px(v));
-        }
-    } else if trimmed.ends_with("px") {
-        let number = trimmed.trim_end_matches("px").trim();
-        if let Ok(v) = number.parse::<f64>() {
-            return Some(v);
-        }
-    } else if let Ok(v) = trimmed.parse::<f64>() {
-        return Some(v);
+    // Asked for every side of every cell, so it makes no copy of the value.
+    fn in_unit<'a>(value: &'a str, unit: &str) -> Option<&'a str> {
+        let (number, end) = value.split_at_checked(value.len().checked_sub(unit.len())?)?;
+        end.eq_ignore_ascii_case(unit).then(|| number.trim_end())
     }
-    None
+    let value = value.trim();
+    if let Some(points) = in_unit(value, "pt") {
+        points.parse().ok().map(points_to_px)
+    } else {
+        in_unit(value, "px").unwrap_or(value).parse().ok()
+    }
 }
 
 /// The boxes a floating object in a table cell is positioned from, in page
@@ -28421,13 +28597,7 @@ mod tests {
 
     fn paragraph_with_field(kind: RunFieldKind, saved: &str) -> Paragraph {
         let mut run: Run = serde_json::from_value(serde_json::json!({ "text": "" })).unwrap();
-        run.field = Some(RunField {
-            word_mac_body_result: None,
-            kind,
-            source_field_id: None,
-            cached_text: Some(saved.into()),
-            resolved_value: None,
-        });
+        run.field = Some(RunField::new(kind).with_saved_aside(Some(saved.into())));
         run.properties = Some(RunProperties {
             bold: Some(true),
             font_size: Some(14.0),
@@ -28555,8 +28725,8 @@ mod tests {
         };
         assert!(!fraction.display && !variable.display);
         assert_eq!((fraction.paragraph, variable.paragraph), (0, 0));
-        assert_eq!(fraction.offset, "左 ".len());
-        assert_eq!(variable.offset, "左 \u{fffc} + ".len());
+        assert_eq!(fraction.offset, LayoutOffset::new("左 ".len()));
+        assert_eq!(variable.offset, LayoutOffset::new("左 \u{fffc} + ".len()));
         assert!(
             fraction.x + fraction.plan.metrics.width < variable.x,
             "fraction at ({}, {}) with width {}; second equation at ({}, {}); lines: {:?}",
@@ -28690,7 +28860,7 @@ mod tests {
                 true,
                 false,
                 &NoteMarkers::default(),
-                &|run| renderer.resolve_cell_run(run),
+                &|run| renderer.resolve_run(run),
                 false,
             );
             assert_eq!(text, expected);
@@ -28708,31 +28878,36 @@ mod tests {
             },
             "cached",
         );
-        paragraph.runs[0].text = "editable".into();
+        let in_run_text = |paragraph: &mut Paragraph, text: &str| {
+            if let Some(field) = paragraph.runs[0].field.as_mut() {
+                field.take_saved_aside();
+            }
+            paragraph.runs[0].text = text.into();
+        };
+        in_run_text(&mut paragraph, "editable");
         let (text, _, _) = collect_paragraph_text(
             &paragraph,
             true,
             false,
             &NoteMarkers::default(),
-            &|run| renderer.resolve_cell_run(run),
+            &|run| renderer.resolve_run(run),
             false,
         );
         assert_eq!(text, "editable");
-        // An authored field keeps its result in the run as well as in the
-        // field; a cell draws it once, as a body paragraph does.
+        // A formula's result is drawn once, as in a body paragraph.
         let mut paragraph = paragraph_with_field(
             RunFieldKind::Unsupported {
                 instruction: "=SUM(ABOVE)".into(),
             },
             "8",
         );
-        paragraph.runs[0].text = "8".into();
+        in_run_text(&mut paragraph, "8");
         let (text, _, _) = collect_paragraph_text(
             &paragraph,
             true,
             false,
             &NoteMarkers::default(),
-            &|run| renderer.resolve_cell_run(run),
+            &|run| renderer.resolve_run(run),
             false,
         );
         assert_eq!(text, "8");
@@ -28769,7 +28944,7 @@ mod tests {
                     cache: &cache,
                     body: None,
                 }),
-                &|run| renderer.resolve_cell_run(run),
+                &|run| renderer.resolve_run(run),
                 None,
                 false,
                 None,
@@ -28782,15 +28957,7 @@ mod tests {
         let BodyElement::Paragraph(paragraph) = &table.rows[0].cells[0].blocks[0] else {
             panic!("original paragraph");
         };
-        assert_eq!(
-            paragraph.runs[0]
-                .field
-                .as_ref()
-                .unwrap()
-                .cached_text
-                .as_deref(),
-            Some("stale")
-        );
+        assert_eq!(paragraph.runs[0].saved_result(), "stale");
     }
 
     #[test]
@@ -29573,7 +29740,7 @@ mod tests {
                 .map(|line| {
                     line.glyphs
                         .iter()
-                        .find(|glyph| text.get(glyph.start..glyph.end) != Some("\t"))
+                        .find(|glyph| text.get(glyph.text_range()) != Some("\t"))
                         .unwrap()
                         .x
                 })
@@ -29625,7 +29792,7 @@ mod tests {
         let content_edge = first
             .glyphs
             .iter()
-            .filter(|glyph| !text[glyph.start..glyph.end].trim().is_empty())
+            .filter(|glyph| !text[glyph.text_range()].trim().is_empty())
             .map(|glyph| glyph.x + glyph.width)
             .reduce(f64::max)
             .unwrap();
@@ -29664,7 +29831,7 @@ mod tests {
         let content_edge = first
             .glyphs
             .iter()
-            .filter(|glyph| !text[glyph.start..glyph.end].trim().is_empty())
+            .filter(|glyph| !text[glyph.text_range()].trim().is_empty())
             .map(|glyph| glyph.x + glyph.width)
             .reduce(f64::max)
             .unwrap();
@@ -29733,7 +29900,7 @@ mod tests {
             )
             .unwrap();
             for glyph in &mut Rc::make_mut(&mut natural.lines)[0].glyphs {
-                let value = &text[glyph.start..glyph.end];
+                let value = &text[glyph.text_range()];
                 // A fractional printer correction must not widen the column.
                 glyph.width = 14.0
                     * jade_docx_layout::line_metrics::word_monospace_cell_em(value).unwrap()
@@ -31814,7 +31981,10 @@ mod tests {
             assert_eq!(fragments.len(), 2);
             assert_eq!(fragments[0].baseline_shift_px, 0.0);
             assert_eq!(fragments[1].baseline_shift_px, shift);
-            assert_eq!((fragments[1].start, fragments[1].end), (1, 3));
+            assert_eq!(
+                (fragments[1].start, fragments[1].end),
+                (LayoutOffset::new(1), LayoutOffset::new(3))
+            );
         }
         for alignment in ["auto", "baseline"] {
             let style = ParagraphStyle {
@@ -31899,7 +32069,7 @@ mod tests {
         let visual_starts = line
             .glyphs
             .iter()
-            .map(|glyph| glyph.start)
+            .map(|glyph| glyph.start.get())
             .collect::<Vec<_>>();
         assert_eq!(visual_starts, [0, 5, 3, 1]);
     }
@@ -32650,14 +32820,14 @@ mod tests {
             end: 2,
             glyphs: vec![
                 GlyphBox {
-                    start: 0,
-                    end: 1,
+                    start: LayoutOffset::new(0),
+                    end: LayoutOffset::new(1),
                     x: 0.0,
                     width: 4.0,
                 },
                 GlyphBox {
-                    start: 1,
-                    end: 2,
+                    start: LayoutOffset::new(1),
+                    end: LayoutOffset::new(2),
                     x: 4.0,
                     width: 6.0,
                 },
@@ -32696,20 +32866,20 @@ mod tests {
             end: 20,
             glyphs: vec![
                 GlyphBox {
-                    start: 17,
-                    end: 18,
+                    start: LayoutOffset::new(17),
+                    end: LayoutOffset::new(18),
                     x: 0.0,
                     width: 10.0,
                 },
                 GlyphBox {
-                    start: 18,
-                    end: 19,
+                    start: LayoutOffset::new(18),
+                    end: LayoutOffset::new(19),
                     x: 10.0,
                     width: 10.0,
                 },
                 GlyphBox {
-                    start: 19,
-                    end: 20,
+                    start: LayoutOffset::new(19),
+                    end: LayoutOffset::new(20),
                     x: 20.0,
                     width: 3.0,
                 },
@@ -33776,7 +33946,7 @@ mod tests {
         let line = &paragraph.lines[0];
         let glyph = &line.glyphs[1];
         let descriptor =
-            paragraph_range_font_descriptor(&paragraph, glyph.start, glyph.end, "あ").unwrap();
+            paragraph_range_font_descriptor(&paragraph, glyph.text_range(), "あ").unwrap();
         let (ascent, _) =
             jade_docx_layout::line_metrics::word_vertical_glyph_metrics_px(&descriptor).unwrap();
         renderer
@@ -35413,6 +35583,18 @@ mod tests {
             !table_row_is_hidden(&parent),
             "nested visible rows keep their parent"
         );
+    }
+
+    #[test]
+    fn a_table_without_visible_rows_shares_no_rule() {
+        use jade_docx_layout::line_metrics::{
+            set_word_layout_platform, word_layout_platform, WordLayoutPlatform,
+        };
+        let previous = word_layout_platform();
+        set_word_layout_platform(WordLayoutPlatform::Windows);
+        let rule = windows_shared_table_rule(&Table::default(), &Table::default(), Some(15));
+        set_word_layout_platform(previous);
+        assert_eq!(rule, 0.0);
     }
 
     #[test]
@@ -37061,7 +37243,11 @@ mod tests {
         let raw = parse_length_to_px("72").unwrap();
         assert!((raw - 72.0).abs() < 0.01);
 
-        assert!(parse_length_to_px("1em").is_none());
+        assert_eq!(parse_length_to_px(" 3 PT "), Some(points_to_px(3.0)));
+        assert_eq!(parse_length_to_px("1.5Px"), Some(1.5));
+        for none in ["1em", "pt", "px", "", "é", "1é", "1 2px"] {
+            assert_eq!(parse_length_to_px(none), None, "{none}");
+        }
     }
 
     #[test]
@@ -39634,7 +39820,7 @@ mod tests {
             let glyph = layout.lines[0]
                 .glyphs
                 .iter()
-                .find(|glyph| glyph.start == after_tab)
+                .find(|glyph| glyph.start == LayoutOffset::new(after_tab))
                 .unwrap();
             assert!(
                 (glyph.x - expected_x).abs() < tolerance,

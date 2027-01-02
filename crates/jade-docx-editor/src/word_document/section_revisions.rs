@@ -90,8 +90,14 @@ impl WordDocument {
         let session = self
             .recording_revision_session()
             .ok_or("section break has no revision session")?;
+        // A paragraph that is left with an equation alone is in no section of
+        // its own reckoning; the one the break ends is.
         let section = self
             .section_index_for_paragraph(following_paragraph)
+            .or_else(|| {
+                let ended = self.story_neighbor(following_paragraph, false)?;
+                Some(self.section_index_for_paragraph(ended)? + 1)
+            })
             .filter(|section| *section > 0)
             .ok_or("section break has no section before it")?;
         let (Some(before_id), Some(after_id)) = (

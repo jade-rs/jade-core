@@ -239,8 +239,7 @@ mod tests {
                 "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"",
                 "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:x=\"urn:jade:test\"",
             )
-            .replace("</w:hdr>", "<x:keep x:value=\"yes\"/></w:hdr>")
-            .into();
+            .replace("</w:hdr>", "<x:keep x:value=\"yes\"/></w:hdr>").into();
 
         assert!(document
             .set_watermark_text(Some("社外秘 & <draft> \"A\""))

@@ -302,12 +302,7 @@ impl OffscreenDocumentView {
         let Some(document) = state.word_doc.as_ref() else {
             return JsValue::NULL;
         };
-        let text = |paragraph: usize| -> String {
-            document
-                .paragraph(paragraph)
-                .map(|paragraph| paragraph.runs.iter().map(|run| run.text.as_str()).collect())
-                .unwrap_or_default()
-        };
+        let text = |paragraph: usize| -> String { document.rendered_paragraph_text(paragraph) };
         // The boundary before `offset`'s character, for a range's end.
         let before = |text: &str, offset: usize| {
             text.get(..offset)

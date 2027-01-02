@@ -58,6 +58,20 @@ pub use jade_docx_reader::{
 #[path = "../../jade-docx-editor/src/headless_api.rs"]
 pub mod headless_api;
 
+/// The lines of an index and a table of authorities.
+#[path = "../../jade-docx-editor/src/index_lines.rs"]
+#[allow(dead_code)]
+pub(crate) mod index_lines;
+
+#[path = "../../jade-docx-editor/src/fields/paragraph_numbers.rs"]
+#[allow(dead_code)]
+mod paragraph_numbers;
+
+/// The part of field evaluation the document model asks for by itself.
+pub(crate) mod fields {
+    pub(crate) use super::paragraph_numbers;
+}
+
 /// Article numbers, article titles, chunks and cross-references — the second
 /// structure Japanese contracts carry on top of the OOXML one.
 #[path = "../../jade-docx-editor/src/legal_structure.rs"]
@@ -73,6 +87,12 @@ pub mod revision_clock;
 
 #[path = "../../jade-docx-editor/src/serializer/mod.rs"]
 pub mod serializer;
+
+/// A paragraph's text as a view shows it.
+// Shared with the browser editor, whose Find and Replace use most of it.
+#[path = "../../jade-docx-editor/src/shown_text.rs"]
+#[allow(dead_code)]
+pub(crate) mod shown_text;
 
 /// DOCX package loader, mutable document aggregate, and exporter.
 #[path = "../../jade-docx-editor/src/text_box_fit.rs"]
@@ -230,6 +250,25 @@ impl Options {
     pub(crate) fn revision_date_utc_internal(&self) -> Option<String> {
         self.revision_date_utc.clone()
     }
+}
+
+/// The document core does not work fields out.
+#[cfg(test)]
+pub(crate) fn field_command(
+    _kind: &str,
+    _range: jade_docx_layout::selection::SelectionRange,
+) -> Option<Box<dyn commands::Command>> {
+    None
+}
+
+/// Nor does it make tables of contents or references.
+#[cfg(test)]
+pub(crate) fn reference_edit(
+    _kind: &str,
+    _document: &mut word_document::WordDocument,
+    _selection: jade_docx_layout::selection::SelectionRange,
+) -> Option<Result<(), String>> {
+    None
 }
 
 #[cfg(test)]

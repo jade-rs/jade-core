@@ -84,6 +84,11 @@ pub fn paragraph_on_first_page(document: &mut NativeDocument) -> usize {
 
 /// Rewrites a package's `word/document.xml`.
 pub fn with_document(bytes: &[u8], edit: impl Fn(&str) -> String) -> Vec<u8> {
+    with_part(bytes, "word/document.xml", edit)
+}
+
+/// Rewrites the package part `part`.
+pub fn with_part(bytes: &[u8], part: &str, edit: impl Fn(&str) -> String) -> Vec<u8> {
     let mut source = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a package");
     let mut out = Vec::new();
     {
@@ -94,7 +99,7 @@ pub fn with_document(bytes: &[u8], edit: impl Fn(&str) -> String) -> Vec<u8> {
             let name = file.name().expect("an entry name").to_string();
             let mut content = Vec::new();
             file.read_to_end(&mut content).expect("read entry");
-            if name == "word/document.xml" {
+            if name == part {
                 content = edit(std::str::from_utf8(&content).expect("utf-8")).into_bytes();
             }
             zip.start_file(name, options).expect("zip entry");

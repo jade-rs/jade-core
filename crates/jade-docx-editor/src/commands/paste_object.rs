@@ -66,13 +66,25 @@ impl Command for PasteObjectCommand {
                     .focus
             };
             let model_position = validate_position(ctx.document, rendered_position)?;
+            let rendered_len = ctx
+                .document
+                .rendered_paragraph_len(rendered_position.paragraph);
             let run_index = ctx
                 .document
                 .insert_object_clip_at(model_position.paragraph, model_position.offset, &self.clip)
                 .map_err(CommandError::Custom)?;
-            Ok((rendered_position, model_position, run_index))
+            // Behind an object in the line, where Word leaves the caret.
+            let inserted_len = ctx
+                .document
+                .rendered_paragraph_len(rendered_position.paragraph)
+                .saturating_sub(rendered_len);
+            let caret = TextPosition::new(
+                rendered_position.paragraph,
+                rendered_position.offset + inserted_len,
+            );
+            Ok((caret, model_position, run_index))
         })();
-        let (rendered_position, model_position, run_index) = match result {
+        let (caret, model_position, run_index) = match result {
             Ok(inserted) => inserted,
             Err(error) => {
                 ctx.document.restore_snapshot(snapshot);
@@ -96,7 +108,7 @@ impl Command for PasteObjectCommand {
                 FloatingObjectKind::Image
             },
         });
-        *ctx.selection = Some(SelectionRange::collapsed(rendered_position));
+        *ctx.selection = Some(SelectionRange::collapsed(caret));
         Ok(())
     }
 

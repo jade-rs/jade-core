@@ -1,4 +1,4 @@
-//! Undo and redo for an edit of text in many body paragraphs at once.
+//! Undo for an edit of text in many body paragraphs at once.
 //!
 //! Replace All copied the whole document before it ran: the body model and the
 //! tree of `document.xml`. On a 149-page document that was about half of the
@@ -10,9 +10,9 @@ use crate::document::{Document, Paragraph};
 use crate::docx_xml::XmlEditJournal;
 use crate::word_document::PackageStateSnapshot;
 
-/// The state on the other side of an edit that changes the text of some body
+/// The state before an edit that changes the text of some body
 /// paragraphs and adds and removes none.
-pub(super) struct ParagraphsExchange {
+pub(crate) struct ListedParagraphsUndo {
     paragraphs: Vec<(usize, Paragraph)>,
     /// The document without its body: small, and copied so that nothing the
     /// edit does next to the paragraphs is missed.
@@ -23,7 +23,7 @@ pub(super) struct ParagraphsExchange {
     xml: Option<XmlEditJournal>,
 }
 
-impl ParagraphsExchange {
+impl ListedParagraphsUndo {
     /// Keeps the document as it is before an edit of `paragraphs`. End the
     /// edit with [`Self::finish`], whether it succeeded or not.
     pub(super) fn begin(ctx: &mut CommandContext<'_>, paragraphs: &[usize]) -> CommandResult<Self> {
@@ -48,7 +48,7 @@ impl ParagraphsExchange {
             .raw_document
             .as_mut()
             .ok_or(CommandError::DocumentUnavailable)?
-            .begin_batch_journal();
+            .begin_edit_journal();
         Ok(Self {
             paragraphs,
             outside_body,
@@ -59,46 +59,46 @@ impl ParagraphsExchange {
     }
 
     /// Ends the edit.
-    pub(super) fn finish(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+    pub(super) fn finish(&mut self, ctx: &mut CommandContext<'_>) {
         let raw = ctx.document.raw_document.as_mut();
-        self.xml = raw.and_then(|raw| raw.finish_batch_journal());
-        self.xml.as_ref().map(drop).ok_or_else(xml_replaced)
+        self.xml = raw.and_then(|raw| raw.finish_edit_journal());
+        debug_assert!(
+            self.xml.is_some(),
+            "an edit of listed paragraphs replaced the XML"
+        );
     }
 
-    /// Puts this state in the document and returns the one it replaces.
-    pub(super) fn exchange(mut self, ctx: &mut CommandContext<'_>) -> CommandResult<Self> {
-        let journal = self.xml.take().ok_or_else(xml_replaced)?;
+    /// Puts the document back. Doing the edit again makes it again: the XML
+    /// journal names nodes, and a step before this one that is redone makes
+    /// its nodes anew.
+    pub(super) fn restore(self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let journal = self.xml.ok_or_else(xml_replaced)?;
         let raw = ctx.document.raw_document.as_mut();
-        let xml = raw
-            .ok_or_else(xml_replaced)?
+        raw.ok_or_else(xml_replaced)?
             .roll_back(journal)
             .map_err(|error| CommandError::Custom(error.to_string()))?;
-        for (index, paragraph) in &mut self.paragraphs {
-            let current = ctx
-                .document
-                .paragraph_mut(*index)
-                .ok_or(CommandError::ParagraphUnavailable)?;
-            std::mem::swap(current, paragraph);
+        if let Some((first, _)) = self.paragraphs.first() {
+            ctx.document.note_step_paragraph_change(*first);
+        }
+        for (index, paragraph) in self.paragraphs {
+            *ctx.document
+                .paragraph_mut(index)
+                .ok_or(CommandError::ParagraphUnavailable)? = paragraph;
         }
         let document = ctx
             .document
             .document_mut()
             .ok_or(CommandError::DocumentUnavailable)?;
-        std::mem::swap(document, &mut self.outside_body);
-        document.body = self.outside_body.body.take();
-        let package = ctx.document.take_package_state();
+        let body = document.body.take();
+        *document = Document {
+            body,
+            ..self.outside_body
+        };
         ctx.document.restore_package_state(self.package);
-        let next_revision_id = ctx.document.revision_id_counter();
         ctx.document
             .restore_revision_id_counter(self.next_revision_id);
         ctx.document.rebuild_paragraph_surfaces();
-        Ok(Self {
-            paragraphs: self.paragraphs,
-            outside_body: self.outside_body,
-            package,
-            next_revision_id,
-            xml: Some(xml),
-        })
+        Ok(())
     }
 }
 

@@ -35,7 +35,7 @@ pub use run_text_controls::{BreakClear, DrawingAtSplit, RunSymbol, RunTextContro
 /// The structure mirrors the parts that the renderer consumes: the document
 /// body with block-level elements and the optional page settings derived from
 /// section properties.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Document {
     pub body: Option<Body>,
     /// Ordered references to external-format blocks (`w:altChunk`). The block
@@ -166,6 +166,51 @@ pub struct Document {
     /// uses these to add entries that do not have a heading style.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toc_entry_fields: Vec<TocEntryField>,
+}
+
+impl Document {
+    /// A copy without the body, made without copying the body first.
+    pub fn clone_without_body(&self) -> Self {
+        Self {
+            body: None,
+            alt_chunks: self.alt_chunks.clone(),
+            sections: self.sections.clone(),
+            default_section: self.default_section.clone(),
+            page_settings: self.page_settings.clone(),
+            header_reference: self.header_reference.clone(),
+            footer_reference: self.footer_reference.clone(),
+            footnotes: self.footnotes.clone(),
+            endnotes: self.endnotes.clone(),
+            custom_mark_footnotes: self.custom_mark_footnotes.clone(),
+            custom_mark_endnotes: self.custom_mark_endnotes.clone(),
+            footnote_properties: self.footnote_properties.clone(),
+            endnote_properties: self.endnote_properties.clone(),
+            endnote_position: self.endnote_position,
+            snap_to_grid_default: self.snap_to_grid_default,
+            display_content_revisions: self.display_content_revisions,
+            default_tab_stop: self.default_tab_stop,
+            math_properties: self.math_properties.clone(),
+            no_tab_hanging_indent: self.no_tab_hanging_indent,
+            adjust_line_height_in_table: self.adjust_line_height_in_table,
+            compat: self.compat.clone(),
+            default_font_size: self.default_font_size,
+            default_language: self.default_language.clone(),
+            east_asian_line_breaking: self.east_asian_line_breaking.clone(),
+            gutter_at_top: self.gutter_at_top,
+            mirror_margins: self.mirror_margins,
+            book_fold_printing: self.book_fold_printing,
+            print_two_on_one: self.print_two_on_one,
+            hyphenation: self.hyphenation,
+            bookmarks: self.bookmarks.clone(),
+            background_color: self.background_color.clone(),
+            background_fill: self.background_fill.clone(),
+            watermark_text: self.watermark_text.clone(),
+            watermark_style: self.watermark_style.clone(),
+            manuscript_grid: self.manuscript_grid.clone(),
+            toc_fields: self.toc_fields.clone(),
+            toc_entry_fields: self.toc_entry_fields.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,6 +376,20 @@ pub struct TocEntry {
     /// `\n` switch and suppresses the page number only for this entry.
     #[serde(default)]
     pub hide_page_number: bool,
+    /// For a heading in a table, the steps from the table at `paragraph` down
+    /// to its paragraph; empty for a paragraph of the body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<TocCellStep>,
+}
+
+/// One table on the way to a heading in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TocCellStep {
+    pub row: usize,
+    pub cell: usize,
+    /// Index among the cell's blocks.
+    pub block: usize,
 }
 
 /// A resolved `<w:bookmarkStart>` / `<w:bookmarkEnd>` pair.
@@ -628,8 +687,8 @@ impl Document {
     ///
     /// This is the structured foundation for a navigation pane and for
     /// regenerating a `TOC` field's body. It does not itself rewrite the
-    /// document. Headings nested inside tables are not collected (Word omits
-    /// them from a default TOC as well in the common case).
+    /// document. Headings in table cells are collected, as Word does; those in
+    /// text boxes are not.
     pub fn generate_outline(&self, options: &TocOptions) -> Vec<TocEntry> {
         let Some(body) = self.body.as_ref() else {
             return Vec::new();
@@ -686,6 +745,7 @@ impl Document {
                     paragraph: field.paragraph,
                     bookmark: self.bookmark_anchoring_paragraph(field.paragraph),
                     hide_page_number: field.hide_page_number,
+                    cells: Vec::new(),
                 });
             }
             return entries;
@@ -694,38 +754,22 @@ impl Document {
             if bookmark_range.is_some_and(|(start, end)| index < start || index > end) {
                 continue;
             }
-            let Some(paragraph) = element.as_paragraph() else {
-                continue;
-            };
-            let level = if let Some(label) = options.caption_label.as_deref() {
-                if !paragraph_has_seq_identifier(paragraph, label) {
-                    continue;
-                }
-                // Word's table-of-figures result is a flat list using one
-                // paragraph style, independent of heading outline levels.
-                1
-            } else {
-                let Some(level) = custom_toc_style_level(paragraph, options)
-                    .or_else(|| heading_level(paragraph, options))
-                else {
-                    continue;
+            visit_paragraphs_with_cells(element, &mut Vec::new(), &mut |paragraph, cells| {
+                let Some((level, text)) = toc_source(paragraph, options) else {
+                    return;
                 };
-                if level < options.outline_min || level > options.outline_max {
-                    continue;
-                }
-                level
-            };
-            let text = toc_heading_text(paragraph, options);
-            let text = text.trim();
-            if text.is_empty() {
-                continue;
-            }
-            entries.push(TocEntry {
-                text: text.to_string(),
-                level,
-                paragraph: index,
-                bookmark: self.bookmark_anchoring_paragraph(index),
-                hide_page_number: false,
+                entries.push(TocEntry {
+                    text,
+                    level,
+                    paragraph: index,
+                    // Bookmarks hold body positions, which name no cell.
+                    bookmark: cells
+                        .is_empty()
+                        .then(|| self.bookmark_anchoring_paragraph(index))
+                        .flatten(),
+                    hide_page_number: false,
+                    cells: cells.to_vec(),
+                });
             });
         }
         // Microsoft Word includes untyped TC fields in an ordinary TOC even
@@ -748,6 +792,7 @@ impl Document {
                         paragraph: field.paragraph,
                         bookmark: self.bookmark_anchoring_paragraph(field.paragraph),
                         hide_page_number: field.hide_page_number,
+                        cells: Vec::new(),
                     }),
             );
             entries.sort_by_key(|entry| entry.paragraph);
@@ -767,6 +812,24 @@ impl Document {
     /// A `_Toc…` bookmark (the kind Word emits around TOC-referenced headings) is
     /// preferred so generated entries point at the same anchor the existing TOC
     /// hyperlinks use.
+    /// The paragraph `entry` lists.
+    pub fn toc_entry_paragraph(&self, entry: &TocEntry) -> Option<&Paragraph> {
+        let mut element = self.body.as_ref()?.elements.get(entry.paragraph)?;
+        for step in &entry.cells {
+            let BodyElement::Table(table) = element else {
+                return None;
+            };
+            element = table
+                .rows
+                .get(step.row)?
+                .cells
+                .get(step.cell)?
+                .blocks
+                .get(step.block)?;
+        }
+        element.as_paragraph()
+    }
+
     fn bookmark_anchoring_paragraph(&self, paragraph: usize) -> Option<String> {
         let mut fallback: Option<&str> = None;
         for bookmark in &self.bookmarks {
@@ -844,15 +907,12 @@ fn update_last_sequence_value(element: &BodyElement, identifier: &str, value: &m
                     })
                         if candidate.eq_ignore_ascii_case(identifier)
                 ) {
-                    if let Some(display) = run.field.as_ref().and_then(|field| {
-                        field
-                            .resolved_value
-                            .as_deref()
-                            .or(field.cached_text.as_deref())
-                    }) {
-                        if !display.is_empty() {
-                            *value = Some(display.to_string());
-                        }
+                    let display = run.cached_display_text();
+                    let continues = run.field.as_ref().is_some_and(|field| field.continues);
+                    match value.as_mut().filter(|_| continues) {
+                        Some(value) => value.push_str(display),
+                        None if display.is_empty() => {}
+                        None => *value = Some(display.to_string()),
                     }
                 }
                 if let Some(text_box) = run.text_box.as_ref() {
@@ -875,7 +935,7 @@ fn update_last_sequence_value(element: &BodyElement, identifier: &str, value: &m
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct ResolvedSequenceValue {
     identifier: String,
     number: u32,
@@ -1017,6 +1077,7 @@ fn apply_sequence_bookmark_results(
     for element in elements {
         match element {
             BodyElement::Paragraph(paragraph) => {
+                let mut worked_out = false;
                 for run in &mut paragraph.runs {
                     let language = run
                         .properties
@@ -1046,8 +1107,13 @@ fn apply_sequence_bookmark_results(
                         } else {
                             value.display.clone()
                         };
-                        field.resolved_value = Some(apply_field_text_case(&display, *case_format));
+                        let value = apply_field_text_case(&display, *case_format);
+                        field.work_out(Some(value));
+                        worked_out = true;
                     }
+                }
+                if worked_out {
+                    keep_split_results_that_agree(&mut paragraph.runs);
                 }
             }
             BodyElement::Table(table) => {
@@ -1077,6 +1143,7 @@ pub fn parse_toc_switches(instruction: &str) -> TocOptions {
     let mut options = TocOptions::default();
     let mut sequence_identifier: Option<String> = None;
     let mut sequence_separator: Option<String> = None;
+    let mut ranged = false;
     // Tokenize, keeping quoted arguments (`"1-3"`) intact.
     let tokens = tokenize_field_instruction(instruction);
     let mut idx = 0;
@@ -1088,6 +1155,7 @@ pub fn parse_toc_switches(instruction: &str) -> TocOptions {
         let token = tokens[idx].to_ascii_lowercase();
         match token.as_str() {
             "\\o" => {
+                ranged = true;
                 // The optional next token is the quoted/plain level range.
                 if let Some(range) = tokens.get(idx + 1).filter(|t| !t.starts_with('\\')) {
                     if let Some((min, max)) = parse_outline_range(range) {
@@ -1192,6 +1260,11 @@ pub fn parse_toc_switches(instruction: &str) -> TocOptions {
             _ => {}
         }
         idx += 1;
+    }
+    // Styles named with `\t` alone are the table's only sources.
+    if !ranged && !options.use_applied_outline_levels && !options.custom_style_levels.is_empty() {
+        options.outline_min = 1;
+        options.outline_max = 0;
     }
     if let Some(identifier) = sequence_identifier {
         options.sequence_page_number = Some(TocSequencePageNumber {
@@ -1514,11 +1587,54 @@ fn normalized_heading_style_level(mut normalized: impl Iterator<Item = char>) ->
 }
 
 /// Concatenates a paragraph's run text in the same coordinate space the parser
-/// uses for bookmark offsets (field result text is diverted to the run's
-/// `field.cached_text`, so `run.text` is empty for fields and does not shift
-/// offsets).
+/// uses for bookmark offsets.
 pub(crate) fn paragraph_concatenated_text(paragraph: &Paragraph) -> String {
     paragraph.runs.iter().map(|run| run.text.as_str()).collect()
+}
+
+/// Visits the paragraphs of `element`, those of its cells included, with the
+/// steps down to each.
+fn visit_paragraphs_with_cells(
+    element: &BodyElement,
+    cells: &mut Vec<TocCellStep>,
+    visit: &mut impl FnMut(&Paragraph, &[TocCellStep]),
+) {
+    match element {
+        BodyElement::Paragraph(paragraph) => visit(paragraph, cells),
+        BodyElement::Table(table) => {
+            for (row, source) in table.rows.iter().enumerate() {
+                for (cell, source) in source.cells.iter().enumerate() {
+                    for (block, element) in source.blocks.iter().enumerate() {
+                        cells.push(TocCellStep { row, cell, block });
+                        visit_paragraphs_with_cells(element, cells, visit);
+                        cells.pop();
+                    }
+                }
+            }
+        }
+        BodyElement::Math(_) => {}
+    }
+}
+
+/// The level and text a table of contents lists `paragraph` with, if it does.
+fn toc_source(paragraph: &Paragraph, options: &TocOptions) -> Option<(u8, String)> {
+    let level = if let Some(label) = options.caption_label.as_deref() {
+        if !paragraph_has_seq_identifier(paragraph, label) {
+            return None;
+        }
+        // Word's table-of-figures result is a flat list using one paragraph
+        // style, independent of heading outline levels.
+        1
+    } else if let Some(level) = custom_toc_style_level(paragraph, options) {
+        // `\t` gives the level itself; `\o`'s range is the headings'.
+        level
+    } else {
+        heading_level(paragraph, options)
+            .filter(|level| (options.outline_min..=options.outline_max).contains(level))?
+    };
+    let text = toc_heading_text(paragraph, options);
+    let text = text.trim();
+    (!text.is_empty()).then(|| (level, text.to_string()))
 }
 
 /// Produces the source heading text Word copies into a generated TOC entry.
@@ -1542,25 +1658,28 @@ fn toc_heading_text(paragraph: &Paragraph, options: &TocOptions) -> String {
                     )
                 })
             })
-            .map_or(0, |seq_run| seq_run + 1)
+            .map_or(0, |seq_run| {
+                let rest = &paragraph.runs[seq_run + 1..];
+                let result = rest
+                    .iter()
+                    .take_while(|run| run.field.as_ref().is_some_and(|field| field.continues));
+                seq_run + 1 + result.count()
+            })
     } else {
         0
     };
     for run in &paragraph.runs[first_run..] {
-        text.push_str(&run.text);
-        if let Some(field) = &run.field {
-            // Field result text is intentionally excluded from `run.text` so
-            // bookmark/selection offsets stay aligned with parsed text nodes.
-            // Word copies the displayed result into a regenerated TOC entry,
-            // preferring our structural value (REF/SEQ) over a stale cache.
-            if let Some(value) = field
-                .resolved_value
-                .as_deref()
-                .or(field.cached_text.as_deref())
-            {
-                text.push_str(value);
-            }
+        // Word lists neither hidden text nor, in a view that leaves tracked
+        // deletions out, deleted text.
+        let left_out = run.revision.as_ref().is_some_and(RevisionMark::is_deletion)
+            || run
+                .properties
+                .as_ref()
+                .is_some_and(|properties| properties.vanish == Some(true));
+        if left_out {
+            continue;
         }
+        text.push_str(run.cached_display_text());
     }
     let text = if options.omit_caption_label_and_number {
         trim_caption_entry_prefix(&text).to_string()
@@ -1774,6 +1893,85 @@ fn resolve_fields_in_element(
     }
 }
 
+/// Whether a field's result takes several runs, which few paragraphs have.
+fn has_split_result(runs: &[Run]) -> bool {
+    runs.iter()
+        .any(|run| run.field.as_ref().is_some_and(|field| field.continues))
+}
+
+/// Takes the first runs of a field's result out of the field when they hold
+/// nothing and later ones hold its text: a value is worked out for a field
+/// without a result, not for the place where the start of one was.
+pub fn leave_empty_result_runs_out(runs: &mut [Run]) {
+    if !has_split_result(runs) {
+        return;
+    }
+    let is_empty = |run: &Run| {
+        run.saved_result().is_empty()
+            && run.image.is_none()
+            && run.text_box.is_none()
+            && run.math.is_none()
+            && run.comment_reference_ids.is_empty()
+            && run.footnote_reference_ids.is_empty()
+            && run.endnote_reference_ids.is_empty()
+    };
+    let mut from = 0;
+    while from < runs.len() {
+        let rest = runs[from + 1..]
+            .iter()
+            .take_while(|run| run.field.as_ref().is_some_and(|field| field.continues))
+            .count();
+        let result = &mut runs[from..=from + rest];
+        from += result.len();
+        let empty = result.iter().take_while(|run| is_empty(run)).count();
+        let (empty, held) = result.split_at_mut(empty);
+        if empty.is_empty() || !held.iter().any(|run| !run.saved_result().is_empty()) {
+            continue;
+        }
+        let first = empty[0].field.take();
+        for run in empty {
+            run.field = None;
+        }
+        if let Some((first, field)) = first.zip(held[0].field.as_mut()) {
+            field.continues = false;
+            field.resolved_value = first.resolved_value;
+            field.word_mac_body_result = first.word_mac_body_result;
+        }
+    }
+}
+
+/// Leaves a result of several runs that already says what was worked out for
+/// its field to its own runs, whose formats and offsets the value has not.
+pub fn keep_split_results_that_agree(runs: &mut [Run]) {
+    if !has_split_result(runs) {
+        return;
+    }
+    let mut from = 0;
+    while from < runs.len() {
+        let rest = runs[from + 1..]
+            .iter()
+            .take_while(|run| run.field.as_ref().is_some_and(|field| field.continues))
+            .count();
+        let result = &mut runs[from..=from + rest];
+        from += result.len();
+        if rest == 0 {
+            continue;
+        }
+        let worked_out = result[0]
+            .field
+            .as_ref()
+            .and_then(|field| field.resolved_value.as_deref());
+        let saved: String = result.iter().map(Run::saved_result).collect();
+        if worked_out == Some(&saved) {
+            for run in result {
+                if let Some(field) = run.field.as_mut() {
+                    field.resolved_value = None;
+                }
+            }
+        }
+    }
+}
+
 /// Resolves structural and comparison fields on every run of a paragraph.
 fn resolve_fields_in_paragraph(
     paragraph: &mut Paragraph,
@@ -1784,7 +1982,12 @@ fn resolve_fields_in_paragraph(
     sequence_values: &mut Vec<ResolvedSequenceValue>,
     record_run_positions: bool,
 ) {
+    if paragraph.runs.iter().all(|run| run.field.is_none()) {
+        return;
+    }
+    leave_empty_result_runs_out(&mut paragraph.runs);
     let mut auto_number = None;
+    let mut numbered = false;
     for (run_index, run) in paragraph.runs.iter_mut().enumerate() {
         let language = run
             .properties
@@ -1806,6 +2009,17 @@ fn resolve_fields_in_paragraph(
             field.resolved_value = None;
             continue;
         }
+        // The rest of a number's result: the field counted at its first run.
+        if field.continues
+            && matches!(
+                field.kind,
+                RunFieldKind::Seq { .. } | RunFieldKind::AutoNum { .. }
+            )
+        {
+            field.resolved_value = numbered.then(String::new);
+            continue;
+        }
+        numbered = false;
         let resolved = match &field.kind {
             RunFieldKind::Locked { kind } => {
                 if matches!(
@@ -2013,9 +2227,11 @@ fn resolve_fields_in_paragraph(
             _ => None,
         };
         if resolved.is_some() {
-            field.resolved_value = resolved;
+            field.work_out(resolved);
+            numbered = field.resolved_value.is_some();
         }
     }
+    keep_split_results_that_agree(&mut paragraph.runs);
 }
 
 pub(crate) fn evaluate_field_comparison(
@@ -2160,7 +2376,7 @@ fn word_field_wildcard_match(value: &str, pattern: &str, capped: bool) -> bool {
 }
 
 /// Container for the block-level elements that appear in the DOCX body.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Body {
     pub elements: Vec<BodyElement>,
 }
@@ -2169,7 +2385,7 @@ pub struct Body {
 /// body. WordprocessingML allows paragraphs and tables to exist at the same
 /// hierarchy level, and tables can be nested within table cells. The enum is
 /// therefore recursive by design.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BodyElement {
     Paragraph(Box<Paragraph>),
     Table(Box<Table>),
@@ -2270,7 +2486,7 @@ pub struct PageBackgroundFill {
 
 /// Represents a Word paragraph, including its inline runs and paragraph level
 /// properties such as spacing, indentation, and numbering.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Paragraph {
     pub runs: Vec<Run>,
     pub properties: Option<ParagraphProperties>,
@@ -2296,7 +2512,7 @@ pub enum NoteSeparatorKind {
 /// `image` field is present the textual payload is usually empty; renderers
 /// must therefore inspect the `image` value before assuming that `text`
 /// contains user-visible characters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Run {
     pub text: String,
     /// Source-form annotations for controls whose Unicode text is ambiguous.
@@ -2350,10 +2566,60 @@ impl Run {
         }
     }
 
-    /// Plain-text snapshot of this run's saved or structurally resolved result.
-    /// This does not evaluate fields that require live page geometry, and must
-    /// not be used for editable paragraph offsets: computed fields occupy no
-    /// characters in `Run::text`.
+    /// The result a field has in the file, wherever the model keeps it; a
+    /// plain run's text. Empty for a field without one.
+    pub fn saved_result(&self) -> &str {
+        debug_assert!(
+            self.text.is_empty()
+                || self
+                    .field
+                    .as_ref()
+                    .is_none_or(|field| field.cached_text.is_none()),
+            "a field's saved result is in two places: {self:?}"
+        );
+        self.field
+            .as_ref()
+            .and_then(|field| field.cached_text.as_deref())
+            .unwrap_or(&self.text)
+    }
+
+    /// Whether the run holds the result of a date or time put in here, as text
+    /// to edit. One read from a file is kept aside, for the clock to replace.
+    pub fn holds_written_date(&self) -> bool {
+        !self.text.is_empty()
+            && self
+                .field
+                .as_ref()
+                .is_some_and(|field| field.kind.follows_clock())
+    }
+
+    /// Drops the values worked out for a field's whole result, which do not
+    /// fit a result that was edited or cut.
+    pub fn forget_worked_out_result(&mut self) {
+        if let Some(field) = self.field.as_mut() {
+            field.resolved_value = None;
+            field.word_mac_body_result = None;
+        }
+    }
+
+    /// Makes `result` the field's saved result, in the place the model keeps
+    /// it, and drops a value worked out for the old one.
+    pub fn set_field_result(&mut self, result: &str) {
+        self.forget_worked_out_result();
+        let written = self.holds_written_date();
+        if let Some(field) = self.field.as_mut() {
+            if field.cached_text.is_some() || !(written || field.kind.shows_saved_result()) {
+                field.cached_text = Some(result.to_string());
+                return;
+            }
+        }
+        self.text = result.to_string();
+    }
+
+    /// The text this run shows, without page geometry: a field's saved result
+    /// until it is updated ([`RunFieldKind::shows_saved_result`]), and of the
+    /// others, or without one, the value worked out for it. Not for editable
+    /// paragraph offsets, which count `Run::text`.
     pub fn cached_display_text(&self) -> &str {
         let Some(field) = &self.field else {
             return &self.text;
@@ -2361,17 +2627,21 @@ impl Run {
         if !field.kind.has_visible_result() {
             return "";
         }
-        if field.kind.keeps_result_in_run_text() {
-            return &self.text;
+        let saved = if field.kind.keeps_result_in_run_text() {
+            &self.text
+        } else {
+            self.saved_result()
+        };
+        if let Some(shown) = field.check_box() {
+            return shown;
         }
-        if field.kind.is_locked() {
-            return field.cached_text.as_deref().unwrap_or_default();
+        if field.kind.is_locked()
+            || self.holds_written_date()
+            || (field.kind.shows_saved_result() && !saved.is_empty())
+        {
+            return saved;
         }
-        field
-            .resolved_value
-            .as_deref()
-            .or(field.cached_text.as_deref())
-            .unwrap_or(&self.text)
+        field.resolved_value.as_deref().unwrap_or(saved)
     }
 
     /// Whether this run's glyph metrics must be excluded from paragraph line
@@ -2455,21 +2725,19 @@ pub struct RunField {
     /// when their instructions match.
     #[serde(skip)]
     pub source_field_id: Option<XmlNodeId>,
-    /// Word's last-computed result text for a computed field (the run children
-    /// placed between `fldChar` `separate` and `end`, or the `fldSimple`
-    /// children). Editable HYPERLINK/MERGEFIELD/FILLIN and bookmark-backed
-    /// REF/PAGEREF results remain in `Run::text` instead so normal text
-    /// selection and wrapper preservation keep working.
-    /// Preserved so the renderer can show the cached value when it cannot
-    /// recompute the field (e.g. a `PAGEREF` whose bookmark page is not yet
-    /// laid out). `PAGE`/`NUMPAGES`/`SECTIONPAGES` ignore it once live page
-    /// geometry is available because they recompute at draw time.
+    /// The saved result where [`Run::text`] does not hold it: an equation's
+    /// or a symbol's stand-in, a hidden field's, and any computed field's in
+    /// a story read without
+    /// [`crate::parser::DocumentParser::holding_field_results`]. `None`
+    /// everywhere else, so that a result has one copy. Private: read it with
+    /// [`Run::saved_result`], which looks in both places.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_text: Option<String>,
+    cached_text: Option<String>,
     /// Host-resolved field value computed from document structure at load time
     /// rather than at draw time. Used for `REF` (bookmark text) and `SEQ`
     /// (sequence number), which depend only on document order/content and not on
-    /// the laid-out page geometry. Takes precedence over `cached_text` when set.
+    /// the laid-out page geometry. Painted instead of the saved result when
+    /// set; never the text of the document ([`Run::cached_display_text`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_value: Option<String>,
     /// The result Word for Mac prints for this IF or COMPARE in the main
@@ -2478,6 +2746,93 @@ pub struct RunField {
     /// (`if-compare-field-edge-cases`), while a nested REF stays live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_mac_body_result: Option<Box<str>>,
+    /// Whether this is a further result run of the field that the run before
+    /// it belongs to, as a result in two formats has. A value worked out for
+    /// the whole field shows on the first run alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continues: bool,
+}
+
+impl RunField {
+    /// A field whose saved result, if any, is its run's text.
+    pub fn new(kind: RunFieldKind) -> Self {
+        Self {
+            kind,
+            source_field_id: None,
+            cached_text: None,
+            resolved_value: None,
+            word_mac_body_result: None,
+            continues: false,
+        }
+    }
+
+    /// Marks a further result run of the field the run before it shows.
+    pub fn with_continuation(mut self, continues: bool) -> Self {
+        self.continues = continues;
+        self
+    }
+
+    /// Records `value`, worked out for the whole field: its first result run
+    /// shows it, and the ones after that nothing.
+    pub fn work_out(&mut self, value: Option<String>) {
+        self.resolved_value = if self.continues {
+            value.map(|_| String::new())
+        } else {
+            value
+        };
+    }
+
+    /// Keeps `result` beside a run whose text does not hold it.
+    pub fn with_saved_aside(mut self, result: impl Into<Option<String>>) -> Self {
+        self.cached_text = result.into();
+        self
+    }
+
+    pub fn with_resolved_value(mut self, value: impl Into<Option<String>>) -> Self {
+        self.resolved_value = value.into();
+        self
+    }
+
+    pub fn with_source(mut self, source: impl Into<Option<XmlNodeId>>) -> Self {
+        self.source_field_id = source.into();
+        self
+    }
+
+    pub fn with_word_mac_body_result(mut self, result: impl Into<Option<Box<str>>>) -> Self {
+        self.word_mac_body_result = result.into();
+        self
+    }
+
+    /// The saved result kept beside the run, for a reader that has to know
+    /// which place holds it; every other one wants [`Run::saved_result`].
+    pub fn saved_aside(&self) -> Option<&str> {
+        self.cached_text.as_deref()
+    }
+
+    /// Takes the result kept aside out of the field, for a caller that puts
+    /// another text in the run for a while.
+    pub fn take_saved_aside(&mut self) -> Option<String> {
+        self.cached_text.take()
+    }
+
+    /// Shows `text` for a check box, which has no result to save.
+    pub fn show_check_box(&mut self, text: &str) {
+        self.resolved_value = Some(text.to_string());
+    }
+
+    /// The box a check box shows, whether or not its field is locked.
+    pub fn check_box(&self) -> Option<&str> {
+        self.resolved_value
+            .as_deref()
+            .filter(|_| self.kind.is_form("FORMCHECKBOX"))
+    }
+
+    /// Adds a further fragment of a result kept beside the run.
+    pub(crate) fn push_saved_aside(&mut self, text: &str) {
+        self.cached_text
+            .get_or_insert_with(String::new)
+            .push_str(text);
+    }
 }
 
 /// Supported field kinds. Additional variants can be added as new field types
@@ -3151,9 +3506,8 @@ impl RunFieldKind {
     /// Whether a top-level field of this kind keeps its result as editable
     /// `Run::text` (HYPERLINK, MERGEFIELD, FILLIN, PAGEREF, NOTEREF, and REF
     /// without a paragraph-number switch).
-    /// Every other kind is computed or hidden: its result lives in
-    /// `RunField::cached_text`/`resolved_value`, is zero-width in paragraph
-    /// offsets, and is replaced whenever Word updates fields.
+    /// Every other kind is computed or hidden, and its result is replaced
+    /// whenever Word updates fields.
     pub fn keeps_result_in_run_text(&self) -> bool {
         matches!(
             self.base_kind(),
@@ -3169,16 +3523,59 @@ impl RunFieldKind {
         ) || self.is_form_text()
     }
 
+    /// Whether the value is the date or the time as it is now.
+    pub fn follows_clock(&self) -> bool {
+        matches!(self.base_kind(), Self::Date { .. } | Self::Time { .. })
+    }
+
+    /// Whether a field of this kind shows its saved result, as text to edit,
+    /// until the field is updated. Word shows the others as they stand now:
+    /// a page or section number and a count of pages follow the layout, a
+    /// date the clock, an automatic number the paragraphs before it, and an
+    /// equation, a symbol or a button its code. A hidden field shows nothing.
+    pub fn shows_saved_result(&self) -> bool {
+        self.has_visible_result()
+            && !matches!(
+                self.base_kind(),
+                Self::PageNumber
+                    | Self::NumPages
+                    | Self::SectionPages
+                    | Self::SectionNumber
+                    | Self::Date { .. }
+                    | Self::Time { .. }
+                    | Self::AutoNum { .. }
+                    | Self::EqDistributed { .. }
+                    | Self::EqOverstrike { .. }
+                    | Self::EqRuby { .. }
+                    | Self::EqEnclosed { .. }
+                    | Self::Symbol { .. }
+                    | Self::MacroButton { .. }
+                    | Self::GoToButton { .. }
+            )
+            && !matches!(
+                self.base_kind(),
+                Self::Unsupported { instruction }
+                    if instruction
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("EQ"))
+            )
+    }
+
     /// Whether this is a legacy form text box (`FORMTEXT`, §17.16.5.24),
     /// whose result is what the form's user types.
     pub fn is_form_text(&self) -> bool {
+        self.is_form("FORMTEXT")
+    }
+
+    fn is_form(&self, code: &str) -> bool {
         matches!(
             self.base_kind(),
             RunFieldKind::Unsupported { instruction }
                 if instruction
                     .split_whitespace()
                     .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("FORMTEXT"))
+                    .is_some_and(|name| name.eq_ignore_ascii_case(code))
         )
     }
 }
@@ -4188,7 +4585,7 @@ impl Default for ShapeGlow {
 }
 
 /// Describes a shape or text box embedded inside a drawing run.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct RunTextBox {
     /// Width of the text box in CSS pixels, if specified.
     pub width_px: Option<f64>,
@@ -4575,7 +4972,7 @@ mod tests {
     }
 
     #[test]
-    fn text_snapshots_include_computed_fields_without_changing_editable_text() {
+    fn text_snapshots_show_a_fields_one_result() {
         use super::{Run, RunField, RunFieldKind};
         let mut run: Run = serde_json::from_value(serde_json::json!({
             "text": "edited", "properties": null, "image": null,
@@ -4583,22 +4980,23 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(run.cached_display_text(), "edited");
-        run.field = Some(RunField {
-            kind: RunFieldKind::Unsupported {
+        // A result is in the run's text or beside it, never in both.
+        run.text.clear();
+        run.field = Some(
+            RunField::new(RunFieldKind::Unsupported {
                 instruction: "CITATION Source1".into(),
-            },
-            source_field_id: None,
-            cached_text: Some("saved".into()),
-            resolved_value: Some("resolved".into()),
-            word_mac_body_result: None,
-        });
-        assert_eq!(run.cached_display_text(), "resolved");
-        run.field.as_mut().unwrap().resolved_value = Some(String::new());
-        assert_eq!(run.cached_display_text(), "");
-        run.field.as_mut().unwrap().resolved_value = None;
+            })
+            .with_saved_aside(Some("saved".into()))
+            .with_resolved_value(Some("resolved".into())),
+        );
+        // The saved result stays until the field is updated; the value worked
+        // out shows where nothing is saved.
         assert_eq!(run.cached_display_text(), "saved");
         run.field.as_mut().unwrap().cached_text = None;
+        assert_eq!(run.cached_display_text(), "resolved");
+        run.text = "edited".into();
         assert_eq!(run.cached_display_text(), "edited");
+        run.text.clear();
         for kind in [RunFieldKind::PageNumber, RunFieldKind::NumPages] {
             let field = run.field.as_mut().unwrap();
             field.kind = kind.with_lock(true);
@@ -4620,8 +5018,10 @@ mod tests {
             ("ASK mark prompt", ""),
             ("SET mark value", ""),
         ] {
+            let in_text = expected == "edited";
+            run.text = if in_text { "edited" } else { "" }.into();
             let field = run.field.as_mut().unwrap();
-            field.cached_text = Some("saved".into());
+            field.cached_text = (!in_text).then(|| "saved".into());
             field.resolved_value = None;
             field.kind =
                 crate::parser::DocumentParser::parse_field_instruction(instruction).unwrap();
@@ -4635,7 +5035,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(run.text, "edited");
     }
 
     #[test]
@@ -4703,8 +5102,9 @@ mod tests {
         use super::{Run, RunField, RunFieldKind};
         assert_eq!(std::mem::size_of::<RunFieldKind>(), 104);
         // 16 bytes of it: the result Word for Mac prints for a body IF
-        // (`RunField::word_mac_body_result`).
-        assert_eq!(std::mem::size_of::<RunField>(), 176);
+        // (`RunField::word_mac_body_result`). 8 bytes more: whether the run
+        // continues the field before it (`RunField::continues`).
+        assert_eq!(std::mem::size_of::<RunField>(), 184);
         // 8 bytes of it: the insertion a tracked deletion sits in
         // (`RevisionMark::insertion`); 24 the boxed theme colour, East Asian
         // layout and text effects the フォント dialog sets. 32 more: a drawing's boxed format,
@@ -4722,8 +5122,10 @@ mod tests {
         // annotations; their offset vectors are not stored inline in every run.
         // 8 more: the layout-only flag of the reduced letters of Windows small
         // capitals (`RunProperties::small_caps_reduced`).
-        // 16 more for the equation guide (`RunProperties::fit_guide`).
-        assert_eq!(std::mem::size_of::<Run>(), 3224);
+        // 16 more: the guide an `EQ \o\ad` field is spread over on Word for
+        // Mac (`RunProperties::fit_guide`).
+        // 8 more: a field's own 8 (`RunField::continues`).
+        assert_eq!(std::mem::size_of::<Run>(), 3232);
         let kind = RunFieldKind::NumPages.with_lock(true);
         let clone = kind.clone();
         match (&kind, &clone) {
@@ -5888,6 +6290,21 @@ impl ParagraphBorders {
                 *edge = inherited.clone();
             }
         }
+    }
+
+    /// Whether any edge draws a line.
+    pub fn has_visible_edge(&self) -> bool {
+        [
+            &self.top,
+            &self.bottom,
+            &self.left,
+            &self.right,
+            &self.between,
+            &self.bar,
+        ]
+        .into_iter()
+        .flatten()
+        .any(BorderEdge::is_visible)
     }
 
     /// Returns true when no edge carries any information, so callers may treat
@@ -7415,7 +7832,7 @@ pub struct CommentMarker {
     pub position: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Note {
     pub id: String,
     pub note_type: Option<String>,
@@ -7862,7 +8279,7 @@ impl PageNumberType {
 }
 
 /// Describes a contiguous range of body elements that share the same section properties.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SectionRange {
     pub start: usize,
     pub end: usize,

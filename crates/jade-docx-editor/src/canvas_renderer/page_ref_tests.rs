@@ -83,14 +83,20 @@ fn painted_text(renderer: &CanvasRenderer<RecordingPainter>) -> String {
         .collect()
 }
 
-/// Renders `data` twice, as a view does once layout knows where a forward
-/// reference's target lies, and returns the text the second render painted.
+/// Prints `data`: renders it twice, as a view does once layout knows where a
+/// forward reference's target lies, and returns the text the second render
+/// painted. Word updates a PAGEREF where it prints.
 fn render_twice(data: &[u8]) -> String {
+    render_twice_for(data, true)
+}
+
+fn render_twice_for(data: &[u8], printing: bool) -> String {
     let word_doc =
         futures::executor::block_on(WordDocument::load(data, &Options::default())).expect("load");
     let document = word_doc.document.as_ref().expect("document");
     let mut renderer = recording_renderer();
     renderer.sync_word_document(&word_doc);
+    renderer.set_spelling_export_mode(printing);
     renderer
         .render(document, &Options::default())
         .expect("first render");
@@ -124,6 +130,24 @@ fn a_pageref_shows_the_roman_number_its_targets_section_displays() {
         r#"<w:pgNumType w:fmt="lowerRoman" w:start="1"/>"#,
     ));
     assert!(text.contains("[i]"), "{text:?}");
+}
+
+/// On screen Word shows what the file holds until the field is updated.
+#[test]
+fn a_pageref_shows_its_saved_result_on_screen() {
+    let reference = |saved: &str| {
+        forward_reference(
+            &format!(
+                r#"<w:fldSimple w:instr=" PAGEREF target \h "><w:r><w:t>{saved}</w:t></w:r></w:fldSimple>"#
+            ),
+            r#"<w:pgNumType w:start="5"/>"#,
+        )
+    };
+    let text = render_twice_for(&reference("9"), false);
+    assert!(text.contains("[9]"), "{text:?}");
+    // With nothing saved the page is worked out.
+    let text = render_twice_for(&reference(""), false);
+    assert!(text.contains("[5]"), "{text:?}");
 }
 
 /// A restart applies without a format change.
@@ -325,6 +349,7 @@ fn a_keep_next_chains_forward_pageref_measures_as_it_paints() {
     let document = word_doc.document.as_ref().expect("document");
     let mut renderer = recording_renderer();
     renderer.sync_word_document(&word_doc);
+    renderer.set_spelling_export_mode(true);
     for _ in 0..2 {
         renderer
             .render(document, &Options::default())
@@ -355,6 +380,9 @@ struct LaidOutSession {
     /// a host with its renderer at hand can; a session over a snapshot of
     /// the layout cannot.
     can_layout: bool,
+    /// Whether it also lays out what an edit made, before the edit's undo
+    /// step ends.
+    lays_out_edits: bool,
 }
 
 impl crate::word::WordSession for LaidOutSession {
@@ -440,6 +468,30 @@ impl crate::word::WordSession for LaidOutSession {
         }
         self.renderer.last_layout_complete()
     }
+    fn lay_out_edit(&mut self) -> bool {
+        if !(self.can_layout && self.lays_out_edits) {
+            return false;
+        }
+        self.renderer.sync_word_document(&self.document);
+        let model = self.document.document.clone().expect("document");
+        self.renderer.set_layout_page_limit(None);
+        self.renderer.invalidate_layout_from(0);
+        self.renderer
+            .render(&model, &Options::default())
+            .expect("lay the edit out");
+        self.renderer.last_layout_complete()
+    }
+    fn extend_last_edit(
+        &mut self,
+        command: Box<dyn crate::commands::Command>,
+    ) -> Result<(), String> {
+        let revision = self.executor.history_revision();
+        let selection = self.selection;
+        self.execute_command(command, true)?;
+        self.selection = selection;
+        self.executor.join_latest_undo(revision);
+        Ok(())
+    }
 }
 
 /// Updating a table of contents' page numbers writes the number the
@@ -477,6 +529,7 @@ fn updating_toc_page_numbers_writes_the_displayed_number() {
         executor: crate::commands::CommandExecutor::new(),
         labels: true,
         can_layout: true,
+        lays_out_edits: false,
     };
     assert_eq!(session.paragraph_page(3), Some(2));
     session.update_toc(true).expect("update the page numbers");
@@ -522,6 +575,7 @@ fn laid_out_session(body: &str) -> LaidOutSession {
         executor: crate::commands::CommandExecutor::new(),
         labels: true,
         can_layout: true,
+        lays_out_edits: false,
     }
 }
 
@@ -539,12 +593,7 @@ fn exported_paragraphs(document: &WordDocument) -> Vec<String> {
                 .expect("paragraph")
                 .runs
                 .iter()
-                .map(|run| match run.field.as_ref() {
-                    Some(field) if run.text.is_empty() => {
-                        field.cached_text.clone().unwrap_or_default()
-                    }
-                    _ => run.text.clone(),
-                })
+                .map(|run| run.saved_result())
                 .collect()
         })
         .collect()
@@ -904,6 +953,7 @@ fn a_toc_update_in_a_lazy_layout_completes_it_first() {
         executor: crate::commands::CommandExecutor::new(),
         labels: true,
         can_layout: true,
+        lays_out_edits: false,
     };
     assert_eq!(session.update_toc(true), Ok(0));
     assert_eq!(exported_paragraphs(&session.document)[0], "Chapter\tvii");
@@ -1370,12 +1420,130 @@ fn printing_and_inserting_a_toc_write_the_displayed_labels() {
     session.apply_toc_dialog(&dialog).expect("insert a table");
     let paragraphs = exported_paragraphs(&session.document);
     assert!(
-        paragraphs[64..]
+        paragraphs[63..]
             .iter()
             .any(|text| text.starts_with("Chapter") && text.ends_with("\t5")),
         "{:?}",
         &paragraphs[60..70]
     );
+}
+
+/// The numbers a table of contents saves against the ones its headings'
+/// pages display in the reopened document.
+#[track_caller]
+fn assert_toc_numbers_are_settled(session: &LaidOutSession, index: usize) {
+    use crate::word::references::toc::toc_page_results_at;
+    let exported = session.document.export_docx().expect("export");
+    let document = futures::executor::block_on(WordDocument::load(&exported, &Options::default()))
+        .expect("reload");
+    let mut renderer = recording_renderer();
+    renderer.sync_word_document(&document);
+    let model = document.document.clone().expect("document");
+    for _ in 0..2 {
+        renderer
+            .render(&model, &Options::default())
+            .expect("render");
+    }
+    let labels = renderer.displayed_page_labels();
+    let saved = toc_page_results_at(&document, index);
+    assert!(!saved.is_empty());
+    for (name, number) in saved {
+        let paragraph = document.bookmark_position(&name).expect("anchor").paragraph;
+        let page = renderer
+            .cached_paragraph_start_page(paragraph)
+            .expect("laid out");
+        assert_eq!(number, labels[page - 1].text, "{name} on page {page}");
+    }
+}
+
+/// Sixty chapters, whose table takes more than a page: every heading moves
+/// when it goes in. The saved numbers are those of the document with the
+/// table, from one insertion or one update, and one undo takes both the
+/// table and its numbers back.
+#[test]
+fn a_long_toc_saves_the_pages_it_moves_its_headings_to() {
+    use crate::word::fields::{FieldHost, WordFields};
+    use crate::word::references::toc::WordToc;
+    let chapters: String = (1..=60)
+        .map(|index| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter {index}</w:t></w:r></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p>"#
+            )
+        })
+        .collect();
+    let body = format!("{chapters}{}", section_properties("nextPage", ""));
+    let mut session = laid_out_session(&body);
+    session.lays_out_edits = true;
+    let before = exported_paragraphs(&session.document);
+    let dialog = session.toc_dialog(None);
+    session.apply_toc_dialog(&dialog).expect("insert a table");
+    assert_toc_numbers_are_settled(&session, 0);
+    let inserted = exported_paragraphs(&session.document);
+    assert_eq!(session.executor.undo_depth(), 1);
+
+    // Forty more headings make the table longer still.
+    let mut longer = session.document.export_docx().map(|_| laid_out_session(&{
+        let more: String = (61..=100)
+            .map(|index| format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter {index}</w:t></w:r></w:p>"#
+            ))
+            .collect();
+        let toc = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>stale</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+        format!("{toc}{chapters}{more}{}", section_properties("nextPage", ""))
+    })).expect("export");
+    longer.lays_out_edits = true;
+    assert_eq!(longer.update_toc(false).expect("update"), 0);
+    assert_toc_numbers_are_settled(&longer, 0);
+    assert_eq!(longer.executor.undo_depth(), 1);
+    longer
+        .update_fields(
+            crate::fields::FieldScope::Document,
+            &FieldHost::default(),
+            HashMap::new(),
+        )
+        .expect("F9");
+    assert_toc_numbers_are_settled(&longer, 0);
+
+    let mut context =
+        crate::commands::CommandContext::new(&mut session.document, &mut session.selection);
+    assert!(session.executor.undo(&mut context).expect("undo"));
+    assert_eq!(exported_paragraphs(&session.document), before);
+    let mut context =
+        crate::commands::CommandContext::new(&mut session.document, &mut session.selection);
+    assert!(session.executor.redo(&mut context).expect("redo"));
+    assert_eq!(exported_paragraphs(&session.document), inserted);
+}
+
+/// A gallery table over sections that restart and format their numbers
+/// saves what their pages display.
+#[test]
+fn a_gallery_toc_saves_section_page_labels() {
+    use crate::word::references::toc::WordToc;
+    use crate::word_document::BuiltInToc;
+    let chapter = |text: &str, section: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p><w:p><w:pPr>{section}</w:pPr></w:p>"#
+        )
+    };
+    let body = format!(
+        "{}{}{}{}",
+        chapter("Front", &section_properties("nextPage", ROMAN_RESTART)),
+        chapter(
+            "Main",
+            &section_properties("nextPage", r#"<w:pgNumType w:start="5"/>"#)
+        ),
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>End</w:t></w:r></w:p>"#,
+        section_properties("nextPage", ""),
+    );
+    let mut session = laid_out_session(&body);
+    session.lays_out_edits = true;
+    assert_eq!(
+        session.insert_built_in_toc(BuiltInToc::Automatic1),
+        Ok(Some(0))
+    );
+    let paragraphs = exported_paragraphs(&session.document);
+    assert_eq!(paragraphs[..4], ["内容", "Front\ti", "Main\t5", "End\t6"]);
+    assert_toc_numbers_are_settled(&session, 0);
 }
 
 /// Only a code that reads page data lays the document out first: AUTHOR
@@ -1569,6 +1737,7 @@ fn lazy_index_session() -> LaidOutSession {
         executor: crate::commands::CommandExecutor::new(),
         labels: true,
         can_layout: true,
+        lays_out_edits: false,
     }
 }
 
@@ -1615,4 +1784,64 @@ fn without_a_complete_layout_the_index_and_toa_are_left_as_they_were() {
     assert!(session.update_tables_of_authorities().is_err());
     assert_eq!(exported_paragraphs(&session.document), before);
     assert_eq!(before[5..7], ["index", "authorities"], "{before:?}");
+}
+
+/// `\h` makes a cross-reference follow its target when clicked; Word sets
+/// its text as the text around it, and only a link in link colours.
+#[test]
+fn a_cross_reference_is_not_painted_as_a_link() {
+    let link_color = |content: &str| {
+        let data = forward_reference(content, "");
+        let word_doc =
+            futures::executor::block_on(WordDocument::load(&data, &Options::default())).unwrap();
+        let mut renderer = recording_renderer();
+        renderer.sync_word_document(&word_doc);
+        renderer
+            .render(word_doc.document.as_ref().unwrap(), &Options::default())
+            .unwrap();
+        let ops = renderer.host.painter().inner().ops();
+        ops.iter().any(
+            |op| matches!(op, Op::SetFillStyle(color) if color.eq_ignore_ascii_case("#0563C1")),
+        )
+    };
+    for code in ["REF target", "PAGEREF target"] {
+        let field =
+            format!(r#"<w:fldSimple w:instr=" {code} \h "><w:r><w:t>T</w:t></w:r></w:fldSimple>"#);
+        assert!(!link_color(&field), "{code}");
+    }
+    assert!(link_color(
+        r#"<w:hyperlink w:anchor="target"><w:r><w:t>T</w:t></w:r></w:hyperlink>"#
+    ));
+}
+
+/// A full capture is compared with what Word prints: a field out of date in
+/// the file is captured at the value Word prints, in the body and in a table,
+/// and the page goes on showing the saved result.
+#[test]
+fn a_full_capture_has_the_fields_word_prints() {
+    let fields = r#"<w:p><w:fldSimple w:instr=" IF 1 = 1 &quot;now&quot; &quot;no&quot; "><w:r><w:t>stale</w:t></w:r></w:fldSimple><w:r><w:t>,</w:t></w:r><w:fldSimple w:instr=" REF empty "><w:r><w:t>gone</w:t></w:r></w:fldSimple><w:r><w:t>.</w:t></w:r></w:p>"#;
+    let body = format!(
+        r#"<w:p><w:r><w:t>T</w:t></w:r><w:bookmarkStart w:id="0" w:name="empty"/><w:bookmarkEnd w:id="0"/></w:p>{fields}<w:tbl><w:tblGrid><w:gridCol w:w="3600"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>{fields}</w:tc></w:tr></w:tbl><w:p/>{}"#,
+        section_properties("nextPage", ""),
+    );
+    let data = package(&body, "");
+    let word_doc =
+        futures::executor::block_on(WordDocument::load(&data, &Options::default())).expect("load");
+    let mut renderer = recording_renderer();
+    renderer.sync_word_document(&word_doc);
+    renderer
+        .render(word_doc.document.as_ref().unwrap(), &Options::default())
+        .expect("render");
+    let text = |lines: &[LayoutLineDebug]| -> String {
+        (lines.iter())
+            .flat_map(|line| &line.fragments)
+            .flat_map(|fragment| &fragment.glyphs)
+            .map(|glyph| glyph.text.as_str())
+            .collect()
+    };
+    let shown = "Tstale,gone.stale,gone.";
+    assert_eq!(text(&renderer.layout_debug_lines()), shown);
+    let captured = renderer.capture_full_layout_debug().expect("capture");
+    assert_eq!(text(&captured.body_lines), "Tnow,.now,.");
+    assert_eq!(text(&renderer.layout_debug_lines()), shown);
 }

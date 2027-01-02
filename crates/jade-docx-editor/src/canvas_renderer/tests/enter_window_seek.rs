@@ -1,7 +1,9 @@
-//! Enter, its undo and formatting in lazy mode resume at the first visible page. Every
+//! Enter, a join, their undo and formatting in lazy mode resume at the first visible page. Every
 //! visible page must then look as it does when the document is laid out from its start.
 use super::*;
-use jade_docx_reader::document::{SectionProperties, SectionRange};
+use jade_docx_reader::document::{
+    BorderEdge, ParagraphBorders, SectionProperties, SectionRange, Spacing,
+};
 use jade_painter::recording::{Op, RecordingPainter};
 use proptest::prelude::*;
 
@@ -57,10 +59,53 @@ fn painted(page: &RecordingPainter) -> Vec<Op> {
         .filter(|op| {
             matches!(
                 op,
-                Op::FillText(..) | Op::FillShapedText(..) | Op::FillRect(..)
+                Op::FillText(..)
+                    | Op::FillShapedText(..)
+                    | Op::FillRect(..)
+                    | Op::StrokeRect(..)
+                    | Op::MoveTo(..)
+                    | Op::LineTo(..)
             )
         })
         .collect()
+}
+
+/// [`document`] with some paragraphs kept with the next one, as a heading is,
+/// and with boxes: paragraphs that share borders and drop the space between
+/// them, so that each depends on the one after it.
+fn document_with_groups() -> Document {
+    let mut document = document();
+    let edge = || {
+        Some(BorderEdge {
+            val: Some("single".into()),
+            size_eighths: Some(8),
+            space: Some(4),
+            ..Default::default()
+        })
+    };
+    for index in 0..paragraphs(&mut document).len() {
+        let properties = paragraph(&mut document, index)
+            .properties
+            .get_or_insert_default();
+        properties.keep_next = (index % 5 == 2).then_some(true);
+        if index % 7 < 4 {
+            properties.contextual_spacing = Some(true);
+            properties.spacing = Some(Spacing {
+                before: Some(12.0),
+                after: Some(12.0),
+                ..Default::default()
+            });
+            properties.borders = Some(ParagraphBorders {
+                top: edge(),
+                bottom: edge(),
+                left: edge(),
+                right: edge(),
+                between: edge(),
+                ..Default::default()
+            });
+        }
+    }
+    document
 }
 
 struct Editor {
@@ -577,6 +622,169 @@ fn enter_at_the_start_middle_and_end_matches_a_full_layout() {
     }
 }
 
+/// A join of a paragraph, counted as in [`Enter`], with the next one.
+#[derive(Clone, Copy, Debug)]
+struct Join {
+    paragraph: usize,
+    then: After,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Keep,
+    Undo,
+    UndoAndRedo,
+}
+
+fn check_joins(document: &Document, visible: usize, paint: Option<Paint>, history: &[Join]) {
+    let mut editor = Editor::with_document(document.clone(), visible, paint);
+    for (step, join) in history.iter().enumerate() {
+        let edited = editor.first_visible_paragraph() + join.paragraph;
+        let starts_in_window = editor
+            .renderer
+            .cached_paragraph_start_page(edited)
+            .is_some_and(|page| editor.window.contains(&page));
+        if !starts_in_window || edited + 1 >= paragraphs(&mut editor.document).len() {
+            continue;
+        }
+        let first = paragraphs(&mut editor.document)[edited].clone();
+        let second = paragraphs(&mut editor.document)[edited + 1].clone();
+        let joined = |editor: &mut Editor| {
+            let BodyElement::Paragraph(second) =
+                paragraphs(&mut editor.document).remove(edited + 1)
+            else {
+                unreachable!("the test document has only paragraphs")
+            };
+            paragraph(&mut editor.document, edited).runs[0]
+                .text
+                .push_str(&second.runs[0].text);
+        };
+        let render = |editor: &mut Editor, what: &str| {
+            // The joined lines can move to the page above, if that is visible.
+            let start = *editor.window.start();
+            let anchor = editor
+                .renderer
+                .cached_paragraph_start_page(edited)
+                .unwrap_or(start);
+            let end = *editor.window.end();
+            editor.renderer.drop_document_cache();
+            editor.renderer.prepare_lazy_structural_edit(edited, end);
+            let label = format!("{what} {step} of {history:?}");
+            editor.render_and_compare(edited, anchor.saturating_sub(1).max(start), &label);
+        };
+        joined(&mut editor);
+        render(&mut editor, "join");
+        if matches!(join.then, After::Keep) {
+            continue;
+        }
+        let elements = paragraphs(&mut editor.document);
+        elements[edited] = first;
+        elements.insert(edited + 1, second);
+        render(&mut editor, "undone join");
+        if matches!(join.then, After::UndoAndRedo) {
+            joined(&mut editor);
+            render(&mut editor, "redone join");
+        }
+    }
+}
+
+#[test]
+fn a_join_its_undo_and_redo_match_a_full_layout() {
+    for document in [document(), document_with_groups()] {
+        for paragraph in 0..9 {
+            for paint in PAINTS {
+                let join = |then| Join { paragraph, then };
+                check_joins(
+                    &document,
+                    6,
+                    paint,
+                    &[After::UndoAndRedo, After::Undo, After::Keep, After::Keep].map(join),
+                );
+            }
+        }
+    }
+}
+
+/// A chain of short paragraphs kept with the next one starts the first visible
+/// page because it does not fit on the page above. Joining two of them takes a
+/// line away, and then it fits.
+#[test]
+fn a_join_in_a_chain_that_then_fits_above_matches_a_full_layout() {
+    const LENGTH: usize = 6;
+    let chains = |before: usize| {
+        let texts: Vec<_> = (0..400).map(|index| format!("line {index}")).collect();
+        let mut document =
+            doc_with_paragraph_texts(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        for index in before..before + LENGTH - 1 {
+            paragraph(&mut document, index).properties = Some(ParagraphProperties {
+                keep_next: Some(true),
+                ..Default::default()
+            });
+        }
+        document
+    };
+    let page_of = |editor: &Editor, index| editor.renderer.cached_paragraph_start_page(index);
+    let plain = Editor::with_document(chains(300), 2, None);
+    let page_end = (0..300)
+        .find(|&index| page_of(&plain, index) == Some(2))
+        .expect("a second page");
+    let mut moved = 0;
+    for first in page_end - LENGTH..page_end {
+        for joined in 0..LENGTH - 1 {
+            for paint in PAINTS {
+                let document = chains(first);
+                let editor = Editor::with_document(document.clone(), 2, paint);
+                if page_of(&editor, first) != Some(2) {
+                    continue;
+                }
+                moved += usize::from(first + LENGTH - 1 == page_end);
+                let join = Join {
+                    paragraph: joined,
+                    then: After::UndoAndRedo,
+                };
+                check_joins(&document, 2, paint, &[join]);
+            }
+        }
+    }
+    assert!(moved > 0, "no chain fits once it is a line shorter");
+}
+
+/// The layout of a join, its undo and its redo starts on the page above the
+/// visible ones at the earliest, and ends where they do.
+#[test]
+fn a_join_its_undo_and_redo_lay_out_the_pages_in_view_alone() {
+    const VISIBLE: usize = 60;
+    let texts = vec!["a paragraph of three lines ".repeat(8); 1200];
+    let document = doc_with_paragraph_texts(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    for paragraph in [0, 1, 4] {
+        let mut editor = Editor::with_document(document.clone(), VISIBLE, None);
+        let count_from = |editor: &mut Editor, page: usize| {
+            (0..paragraphs(&mut editor.document).len())
+                .filter(|&index| editor.renderer.cached_paragraph_start_page(index) == Some(page))
+                .count()
+        };
+        let per_page = count_from(&mut editor, VISIBLE - 1);
+        let edited = editor.first_visible_paragraph() + paragraph;
+        let second = paragraphs(&mut editor.document)[edited + 1].clone();
+        for what in ["join", "undo", "redo"] {
+            if what == "undo" {
+                paragraphs(&mut editor.document).insert(edited + 1, second.clone());
+            } else {
+                paragraphs(&mut editor.document).remove(edited + 1);
+            }
+            let end = *editor.window.end();
+            editor.renderer.drop_document_cache();
+            editor.renderer.prepare_lazy_structural_edit(edited, end);
+            editor.render_and_compare(edited, VISIBLE, what);
+            let walked = editor.renderer.last_render_body_element_count() as usize;
+            assert!(
+                walked <= 5 * (per_page + 1),
+                "{what} at {paragraph}: walked {walked} blocks, a page has {per_page}"
+            );
+        }
+    }
+}
+
 #[test]
 fn paragraphs_kept_with_the_next_after_taller_lines_match_a_full_layout() {
     let history = [
@@ -614,6 +822,21 @@ proptest! {
         ),
     ) {
         check_formatting(visible, paint, &history);
+    }
+
+    #[test]
+    fn join_histories_match_a_full_layout(
+        visible in 2usize..12,
+        groups: bool,
+        paint in proptest::sample::select(&PAINTS[..]),
+        history in proptest::collection::vec(
+            (0usize..10, prop_oneof![Just(After::Keep), Just(After::Undo), Just(After::UndoAndRedo)])
+                .prop_map(|(paragraph, then)| Join { paragraph, then }),
+            1..6,
+        ),
+    ) {
+        let document = if groups { document_with_groups() } else { document() };
+        check_joins(&document, visible, paint, &history);
     }
 
     #[test]

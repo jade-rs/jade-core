@@ -3,6 +3,7 @@
 //! after the chapter's number when asked (`STYLEREF n \s`, `SEQ \s n`).
 
 use crate::document::SeqNumberFormat;
+use crate::fields::paragraph_numbers::{self, NumberContext};
 use crate::word_document::CaptionOptions;
 
 use super::edit_document;
@@ -109,14 +110,24 @@ pub trait WordCaptions: WordSession {
         labels
     }
 
-    /// The chapter's number at a paragraph: how many headings of the level
-    /// came before it (its own included).
-    fn chapter_number(&self, paragraph: usize, level: u8) -> usize {
-        self.outline()
-            .into_iter()
-            .filter(|heading| heading.level == level && heading.paragraph <= paragraph)
-            .count()
-            .max(1)
+    /// The chapter's number at a paragraph, as `STYLEREF n \s` shows it:
+    /// the digits of the last heading of the level, `0` when the heading has
+    /// no number.
+    fn chapter_number(&self, paragraph: usize, level: u8) -> String {
+        let headings = self.outline();
+        let mut at_level = headings.iter().filter(|heading| heading.level == level);
+        let heading = at_level
+            .clone()
+            .rfind(|heading| heading.paragraph <= paragraph)
+            .or_else(|| at_level.next());
+        let document = self.word_document();
+        heading
+            .and_then(|heading| document.paragraph(heading.paragraph)?.node_id)
+            .and_then(|node| {
+                let numbers = paragraph_numbers::paragraph_numbers(document);
+                Some(numbers.get(&node)?.text(NumberContext::Own, true))
+            })
+            .unwrap_or_else(|| paragraph_numbers::UNNUMBERED.to_string())
     }
 
     /// The caption's number, as the dialog's 図表番号 box shows it: the
@@ -148,7 +159,7 @@ pub trait WordCaptions: WordSession {
                         run.field.as_ref().map(|field| &field.kind),
                         Some(crate::document::RunFieldKind::Seq { identifier, .. })
                             if *identifier == dialog.label
-                    )
+                    ) && !run.field.as_ref().is_some_and(|field| field.continues)
                 })
                 .count();
         }
@@ -192,8 +203,7 @@ pub trait WordCaptions: WordSession {
                 (
                     dialog.chapter_level,
                     dialog.separator.to_string(),
-                    self.chapter_number(anchor, dialog.chapter_level)
-                        .to_string(),
+                    self.chapter_number(anchor, dialog.chapter_level),
                 )
             }),
         };

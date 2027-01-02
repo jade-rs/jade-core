@@ -180,10 +180,7 @@ pub trait WordNotes: WordSession {
         let document = self.word_document();
         let mut marks = Vec::new();
         for paragraph in 0..document.paragraph_count() {
-            let mut rendered = 0;
-            for span in document.reference_marker_spans(paragraph) {
-                let at = span.model_offset + rendered;
-                rendered += span.rendered_len;
+            for (at, span) in document.rendered_reference_marks(paragraph) {
                 marks.push(NoteMark {
                     kind: if span.is_footnote {
                         NoteKind::Footnote
@@ -224,7 +221,7 @@ pub trait WordNotes: WordSession {
 
     /// How many bytes of the drawn text the character before `at` takes: a
     /// whole note reference mark, or the text's own character. The pages'
-    /// offsets count the marks; the paragraph's text does not hold them.
+    /// offsets count the marks.
     fn drawn_char_before(&self, (paragraph, offset): Position) -> Option<usize> {
         if offset == 0 {
             return None;
@@ -236,15 +233,9 @@ pub trait WordNotes: WordSession {
         {
             return Some(mark.len);
         }
-        let document = self.word_document();
-        let model = document.rendered_to_model_text_position(TextPosition::new(paragraph, offset));
-        let text: String = document
-            .paragraph(paragraph)?
-            .runs
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect();
-        text.get(..model.offset.min(text.len()))?
+        self.word_document()
+            .rendered_paragraph_text(paragraph)
+            .get(..offset)?
             .chars()
             .next_back()
             .map(char::len_utf8)
@@ -385,6 +376,37 @@ pub trait WordNotes: WordSession {
     fn switch_note_dialog(&self, dialog: &mut NoteDialog, kind: NoteKind) {
         dialog.kind = kind;
         load_numbering(self.word_document(), dialog);
+    }
+
+    /// 脚注の場所 of one section, the caret's when none is named: that
+    /// section's `w:footnotePr/w:pos` and nothing else of its notes.
+    fn set_footnote_place(
+        &mut self,
+        place: FootnotePlace,
+        section: Option<usize>,
+    ) -> Result<(), String> {
+        let section = section.unwrap_or_else(|| self.note_dialog(NoteKind::Footnote).section);
+        edit_document(self, "footnote_place", true, move |document, _| {
+            document
+                .set_footnote_beneath_text(place == FootnotePlace::BeneathText, Some(section))
+                .map(|_| ())
+        })
+    }
+
+    /// 境界線 and 継続境界線. A document has one of each, in its notes part
+    /// (`w:footnote w:type="separator"`): no section has its own.
+    fn set_note_separators(
+        &mut self,
+        kind: NoteKind,
+        separator: bool,
+        continuation: bool,
+    ) -> Result<(), String> {
+        edit_document(self, "note_separators", true, move |document, _| {
+            for (continued, shown) in [(false, separator), (true, continuation)] {
+                document.set_note_separator_shown(is_footnote(kind), continued, shown)?;
+            }
+            Ok(())
+        })
     }
 
     /// 適用: the dialog's place and numbering on its sections, one undo step.

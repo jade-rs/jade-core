@@ -5,4 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 69258ef9e1d1ea4dab6242b3c76716f075f034653b2a82309e723a12a0fb9ada # shrinks to bytes = [12]
+cc 3661f028ca20935268edb8c6524328d6a085fa30eccd2c728c2b71a6609d58b7 # shrinks to ops = [Rewrite { element: 11645897794731418519, removed: 1 }, Index(RemoveChildren { parent: 326918050319273046, mask: 85 }), Index(Insert { parent: 5669829333446144792, index: 0, depth: 2 }), Index(Insert { parent: 6626721140448720434, index: 0, depth: 2 }), Rewrite { element: 15674153924056582130, removed: 1 }]
 cc c47ec619668156449bb05da24c53fa6088b41ad964a52152d4549aa6dbb5c60e # shrinks to edits = [([Remove { element: 2442088730355773143 }], false), ([Insert { parent: 3989175204020120776, index: 11545163817655314878, depth: 0 }, Replace { element: 11516443640549716847 }, InsertPreserving { parent: 11859404510914191556, index: 0, count: 1 }], true), ([Insert { parent: 7263851387934047161, index: 3199593248753830180, depth: 0 }], true)]

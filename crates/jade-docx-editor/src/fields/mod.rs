@@ -20,6 +20,7 @@
 
 mod eval;
 mod formula;
+pub(crate) mod paragraph_numbers;
 mod picture;
 pub mod properties;
 mod scan;
@@ -40,8 +41,9 @@ pub struct PageLabel {
 use crate::commands::{Command, CommandContext, CommandError, CommandResult};
 use crate::docx_xml::{DocxXmlDocument, XmlElement, XmlNode, XmlNodeId};
 use crate::word::references::citations::{self, BibliographyStyle};
+use crate::word::references::index;
 use crate::word::references::toc;
-use crate::word_document::{FieldBlockLine, WordDocument, WordDocumentSnapshot};
+use crate::word_document::{FieldBlock, FieldBlockLine, WordDocument, WordDocumentSnapshot};
 use eval::{DocumentData, Evaluation, Outcome, StoryKind};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use jade_docx_reader::field_datetime::FieldDateTime;
@@ -85,6 +87,7 @@ pub struct FieldEnvironment {
     pub page_labels_from_layout: bool,
     /// Answers to ASK and FILLIN prompts, by [`FieldPrompt::key`].
     pub prompt_answers: HashMap<String, String>,
+    pub update: FieldUpdate,
     /// Reads a local file a field names (INCLUDETEXT), relative to the
     /// document's folder.
     pub read_file: Option<FileReader>,
@@ -121,6 +124,7 @@ impl Default for FieldEnvironment {
             page_labels: Vec::new(),
             page_labels_from_layout: false,
             prompt_answers: HashMap::new(),
+            update: FieldUpdate::All,
             read_file: None,
             japanese: true,
             merge: None,
@@ -134,6 +138,18 @@ pub(crate) fn undefined_bookmark_message(japanese: bool) -> &'static str {
     } else {
         "Error! Bookmark not defined."
     }
+}
+
+/// What an update does to the fields in its scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldUpdate {
+    #[default]
+    All,
+    /// All but the entries of the tables of contents, whose page numbers
+    /// alone are updated: ページ番号だけを更新する.
+    TablePageNumbers,
+    /// Page numbers alone, which the rest of an update can have changed.
+    PageNumbers,
 }
 
 /// Which fields an operation reaches.
@@ -203,7 +219,10 @@ fn field_anchor(field: &scan::ScannedField) -> Option<XmlNodeId> {
 
 /// What each body run shows while codes are on: every run of a shown field
 /// maps to the field (by its first run) and its `{ CODE }`, which the
-/// renderer draws once, at the first of them it lays out.
+/// renderer draws once, at the first of them it lays out. A field over
+/// several paragraphs has its code in the first; its runs in the others map
+/// to no text, and the paragraphs whose mark is in it are in the map too, as
+/// Word hides those marks with the result.
 pub fn field_code_display(
     doc: &WordDocument,
     view: &FieldCodeView,
@@ -251,11 +270,33 @@ pub fn field_code_display(
                     .unwrap_or_default()
             })
             .unwrap_or_else(|| field.span_runs.clone());
+        let opening = &story.paragraphs[field.paragraph];
+        let mut first = HashSet::new();
+        if field.paragraph != field.end_paragraph {
+            if let Some(paragraph) = write::find_element(raw.root(), opening.id) {
+                element_ids(paragraph, &mut first);
+            }
+            for paragraph in &story.paragraphs[field.paragraph..field.end_paragraph] {
+                display.insert(paragraph.id, (anchor, code.clone()));
+            }
+        }
+        let nothing: std::rc::Rc<str> = "".into();
         for run in runs {
-            display.insert(run, (anchor, code.clone()));
+            let shows = field.paragraph == field.end_paragraph || first.contains(&run);
+            let text = if shows { &code } else { &nothing };
+            display.insert(run, (anchor, text.clone()));
         }
     }
     display
+}
+
+fn element_ids(element: &jade_docx_reader::docx_xml::XmlElement, ids: &mut HashSet<XmlNodeId>) {
+    ids.insert(element.id);
+    for child in &element.children {
+        if let XmlNode::Element(child) = child {
+            element_ids(child, ids);
+        }
+    }
 }
 
 /// フィールドの網かけ's 選択時に表示する: the body runs of the fields the
@@ -293,8 +334,16 @@ pub fn fields_at(doc: &WordDocument, range: SelectionRange) -> Vec<FieldInfo> {
         return Vec::new();
     };
     let story = scan::scan_document(raw.root());
-    selected_fields(doc, &story, range)
-        .into_iter()
+    let fields = selected_fields(doc, &story, range);
+    let mut shown = field_infos(&story, fields);
+    for notes in selected_note_fields(doc, range) {
+        shown.extend(field_infos(&notes.story, notes.fields));
+    }
+    shown
+}
+
+fn field_infos(story: &Story, fields: Vec<usize>) -> Vec<FieldInfo> {
+    (fields.into_iter())
         .map(|index| {
             let field = &story.fields[index];
             let code = field.display_code(&story.fields).trim().to_string();
@@ -309,6 +358,90 @@ pub fn fields_at(doc: &WordDocument, range: SelectionRange) -> Vec<FieldInfo> {
             }
         })
         .collect()
+}
+
+/// Fields the selection touches in a notes part.
+struct NoteFields {
+    part: String,
+    story: Story,
+    fields: Vec<usize>,
+}
+
+/// The fields a selection inside a note touches, or, when all of the body is
+/// selected, those of every note.
+fn selected_note_fields(doc: &WordDocument, range: SelectionRange) -> Vec<NoteFields> {
+    let (start, end) = ordered(range);
+    let notes = || (0..doc.paragraph_count()).filter(|&index| doc.is_note_paragraph_surface(index));
+    if !doc.is_note_paragraph_surface(start.paragraph) {
+        let last = (0..doc.paragraph_count())
+            .rev()
+            .find(|&index| !doc.is_note_paragraph_surface(index));
+        let is_all = start == TextPosition::new(0, 0)
+            && last.is_some_and(|last| {
+                end >= TextPosition::new(last, doc.rendered_paragraph_len(last))
+            });
+        if !is_all {
+            return Vec::new();
+        }
+        let mut parts: Vec<NoteFields> = Vec::new();
+        for index in notes() {
+            let Some((part, raw, _)) = doc.note_paragraph_xml(index) else {
+                continue;
+            };
+            if parts.iter().any(|notes| notes.part == part) {
+                continue;
+            }
+            let story = scan::scan_story(raw.root());
+            let fields = (0..story.fields.len())
+                .filter(|&index| !matches!(story.fields[index].parent, Some((_, Role::Operand))))
+                .collect();
+            parts.push(NoteFields {
+                part,
+                story,
+                fields,
+            });
+        }
+        return parts;
+    }
+    if !doc.paragraphs_share_a_story(start.paragraph, end.paragraph) {
+        return Vec::new();
+    }
+    let Some((part, raw, _)) = doc.note_paragraph_xml(start.paragraph) else {
+        return Vec::new();
+    };
+    let story = scan::scan_story(raw.root());
+    let start = doc.rendered_to_model_text_position(start);
+    let end = doc.rendered_to_model_text_position(end);
+    let surfaces: HashMap<XmlNodeId, usize> = (start.paragraph..=end.paragraph)
+        .filter_map(|index| Some((doc.note_paragraph_xml(index)?.2, index)))
+        .collect();
+    let mut fields = Vec::new();
+    for (index, field) in story.fields.iter().enumerate() {
+        let surface = |paragraph: usize| {
+            (story.paragraphs.get(paragraph)).and_then(|own| surfaces.get(&own.id).copied())
+        };
+        let touched = match (surface(field.paragraph), surface(field.end_paragraph)) {
+            (Some(from), Some(to)) => {
+                (from, field.start_offset) <= (end.paragraph, end.offset)
+                    && (to, field.end_offset) >= (start.paragraph, start.offset)
+            }
+            (from, to) => from.or(to).is_some(),
+        };
+        if touched {
+            let mut top = index;
+            while let Some((parent, Role::Operand)) = story.fields[top].parent {
+                top = parent;
+            }
+            if !fields.contains(&top) {
+                fields.push(top);
+            }
+        }
+    }
+    vec![NoteFields {
+        part,
+        story,
+        fields,
+    }]
 }
 
 /// Body runs and paragraphs the selection covers, by XML id.
@@ -457,57 +590,16 @@ fn with_operands(story: &Story, fields: &[usize]) -> HashSet<usize> {
     all
 }
 
-/// The package's files, as the document would save them.
-fn unpack(doc: &WordDocument) -> Result<HashMap<String, Vec<u8>>, String> {
-    let bytes = doc.export_docx().map_err(|error| error.to_string())?;
-    unzip(&bytes)
-}
-
-fn unzip(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
-    use std::io::Read;
-    let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
-    let mut files = HashMap::new();
-    for index in 0..archive.len() {
-        let mut file = archive.by_index(index).map_err(|error| error.to_string())?;
-        if file.is_dir() {
-            continue;
-        }
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents)
-            .map_err(|error| error.to_string())?;
-        files.insert(
-            file.name().map_err(|err| err.to_string())?.into_owned(),
-            contents,
-        );
-    }
-    Ok(files)
-}
-
-/// Polls a future that never waits (the document loader).
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let waker = std::task::Waker::noop();
-    let mut context = std::task::Context::from_waker(waker);
-    loop {
-        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-    }
-}
-
-/// Rebuilds the package from `files` and makes it the document.
-fn replace_with(doc: &mut WordDocument, files: &HashMap<String, Vec<u8>>) -> Result<(), String> {
-    let bytes = jade_docx_writer::write_docx_with_removed(files, &HashMap::new(), &HashSet::new())
-        .map_err(|error| error.to_string())?;
-    let mut loaded = block_on(WordDocument::load(&bytes, &crate::Options::default()))
-        .map_err(|error| error.to_string())?;
-    // Change tracking goes on as it was.
-    loaded.set_revision_session(doc.revision_session().cloned());
-    let snapshot = loaded
-        .into_replacement_snapshot()
-        .ok_or("the rebuilt document has no body")?;
-    doc.restore_snapshot(snapshot);
+/// Makes `files` the document, where it gained a field with this result at
+/// this place.
+fn replace_with_inserted(
+    doc: &mut WordDocument,
+    files: HashMap<String, Vec<u8>>,
+    inserted: Option<(TextPosition, &str)>,
+) -> Result<(), String> {
+    let shown = doc.shown_field_values();
+    doc.replace_files(files)?;
+    doc.carry_shown_field_values(shown, inserted);
     Ok(())
 }
 
@@ -593,7 +685,15 @@ fn document_data(
         variables: properties::read_variables(files),
         glossary: glossary(files),
         sources: doc.citation_sources(),
-        note_references: body.note_references.clone(),
+        note_marks: [true, false]
+            .into_iter()
+            .flat_map(|footnote| {
+                doc.note_marks_without_layout(footnote)
+                    .into_iter()
+                    .map(move |(id, mark)| ((footnote, id), mark))
+            })
+            .collect(),
+        paragraph_numbers: paragraph_numbers::paragraph_numbers(doc),
         ..DocumentData::default()
     };
     if !data.sources.is_empty()
@@ -654,6 +754,7 @@ fn update_story(
     evaluation.run();
     let outcomes = std::mem::take(&mut evaluation.outcomes);
     let mut written = 0;
+    let paragraphs = write::paragraph_paths(root);
     // Last first: a write only moves what follows it.
     for (index, outcome) in outcomes.into_iter().enumerate().rev() {
         let Some(Outcome {
@@ -672,6 +773,18 @@ fn update_story(
         if unchanged(field, &result) {
             continue;
         }
+        // A text result is written within its paragraph: looked for in the
+        // whole story, each field's runs cost a walk of all before them.
+        let paragraph = story.paragraphs.get(field.paragraph).map(|p| p.id);
+        let own = paragraph
+            .filter(|_| {
+                field.paragraph == field.end_paragraph && matches!(result, NewResult::Text(_))
+            })
+            .and_then(|id| paragraphs.get(&id))
+            .filter(|path| write::at_path(root, path).map(|p| p.id) == paragraph)
+            .cloned()
+            .unwrap_or_default();
+        let root = write::at_path_mut(root, &own).ok_or("field paragraph not found")?;
         let mut rpr = write::result_properties(root, field, format.char_format());
         if let Some((font, size)) = symbol_font {
             rpr = Some(symbol_properties(rpr, font.as_deref(), size));
@@ -697,6 +810,13 @@ fn update_story(
         written += 1;
     }
     Ok((written, evaluation.property_changes))
+}
+
+/// Whether two forms of a part differ at most in the attribute that keeps
+/// space, which a result written again gives its text.
+fn says_the_same(one: &[u8], other: &[u8]) -> bool {
+    let bare = |xml: &[u8]| String::from_utf8_lossy(xml).replace(" xml:space=\"preserve\"", "");
+    one == other || bare(one) == bare(other)
 }
 
 fn unchanged(field: &scan::ScannedField, result: &NewResult) -> bool {
@@ -758,6 +878,24 @@ fn symbol_properties(rpr: Option<XmlElement>, font: Option<&str>, size: Option<f
     rpr
 }
 
+/// The tables of contents (by their order) an update of `scope` makes
+/// again: those not locked, all or the ones the selection touches.
+pub(crate) fn tables_of_contents_in_scope(doc: &WordDocument, scope: FieldScope) -> Vec<usize> {
+    doc.tables_of_contents()
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| match scope {
+            FieldScope::Document => true,
+            FieldScope::Selection(range) => {
+                let (start, end) = range.normalized();
+                block.start <= end.paragraph && start.paragraph <= block.end
+            }
+        })
+        .filter(|(_, block)| !doc.is_field_block_locked(block))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Updates fields: every field of every story, or those the selection
 /// touches. Returns how many results changed.
 pub fn update_fields(
@@ -768,17 +906,50 @@ pub fn update_fields(
     update_fields_in_scope(doc, scope, env, None)
 }
 
+/// The page paragraph `index` of `story` starts on. A display equation is no
+/// paragraph of the editor's, and takes the page of the one it follows.
+fn page_of_paragraph(
+    story: &scan::Story,
+    index: usize,
+    surfaces: &HashMap<XmlNodeId, usize>,
+    env: &FieldEnvironment,
+) -> Option<usize> {
+    let through = story.paragraphs.get(..=index)?;
+    let surface = through
+        .iter()
+        .rev()
+        .find_map(|paragraph| surfaces.get(&paragraph.id))?;
+    env.paragraph_pages.get(surface).copied()
+}
+
+/// The fields among `selected` (all, without it) that show a page's number or
+/// how many pages there are.
+fn page_fields(story: &Story, selected: Option<&HashSet<usize>>) -> HashSet<usize> {
+    let shown = |index: &usize| {
+        let field = &story.fields[*index];
+        !matches!(field.parent, Some((_, Role::Operand)))
+            && selected.is_none_or(|selected| selected.contains(index))
+            && code_reads_pages(&field.instruction_with(|_| String::new()))
+    };
+    let fields: Vec<usize> = (0..story.fields.len()).filter(shown).collect();
+    with_operands(story, &fields)
+}
+
+/// How many references to references one update follows.
+const REFERENCE_PASSES: usize = 4;
+
 fn update_fields_in_scope(
     doc: &mut WordDocument,
     scope: FieldScope,
     env: &FieldEnvironment,
     edited_field: Option<usize>,
 ) -> Result<usize, String> {
-    let mut files = unpack(doc)?;
+    let mut files = doc.working_files()?;
     let mut body = match doc.raw_document.clone() {
         Some(raw) => raw,
         None => parse_part(&files, "word/document.xml").ok_or("the document has no body")?,
     };
+    let unchanged_body = serialize(&body)?;
     let story = scan::scan_document(body.root());
     let data = document_data(doc, &files, &story);
     let mut surfaces = HashMap::new();
@@ -787,13 +958,9 @@ fn update_fields_in_scope(
             surfaces.insert(id, index);
         }
     }
-    let page_of = |paragraph: usize| {
-        story
-            .paragraphs
-            .get(paragraph)
-            .and_then(|paragraph| surfaces.get(&paragraph.id))
-            .and_then(|surface| env.paragraph_pages.get(surface).copied())
-    };
+    let page_of_story =
+        |story: &scan::Story, paragraph: usize| page_of_paragraph(story, paragraph, &surfaces, env);
+    let page_of = |paragraph: usize| page_of_story(&story, paragraph);
     let selected = match scope {
         FieldScope::Document => None,
         FieldScope::Selection(range) => {
@@ -803,47 +970,98 @@ fn update_fields_in_scope(
             Some(with_operands(&story, &top))
         }
     };
+    let selected = match env.update {
+        FieldUpdate::PageNumbers => Some(page_fields(&story, selected.as_ref())),
+        _ => selected,
+    };
     let mut block_indices = HashMap::<String, usize>::new();
-    let block_targets: Vec<(String, usize)> = doc
+    // An index's entry shows its page as the layout labels it.
+    let entry_page = |paragraph: usize| {
+        let page = *env.paragraph_pages.get(&paragraph)?;
+        let label = env.page_labels.get(page.checked_sub(1)?);
+        Some((
+            page,
+            label.map_or_else(|| page.to_string(), |label| label.text.clone()),
+        ))
+    };
+    // Fields whose result is made as a block, not from the evaluator.
+    let mut generated = HashSet::new();
+    let block_targets: Vec<(String, usize, Option<Vec<FieldBlockLine>>)> = doc
         .field_blocks()
         .iter()
         .filter_map(|block| {
             let name = block.name();
-            if name != "TOC" && name != "BIBLIOGRAPHY" {
+            if !matches!(name.as_str(), "TOC" | "BIBLIOGRAPHY" | "INDEX" | "TOA") {
                 return None;
             }
             let next = block_indices.entry(name.clone()).or_default();
             let index = *next;
             *next += 1;
+            let stays = match env.update {
+                FieldUpdate::All => false,
+                FieldUpdate::TablePageNumbers => name == "TOC",
+                FieldUpdate::PageNumbers => matches!(name.as_str(), "TOC" | "BIBLIOGRAPHY"),
+            };
+            if stays {
+                return None;
+            }
             if name == "BIBLIOGRAPHY"
                 && (data.citation_style.is_none()
                     || !citations::supported_bibliography(&block.instruction))
             {
                 return None;
             }
+            let indexed = matches!(name.as_str(), "INDEX" | "TOA");
+            if indexed && !index::generates(&block.instruction) {
+                return None;
+            }
             if !matches!(doc.validate_field_block(block), Ok(false)) {
                 return None;
             }
-            story
-                .fields
-                .iter()
-                .enumerate()
-                .any(|(index, field)| {
-                    field.parent.is_none()
-                        && !field.locked
-                        && selected
-                            .as_ref()
-                            .is_none_or(|selected| selected.contains(&index))
-                        && story
-                            .paragraphs
-                            .get(field.paragraph)
-                            .and_then(|paragraph| surfaces.get(&paragraph.id))
-                            == Some(&block.start)
-                        && field.instruction_with(|_| String::new()).trim() == block.instruction
-                })
-                .then_some((name, index))
+            let field = story.fields.iter().enumerate().find_map(|(index, field)| {
+                (field.parent.is_none()
+                    && !field.locked
+                    && selected
+                        .as_ref()
+                        .is_none_or(|selected| selected.contains(&index))
+                    && story
+                        .paragraphs
+                        .get(field.paragraph)
+                        .and_then(|paragraph| surfaces.get(&paragraph.id))
+                        == Some(&block.start)
+                    && field.instruction_with(|_| String::new()).trim() == block.instruction)
+                    .then_some(index)
+            })?;
+            if !indexed {
+                return Some((name, index, None));
+            }
+            let unlaid = std::cell::Cell::new(false);
+            let lines =
+                index::generated_lines(doc, &block.instruction, env.japanese, &|paragraph| {
+                    let page = entry_page(paragraph);
+                    unlaid.set(unlaid.get() || page.is_none());
+                    page
+                })?;
+            generated.insert(field);
+            // An entry past the pages the layout finished has no number:
+            // the result stays as it is.
+            (!(unlaid.get() && env.page_labels_from_layout)).then_some((name, index, Some(lines)))
         })
         .collect();
+    let selected = if generated.is_empty() {
+        selected
+    } else {
+        Some(
+            (0..story.fields.len())
+                .filter(|index| {
+                    selected
+                        .as_ref()
+                        .is_none_or(|selected| selected.contains(index))
+                        && !generated.contains(index)
+                })
+                .collect(),
+        )
+    };
     let (mut written, mut changes) = update_story(
         root_mut(&mut body),
         &story,
@@ -855,15 +1073,93 @@ fn update_fields_in_scope(
         selected.as_ref(),
         &mut files,
     )?;
+    if edited_field.is_none() && written > 0 {
+        // A REF above what it names (図 2 further down) was evaluated with
+        // that text as it was; it reads the text just written.
+        for _ in 0..REFERENCE_PASSES {
+            body.rebuild_index();
+            let count = story.fields.len();
+            let story = scan::scan_document(body.root());
+            // The selected ones are told by their order.
+            if selected.is_some() && story.fields.len() != count {
+                break;
+            }
+            let references: HashSet<usize> = story
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    (selected.as_ref()).is_none_or(|selected| selected.contains(index))
+                })
+                .filter(|(_, field)| field.parent.is_none() && !field.locked)
+                .filter(|(_, field)| {
+                    let instruction = field.instruction_with(|_| String::new());
+                    let mut words = instruction.split_whitespace();
+                    // What SET and ASK assign was read in document order.
+                    words
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("REF"))
+                        && words.next().is_some_and(|name| {
+                            story
+                                .bookmarks
+                                .get(&name.trim_matches('"').to_lowercase())
+                                .is_some_and(|bookmark| bookmark.assignment.is_none())
+                        })
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if references.is_empty() {
+                break;
+            }
+            let page_of = |paragraph: usize| page_of_story(&story, paragraph);
+            let (again, _) = update_story(
+                root_mut(&mut body),
+                &story,
+                &data,
+                env,
+                StoryKind::Body,
+                "word/document.xml",
+                &page_of,
+                Some(&references),
+                &mut files,
+            )?;
+            if again == 0 {
+                break;
+            }
+        }
+    }
     if written > 0 {
         body.rebuild_index();
-        files.insert("word/document.xml".to_string(), serialize(&body)?);
+        let updated = serialize(&body)?;
+        // A result written again as it was (SET's bookmark) changes nothing.
+        if says_the_same(&updated, &unchanged_body) {
+            written = 0;
+        } else {
+            files.insert("word/document.xml".to_string(), updated);
+        }
     }
-    if scope == FieldScope::Document {
+    let other_parts: Vec<(String, Option<HashSet<usize>>)> = match scope {
+        FieldScope::Document => (other_stories(&files).into_iter())
+            .map(|part| (part, None))
+            .collect(),
+        FieldScope::Selection(_) if edited_field.is_some() => Vec::new(),
+        FieldScope::Selection(range) => (selected_note_fields(doc, range).into_iter())
+            .map(|notes| {
+                let fields = with_operands(&notes.story, &notes.fields);
+                (notes.part, Some(fields))
+            })
+            .collect(),
+    };
+    if !other_parts.is_empty() {
         let mut header_data = data.clone();
-        header_data.note_references = story.note_references.clone();
-        header_data.body_paragraphs = story.paragraphs.clone();
-        for part in other_stories(&files) {
+        let body_story = scan::scan_document(body.root());
+        header_data.body = Some(eval::BodyStory {
+            pages: (0..body_story.paragraphs.len())
+                .map(|paragraph| page_of_story(&body_story, paragraph))
+                .collect(),
+            story: body_story,
+        });
+        for (part, selected) in other_parts {
             let Some(mut doc_part) = parse_part(&files, &part) else {
                 continue;
             };
@@ -871,6 +1167,11 @@ fn update_fields_in_scope(
             if part_story.fields.is_empty() {
                 continue;
             }
+            let selected = match env.update {
+                FieldUpdate::PageNumbers => Some(page_fields(&part_story, selected.as_ref())),
+                _ => selected,
+            };
+            let unchanged_part = serialize(&doc_part)?;
             let kind = if part.contains("notes") {
                 StoryKind::Notes
             } else {
@@ -885,13 +1186,16 @@ fn update_fields_in_scope(
                 kind,
                 &part,
                 &no_pages,
-                None,
+                selected.as_ref(),
                 &mut files,
             )?;
             if count > 0 {
                 doc_part.rebuild_index();
-                files.insert(part.clone(), serialize(&doc_part)?);
-                written += count;
+                let updated = serialize(&doc_part)?;
+                if !says_the_same(&updated, &unchanged_part) {
+                    files.insert(part.clone(), updated);
+                    written += count;
+                }
             }
             changes.extend(part_changes);
         }
@@ -906,10 +1210,23 @@ fn update_fields_in_scope(
     if written == 0 && changes.is_empty() && block_targets.is_empty() {
         return Ok(0);
     }
-    if written > 0 || !changes.is_empty() {
-        replace_with(doc, &files)?;
-    }
-    let has_bibliography = block_targets.iter().any(|(name, _)| name == "BIBLIOGRAPHY");
+    // An entry whose page number was written since has its text without the
+    // attribute that a new one gives every text.
+    let body_xml = |doc: &WordDocument| {
+        let xml = doc.raw_document.as_ref()?.to_string().ok()?;
+        Some(xml.replace(r#" xml:space="preserve""#, ""))
+    };
+    // With only blocks to make again, they can come out as they were.
+    let before = if written > 0 || !changes.is_empty() {
+        replace_with_inserted(doc, files, None)?;
+        written = written.max(1);
+        None
+    } else {
+        body_xml(doc)
+    };
+    let has_bibliography = block_targets
+        .iter()
+        .any(|(name, _, _)| name == "BIBLIOGRAPHY");
     let mut bibliography_lines = if has_bibliography {
         data.citation_style
             .map(|style| citations::bibliography_lines(doc, style))
@@ -935,7 +1252,7 @@ fn update_fields_in_scope(
     // latest (earliest in the document) last: what maps a paragraph back to
     // the layout's numbering, for a table's page numbers.
     let mut regenerated: Vec<(usize, usize, usize)> = Vec::new();
-    for (name, index) in block_targets.into_iter().rev() {
+    for (name, index, lines) in block_targets.into_iter().rev() {
         let blocks_named = |doc: &WordDocument| {
             doc.field_blocks()
                 .into_iter()
@@ -951,16 +1268,15 @@ fn update_fields_in_scope(
             } else {
                 HashMap::new()
             };
+            let paragraphs = doc.paragraph_count();
             doc.update_table_of_contents_at(index)?;
             if env.page_labels_from_layout {
-                let removed = before
-                    .as_ref()
-                    .map_or(0, |block| block.end + 1 - block.start);
+                let added = doc.paragraph_count() as isize - paragraphs as isize;
                 let rebuilt = &regenerated;
                 // The rebuilt entries' PAGEREFs get the number their
                 // heading's page displays at the last layout, as 目次の更新
                 // writes them, rather than the generated placeholders.
-                toc::label_rebuilt_toc(doc, index, removed, &previous, |paragraph| {
+                toc::label_rebuilt_toc(doc, index, added, &previous, |paragraph| {
                     let paragraph = paragraph_in_layout(paragraph, rebuilt)?;
                     let page = env.paragraph_pages.get(&paragraph)?;
                     env.page_labels
@@ -968,6 +1284,9 @@ fn update_fields_in_scope(
                         .map(|label| label.text.clone())
                 })?;
             }
+        } else if let Some(lines) = &lines {
+            let block = before.clone().ok_or("the index is unavailable")?;
+            doc.replace_field_block(&block, &block.instruction, lines)?;
         } else {
             let block = before.clone().ok_or("the bibliography is unavailable")?;
             citations::replace_bibliography(doc, &block, &bibliography_lines)?;
@@ -976,6 +1295,9 @@ fn update_fields_in_scope(
             regenerated.push((after.start, after.end, before.end + 1 - before.start));
         }
         written += 1;
+    }
+    if before.is_some() && before == body_xml(doc) {
+        return Ok(0);
     }
     Ok(written)
 }
@@ -1006,7 +1328,8 @@ pub fn code_reads_pages(code: &str) -> bool {
 
 /// Where `paragraph` was at the last layout, after the blocks in
 /// `regenerated` (see [`update_fields_in_scope`]) were made again: `None`
-/// for a paragraph of a regenerated block.
+/// for a new line of a regenerated block. Its last paragraph can be the
+/// document's own, holding the field's end alone.
 fn paragraph_in_layout(
     mut paragraph: usize,
     regenerated: &[(usize, usize, usize)],
@@ -1015,10 +1338,10 @@ fn paragraph_in_layout(
         if paragraph < start {
             return Some(paragraph);
         }
-        if paragraph <= end {
+        if paragraph < end {
             return None;
         }
-        paragraph = paragraph - (end + 1 - start) + removed;
+        paragraph = paragraph + removed - (end + 1 - start);
     }
     Some(paragraph)
 }
@@ -1026,7 +1349,7 @@ fn paragraph_in_layout(
 /// The prompts ASK and FILLIN fields in scope will show, in order.
 pub fn field_prompts(doc: &WordDocument, scope: FieldScope) -> Vec<FieldPrompt> {
     let mut prompts = Vec::new();
-    let Ok(files) = unpack(doc) else {
+    let Ok(files) = doc.working_files() else {
         return prompts;
     };
     let body = doc
@@ -1036,30 +1359,32 @@ pub fn field_prompts(doc: &WordDocument, scope: FieldScope) -> Vec<FieldPrompt> 
     let Some(body) = body else {
         return prompts;
     };
-    let mut stories = vec![(
-        "word/document.xml".to_string(),
-        scan::scan_document(body.root()),
-    )];
-    let selected = match scope {
+    let story = scan::scan_document(body.root());
+    let mut stories = vec![("word/document.xml".to_string(), story, None)];
+    match scope {
         FieldScope::Document => {
             for part in other_stories(&files) {
                 if let Some(part_doc) = parse_part(&files, &part) {
-                    stories.push((part.clone(), scan::scan_story(part_doc.root())));
+                    stories.push((part.clone(), scan::scan_story(part_doc.root()), None));
                 }
             }
-            None
         }
         FieldScope::Selection(range) => {
-            let top = selected_fields(doc, &stories[0].1, range);
-            Some(with_operands(&stories[0].1, &top))
+            let (_, story, selected) = &mut stories[0];
+            let top = selected_fields(doc, story, range);
+            *selected = Some(with_operands(story, &top));
+            stories.extend(selected_note_fields(doc, range).into_iter().map(|notes| {
+                let fields = with_operands(&notes.story, &notes.fields);
+                (notes.part, notes.story, Some(fields))
+            }));
         }
-    };
-    for (part_index, (part, story)) in stories.iter().enumerate() {
+    }
+    for (part, story, selected) in &stories {
         for (index, field) in story.fields.iter().enumerate() {
             if field.locked {
                 continue;
             }
-            if part_index == 0 && selected.as_ref().is_some_and(|s| !s.contains(&index)) {
+            if selected.as_ref().is_some_and(|s| !s.contains(&index)) {
                 continue;
             }
             let instruction =
@@ -1094,7 +1419,7 @@ fn edit_fields(
     scope: FieldScope,
     mut edit: impl FnMut(&mut XmlElement, &scan::ScannedField, usize) -> Result<bool, String>,
 ) -> Result<usize, String> {
-    let mut files = unpack(doc)?;
+    let mut files = doc.working_files()?;
     let mut body = doc
         .raw_document
         .clone()
@@ -1158,7 +1483,7 @@ fn edit_fields(
         }
     }
     if changed > 0 {
-        replace_with(doc, &files)?;
+        doc.replace_files(files)?;
     }
     Ok(changed)
 }
@@ -1312,14 +1637,17 @@ pub fn insert_field(
     let (start, _) = ordered(range);
     let placeholder = insertion_placeholder(doc)?;
     {
+        let mut insert = crate::commands::inline_objects::DeleteInlineObjectsCommand::replacing(
+            doc,
+            range,
+            placeholder.clone(),
+        );
         let mut ctx = CommandContext::new(doc, selection);
-        let mut insert =
-            crate::commands::insert_text::InsertTextCommand::new(range, placeholder.clone(), None);
         insert
             .apply(&mut ctx)
             .map_err(|error| format!("{error:?}"))?;
     }
-    let mut files = unpack(doc)?;
+    let mut files = doc.working_files()?;
     let mut parts = vec!["word/document.xml".to_string()];
     parts.extend(other_stories(&files));
     let mut inserted = None;
@@ -1355,7 +1683,7 @@ pub fn insert_field(
             .iter()
             .position(|field| field.begin.is_some_and(|marker| marker.run == new_field))
             .ok_or("the new field was not found")?;
-        let data = document_data(doc, &files, &story);
+        let mut data = document_data(doc, &files, &story);
         let selected = with_operands(&story, &[index]);
         let kind = if part == "word/document.xml" {
             StoryKind::Body
@@ -1370,13 +1698,18 @@ pub fn insert_field(
                     .map(|id| (id, surface))
             })
             .collect();
-        let body_pages = |paragraph: usize| {
-            story
-                .paragraphs
-                .get(paragraph)
-                .and_then(|paragraph| surfaces.get(&paragraph.id))
-                .and_then(|surface| env.paragraph_pages.get(surface).copied())
-        };
+        let body_pages = |paragraph: usize| page_of_paragraph(&story, paragraph, &surfaces, env);
+        if kind == StoryKind::Notes {
+            data.body = doc.raw_document.as_ref().map(|raw| {
+                let story = scan::scan_document(raw.root());
+                eval::BodyStory {
+                    pages: (0..story.paragraphs.len())
+                        .map(|paragraph| page_of_paragraph(&story, paragraph, &surfaces, env))
+                        .collect(),
+                    story,
+                }
+            });
+        }
         let page_of: &dyn Fn(usize) -> Option<usize> = if kind == StoryKind::Body {
             &body_pages
         } else {
@@ -1413,13 +1746,8 @@ pub fn insert_field(
         break;
     }
     let result_text = inserted.ok_or("the insertion point was not found")?;
-    replace_with(doc, &files)?;
-    // A computed result takes no room in the text the caret moves through;
-    // a REF, HYPERLINK or FILLIN result is text.
-    let keeps_text = jade_docx_reader::parser::DocumentParser::parse_field_instruction(&code)
-        .is_some_and(|kind| kind.keeps_result_in_run_text());
-    let offset = start.offset + if keeps_text { result_text.len() } else { 0 };
-    let caret = TextPosition::new(start.paragraph, offset);
+    replace_with_inserted(doc, files, Some((start, &result_text)))?;
+    let caret = TextPosition::new(start.paragraph, start.offset + result_text.len());
     let caret = doc.clamp_rendered_text_position(caret).unwrap_or(start);
     *selection = Some(SelectionRange::collapsed(caret));
     Ok(())
@@ -1546,7 +1874,7 @@ fn place_field(root: &mut XmlElement, code: &str, placeholder: &str) -> Result<X
 
 /// The document's properties, standard and custom.
 pub fn document_properties(doc: &WordDocument) -> DocumentProperties {
-    unpack(doc)
+    doc.working_files()
         .map(|files| DocumentProperties::read(&files))
         .unwrap_or_default()
 }
@@ -1556,14 +1884,14 @@ pub fn set_document_properties(
     doc: &mut WordDocument,
     properties: &DocumentProperties,
 ) -> Result<(), String> {
-    let mut files = unpack(doc)?;
+    let mut files = doc.working_files()?;
     properties.write(&mut files)?;
-    replace_with(doc, &files)
+    doc.replace_files(files)
 }
 
 /// The document variables (`w:docVars`), in order.
 pub fn document_variables(doc: &WordDocument) -> Vec<(String, String)> {
-    unpack(doc)
+    doc.working_files()
         .map(|files| properties::read_variables(&files))
         .unwrap_or_default()
 }
@@ -1573,42 +1901,59 @@ pub fn set_document_variables(
     doc: &mut WordDocument,
     variables: &[(String, String)],
 ) -> Result<(), String> {
-    let mut files = unpack(doc)?;
+    let mut files = doc.working_files()?;
     properties::write_variables(&mut files, variables)?;
-    replace_with(doc, &files)
+    doc.replace_files(files)
 }
 
+/// Gives whether it changed the document.
 type FieldOperation =
-    Box<dyn FnMut(&mut WordDocument, &mut Option<SelectionRange>) -> Result<(), String>>;
+    Box<dyn FnOnce(&mut WordDocument, &mut Option<SelectionRange>) -> Result<bool, String>>;
 
-/// A field edit as one undo step: the document before it is kept whole.
+/// A field edit as one undo step. The operation runs once; undo and redo
+/// exchange the document with the state on the other side of the edit.
 pub struct FieldCommand {
     name: &'static str,
-    operation: FieldOperation,
-    previous: Option<(WordDocumentSnapshot, Option<SelectionRange>)>,
+    operation: Option<FieldOperation>,
+    other: Option<Box<WordDocumentSnapshot>>,
+    selection_before: Option<SelectionRange>,
+    selection_after: Option<SelectionRange>,
 }
 
 impl FieldCommand {
     pub fn new(
         name: &'static str,
-        operation: impl FnMut(&mut WordDocument, &mut Option<SelectionRange>) -> Result<(), String>
+        operation: impl FnOnce(&mut WordDocument, &mut Option<SelectionRange>) -> Result<(), String>
             + 'static,
     ) -> Self {
         Self {
             name,
-            operation: Box::new(operation),
-            previous: None,
+            operation: Some(Box::new(move |doc, selection| {
+                operation(doc, selection).map(|()| true)
+            })),
+            other: None,
+            selection_before: None,
+            selection_after: None,
         }
     }
 
-    /// F9: updates the fields in scope.
+    /// F9: updates the fields in scope. No step when that changes nothing.
     pub fn update(scope: FieldScope, env: FieldEnvironment) -> Self {
-        Self::new("update_fields", move |doc, selection| {
-            let kept = *selection;
-            update_fields(doc, scope, &env)?;
-            *selection = kept.and_then(|range| clamp_range(doc, range));
-            Ok(())
-        })
+        Self {
+            name: "update_fields",
+            operation: Some(Box::new(move |doc, selection| {
+                let kept = *selection;
+                let before = doc.field_blocks();
+                let changed = update_fields(doc, scope, &env)? > 0;
+                *selection = kept
+                    .map(|range| moved_with_blocks(range, &before, &doc.field_blocks()))
+                    .and_then(|range| clamp_range(doc, range));
+                Ok(changed)
+            })),
+            other: None,
+            selection_before: None,
+            selection_after: None,
+        }
     }
 
     /// ⌘F11 / ⌘⇧F11.
@@ -1675,6 +2020,35 @@ impl FieldCommand {
     }
 }
 
+/// Where `range` is once the blocks `before` were made again as `after`,
+/// with other numbers of lines.
+fn moved_with_blocks(
+    range: SelectionRange,
+    before: &[FieldBlock],
+    after: &[FieldBlock],
+) -> SelectionRange {
+    if before.len() != after.len() {
+        return range;
+    }
+    let moved = |mut position: TextPosition| {
+        let nearest = (before.iter().zip(after))
+            .take_while(|(block, _)| block.start <= position.paragraph)
+            .last();
+        if let Some((before, after)) = nearest {
+            // The end is the paragraph the field ends in, often one after
+            // its lines.
+            position.paragraph =
+                if position.paragraph >= before.end && position.paragraph > before.start {
+                    position.paragraph - before.end + after.end
+                } else {
+                    (position.paragraph - before.start + after.start).min(after.end)
+                };
+        }
+        position
+    };
+    SelectionRange::new(moved(range.anchor), moved(range.focus))
+}
+
 fn clamp_range(doc: &WordDocument, range: SelectionRange) -> Option<SelectionRange> {
     let last = doc.paragraph_count().checked_sub(1)?;
     let clamp = |position: TextPosition| {
@@ -1691,27 +2065,34 @@ impl Command for FieldCommand {
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let previous = ctx
+        let Some(operation) = self.operation.take() else {
+            crate::commands::exchange_snapshot(&mut self.other, ctx)?;
+            *ctx.selection = self.selection_after;
+            return Ok(());
+        };
+        let before = ctx
             .document
             .snapshot_for_replacement()
-            .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
-        let selection = *ctx.selection;
-        if let Err(error) = (self.operation)(ctx.document, ctx.selection) {
-            ctx.document.restore_snapshot(previous);
-            *ctx.selection = selection;
-            return Err(CommandError::Custom(error));
+            .ok_or(CommandError::DocumentUnavailable)?;
+        self.selection_before = *ctx.selection;
+        let outcome = operation(ctx.document, ctx.selection);
+        if !matches!(outcome, Ok(true)) {
+            ctx.document.restore_snapshot(before);
+            *ctx.selection = self.selection_before;
+            return outcome.map(|_| ()).map_err(CommandError::Custom);
         }
-        self.previous = Some((previous, selection));
+        self.other = Some(Box::new(before));
+        self.selection_after = *ctx.selection;
         Ok(())
     }
 
+    fn should_record_history(&self) -> bool {
+        self.other.is_some()
+    }
+
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let (previous, selection) = self
-            .previous
-            .take()
-            .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?;
-        ctx.document.restore_snapshot(previous);
-        *ctx.selection = selection;
+        crate::commands::exchange_snapshot(&mut self.other, ctx)?;
+        *ctx.selection = self.selection_before;
         Ok(())
     }
 }

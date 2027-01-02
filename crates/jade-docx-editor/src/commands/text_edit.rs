@@ -1,10 +1,11 @@
+use super::cut_field::CrossingCode;
 use super::edit_offset::rebase_byte_offset;
 use crate::document::{
-    DrawingAtSplit, Paragraph, RevisionKind, RubyAnnotation, Run, RunFonts, RunProperties,
-    PAGE_BREAK_CHAR, PAGE_BREAK_STR,
+    DrawingAtSplit, Paragraph, RevisionKind, RubyAnnotation, Run, RunFieldKind, RunFonts,
+    RunProperties, PAGE_BREAK_CHAR, PAGE_BREAK_STR,
 };
 use crate::docx_xml::XmlNodeId;
-use crate::word_document::WordDocument;
+use crate::word_document::{is_note_own_number, WordDocument};
 use std::collections::{HashMap, HashSet};
 
 fn clamp_to_char_boundary(text: &str, idx: usize) -> usize {
@@ -15,16 +16,18 @@ fn clamp_to_char_boundary(text: &str, idx: usize) -> usize {
     i
 }
 
-pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: usize) -> bool {
+/// Whether `start..end` holds text an edit of it keeps
+/// ([`ZeroWidthRuns::protects`]).
+pub(crate) fn range_contains_protected_text(
+    runs: &[Run],
+    start: usize,
+    end: usize,
+    zero_width: &ZeroWidthRuns,
+) -> bool {
     let mut position = 0;
     for run in runs {
         let run_end = position + run.text.len();
-        if start < run_end
-            && end > position
-            && run.revision.as_ref().is_some_and(|mark| {
-                matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
-            })
-        {
+        if start < run_end && end > position && zero_width.protects(run) {
             return true;
         }
         position = run_end;
@@ -32,11 +35,16 @@ pub(crate) fn range_contains_deleted_revision(runs: &[Run], start: usize, end: u
     false
 }
 
-/// The stretches of `start..end` outside text already deleted, each as
-/// long as it runs: runs next to each other with nothing deleted between
-/// them are one stretch. Deleted one run at a time, a field with no text
+/// The stretches of `start..end` outside text an edit keeps
+/// ([`ZeroWidthRuns::protects`]), each as long as it runs: runs next to each
+/// other with nothing kept between them are one stretch. Deleted one run at a time, a field with no text
 /// between two runs (PAGE) sat at the edge of each piece and stayed out.
-pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(usize, usize)> {
+pub(super) fn unprotected_spans(
+    runs: &[Run],
+    start: usize,
+    end: usize,
+    zero_width: &ZeroWidthRuns,
+) -> Vec<(usize, usize)> {
     if start >= end {
         return Vec::new();
     }
@@ -48,10 +56,7 @@ pub(super) fn unprotected_spans(runs: &[Run], start: usize, end: usize) -> Vec<(
         let run_end = position + run.text.len();
         let from = start.max(position);
         let to = end.min(run_end);
-        let deleted = run.revision.as_ref().is_some_and(|mark| {
-            matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
-        });
-        if deleted {
+        if zero_width.protects(run) {
             joins = false;
         } else if from < to {
             match spans.last_mut() {
@@ -78,15 +83,12 @@ pub(super) fn joined_spans(
     spans: &[(usize, usize)],
     start: usize,
     end: usize,
+    zero_width: &ZeroWidthRuns,
 ) -> Vec<(usize, usize)> {
     let (Some(&(mut from, _)), Some(&(_, mut to))) = (spans.first(), spans.last()) else {
         return Vec::new();
     };
-    let deleted = |run: &Run| {
-        run.revision.as_ref().is_some_and(|mark| {
-            matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
-        })
-    };
+    let deleted = |run: &Run| zero_width.protects(run);
     let mut position = 0;
     let mut bounds = Vec::with_capacity(runs.len());
     for run in runs {
@@ -111,24 +113,31 @@ pub(super) fn record_cross_paragraph_deletion(
     index: usize,
     from: usize,
     to: usize,
-    field_code: &HashSet<XmlNodeId>,
+    field_code: &CrossingCode,
 ) -> Result<(), &'static str> {
     let mut changed = false;
     if from < to {
+        let zero_width = document.zero_width_runs(index);
         let paragraph = document
             .paragraph(index)
             .ok_or("selected paragraph is unavailable")?;
-        let spans = unprotected_spans(&paragraph.runs, from, to);
-        for (start, end) in joined_spans(&paragraph.runs, &spans, from, to) {
+        let spans = unprotected_spans(&paragraph.runs, from, to, &zero_width);
+        for (start, end) in joined_spans(&paragraph.runs, &spans, from, to, &zero_width) {
             if !document.apply_deletion_revision(index, start, end - start) {
                 return Err("could not record cross-paragraph deletion");
             }
             changed = true;
         }
-    } else {
-        changed = document.mark_covered_objects_deleted(index);
     }
-    let fields = document.mark_cross_paragraph_field_code_deleted(index, field_code);
+    // What the deletion of the text did not take along, as one between
+    // changes already there.
+    changed |= document.mark_covered_objects_deleted(index);
+    if changed && document.is_note_paragraph_surface(index) {
+        document.sync_paragraph_text_preserving_drawings(index);
+        changed = false;
+    }
+    let code = field_code.runs_in(document, index);
+    let fields = document.mark_cross_paragraph_field_code_deleted(index, &code);
     if changed || fields {
         document.sync_paragraph_text_preserving_drawings(index);
     }
@@ -136,21 +145,31 @@ pub(super) fn record_cross_paragraph_deletion(
 }
 
 fn append_text(run: &mut Run, insert: &str) {
-    run.text.push_str(insert);
+    let end = run.text.len();
+    run.replace_text_range(end..end, insert);
 }
 
-/// The saved or resolved result of a field whose result is editable text.
-/// A computed or hidden result (PAGE, DATE, SET...) belongs to Word, which
-/// rewrites it whenever it updates fields.
-fn editable_field_result(run: &Run) -> Option<&str> {
-    let field = run.field.as_ref()?;
-    if !field.kind.keeps_result_in_run_text() {
-        return None;
-    }
-    field
-        .resolved_value
-        .as_deref()
-        .or(field.cached_text.as_deref())
+/// Whether an update writes over the result `run` holds: a computed field's,
+/// and a cross-reference's, whose text can be edited all the same. What is
+/// typed right beside it is not part of it, or the update would take it.
+fn result_is_rewritten(run: &Run) -> bool {
+    holds_computed_result(run) || shows_cross_reference(run)
+}
+
+fn shows_cross_reference(run: &Run) -> bool {
+    run.field.as_ref().is_some_and(|field| {
+        matches!(
+            field.kind.base_kind(),
+            RunFieldKind::Ref { .. } | RunFieldKind::PageRef { .. } | RunFieldKind::NoteRef { .. }
+        )
+    })
+}
+
+/// Whether `run` is the result of a field Word works out.
+fn holds_computed_result(run: &Run) -> bool {
+    run.field
+        .as_ref()
+        .is_some_and(|field| !field.kind.keeps_result_in_run_text())
 }
 
 /// `offset`, or the end of the computed result (PAGE, DATE...) it is inside.
@@ -188,7 +207,7 @@ fn run_can_seed_text_style(run: &Run) -> bool {
     !run.text.is_empty() || run.properties.is_some()
 }
 
-fn template_run_for_edit(runs: &[Run], offset: usize) -> Option<Run> {
+pub(super) fn template_run_for_edit(runs: &[Run], offset: usize) -> Option<Run> {
     let mut cumulative = 0usize;
     let mut previous: Option<&Run> = None;
     let mut next: Option<&Run> = None;
@@ -211,6 +230,24 @@ fn template_run_for_edit(runs: &[Run], offset: usize) -> Option<Run> {
     }
 
     previous.or(next).cloned()
+}
+
+/// The run of the shown text nearest before `offset`, or else after it.
+fn shown_template(runs: &[Run], offset: usize, zero_width: &ZeroWidthRuns) -> Option<Run> {
+    let mut position = 0;
+    let mut before = None;
+    for run in runs {
+        let from = position;
+        position += run.text.len();
+        if run.text.is_empty() || zero_width.hides(run) || run_holds_object(run) {
+            continue;
+        }
+        if from >= offset {
+            return before.or(Some(run)).cloned();
+        }
+        before = Some(run);
+    }
+    before.cloned()
 }
 
 /// A neighbour's formatting for a run holding a picture, chart or other
@@ -240,6 +277,11 @@ pub(crate) fn create_run_from_template(template: Option<&Run>, text: &str) -> Ru
         run.image = None;
         run.text_box = None;
         run.math = None;
+        // A cross-reference is a link only as a field: what is typed beside
+        // it does not go where it goes.
+        if shows_cross_reference(source) {
+            run.hyperlink = None;
+        }
         run.field = None;
         run.node_id = None;
         run.text_node_id = None;
@@ -274,8 +316,19 @@ pub(crate) fn create_run_from_template(template: Option<&Run>, text: &str) -> Ru
     }
 }
 
+/// Takes `run` out of the link it is in, and the look that this gave it.
+fn leave_link(run: &mut Run) {
+    if run.hyperlink.take().is_some() {
+        if let Some(properties) = run.properties.as_mut() {
+            properties.style = None;
+        }
+    }
+}
+
 /// Removes the text in `[start, end)` from `runs`, and returns the index the
-/// removed text was at among the runs left.
+/// removed text was at among the runs left, or `None` when `insert` took its
+/// place: a replacement that starts in a field's result stays in the field,
+/// unless that goes whole.
 ///
 /// The zero-width runs in `zero_width` stay unless the range takes them: a
 /// complex field goes, code and result, when the range holds it from its
@@ -286,10 +339,11 @@ fn remove_range_from_runs(
     runs: &mut Vec<Run>,
     start: usize,
     end: usize,
+    insert: &str,
     zero_width: &ZeroWidthRuns,
-) -> usize {
+) -> Option<usize> {
     if start >= end {
-        return runs.len();
+        return Some(runs.len());
     }
 
     let mut starts = Vec::with_capacity(runs.len());
@@ -310,8 +364,35 @@ fn remove_range_from_runs(
         end,
         zero_width,
     );
+    // A simple field, which has no code runs to go by, goes with the whole of
+    // its result.
+    let simple_goes = |own: Option<XmlNodeId>| {
+        runs.iter()
+            .zip(&starts)
+            .filter(|(run, _)| {
+                run.field
+                    .as_ref()
+                    .is_some_and(|field| field.source_field_id == own)
+            })
+            .all(|(run, &at)| start <= at && at + run.text.len() <= end && !is_picture(run))
+    };
+    // One in the result of a complex field has only that field's code around.
+    let has_code: Vec<bool> = (runs.iter().zip(&fields.inside))
+        .map(|(run, &is_inside)| {
+            let own = run.field.as_ref().and_then(|field| field.source_field_id);
+            is_inside && own.is_none_or(|own| runs.iter().any(|run| run.node_id == Some(own)))
+        })
+        .collect();
+    let takes_insert = runs.get(removed_at).is_some_and(|run| {
+        !insert.is_empty()
+            && run.revision.is_none()
+            && run.field.as_ref().is_some_and(|field| {
+                !fields.takes_field_of(removed_at)
+                    && (has_code[removed_at] || !simple_goes(field.source_field_id))
+            })
+    });
 
-    for (run, &run_start) in runs.iter_mut().zip(&starts) {
+    for (run_index, (run, &run_start)) in runs.iter_mut().zip(&starts).enumerate() {
         let len = run.text.len();
         let run_end = run_start + len;
 
@@ -324,10 +405,28 @@ fn remove_range_from_runs(
 
         let local_start = clamp_to_char_boundary(&run.text, local_start);
         let local_end = clamp_to_char_boundary(&run.text, local_end);
-        run.replace_text_range(local_start..local_end, "");
+        let insert = if takes_insert && run_index == removed_at {
+            insert
+        } else {
+            ""
+        };
+        run.replace_text_range(local_start..local_end, insert);
+        if run.text.is_empty() && result_is_rewritten(run) && !has_code[run_index] {
+            // A simple field has no code runs to go by: it goes with its
+            // whole result.
+            run.field = None;
+        }
     }
 
+    crate::document::leave_empty_result_runs_out(runs);
     promote_emptied_ruby_starts(runs);
+    // A result in several formats is several runs of one field. One with no
+    // text left would be written with the whole result again.
+    let shown: HashSet<XmlNodeId> = runs
+        .iter()
+        .filter(|run| !run.text.is_empty())
+        .filter_map(result_of)
+        .collect();
     // This prunes the *whole* run list, not only the edited range: a comment
     // anchor anywhere in the paragraph has to survive an edit somewhere else
     // in it.
@@ -336,18 +435,29 @@ fn remove_range_from_runs(
     runs.retain(|run| {
         let run_index = index;
         index += 1;
-        let keep = if fields.takes_field_of(run_index) {
+        let rest_shown = run.text.is_empty()
+            && !zero_width.keeps(run)
+            && result_of(run).is_some_and(|field| shown.contains(&field));
+        let keep = if fields.takes_field_of(run_index) || rest_shown {
             run_carries_content_besides_field(run)
         } else {
             run_carries_content(run)
                 || (zero_width.keeps(run) && fields.keeps_zero_width(run_index, starts[run_index]))
         };
-        if keep && run_index < removed_at {
+        // So is the text that its first run has before the range.
+        let starts_before =
+            run_index < removed_at || run_index == removed_at && starts[run_index] < start;
+        if keep && starts_before {
             kept_before += 1;
         }
         keep
     });
-    kept_before
+    (!takes_insert).then_some(kept_before)
+}
+
+/// The field `run` holds a result, or a part of one, of.
+fn result_of(run: &Run) -> Option<XmlNodeId> {
+    run.field.as_ref()?.source_field_id
 }
 
 /// What deleting `[start, end)` does to the complex fields among runs given
@@ -390,10 +500,21 @@ impl DeletedFields {
             inside[index] = !open_fields.is_empty() || chars != FieldChars::default();
             for _ in 0..chars.closes {
                 if let Some((begin, begin_position)) = open_fields.pop() {
+                    // The range leaves a result that is hidden or deleted
+                    // already, and its code with it.
+                    let mut result = (runs[begin..=index].iter())
+                        .filter(|(run, _)| zero_width.field_chars(run).is_none())
+                        .peekable();
+                    let stays =
+                        result.peek().is_some() && result.all(|(run, _)| zero_width.protects(run));
+                    // A picture the range held was deleted before its text.
+                    let leaves_picture = runs[begin..index].iter().any(|(run, _)| is_picture(run));
                     if start <= begin_position
                         && begin_position < end
                         && start < position
                         && position <= end
+                        && !stays
+                        && !leaves_picture
                     {
                         removed[begin..=index].fill(true);
                     }
@@ -574,9 +695,56 @@ enum InsertionPoint {
     /// Into a run of its own at `index`, where the marker runs of a field
     /// with a computed or hidden result start.
     BeforeField { index: usize },
-    /// Into a run of its own right after run `index`, the end of a field
-    /// whose computed result it holds as text.
+    /// Into a run of its own after the field whose computed result run
+    /// `index` ends.
     AfterField { index: usize },
+}
+
+/// `behind`, a place right behind a field, or past the ends of the fields
+/// around it when they show nothing more there: the next update of one of
+/// those would take away what is put in front of its end.
+fn behind_fields_that_end(runs: &[Run], mut behind: usize, zero_width: &ZeroWidthRuns) -> usize {
+    let mut open = 0;
+    for (at, run) in runs.iter().enumerate().skip(behind) {
+        if !run.text.is_empty() || is_picture(run) {
+            break;
+        }
+        let chars = zero_width.field_chars(run).unwrap_or_default();
+        if chars.closes > open && chars.opens == 0 {
+            behind = at + 1;
+        }
+        open = open.saturating_sub(chars.closes) + chars.opens;
+    }
+    behind
+}
+
+/// Where a run goes behind the whole field that `runs[index]` is a piece of
+/// the result of: past the pieces after it that hold no text, and the field's
+/// end. `None` when more of the result's text follows.
+fn behind_field(runs: &[Run], index: usize, zero_width: &ZeroWidthRuns) -> Option<usize> {
+    let own = runs[index].field.as_ref()?.source_field_id;
+    let mut behind = index + 1;
+    for (at, run) in runs.iter().enumerate().skip(index + 1) {
+        let continues =
+            own.is_some() && (run.field.as_ref()).is_some_and(|field| field.source_field_id == own);
+        if !run.text.is_empty() || is_picture(run) {
+            return (!continues).then_some(behind);
+        }
+        if zero_width.closes_field(run) {
+            return Some(behind_fields_that_end(runs, at + 1, zero_width));
+        }
+        let opens = (zero_width.field_chars(run)).is_some_and(|chars| chars.opens > 0);
+        // Another field without text opens first or stands apart, unless the
+        // field ends behind it: an emptied piece of a result split and joined
+        // again names the field otherwise.
+        if opens {
+            break;
+        }
+        if continues {
+            behind = at + 1;
+        }
+    }
+    Some(behind)
 }
 
 /// `None` means past every run.
@@ -597,22 +765,23 @@ fn insertion_point(
         // Typed at its end, the text joined that result and was lost on save,
         // where only the field is written: it goes after the field instead,
         // where Word puts it. Not between two pieces of one field's result.
-        if position == run_end && len > 0 && position > cumulative {
-            if let Some(field) = run
-                .field
-                .as_ref()
-                .filter(|field| !field.kind.keeps_result_in_run_text())
-            {
-                let continues = runs.get(index + 1).is_some_and(|next| {
-                    next.field.as_ref().is_some_and(|next| {
-                        next.source_field_id.is_some()
-                            && next.source_field_id == field.source_field_id
-                    })
-                });
-                if !continues {
-                    return Some(InsertionPoint::AfterField { index });
-                }
-            }
+        if position == run_end
+            && len > 0
+            && result_is_rewritten(run)
+            && behind_field(runs, index, zero_width).is_some()
+        {
+            return Some(InsertionPoint::AfterField { index });
+        }
+        // Right before a computed result, text goes ahead of the field, code
+        // and all, for the same reason. So does text in front of a link that
+        // opens the paragraph: it is no part of the link.
+        if position == cumulative
+            && len > 0
+            && (result_is_rewritten(run) || run.hyperlink.is_some())
+        {
+            return Some(InsertionPoint::BeforeField {
+                index: zero_width_start.unwrap_or(index),
+            });
         }
         // At the start of such a field the text goes before it, for the same
         // reason.
@@ -645,24 +814,15 @@ fn insertion_point(
             });
         }
 
-        // Complex fields contain zero-width fldChar/instrText runs before the
-        // result. At a field-only paragraph offset, typing belongs in an
-        // editable result rather than inside the first structural marker run.
-        // A computed or hidden result (PAGE, DATE, SET...) is rewritten
-        // whenever Word updates fields, so the typed text becomes its own run
-        // ahead of the field instead, where Word puts the caret.
-        if position == cumulative && len == 0 {
+        // Text typed beside a field whose result no run holds (PAGE, DATE,
+        // SET, or one never updated) becomes its own run ahead of the field,
+        // its code and all, where Word puts the caret: in the result, Word
+        // would lose it the next time the field is updated.
+        // A note's own number stays in front of its text.
+        if position == cumulative && len == 0 && !is_note_own_number(run) {
             let field_start = *zero_width_start.get_or_insert(index);
-            if let Some(field) = run.field.as_ref() {
-                if !field.kind.keeps_result_in_run_text() {
-                    return Some(InsertionPoint::BeforeField { index: field_start });
-                }
-                if editable_field_result(run).is_some() {
-                    return Some(InsertionPoint::Run {
-                        index,
-                        start: cumulative,
-                    });
-                }
+            if run.field.is_some() {
+                return Some(InsertionPoint::BeforeField { index: field_start });
             }
         }
 
@@ -686,48 +846,47 @@ fn insert_into_runs(
         let (index, run_start) = match point {
             InsertionPoint::Run { index, start } => (index, start),
             InsertionPoint::BeforeField { index } => {
+                // What replaces a link's first letters is still the link's.
+                let link = template.and_then(|own| own.hyperlink.as_ref());
+                if let Some(at) = (link.is_some())
+                    .then(|| runs[index..].iter().position(|run| !run.text.is_empty()))
+                    .flatten()
+                {
+                    let run = &mut runs[index + at];
+                    if run.hyperlink.as_ref() == link && !result_is_rewritten(run) {
+                        run.replace_text_range(0..0, insert);
+                        return;
+                    }
+                }
                 runs.insert(index, create_run_from_template(template, insert));
                 return;
             }
             InsertionPoint::AfterField { index } => {
-                let run = create_run_from_template(Some(&runs[index]), insert);
-                runs.insert(index + 1, run);
+                let after = behind_field(runs, index, zero_width).unwrap_or(index + 1);
+                let template = runs[..=index]
+                    .iter()
+                    .rev()
+                    .find(|run| run.field.is_none() && !run.text.is_empty())
+                    .or(template)
+                    .cloned();
+                runs.insert(after, create_run_from_template(template.as_ref(), insert));
                 return;
             }
         };
-        // Right after a field whose result is worked out again (PAGE, DATE),
-        // typing goes after the field, as in Word: written into the result,
-        // it was lost the next time the field was updated or saved.
-        let at_computed_end = runs[index]
-            .field
-            .as_ref()
-            .is_some_and(|field| !field.kind.keeps_result_in_run_text())
-            && !runs[index].text.is_empty()
-            && position == run_start + runs[index].text.len();
-        if at_computed_end {
-            let mut after = index + 1;
-            if runs
-                .get(after)
-                .is_some_and(|run| zero_width.closes_field(run))
-            {
-                after += 1;
-            }
-            let template = runs[..=index]
-                .iter()
-                .rev()
-                .find(|run| run.field.is_none() && !run.text.is_empty())
-                .or(template)
-                .cloned();
-            runs.insert(after, create_run_from_template(template.as_ref(), insert));
+        // A mark of the author's own is the text of its reference's run.
+        if is_note_mark(&runs[index]) && position == run_start + runs[index].text.len() {
+            let (before, after) = runs.split_at(index);
+            let run = run_after_mark(
+                &runs[index],
+                before,
+                &after[1..],
+                insert,
+                &zero_width.hidden_text,
+            );
+            runs.insert(index + 1, run);
             return;
         }
         let run = &mut runs[index];
-        if run.text.is_empty() {
-            if let Some(result) = editable_field_result(run).map(str::to_string) {
-                run.text = insert.to_string() + &result;
-                return;
-            }
-        }
         let local = clamp_to_char_boundary(&run.text, position.saturating_sub(run_start));
         run.replace_text_range(local..local, insert);
         return;
@@ -743,8 +902,18 @@ fn insert_into_runs(
             // Typed into a note reference's or a text box's run, the text
             // shared it with the object, and the next edit that split the
             // run copied the object into both halves. It takes a run of
-            // its own after it instead, formatted like it.
-            let run = create_run_from_template(Some(&runs[index]), insert);
+            // its own after it instead.
+            let run = if is_note_mark(&runs[index]) {
+                run_after_mark(
+                    &runs[index],
+                    &runs[..index],
+                    &[],
+                    insert,
+                    &zero_width.hidden_text,
+                )
+            } else {
+                create_run_from_template(Some(&runs[index]), insert)
+            };
             runs.insert(index + 1, run);
         } else {
             append_text(&mut runs[index], insert);
@@ -759,9 +928,10 @@ fn insert_into_runs(
 /// and the fields with no text of their own that sit there: the caret Word
 /// shows after a reference mark ("abc¹|def") or a page number ("Page 1|") is
 /// at the same model offset as the one in front of it, and text typed there
-/// belongs after them. After a reference the new run is formatted like it,
-/// as Word continues the mark's formatting; after a field like the text
-/// before it. Returns whether something was found to type behind.
+/// belongs after them. The new run is formatted like the text before them, as
+/// in Word. `zero_width` says how many of them
+/// ([`ZeroWidthRuns::keeping_before_split`]). Returns whether something was
+/// found to type behind.
 pub(crate) fn insert_after_note_references(
     runs: &mut Vec<Run>,
     position: usize,
@@ -771,33 +941,119 @@ pub(crate) fn insert_after_note_references(
     if insert.is_empty() {
         return false;
     }
-    let head_template = runs.iter().rev().find(|run| !run.text.is_empty()).cloned();
-    let mut tail = split_runs_at_preserving_source(runs, position, zero_width);
-    let leading = tail
-        .iter()
-        .take_while(|run| {
-            run.text.is_empty()
-                && (places_a_story(run) || run.field.is_some() || zero_width.keeps(run))
-        })
-        .count();
-    let reference = tail.iter().take(leading).rev().find(|run| {
-        !run.footnote_reference_ids.is_empty() || !run.endnote_reference_ids.is_empty()
-    });
-    let template = match reference {
-        Some(reference) => Some(reference.clone()),
-        None => head_template.or_else(|| tail.iter().find(|run| !run.text.is_empty()).cloned()),
-    };
-    runs.extend(tail.drain(..leading));
-    if leading == 0 {
+    let tail = split_runs_at_preserving_source(runs, position, zero_width);
+    let text = |run: &Run| !run.text.is_empty();
+    let shown = runs.iter().rposition(text).map_or(0, |last| last + 1);
+    let (before, objects) = runs.split_at(shown);
+    if objects.is_empty() {
         runs.extend(tail);
         return false;
     }
-    let mut run = create_run_from_template(template.as_ref(), insert);
+    let mut run = match objects.iter().rfind(|run| is_note_mark(run)) {
+        Some(mark) => run_after_mark(mark, before, &tail, insert, &zero_width.hidden_text),
+        None => {
+            let template = before.last().or_else(|| tail.iter().find(|run| text(run)));
+            create_run_from_template(template, insert)
+        }
+    };
+    zero_width.show_if_hidden(&mut run);
     run.revision = None;
     runs.push(run);
     runs.extend(tail);
     normalize_break_runs(runs);
     true
+}
+
+/// Types `insert` at `at`, behind the text of a replaced selection that stays
+/// as deleted, and formatted like `selected`, the first run of the selection.
+/// `zero_width` counts the marks, objects and fields at `at` that were selected
+/// too ([`ZeroWidthRuns::keeping_before_split`]).
+pub(crate) fn insert_behind_deleted(
+    runs: &mut Vec<Run>,
+    at: usize,
+    insert: &str,
+    selected: Option<&Run>,
+    zero_width: &ZeroWidthRuns,
+) {
+    let Some(selected) = selected.filter(|_| !insert.is_empty()) else {
+        let is_behind = zero_width.kept_before_split > 0
+            && insert_after_note_references(runs, at, insert, zero_width);
+        if !is_behind {
+            apply_text_edit(runs, at, at, insert, zero_width);
+        }
+        return;
+    };
+    let tail = split_runs_at_preserving_source(runs, at, zero_width);
+    let before = runs.iter().rev().find(|run| !run.text.is_empty());
+    // A mark, an object or a field that was not selected stays behind it.
+    let field = before.and_then(|run| run.field.as_ref()?.source_field_id);
+    let beside = runs
+        .iter()
+        .rev()
+        .take_while(|run| {
+            zero_width.kept_before_split == 0
+                && run.text.is_empty()
+                && run_carries_content(run)
+                && run
+                    .revision
+                    .as_ref()
+                    .is_none_or(|mark| mark.kind != RevisionKind::Deleted)
+                && run
+                    .field
+                    .as_ref()
+                    .is_none_or(|own| field.is_none() || own.source_field_id != field)
+        })
+        .count();
+    let mut run = create_run_from_template(Some(selected), insert);
+    zero_width.show_if_hidden(&mut run);
+    run.revision = None;
+    run.set_source_alternate(before.and_then(Run::source_alternate));
+    // Between two characters of a field's result it is in the result.
+    let behind = tail.first().and_then(|run| run.field.as_ref());
+    run.field = behind
+        .filter(|own| field.is_some() && own.source_field_id == field)
+        .cloned();
+    if before.is_none_or(|before| before.hyperlink != run.hyperlink) {
+        run.hyperlink = None;
+    }
+    runs.insert(runs.len() - beside, run);
+    runs.extend(tail);
+    normalize_break_runs(runs);
+}
+
+/// The run of the first character behind `offset` in `runs`.
+pub(crate) fn run_at(runs: &[Run], offset: usize) -> Option<&Run> {
+    let mut end = 0;
+    runs.iter().find(|run| {
+        end += run.text.len();
+        offset < end
+    })
+}
+
+/// Replaces the text at `start..end` of a selection that begins behind marks
+/// of notes, objects or fields at `start`, which `zero_width` counts
+/// ([`ZeroWidthRuns::keeping_before_split`]): `insert` goes behind them too.
+pub(crate) fn replace_behind_kept(
+    runs: &mut Vec<Run>,
+    start: usize,
+    end: usize,
+    insert: &str,
+    zero_width: &ZeroWidthRuns,
+) {
+    let mut tail = split_runs_at_preserving_source(runs, start, zero_width);
+    let mut run = create_run_from_template(run_at(&tail, 0), insert);
+    zero_width.show_if_hidden(&mut run);
+    run.revision = None;
+    apply_text_edit(
+        &mut tail,
+        0,
+        end - start,
+        "",
+        &zero_width.clone().keeping_before_split(0),
+    );
+    runs.push(run);
+    runs.extend(tail);
+    normalize_break_runs(runs);
 }
 
 /// Types `insert` at model offset `position` behind the first `objects`
@@ -849,8 +1105,11 @@ pub(crate) fn insert_after_inline_objects(
             .find(|run| !run.text.is_empty() && !run_holds_object(run))
             .cloned()
     });
+    // Behind a field's last picture is behind the field, not in its result.
+    let behind = behind_field(&tail, behind - 1, zero_width).unwrap_or(behind);
     runs.extend(tail.drain(..behind));
     let mut run = create_run_from_template(template.as_ref(), insert);
+    zero_width.show_if_hidden(&mut run);
     run.revision = None;
     runs.push(run);
     runs.extend(tail);
@@ -858,8 +1117,47 @@ pub(crate) fn insert_after_inline_objects(
     true
 }
 
-/// Types `insert` at the start of a paragraph in front of the inline picture
-/// or text box that opens it. The text after the object shares the caret's
+/// Types `insert` at the end of `runs`, behind the objects and fields without
+/// text of their own that end them and share the model offset there. The new
+/// run is formatted as [`insert_after_note_references`] does.
+pub(crate) fn insert_at_end(runs: &mut Vec<Run>, insert: &str, zero_width: &ZeroWidthRuns) {
+    if insert.is_empty() {
+        return;
+    }
+    let text = |run: &Run| !run.text.is_empty();
+    let last_text = runs.iter().rposition(text);
+    let behind = runs
+        .iter()
+        .rposition(|run| run.text.is_empty() && (run_holds_object(run) || run.field.is_some()))
+        .filter(|&object| last_text.is_none_or(|text| text < object));
+    let Some(object) = behind else {
+        let end = runs.iter().map(|run| run.text.len()).sum();
+        apply_text_edit(runs, end, end, insert, zero_width);
+        return;
+    };
+    let mut run = if is_note_mark(&runs[object]) {
+        run_after_mark(
+            &runs[object],
+            &runs[..object],
+            &[],
+            insert,
+            &zero_width.hidden_text,
+        )
+    } else {
+        let template = runs.iter().rfind(|run| text(run) && !run_holds_object(run));
+        create_run_from_template(template, insert)
+    };
+    zero_width.show_if_hidden(&mut run);
+    run.revision = None;
+    // Past the code that closes the field too, or the text is its result.
+    let code = runs[object + 1..].iter();
+    let behind = object + 1 + code.take_while(|run| zero_width.keeps(run)).count();
+    runs.insert(behind, run);
+    normalize_break_runs(runs);
+}
+
+/// Types `insert` at the start of a paragraph in front of the inline picture,
+/// text box or note reference that opens it. The text after it shares the caret's
 /// model offset, and a plain edit would type into that. The new run is
 /// formatted like that text. Returns whether an object opens the paragraph.
 pub(crate) fn insert_before_leading_inline_object(
@@ -875,6 +1173,8 @@ pub(crate) fn insert_before_leading_inline_object(
         crate::word_document::WordDocument::is_inline_object_run(run)
             || (equations_are_objects
                 && crate::word_document::WordDocument::is_inline_math_run(run))
+            || !run.footnote_reference_ids.is_empty()
+            || !run.endnote_reference_ids.is_empty()
     };
     let Some(object) = runs.iter().position(|run| {
         is_object(run)
@@ -893,10 +1193,56 @@ pub(crate) fn insert_before_leading_inline_object(
         .find(|run| !run.text.is_empty() && !run_holds_object(run))
         .cloned();
     let mut run = create_run_from_template(template.as_ref(), insert);
+    zero_width.show_if_hidden(&mut run);
     run.revision = None;
     runs.insert(object, run);
     normalize_break_runs(runs);
     true
+}
+
+/// Whether `run` is the mark of a footnote or endnote, in the text or in
+/// front of the note itself.
+pub(crate) fn is_note_mark(run: &Run) -> bool {
+    run.has_footnote_ref
+        || run.has_endnote_ref
+        || !run.footnote_reference_ids.is_empty()
+        || !run.endnote_reference_ids.is_empty()
+}
+
+/// Text typed behind the note mark `mark`. The mark's raised style belongs to
+/// the mark: the text goes on with the formatting of the text before it, or of
+/// the text after it where the mark is the first thing in the paragraph.
+///
+/// Hidden and deleted text is passed over, also in a view that shows it: what
+/// is typed behind the mark is not part of it. With no other text there, the
+/// new text has its formatting but is neither hidden nor raised.
+pub(crate) fn run_after_mark(
+    mark: &Run,
+    before: &[Run],
+    after: &[Run],
+    insert: &str,
+    hidden_text: &HiddenText,
+) -> Run {
+    let text = |run: &&Run| !run.text.is_empty() && !run_holds_object(run);
+    let stays = |run: &&Run| {
+        text(run)
+            && !run.revision.as_ref().is_some_and(|mark| mark.is_deletion())
+            && !hidden_text.formats_hidden(run)
+    };
+    let beside = |wanted: &dyn Fn(&&Run) -> bool| {
+        (before.iter().rfind(|run| wanted(run))).or_else(|| after.iter().find(|run| wanted(run)))
+    };
+    let staying = beside(&stays);
+    let mut run = create_run_from_template(staying.or_else(|| beside(&text)), insert);
+    if staying.is_none() {
+        if let Some(properties) = run.properties.as_mut() {
+            properties.baseline = None;
+        }
+        hidden_text.show(&mut run);
+    }
+    run.revision = None;
+    run.hyperlink = mark.hyperlink.clone();
+    run
 }
 
 /// Whether `run` holds an object that is not text: a text box, an image,
@@ -912,11 +1258,30 @@ fn run_holds_object(run: &Run) -> bool {
         || run.has_endnote_ref
 }
 
-/// Whether `run` places a text box or references a note.
+/// Whether `run` places a text box, references a note or is a note's own
+/// number.
 fn places_a_story(run: &Run) -> bool {
-    run.text_box.is_some()
-        || !run.footnote_reference_ids.is_empty()
-        || !run.endnote_reference_ids.is_empty()
+    run.text_box.is_some() || is_note_mark(run)
+}
+
+/// Drops the value worked out for a field whose result `start..end` reaches
+/// into: it covers all of the field's runs, and none of them is the whole.
+pub(super) fn forget_worked_out_results(runs: &mut [Run], start: usize, end: usize) {
+    let mut from = 0;
+    let mut at = 0;
+    while from < runs.len() {
+        let result = 1 + runs[from + 1..]
+            .iter()
+            .take_while(|run| run.field.as_ref().is_some_and(|field| field.continues))
+            .count();
+        let result = &mut runs[from..from + result];
+        from += result.len();
+        let to = at + result.iter().map(|run| run.text.len()).sum::<usize>();
+        if start < to && end > at && !(start == end && start == at) {
+            result.iter_mut().for_each(Run::forget_worked_out_result);
+        }
+        at = to;
+    }
 }
 
 /// Applies a text edit to the provided run sequence without discarding style
@@ -934,6 +1299,7 @@ pub fn apply_text_edit(
     if start > end {
         std::mem::swap(&mut start, &mut end);
     }
+    forget_worked_out_results(runs, start, end);
 
     // A caret in a tracked change must create ordinary text outside that
     // revision. Editing the deleted run directly writes into <w:delText>, so
@@ -948,18 +1314,30 @@ pub fn apply_text_edit(
             let len = run.text.len();
             let run_end = cumulative + len;
             if start < run_end || (start == run_end && len > 0) {
-                if run.revision.is_some() {
+                if run.revision.is_some() || zero_width.hides(run) {
                     protected_template = Some(run.clone());
                 }
                 break;
             }
             cumulative = run_end;
         }
-        if let Some(template) = protected_template.as_ref() {
+        if let Some(mut template) = protected_template {
+            // Text typed beside hidden text is not hidden itself: it reads
+            // on from the nearest text that shows.
+            if zero_width.hides(&template) {
+                template = shown_template(runs, start, zero_width).unwrap_or(template);
+                zero_width.hidden_text.show(&mut template);
+            }
+            let template = &template;
             let mut inserted = create_run_from_template(Some(template), insert);
             inserted.set_source_alternate(template.source_alternate());
             inserted.revision = None;
             let mut tail = split_runs_at_preserving_source(runs, start, zero_width);
+            // Between two characters of a field's result it is in the result.
+            let field_of = |run: Option<&Run>| run?.field.as_ref()?.source_field_id;
+            if field_of(tail.first()).is_some_and(|id| field_of(runs.last()) == Some(id)) {
+                inserted.field = template.field.clone();
+            }
             // At a paragraph's start, typing goes after the text boxes and
             // note references there, as it does without a revision around.
             if start == 0 {
@@ -993,13 +1371,58 @@ pub fn apply_text_edit(
     let template = if inserts_into_existing_text {
         None
     } else {
-        template_run_for_edit(runs, start)
+        template_run_for_edit(runs, start).map(|mut template| {
+            if zero_width.hides(&template) {
+                template = shown_template(runs, start, zero_width).unwrap_or(template);
+                zero_width.hidden_text.show(&mut template);
+            }
+            template
+        })
     };
+    // A link goes with the last of its text: kept for what is typed next, its
+    // address would stay in the file, on nothing. Text typed in front of a
+    // link has no part in it either.
+    let leaves_link = insert.is_empty()
+        || start == end
+            && matches!(
+                insertion_point(runs, start, zero_width),
+                Some(InsertionPoint::BeforeField { .. })
+            );
+    let template = template.map(|mut run| {
+        if leaves_link {
+            leave_link(&mut run);
+        }
+        run
+    });
     let outside_ruby_base = !insert.is_empty()
         && runs.iter().any(|run| ruby_of(run).is_some())
         && !insertion_joins_ruby_base(runs, start);
 
-    let removed_at = remove_range_from_runs(runs, start, end, zero_width);
+    let Some(removed_at) = remove_range_from_runs(runs, start, end, insert, zero_width) else {
+        normalize_break_runs(runs);
+        return;
+    };
+    // The text left before it is on the far side of a field or a note
+    // reference, or what follows it on the far side of an object: the
+    // replacement goes where the selected text was.
+    let behind_other_content = removed_at.checked_sub(1).is_some_and(|before| {
+        let run = &runs[before];
+        run.text.is_empty() && (run_carries_content(run) || zero_width.keeps(run))
+    });
+    // Text left behind the cut in the same run is between the two.
+    let left: usize = (runs[..removed_at].iter()).map(|run| run.text.len()).sum();
+    let before_object = left == start
+        && (runs.get(removed_at)).is_some_and(|run| {
+            is_picture(run) || run.text.is_empty() && (places_a_story(run) || run.math.is_some())
+        });
+    if start < end && !insert.is_empty() && (behind_other_content || before_object) {
+        let mut replacement = create_run_from_template(template.as_ref(), insert);
+        replacement.set_source_alternate(template.as_ref().and_then(Run::source_alternate));
+        replacement.revision = None;
+        runs.insert(removed_at, replacement);
+        normalize_break_runs(runs);
+        return;
+    }
     // A replacement takes the selected text's formatting. Inserting through
     // the caret path instead joins the run on the left at a run boundary,
     // silently changing (for example) italic replacement text to bold.
@@ -1007,14 +1430,51 @@ pub fn apply_text_edit(
         && !insert.is_empty()
         && match (template.as_ref(), insertion_point(runs, start, zero_width)) {
             (Some(selected), Some(InsertionPoint::Run { index, .. })) => {
-                ruby_of(selected).is_none()
-                    && (selected.properties != runs[index].properties
-                        || selected.hyperlink != runs[index].hyperlink
-                        || (selected.source_alternate().is_some()
-                            && selected.source_alternate() != runs[index].source_alternate()))
+                // A run that is hidden would hide the text in the saved file.
+                zero_width.hides(&runs[index])
+                    || ruby_of(selected).is_none()
+                        && (selected.properties != runs[index].properties
+                            || selected.hyperlink != runs[index].hyperlink
+                            || (selected.source_alternate().is_some()
+                                && selected.source_alternate() != runs[index].source_alternate()))
             }
             _ => false,
         };
+    // What stood on either side of the replaced text stays on that side of
+    // what replaces it.
+    let passes_an_object = || match insertion_point(runs, start, zero_width) {
+        Some(InsertionPoint::Run { index, .. }) if index < removed_at => runs
+            .get(index..removed_at)
+            .is_some_and(|passed| passed.iter().skip(1).any(run_carries_content)),
+        Some(InsertionPoint::Run { index, .. }) => {
+            runs.get(removed_at..index).is_some_and(|passed| {
+                passed
+                    .iter()
+                    .any(|run| run.field.is_none() && run_carries_content(run))
+            })
+        }
+        Some(InsertionPoint::BeforeField { index }) => index < removed_at,
+        Some(InsertionPoint::AfterField { .. }) => false,
+        None => runs
+            .get(removed_at..)
+            .is_some_and(|behind| behind.iter().any(run_carries_content)),
+    };
+    if start < end
+        && !insert.is_empty()
+        && runs[..removed_at.min(runs.len())]
+            .iter()
+            .map(|run| run.text.len())
+            .sum::<usize>()
+            == start
+        && (replacement_needs_own_style || passes_an_object())
+    {
+        let mut replacement = create_run_from_template(template.as_ref(), insert);
+        replacement.set_source_alternate(template.as_ref().and_then(Run::source_alternate));
+        replacement.revision = None;
+        runs.insert(removed_at.min(runs.len()), replacement);
+        normalize_break_runs(runs);
+        return;
+    }
     if replacement_needs_own_style {
         let mut tail = split_runs_at_preserving_source(runs, start, zero_width);
         if start == 0 {
@@ -1035,9 +1495,11 @@ pub fn apply_text_edit(
     // With no run left but the zero-width ones kept for their XML, the text
     // goes where the removed text was among them, as a run of its own.
     let only_zero_width = |runs: &[Run]| runs.iter().all(|run| zero_width.keeps(run));
-    if runs.iter().all(|run| zero_width.protects_field_code(run))
-        || (start < end && only_zero_width(runs))
-    {
+    let only_field_code = |runs: &[Run]| {
+        runs.iter().all(|run| zero_width.protects_field_code(run))
+            && insertion_point(runs, start, zero_width).is_none()
+    };
+    if (start < end && only_zero_width(runs)) || only_field_code(runs) {
         if let Some(template_run) = template.as_ref() {
             let mut replacement = create_run_from_template(Some(template_run), insert);
             replacement.set_source_alternate(template_run.source_alternate());
@@ -1051,16 +1513,15 @@ pub fn apply_text_edit(
 
     if only_zero_width(runs) {
         if let Some(template_run) = template.as_ref() {
-            runs.insert(
-                removed_at.min(runs.len()),
-                create_run_from_template(Some(template_run), ""),
-            );
+            let carrier = create_run_from_template(Some(template_run), "");
+            runs.insert(removed_at.min(runs.len()), carrier);
         }
     }
 
     // Typed text is never part of somebody's tracked change, whichever run
     // took it (an insertion emptied by a deletion, say); with tracking on,
-    // the caller marks it as an insertion of its own.
+    // the caller marks it as an insertion of its own. Nor is it hidden, where
+    // the run was left empty by a paragraph cut before hidden text.
     if !insert.is_empty() {
         unmark_range(runs, start, start + insert.len(), zero_width);
     }
@@ -1096,13 +1557,14 @@ fn replace_inside_run(runs: &mut [Run], start: usize, end: usize, insert: &str) 
     false
 }
 
-/// Takes the revision off the text in `start..end`, cutting runs there.
+/// Takes the revision and the hidden-text formatting off the text in
+/// `start..end`, cutting runs there.
 fn unmark_range(runs: &mut Vec<Run>, start: usize, end: usize, zero_width: &ZeroWidthRuns) {
     let mut offset = 0;
     let marked = runs.iter().any(|run| {
         let (from, to) = (offset, offset + run.text.len());
         offset = to;
-        run.revision.is_some() && from < end && start < to
+        (run.revision.is_some() || zero_width.hides(run)) && from < end && start < to
     });
     if !marked {
         return;
@@ -1112,6 +1574,7 @@ fn unmark_range(runs: &mut Vec<Run>, start: usize, end: usize, zero_width: &Zero
     for run in middle.iter_mut().filter(|run| !run.text.is_empty()) {
         run.revision = None;
         run.revision_node_id = None;
+        zero_width.show_if_hidden(run);
     }
     runs.extend(middle);
     runs.extend(tail);
@@ -1138,6 +1601,30 @@ impl CommentAnchors {
     pub fn restore(&self, paragraph: &mut Paragraph) {
         paragraph.comment_ranges = self.ranges.clone();
         paragraph.comment_markers = self.markers.clone();
+    }
+
+    /// Puts back the starts (`true`) and ends of ranges among `kept` that
+    /// were at `at`, and the marks of the comments that end there.
+    pub(crate) fn keep(
+        &self,
+        paragraph: &mut Paragraph,
+        at: usize,
+        kept: &std::collections::HashSet<(bool, String)>,
+    ) {
+        let is_kept = |start: bool, id: &str| kept.contains(&(start, id.to_owned()));
+        for (now, was) in paragraph.comment_ranges.iter_mut().zip(&self.ranges) {
+            if was.start == at && is_kept(true, &was.id) {
+                now.start = at;
+            }
+            if was.end == at && is_kept(false, &was.id) {
+                now.end = at;
+            }
+        }
+        for (now, was) in paragraph.comment_markers.iter_mut().zip(&self.markers) {
+            if was.position == at && is_kept(false, &was.id) {
+                now.position = at;
+            }
+        }
     }
 }
 
@@ -1230,12 +1717,17 @@ pub(crate) fn run_carries_content(run: &Run) -> bool {
     run.field.is_some() || run_carries_content_besides_field(run)
 }
 
-/// Whether `run` is a field's result and nothing else, with no text of its
-/// own: a computed field's (REF, IF) as loaded, whose shown value the renderer
-/// works out. It has no width in the paragraph's offsets, as the field's code
+/// Whether `run` is an inline picture or text box, one character of its line.
+fn is_picture(run: &Run) -> bool {
+    crate::word_document::WordDocument::is_inline_object_run(run)
+}
+
+/// Whether `run` is a field's result with no text of its own: a computed
+/// field's (REF, IF) as loaded, whose shown value the renderer works out, or a
+/// picture. It has no width in the paragraph's offsets, as the field's code
 /// runs have none.
-pub(crate) fn is_empty_field_result(run: &Run) -> bool {
-    run.field.is_some() && !run_carries_content_besides_field(run)
+pub(crate) fn is_field_without_text(run: &Run) -> bool {
+    run.field.is_some() && run.text.is_empty()
 }
 
 /// [`run_carries_content`], except that a field result emptied of its text
@@ -1270,9 +1762,126 @@ pub(crate) struct ZeroWidthRuns {
     field_chars: HashMap<XmlNodeId, FieldChars>,
     field_code: HashSet<XmlNodeId>,
     opaque_drawings: HashSet<XmlNodeId>,
-    /// A split at a note reference keeps the reference before it: the caret
-    /// Word shows after a mark ("Hello¹|") is at the mark's model offset.
-    references_before_split: bool,
+    /// How many of the runs without text at a split stay before it: the
+    /// caret Word shows after a mark ("Hello¹|") is at the mark's model offset.
+    kept_before_split: usize,
+    /// How to tell what the view leaves out.
+    hidden_text: HiddenText,
+    /// Formatting takes nothing out of the text: a note's runs, which have
+    /// no XML ids to tell a deleted field's codes by, all stay.
+    formatting: bool,
+    /// Whether the selection being formatted holds each run without text that
+    /// takes a place of its own (a picture, a page field, a note mark). The
+    /// range in the model has the same offset on both sides of one.
+    units: HashMap<XmlNodeId, bool>,
+}
+
+/// What the view leaves out of a paragraph besides tracked deletions, which
+/// an edit keeps in every view.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HiddenText {
+    /// It leaves out text inserted with changes tracked.
+    pub insertions: bool,
+    /// It leaves out text formatted as hidden (`w:vanish`, `w:specVanish`).
+    pub vanish: bool,
+    /// The document defaults and the styles of the paragraph and its table
+    /// hide text.
+    pub by_styles: bool,
+    /// Whether they hide the text that also has a character style, by the
+    /// style: hidden text is a toggle, which two styles switch off again.
+    pub character_styles: HashMap<std::rc::Rc<str>, bool>,
+}
+
+impl HiddenText {
+    /// How to tell the text of `paragraph` formatted as hidden.
+    /// `table_switches` says whether the style of its table switches it
+    /// ([`crate::styles::StylesPart::table_switches_hidden_text`]).
+    pub(crate) fn formatted_in(
+        paragraph: &Paragraph,
+        styles: Option<&crate::styles::StylesPart>,
+        table_switches: bool,
+    ) -> Self {
+        let Some(styles) = styles.filter(|styles| styles.hides_text()) else {
+            return Self {
+                vanish: true,
+                ..Self::default()
+            };
+        };
+        let paragraph_style =
+            (paragraph.properties.as_ref()).and_then(|properties| properties.style.as_deref());
+        let hides = |character_style: Option<&std::rc::Rc<str>>| {
+            let direct = character_style.map(|style| RunProperties {
+                style: Some(style.clone()),
+                ..RunProperties::default()
+            });
+            hides_as_styled(
+                (styles.resolve_effective_run_properties(paragraph_style, direct.as_ref()))
+                    .as_ref(),
+                direct.as_ref(),
+                table_switches,
+            )
+        };
+        let character_styles: HashSet<&std::rc::Rc<str>> = (paragraph.runs.iter())
+            .filter_map(|run| run.properties.as_ref()?.style.as_ref())
+            .collect();
+        Self {
+            insertions: false,
+            vanish: true,
+            by_styles: hides(None),
+            character_styles: (character_styles.into_iter())
+                .map(|style| (style.clone(), hides(Some(style))))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn hides(&self, run: &Run) -> bool {
+        self.insertions && (run.revision.as_ref()).is_some_and(|mark| !mark.is_deletion())
+            || self.hides_vanish(run)
+    }
+
+    fn hides_vanish(&self, run: &Run) -> bool {
+        self.vanish && self.formats_hidden(run)
+    }
+
+    /// Whether `run` is formatted as hidden, left out of the view or not.
+    fn formats_hidden(&self, run: &Run) -> bool {
+        let Some(properties) = run.properties.as_ref() else {
+            return self.by_styles;
+        };
+        properties.spec_vanish == Some(true)
+            || properties.vanish.unwrap_or_else(|| {
+                (properties.style.as_ref())
+                    .and_then(|style| self.character_styles.get(style).copied())
+                    .unwrap_or(self.by_styles)
+            })
+    }
+
+    /// Takes the hidden-text formatting off `run`.
+    fn show(&self, run: &mut Run) {
+        if let Some(properties) = run.properties.as_mut() {
+            properties.vanish = None;
+            properties.spec_vanish = None;
+        }
+        if self.formats_hidden(run) {
+            run.properties
+                .get_or_insert_with(RunProperties::default)
+                .vanish = Some(false);
+        }
+    }
+}
+
+/// Whether a run with the formatting `direct` of its own, which the document
+/// defaults and the styles of its paragraph and characters make `effective`, is
+/// hidden text. The style of its table switches it too, but not a setting on
+/// the run itself.
+pub(crate) fn hides_as_styled(
+    effective: Option<&RunProperties>,
+    direct: Option<&RunProperties>,
+    table_switches: bool,
+) -> bool {
+    let hides = effective.is_some_and(|properties| properties.vanish == Some(true));
+    let switched = table_switches && direct.is_none_or(|direct| direct.vanish.is_none());
+    hides != switched || effective.is_some_and(|properties| properties.spec_vanish == Some(true))
 }
 
 /// The complex fields a zero-width run ends and then begins with its
@@ -1284,6 +1893,47 @@ pub(crate) struct FieldChars {
 }
 
 impl ZeroWidthRuns {
+    pub(crate) fn hiding(mut self, hidden_text: HiddenText) -> Self {
+        self.hidden_text = hidden_text;
+        self
+    }
+
+    pub(crate) fn formatting_units(mut self, units: HashMap<XmlNodeId, bool>) -> Self {
+        self.units = units;
+        self
+    }
+
+    /// Whether the selection being formatted holds a run without text.
+    pub(crate) fn formats_a_unit(&self) -> bool {
+        self.units.values().any(|selected| *selected)
+    }
+
+    /// Whether the selection being formatted holds `run`, a run without text,
+    /// when that is known.
+    fn formats(&self, run: &Run) -> Option<bool> {
+        run.text.is_empty().then_some(())?;
+        self.units.get(&run.node_id?).copied()
+    }
+
+    /// Whether the view leaves `run` out.
+    pub(crate) fn hides(&self, run: &Run) -> bool {
+        self.hidden_text.hides(run)
+    }
+
+    /// Whether an edit of a range `run` is in leaves it as it is: it is
+    /// already deleted with changes tracked, or the view leaves it out and
+    /// whoever selected around it did not see it.
+    pub(crate) fn protects(&self, run: &Run) -> bool {
+        run.revision.as_ref().is_some_and(|mark| mark.is_deletion()) || self.hides(run)
+    }
+
+    /// Text typed after a hidden neighbour does not take that from it.
+    pub(crate) fn show_if_hidden(&self, run: &mut Run) {
+        if self.hidden_text.hides_vanish(run) {
+            self.hidden_text.show(run);
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.field_chars.is_empty() && self.field_code.is_empty() && self.opaque_drawings.is_empty()
     }
@@ -1330,111 +1980,84 @@ impl ZeroWidthRuns {
             .is_some_and(|id| self.opaque_drawings.contains(&id))
     }
 
-    fn closes_field(&self, run: &Run) -> bool {
+    pub(crate) fn closes_field(&self, run: &Run) -> bool {
         self.field_chars(run).is_some_and(|chars| chars.closes > 0)
     }
 
-    /// The same runs, a split keeping the note references at its offset on
-    /// the side before it.
-    pub(crate) fn keeping_references_before_split(mut self) -> Self {
-        self.references_before_split = true;
+    /// The same runs, a split keeping the first `count` without text at its
+    /// offset on the side before it.
+    pub(crate) fn keeping_before_split(mut self, count: usize) -> Self {
+        self.kept_before_split = count;
         self
     }
 
-    /// Whether `run` is a note reference, or a part of a field with no text
-    /// of its own, that a split at it leaves before it. An inline picture
-    /// or text box is not: it is drawn after the caret Word shows behind a
-    /// mark ("AB¹|🖼CD"), and Enter there moves it down (#1153).
-    fn stays_before_split(&self, run: &Run) -> bool {
+    /// Whether `run`, with `passed` runs between it and the text before a
+    /// split, is one the caret is after: a note's mark, a part of a field
+    /// with no text of its own, or an inline object between them. A picture
+    /// behind the caret ("AB¹|🖼CD") is not among the runs counted, and Enter
+    /// there moves it down (#1153).
+    fn stays_before_split(&self, run: &Run, passed: usize) -> bool {
         run.keeps_trailing_floating_drawing()
-            || (self.references_before_split
+            || (passed < self.kept_before_split
                 && run.text.is_empty()
-                && !crate::word_document::WordDocument::is_inline_object_run(run)
-                && (!run.footnote_reference_ids.is_empty()
+                && (is_picture(run)
+                    || !run_carries_content(run)
+                    || run.math.is_some()
+                    || run.has_footnote_ref
+                    || run.has_endnote_ref
+                    || !run.footnote_reference_ids.is_empty()
                     || !run.endnote_reference_ids.is_empty()
                     || run.field.is_some()
                     || self.keeps(run)))
     }
 
-    fn follows_text_before_split(&self, run: &Run) -> bool {
-        self.closes_field(run) || self.stays_before_split(run)
+    fn follows_text_before_split(&self, run: &Run, passed: usize) -> bool {
+        self.closes_field(run) || self.stays_before_split(run, passed)
     }
 
     fn keeps_after_source_split(&self, run: &Run) -> bool {
-        run_carries_content(run) || self.keeps(run) || run.keeps_trailing_floating_drawing()
+        run_carries_content(run)
+            || self.keeps(run)
+            || run.keeps_trailing_floating_drawing()
+            || (self.formatting && run.node_id.is_none() && run.revision.is_some())
+    }
+
+    fn for_formatting(&self) -> Self {
+        Self {
+            formatting: true,
+            ..self.clone()
+        }
     }
 }
 
-/// The inline objects a paragraph split keeps before it: the caret Word
-/// shows right after a picture or text box ("AB🖼|C") is at the object's
-/// model offset, as the caret in front of it is, and Enter there leaves the
-/// object in the first paragraph. The split by offset alone sent it to the
-/// second (#1150).
+/// The runs a paragraph split keeps before it: the caret Word shows right
+/// after a note mark, a field or a picture ("AB🖼|C") is at its model offset,
+/// as the caret in front of it is, and Enter there leaves it in the first
+/// paragraph. The split by offset alone sent it to the second (#1150).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ObjectsBeforeSplit {
-    /// How many object characters at the split the caret is after
-    /// (`WordDocument::rendered_objects_before_caret`).
-    pub count: usize,
-    /// Whether the paragraph's inline equations are object characters too
-    /// (`WordDocument::equations_are_objects`).
-    pub equations: bool,
-    /// Whether the caret is behind a note reference mark at the split
-    /// (`WordDocument::rendered_position_follows_reference_mark`): the
-    /// marks after the kept objects stay with them, as a mark at the split
-    /// does ("AB🖼¹|CD" gives "AB🖼¹" / "CD"), and so does whatever empty
-    /// run sits between (a comment's reference, an XE field).
-    pub references: bool,
+pub(crate) struct KeptBeforeSplit {
+    /// How many runs, from the start of the paragraph.
+    pub runs: usize,
 }
 
-impl ObjectsBeforeSplit {
-    /// Moves the runs at the front of `tail`, up to and with the
-    /// `count`th object, to the end of `head`. A split at the objects'
-    /// offset puts them, and the empty runs between them, in `tail`.
-    pub(crate) fn keep(self, head: &mut Vec<Run>, tail: &mut Vec<Run>) {
-        if self.count == 0 {
-            return;
+impl KeptBeforeSplit {
+    /// Splits `runs` at `offset`, returning the runs after it.
+    pub(crate) fn split(
+        self,
+        runs: &mut Vec<Run>,
+        offset: usize,
+        zero_width: &ZeroWidthRuns,
+    ) -> Vec<Run> {
+        if self.runs == 0 && offset != 0 {
+            return split_runs_at_preserving_source(runs, offset, zero_width);
         }
-        let mut seen = 0;
-        for (index, run) in tail.iter().enumerate() {
-            if !run.text.is_empty() {
-                return;
-            }
-            if crate::word_document::WordDocument::is_inline_object_run(run)
-                || (self.equations && crate::word_document::WordDocument::is_inline_math_run(run))
-            {
-                seen += 1;
-                if seen == self.count {
-                    // Through the last mark before the next text or
-                    // object: a comment's reference or a field with no
-                    // text (an XE entry) between them goes along.
-                    let marks = if self.references {
-                        tail[index + 1..]
-                            .iter()
-                            .take_while(|run| {
-                                run.text.is_empty()
-                                    && !crate::word_document::WordDocument::is_inline_object_run(
-                                        run,
-                                    )
-                                    && !(self.equations
-                                        && crate::word_document::WordDocument::is_inline_math_run(
-                                            run,
-                                        ))
-                            })
-                            .enumerate()
-                            .filter(|(_, run)| {
-                                !run.footnote_reference_ids.is_empty()
-                                    || !run.endnote_reference_ids.is_empty()
-                            })
-                            .last()
-                            .map_or(0, |(at, _)| at + 1)
-                    } else {
-                        0
-                    };
-                    head.extend(tail.drain(..=index + marks));
-                    return;
-                }
-            }
-        }
+        let at = match self.runs {
+            // Whole, with the empty run that keeps the formatting of an
+            // empty paragraph.
+            0 => 0,
+            kept => split_among_runs_without_text(runs, kept, zero_width),
+        };
+        runs.split_off(at)
     }
 }
 
@@ -1469,6 +2092,40 @@ pub(crate) fn split_runs_at_preserving_source_with(
     )
 }
 
+/// Where a split at the offset of the runs without text from `index` on
+/// goes among them.
+///
+/// Such a run goes with the text after it, as a field's begin does, except
+/// the end of a field whose result ends here: it stays with that result, so
+/// that a range ending here (a comment, a link) holds the whole field or none
+/// of it. So does what else a simple field's result ends with (the reference
+/// mark of a comment in it), and what the caret is after.
+fn split_among_runs_without_text(
+    runs: &[Run],
+    mut index: usize,
+    zero_width: &ZeroWidthRuns,
+) -> usize {
+    let start = index;
+    let source = |run: &Run| run.field.as_ref()?.source_field_id;
+    while let Some(run) = runs.get(index) {
+        let own = source(run);
+        let continues = index > 0
+            && run.text.is_empty()
+            && !is_picture(run)
+            && own.is_some()
+            && source(&runs[index - 1]) == own
+            // A field that begins in the result is not what the result ends with.
+            && zero_width.field_chars(run).is_none_or(|chars| chars.opens == 0);
+        let follows = index > 0 && zero_width.closes_field(run)
+            || zero_width.stays_before_split(run, index - start);
+        if !continues && !follows {
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
 pub(crate) fn split_runs_at_preserving_source_with_binding(
     runs: &mut Vec<Run>,
     offset: usize,
@@ -1489,21 +2146,12 @@ pub(crate) fn split_runs_at_preserving_source_with_binding(
         // loop walked past that run and left it on the head side, so splitting
         // a paragraph at its very start kept its first run.
         if offset <= run_start {
+            index = split_among_runs_without_text(runs, index, zero_width);
             break;
         }
 
         if offset == run_end {
-            index += 1;
-            // A zero-width run at the split goes with the text after it, as a
-            // field's begin does, except the end of a field whose result ends
-            // here: it stays with that result, so that a range ending here (a
-            // comment, a link) holds the whole field or none of it.
-            while runs
-                .get(index)
-                .is_some_and(|run| zero_width.follows_text_before_split(run))
-            {
-                index += 1;
-            }
+            index = split_among_runs_without_text(runs, index + 1, zero_width);
             break;
         }
 
@@ -1568,6 +2216,59 @@ pub fn apply_run_properties(
     })
 }
 
+/// Gives the `len` bytes of typed text at `at` the format of `selected`, the
+/// first run of the selection they replace.
+pub(super) fn format_like(
+    runs: &mut Vec<Run>,
+    at: usize,
+    len: usize,
+    selected: &Run,
+    zero_width: &ZeroWidthRuns,
+) {
+    let format = create_run_from_template(Some(selected), "").properties;
+    let mut start = 0;
+    let has_format = runs.iter().all(|run| {
+        let from = start;
+        start += run.text.len();
+        start <= at || from >= at + len || run.properties == format
+    });
+    if has_format {
+        return;
+    }
+    let mut typed = split_runs_at_preserving_source(runs, at, zero_width);
+    let behind = split_runs_at_preserving_source(&mut typed, len, zero_width);
+    for run in typed.iter_mut().filter(|run| !run.text.is_empty()) {
+        run.properties = format.clone();
+        zero_width.show_if_hidden(run);
+    }
+    runs.extend(typed);
+    runs.extend(behind);
+}
+
+/// [`apply_run_properties`] for text that was just typed: a field or an object
+/// it follows at the same offset keeps its own.
+pub(super) fn apply_typed_properties(
+    runs: &mut Vec<Run>,
+    start: usize,
+    end: usize,
+    props: &RunProperties,
+    zero_width: &ZeroWidthRuns,
+) {
+    let mut offset = 0;
+    let first = runs.iter().position(|run| {
+        offset += run.text.len();
+        offset > start
+    });
+    let before = first.map(|first| runs[..first].iter().map(|run| run.text.len()).sum());
+    let (Some(first), true) = (first, before == Some(start)) else {
+        apply_run_properties(runs, start, end, props, zero_width);
+        return;
+    };
+    let mut typed = runs.split_off(first);
+    apply_run_properties(&mut typed, 0, end - start, props, zero_width);
+    runs.append(&mut typed);
+}
+
 /// Splits the runs at the range and hands each covered run's properties to
 /// `mutate`.
 ///
@@ -1589,19 +2290,21 @@ pub fn mutate_run_properties(
     zero_width: &ZeroWidthRuns,
     mutate: impl Fn(&mut RunProperties),
 ) -> Vec<XmlNodeId> {
-    if start >= end {
-        return Vec::new();
+    let mut restyled = Vec::new();
+    if start >= end && !zero_width.formats_a_unit() {
+        return restyled;
     }
 
-    let right = split_runs_at_preserving_source(runs, end, zero_width);
+    let zero_width = &zero_width.for_formatting();
+    let mut right = split_runs_at_preserving_source(runs, end, zero_width);
     let mut middle = split_runs_at_preserving_source(runs, start, zero_width);
     let mut left = std::mem::take(runs);
 
     if middle.is_empty() {
-        if start == 0 && !left.is_empty() {
+        if start == 0 && end > 0 && !left.is_empty() {
             middle = left;
             left = Vec::new();
-        } else {
+        } else if !zero_width.formats_a_unit() {
             // Nothing to style; restore original layout.
             left.extend(right);
             *runs = left;
@@ -1610,10 +2313,18 @@ pub fn mutate_run_properties(
         }
     }
 
-    let mut restyled = Vec::new();
+    let beside = fields_beside(middle.iter(), zero_width);
     let mut selected_bytes = 0;
-    for run in &mut middle {
-        restyled.extend(mutate_selected_run(run, &mut selected_bytes, &mutate));
+    for (index, run) in middle.iter_mut().enumerate() {
+        if (zero_width.formats(run)).unwrap_or(index >= beside) {
+            restyled.extend(mutate_selected_run(run, &mut selected_bytes, &mutate));
+        }
+    }
+    // The selected ones at the ends, which the range in the model misses.
+    for run in left.iter_mut().chain(&mut right) {
+        if zero_width.formats(run) == Some(true) {
+            restyled.extend(mutate_selected_run(run, &mut 1, &mutate));
+        }
     }
 
     left.extend(middle);
@@ -1633,6 +2344,10 @@ pub(super) fn mutate_run_property_segments<T: Copy>(
     mutate: impl Fn(&mut RunProperties, T),
 ) -> Vec<XmlNodeId> {
     let mut restyled = Vec::new();
+    // Each segment has a value for its text, and none for the runs without.
+    let mut zero_width = zero_width.for_formatting();
+    (zero_width.units.values_mut()).for_each(|selected| *selected = false);
+    let zero_width = &zero_width;
     if segments.len() < 2
         || !can_mutate_segments(
             runs,
@@ -1659,13 +2374,22 @@ pub(super) fn mutate_run_property_segments<T: Copy>(
     for &(_, _, value) in segments {
         let mut selected_bytes = 0;
         let apply = |props: &mut RunProperties| mutate(props, value);
+        let mut leading = Vec::new();
         for run in selected.by_ref() {
-            restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
-            if !run.text.is_empty() {
+            if zero_width.formats(run) == Some(false) {
+                continue;
+            }
+            let is_text = !run.text.is_empty();
+            leading.push(run);
+            if is_text {
                 break;
             }
         }
-        while let Some(run) = selected.next_if(|run| zero_width.follows_text_before_split(run)) {
+        let beside = fields_beside(leading.iter().map(|run| &**run), zero_width);
+        for run in leading.into_iter().skip(beside) {
+            restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
+        }
+        while let Some(run) = selected.next_if(|run| zero_width.follows_text_before_split(run, 0)) {
             restyled.extend(mutate_selected_run(run, &mut selected_bytes, apply));
         }
     }
@@ -1673,6 +2397,16 @@ pub(super) fn mutate_run_property_segments<T: Copy>(
     runs.extend(middle);
     runs.extend(right);
     restyled
+}
+
+/// How many of the first `runs` of a range are beside it: through the last
+/// field that ends before its first character.
+fn fields_beside<'a>(runs: impl Iterator<Item = &'a Run>, zero_width: &ZeroWidthRuns) -> usize {
+    runs.take_while(|run| run.text.is_empty())
+        .enumerate()
+        .filter(|(_, run)| run.field.is_some() || zero_width.closes_field(run))
+        .last()
+        .map_or(0, |(index, _)| index + 1)
 }
 
 fn can_mutate_segments(runs: &[Run], start: usize, end: usize, zero_width: &ZeroWidthRuns) -> bool {
@@ -1953,7 +2687,7 @@ mod tests {
                 match kind {
                     5 => {
                         run.revision = Some(crate::document::RevisionMark {
-                            kind: RevisionKind::Inserted,
+                            kind: crate::document::RevisionKind::Inserted,
                             id: Some("42".into()),
                             author: None,
                             date: None,
@@ -2425,7 +3159,7 @@ mod tests {
     #[test]
     fn apply_text_edit_caret_insertion_preserves_run_styles_and_source_nodes() {
         for (position, left, right) in [
-            (0, "界Aあ", "😀Z"),
+            (0, "Aあ", "😀Z"),
             (2, "A界あ", "😀Z"),
             (4, "Aあ界", "😀Z"),
             (6, "Aあ", "界😀Z"),
@@ -2452,6 +3186,13 @@ mod tests {
                 &ZeroWidthRuns::default(),
             );
 
+            // In front of the link that opens the paragraph, not in it.
+            if position == 0 {
+                let typed = runs.remove(0);
+                assert_eq!(typed.text, "界");
+                assert_eq!(typed.properties, original[0].properties);
+                assert!(typed.hyperlink.is_none() && typed.node_id.is_none());
+            }
             assert_eq!(runs.len(), 2);
             assert_eq!(runs[0].text, left, "inserting at byte {position}");
             assert_eq!(runs[1].text, right, "inserting at byte {position}");

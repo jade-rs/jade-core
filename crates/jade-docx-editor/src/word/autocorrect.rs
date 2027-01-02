@@ -758,11 +758,7 @@ pub trait WordAutoCorrect: WordSession {
     fn format_on_enter(&mut self, paragraph: usize, format: &EnterFormat) -> Result<(), String> {
         match format {
             EnterFormat::Border(edge) => {
-                let length = self
-                    .word_document()
-                    .paragraph(paragraph)
-                    .map(|p| p.runs.iter().map(|run| run.text.len()).sum())
-                    .unwrap_or(0);
+                let length = self.word_document().rendered_paragraph_len(paragraph);
                 self.apply_commands(
                     vec![
                         HeadlessCommand::ReplaceRange {

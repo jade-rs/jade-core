@@ -60,11 +60,14 @@ fn type_after_a_lone_anchor(name: &str, offset: usize) -> WordDocument {
         },
     );
     assert_eq!(word.paragraph_text_len_at(1), Some(0));
+    // A note mark counts, so offset 0 is in front of it.
+    let marks = word.reference_marker_spans(1);
+    let after = marks.iter().map(|mark| mark.rendered_len).sum();
     apply(
         &mut word,
         HeadlessCommand::InsertText {
             paragraph: 1,
-            offset: 0,
+            offset: after,
             text: "typed".into(),
         },
     );

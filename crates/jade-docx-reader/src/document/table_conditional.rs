@@ -82,7 +82,8 @@ impl TableStyleCondition {
 }
 
 /// Character formatting of a table style beyond its fonts, sizes, weight,
-/// slant and colour: `w:caps`, `w:smallCaps`, `w:strike` and `w:spacing`.
+/// slant and colour: `w:caps`, `w:smallCaps`, `w:strike`, `w:vanish` and
+/// `w:spacing`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TableStyleTextFormat {
@@ -92,6 +93,8 @@ pub struct TableStyleTextFormat {
     pub small_caps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strike: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vanish: Option<bool>,
     /// In points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub char_spacing: Option<f32>,
@@ -102,6 +105,7 @@ impl TableStyleTextFormat {
         self.caps.is_none()
             && self.small_caps.is_none()
             && self.strike.is_none()
+            && self.vanish.is_none()
             && self.char_spacing.is_none()
     }
 
@@ -111,6 +115,7 @@ impl TableStyleTextFormat {
             caps: self.caps.or(below.caps),
             small_caps: self.small_caps.or(below.small_caps),
             strike: self.strike.or(below.strike),
+            vanish: self.vanish.or(below.vanish),
             char_spacing: self.char_spacing.or(below.char_spacing),
         }
     }

@@ -500,14 +500,16 @@ fn tracked_heading_table_decisions_can_be_reviewed_separately() {
         .into_iter()
         .filter(|id| !row_ids.contains(id))
         .collect();
-    // Joining the heading while its table survives would lose the grid.
-    assert!(apply_headless_commands(
-        &tracked,
-        &HeadlessEditRequest {
-            commands: vec![decide(true, heading_ids.clone())]
-        }
-    )
-    .is_err());
+    // Accepted alone, the heading joins the paragraph below the table, which
+    // keeps its grid and can still be decided either way.
+    let heading_first = edit(&tracked, vec![decide(true, heading_ids.clone())]);
+    assert_eq!(body_paragraph_count(&heading_first), 1);
+    for accept in [false, true] {
+        let decided = edit(&heading_first, vec![decide(accept, row_ids.clone())]);
+        assert_eq!(body_paragraph_count(&decided), 1);
+        assert_eq!(table_shape(&decided).is_none(), accept);
+        assert_eq!(final_text(&decided), "HETAIL");
+    }
     for accept in [false, true] {
         let rows_first = edit(&tracked, vec![decide(accept, row_ids.clone())]);
         let decided = edit(&rows_first, vec![decide(accept, heading_ids.clone())]);
@@ -529,6 +531,32 @@ fn tracked_heading_table_decisions_can_be_reviewed_separately() {
     let decided = edit(&heading_first, vec![decide(false, row_ids)]);
     assert_eq!(body_paragraph_count(&decided), 2);
     assert_eq!(final_text(&decided), "HEADABCDTAIL");
+}
+
+#[test]
+fn headings_joined_above_a_table_still_to_go_join_below_it_together() {
+    let input = fixture(&format!(
+        "<w:r><w:t>A</w:t></w:r></w:p>{0}<w:p><w:r><w:t>B</w:t></w:r></w:p>{0}<w:p><w:r><w:t>TAIL</w:t></w:r>",
+        range_table("AB", "CD")
+    ));
+    let tracked = edit(&input, vec![tracking(), range_delete(0, 0, 5, 2)]);
+    let xml = part(&tracked, "word/document.xml");
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let ids = |parent: &str| -> Vec<String> {
+        doc.descendants()
+            .filter(|n| n.has_tag_name((NS, "del")))
+            .filter(|n| n.parent().is_some_and(|p| p.has_tag_name((NS, parent))))
+            .filter(|n| parent == "trPr" || !n.ancestors().any(|a| a.has_tag_name((NS, "tbl"))))
+            .filter_map(|n| n.attribute((NS, "id")).map(str::to_owned))
+            .collect()
+    };
+    let (rows, marks) = (ids("trPr"), ids("rPr"));
+    let first_table_gone = edit(&tracked, vec![decide(true, vec![rows[0].clone()])]);
+    let marks_gone = edit(&first_table_gone, vec![decide(true, marks)]);
+    assert_eq!(body_paragraph_count(&marks_gone), 1);
+    let decided = edit(&marks_gone, vec![decide(true, lg_ids(&marks_gone))]);
+    assert_eq!(body_paragraph_count(&decided), 1);
+    assert_eq!(final_text(&decided), "TAIL");
 }
 
 #[test]
@@ -595,22 +623,16 @@ fn heading_table_review_and_delete_undo_redo_restore_the_package() {
             part(&document.export_docx().unwrap(), "word/document.xml"),
             tracked_xml
         );
-        // A refused selective decision must leave the live document untouched.
-        let xml = part(&tracked, "word/document.xml");
-        let doc = roxmltree::Document::parse(&xml).unwrap();
-        let heading_mark = doc
-            .descendants()
-            .find(|n| {
-                n.has_tag_name((NS, "del"))
-                    && n.parent().is_some_and(|p| p.has_tag_name((NS, "rPr")))
-            })
-            .unwrap()
-            .attribute((NS, "id"))
-            .unwrap()
-            .to_owned();
-        assert!(document
-            .accept_revisions(None, None, None, Some(&heading_mark))
-            .is_err());
+        // A refused command must leave the live document untouched.
+        assert!(apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            selection,
+            &HeadlessEditRequest {
+                commands: vec![range_delete(999, 0, 999, 0)],
+            },
+        )
+        .is_err());
         assert_eq!(
             part(&document.export_docx().unwrap(), "word/document.xml"),
             tracked_xml
@@ -723,27 +745,7 @@ proptest! {
                 }).filter_map(|n| n.attribute((NS, "id")).map(str::to_owned))
             }).collect();
             let mut expected = model.clone();
-            let mut invalid = scope == 6;
-            // A heading waiting on pending table removals needs those row
-            // decisions first or together. A table without pending removals
-            // keeps the block boundary even when the heading mark is accepted.
-            if accept {
-                for i in 0..model.len() {
-                    if matches!(model[i], HeadingTableBlock::Paragraph { deleted_break: true, .. }) && selected[i].1 {
-                        let mut following = model.iter().enumerate().skip(i + 1);
-                        let after_this_decision = following.clone().find(|&(block, item)| {
-                            !selected[block].0 || !matches!(item, HeadingTableBlock::Table { deleted: true })
-                        });
-                        let after_all_row_removals = following
-                            .find(|&(_, item)| !matches!(item, HeadingTableBlock::Table { deleted: true }));
-                        if matches!(after_all_row_removals, Some((_, HeadingTableBlock::Paragraph { .. })))
-                            && !matches!(after_this_decision, Some((_, HeadingTableBlock::Paragraph { .. })))
-                        {
-                            invalid = true;
-                        }
-                    }
-                }
-            }
+            let invalid = scope == 6;
             let mut remove = Vec::new();
             for (i, block) in expected.iter_mut().enumerate() {
                 match block {
@@ -774,6 +776,27 @@ proptest! {
                             *deleted_break = right_break;
                             unjoined[i] = unjoined[next];
                             remove.push(next);
+                        } else if let Some(below) = (next..model.len())
+                            .find(|&block| {
+                                !remove.contains(&block)
+                                    && expected[block] != (HeadingTableBlock::Table { deleted: true })
+                            })
+                            .filter(|&block| {
+                                matches!(expected[block], HeadingTableBlock::Paragraph { .. })
+                            })
+                        {
+                            // The tables between are still to go: it joins
+                            // the paragraph below them.
+                            let HeadingTableBlock::Paragraph { runs: mut joined, .. } =
+                                expected[i].clone()
+                            else {
+                                unreachable!()
+                            };
+                            if let HeadingTableBlock::Paragraph { runs, .. } = &mut expected[below] {
+                                joined.append(runs);
+                                *runs = normalize_heading_runs(joined);
+                            }
+                            remove.push(i);
                         } else {
                             unjoined[i] = true;
                         }
@@ -2492,13 +2515,13 @@ fn deleting_the_last_grid_unit_removes_the_table_and_supports_undo() {
                     final_text(&output),
                     if nested { "HEADouterTAIL" } else { "HEADTAIL" }
                 );
-                assert_eq!(lg_ids(&output).is_empty(), column || !tracked);
+                assert_eq!(lg_ids(&output).is_empty(), !tracked);
                 let xml = roxmltree::Document::parse(&after).unwrap();
                 assert_eq!(
                     xml.descendants()
                         .filter(|n| n.has_tag_name((NS, "tbl")))
                         .count(),
-                    usize::from(nested) + usize::from(tracked && !column)
+                    usize::from(nested) + usize::from(tracked)
                 );
                 {
                     let mut ctx = CommandContext::new(&mut document, &mut selection);
@@ -2633,7 +2656,13 @@ fn saved_grid(bytes: &[u8]) -> Option<Vec<Vec<String>>> {
         })
         .map(|row| {
             row.children()
-                .filter(|n| n.has_tag_name((NS, "tc")))
+                .filter(|n| {
+                    n.has_tag_name((NS, "tc"))
+                        && !n
+                            .children()
+                            .filter(|p| p.has_tag_name((NS, "tcPr")))
+                            .any(|p| p.children().any(|mark| mark.has_tag_name((NS, "cellDel"))))
+                })
                 .map(|cell| {
                     cell.descendants()
                         .filter(|n| {
@@ -2645,8 +2674,9 @@ fn saved_grid(bytes: &[u8]) -> Option<Vec<Vec<String>>> {
                         .filter_map(|n| n.text())
                         .collect()
                 })
-                .collect()
+                .collect::<Vec<_>>()
         })
+        .filter(|cells| !cells.is_empty())
         .collect();
     (!rows.is_empty()).then_some(rows)
 }
@@ -2838,7 +2868,6 @@ proptest! {
             let before_model = model.clone();
             let mut expected = model.clone();
             let mut invalid = false;
-            let mut reversible_revision = true;
             let command = match (kind, expected.as_mut()) {
                 (0, None) => {
                     expected = Some(vec![vec![String::new(); 2]; 2]);
@@ -2860,13 +2889,11 @@ proptest! {
                     HeadlessCommand::DeleteTableRow { table_order_index:0, row_index:row }
                 }
                 (3, Some(grid)) => {
-                    reversible_revision = false;
                     let column = first as usize % (grid[0].len()+1);
                     for row in grid { row.insert(column, String::new()); }
                     HeadlessCommand::InsertTableColumn { table_order_index:0, column_index:column, width:None, template_column:None }
                 }
                 (4, Some(grid)) => {
-                    reversible_revision = false;
                     let column = first as usize % grid[0].len();
                     for row in grid.iter_mut() { row.remove(column); }
                     if grid[0].is_empty() { expected=None; }
@@ -2934,7 +2961,7 @@ proptest! {
             bytes = if tracked {
                 edit(&output,vec![decide(accept,lg_ids(&output))])
             } else { output };
-            model = if tracked && !accept && reversible_revision { before_model } else { expected };
+            model = if tracked && !accept { before_model } else { expected };
             prop_assert_eq!(saved_grid(&bytes), model.clone(), "step {} {:?}, tracked={}, accept={}",step,command,tracked,accept);
             assert_other_author(&bytes);
             prop_assert!(lg_ids(&bytes).is_empty(), "step {} decisions remove our history",step);

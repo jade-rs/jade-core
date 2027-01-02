@@ -1,17 +1,14 @@
+use super::body_element_undo::BodyElementUndo;
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::document::BodyElement;
-use crate::docx_xml::{XmlNode, XmlNodeId};
-use crate::word_document::WordDocumentSnapshot;
+use crate::word_document::range_markers::lone_markers;
+use crate::word_document::{WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::SelectionRange;
 
 /// Removes a whole table (Word's 表の削除) with undo support.
 ///
-/// A top-level table is detached from the body: undo re-inserts the backed-up
-/// body element and the raw `<w:tbl>` XML node at their original positions.
-/// `insert_node` reassigns the node ids of the re-inserted subtree, so after
-/// restoring we point the model table at the fresh root id and run
-/// `rewrite_table_xml_from_model` to bring the nested model node ids back in
-/// sync with the raw tree (the same proven path the row/column mutations use).
+/// A top-level table is detached from the body, and undo puts the element back
+/// and rolls the round-trip XML back, so that both keep the node ids the older
+/// history entries refer to.
 ///
 /// A table nested in a cell or a text box is removed from its container
 /// instead, and undo restores a package snapshot: the container's raw XML
@@ -24,20 +21,8 @@ pub struct DeleteTableCommand {
 }
 
 enum DeleteTableBackup {
-    TopLevel {
-        body_index: usize,
-        element: BodyElement,
-        raw: Option<RawTableBackup>,
-        /// Markers written outside the table for ranges that reached in.
-        kept_markers: Vec<XmlNodeId>,
-    },
+    TopLevel(Box<BodyElementUndo>),
     Nested(Box<WordDocumentSnapshot>),
-}
-
-struct RawTableBackup {
-    parent_id: XmlNodeId,
-    insert_index: usize,
-    node: XmlNode,
 }
 
 impl DeleteTableCommand {
@@ -54,7 +39,6 @@ impl DeleteTableCommand {
     /// Physical removal used after a revision decision as well as untracked edits.
     pub(crate) fn apply_untracked(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
-        let ranges = ctx.document.table_ranges(self.table_order_index);
         let Some(body_index) = ctx
             .document
             .body_index_of_table_order(self.table_order_index)
@@ -70,79 +54,59 @@ impl DeleteTableCommand {
                 ctx.document.restore_snapshot(snapshot);
                 return Err(CommandError::Custom(error));
             }
-            if let Some(ranges) = ranges {
-                ctx.document.keep_ranges_out_of_deleted_cells(ranges);
-            }
             self.backup = Some(DeleteTableBackup::Nested(Box::new(snapshot)));
             self.previous_selection = previous_selection;
             return Ok(());
         };
 
-        // Capture the raw XML node id before the model element is detached.
-        let table_node_id = ctx
-            .document
-            .table_by_order(self.table_order_index)
-            .and_then(|table| table.node_id);
-
-        // Remove raw XML first. If this fails, the model remains untouched and
-        // the command is not recorded in history.
-        let raw = match (ctx.document.raw_document.as_mut(), table_node_id) {
-            (Some(raw), Some(node_id)) => {
-                let parent_id = raw.parent_id(node_id);
-                let path = raw.path(node_id);
-                match (parent_id, path) {
-                    (Some(parent_id), Some(path)) => {
-                        let insert_index = path.as_slice().last().copied().unwrap_or(0);
-                        let node = raw
-                            .remove_node(&path)
-                            .map_err(|err| CommandError::Custom(err.to_string()))?;
-                        Some(RawTableBackup {
-                            parent_id,
-                            insert_index,
-                            node,
-                        })
-                    }
-                    _ => {
-                        return Err(CommandError::Custom(
-                            "table raw XML node is not indexed".to_string(),
-                        ))
-                    }
-                }
-            }
-            _ => None,
-        };
-
-        let element = {
-            let document = ctx
-                .document
-                .document_mut()
-                .ok_or(CommandError::DocumentUnavailable)?;
-            let body = document
-                .body
-                .as_mut()
-                .ok_or(CommandError::DocumentUnavailable)?;
-            if body_index >= body.elements.len() {
-                return Err(CommandError::Custom(
-                    "table body index is out of range".to_string(),
-                ));
-            }
-            let removed = body.elements.remove(body_index);
-            crate::word_document::WordDocument::rebuild_section_ranges(document);
-            removed
-        };
-
-        ctx.document.rebuild_paragraph_surfaces();
-        self.backup = Some(DeleteTableBackup::TopLevel {
-            body_index,
-            element,
-            raw,
-            kept_markers: ranges.map_or_else(Vec::new, |ranges| {
-                ctx.document.keep_ranges_out_of_deleted_cells(ranges)
-            }),
-        });
+        let mut undo = BodyElementUndo::begin(ctx, body_index)?;
+        if let Err(error) = remove_top_level_table(ctx, self.table_order_index, body_index) {
+            undo.abort(ctx)?;
+            return Err(error);
+        }
+        undo.finish(ctx);
+        self.backup = Some(DeleteTableBackup::TopLevel(Box::new(undo)));
         self.previous_selection = previous_selection;
         Ok(())
     }
+}
+
+fn remove_top_level_table(
+    ctx: &mut CommandContext<'_>,
+    table_order_index: usize,
+    body_index: usize,
+) -> CommandResult<()> {
+    let table_node_id = ctx
+        .document
+        .table_by_order(table_order_index)
+        .and_then(|table| table.node_id);
+    if let (Some(raw), Some(node_id)) = (ctx.document.raw_document.as_mut(), table_node_id) {
+        let path = raw
+            .path(node_id)
+            .ok_or_else(|| CommandError::Custom("table raw XML node is not indexed".to_string()))?;
+        let place = (raw.parent_id(node_id)).zip(path.as_slice().last().copied());
+        let node = raw
+            .remove_node(&path)
+            .map_err(|err| CommandError::Custom(err.to_string()))?;
+        // A range that goes on outside the table starts or ends in its place.
+        let markers = lone_markers(&node);
+        if let Some((parent, at)) = place.filter(|_| !markers.is_empty()) {
+            raw.insert_nodes_preserving_ids(parent, at, markers)
+                .map_err(|err| CommandError::Custom(err.to_string()))?;
+        }
+    }
+    let document = ctx
+        .document
+        .document_mut()
+        .ok_or(CommandError::DocumentUnavailable)?;
+    let body = document
+        .body
+        .as_mut()
+        .ok_or(CommandError::DocumentUnavailable)?;
+    body.elements.remove(body_index);
+    WordDocument::rebuild_section_ranges(document);
+    ctx.document.rebuild_paragraph_surfaces();
+    Ok(())
 }
 
 impl Command for DeleteTableCommand {
@@ -201,65 +165,10 @@ impl Command for DeleteTableCommand {
             .backup
             .take()
             .ok_or_else(|| CommandError::Custom("delete_table backup is missing".into()))?;
-        let (body_index, element, raw, kept_markers) = match backup {
-            DeleteTableBackup::Nested(snapshot) => {
-                ctx.document.restore_snapshot(*snapshot);
-                *ctx.selection = self.previous_selection;
-                return Ok(());
-            }
-            DeleteTableBackup::TopLevel {
-                body_index,
-                element,
-                raw,
-                kept_markers,
-            } => (body_index, element, raw, kept_markers),
-        };
-        ctx.document
-            .remove_kept_range_markers(kept_markers)
-            .map_err(CommandError::Custom)?;
-
-        {
-            let document = ctx
-                .document
-                .document_mut()
-                .ok_or(CommandError::DocumentUnavailable)?;
-            let body = document
-                .body
-                .as_mut()
-                .ok_or(CommandError::DocumentUnavailable)?;
-            let insert_at = body_index.min(body.elements.len());
-            body.elements.insert(insert_at, element);
-            crate::word_document::WordDocument::rebuild_section_ranges(document);
+        match backup {
+            DeleteTableBackup::Nested(snapshot) => ctx.document.restore_snapshot(*snapshot),
+            DeleteTableBackup::TopLevel(undo) => undo.undo(ctx)?,
         }
-
-        if let Some(raw_backup) = raw {
-            let inserted_id = {
-                let raw =
-                    ctx.document.raw_document.as_mut().ok_or_else(|| {
-                        CommandError::Custom("raw document is unavailable".into())
-                    })?;
-                raw.insert_node(
-                    raw_backup.parent_id,
-                    raw_backup.insert_index,
-                    raw_backup.node,
-                )
-                .map_err(|err| CommandError::Custom(err.to_string()))?
-            };
-            if let (Some(inserted_id), Some(table)) = (
-                inserted_id,
-                ctx.document.table_mut_by_order(self.table_order_index),
-            ) {
-                table.node_id = Some(inserted_id);
-            }
-            // `insert_node` reassigned the subtree's node ids; regenerate the
-            // raw `<w:tbl>` from the restored model so nested model node ids
-            // (rows / cells / paragraphs) line up with the raw tree again.
-            ctx.document
-                .rewrite_table_xml_from_model(self.table_order_index)
-                .map_err(CommandError::Custom)?;
-        }
-
-        ctx.document.rebuild_paragraph_surfaces();
         *ctx.selection = self.previous_selection;
         Ok(())
     }

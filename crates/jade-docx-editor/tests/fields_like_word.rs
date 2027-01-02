@@ -422,7 +422,8 @@ mod stateful {
         );
         {
             let mut ctx = CommandContext::new(&mut document, &mut selection);
-            for _ in 0..4 {
+            // Setting the style updated the citation: F9 was no step.
+            for _ in 0..3 {
                 assert!(commands.undo(&mut ctx).unwrap());
             }
         }
@@ -430,7 +431,7 @@ mod stateful {
         assert_eq!(selection, Some(range));
         {
             let mut ctx = CommandContext::new(&mut document, &mut selection);
-            for _ in 0..4 {
+            for _ in 0..3 {
                 assert!(commands.redo(&mut ctx).unwrap());
             }
         }
@@ -566,7 +567,8 @@ mod stateful {
                 .into_iter()
                 .find(|b| b.name() == "BIBLIOGRAPHY")
                 .unwrap();
-            let heading = session.document.paragraph(block.start).unwrap();
+            // Over the field, not in it: Word replaces the whole result.
+            let heading = session.document.paragraph(block.start - 1).unwrap();
             assert_eq!(
                 heading
                     .runs
@@ -589,7 +591,7 @@ mod stateful {
             let updated = session.document.export_docx().unwrap();
             session.document = block_on(WordDocument::load(&updated, &Options::default())).unwrap();
             let original = block_on(WordDocument::load(&before, &Options::default())).unwrap();
-            for index in block.start..=block.end {
+            for index in block.start - 1..=block.end {
                 let a = original.paragraph(index).unwrap();
                 let b = session.document.paragraph(index).unwrap();
                 assert_eq!(
@@ -646,12 +648,7 @@ mod stateful {
                 .unwrap()
                 .runs
                 .iter()
-                .map(|r| {
-                    r.field
-                        .as_ref()
-                        .and_then(|f| f.resolved_value.as_deref().or(f.cached_text.as_deref()))
-                        .unwrap_or(&r.text)
-                })
+                .map(|r| r.cached_display_text())
                 .collect::<String>()
         };
         assert_eq!(text_at(&session, first), "First cached bibliography");
@@ -722,12 +719,7 @@ mod stateful {
                 .unwrap()
                 .runs
                 .iter()
-                .map(|r| {
-                    r.field
-                        .as_ref()
-                        .and_then(|f| f.resolved_value.as_deref().or(f.cached_text.as_deref()))
-                        .unwrap_or(&r.text)
-                })
+                .map(|r| r.cached_display_text())
                 .collect();
             assert_eq!(text, "Word bibliography", "{style}: {code}");
             if style == "Custom Word Style" {
@@ -746,12 +738,7 @@ mod stateful {
                     .unwrap()
                     .runs
                     .iter()
-                    .map(|r| {
-                        r.field
-                            .as_ref()
-                            .and_then(|f| f.resolved_value.as_deref().or(f.cached_text.as_deref()))
-                            .unwrap_or(&r.text)
-                    })
+                    .map(|r| r.cached_display_text())
                     .collect();
                 assert_eq!(
                     text, "Word bibliography",
@@ -841,7 +828,7 @@ mod stateful {
         };
         assert_eq!(
             text(&session.document),
-            "References現在の文書には資料文献がありません。"
+            "現在の文書には資料文献がありません。"
         );
         session.undo();
         assert_eq!(session.document.export_docx().unwrap(), before);
@@ -854,7 +841,7 @@ mod stateful {
             .unwrap();
         assert_eq!(
             text(&session.document),
-            "References現在の文書には資料文献がありません。"
+            "現在の文書には資料文献がありません。"
         );
         capture(
             &session.document.export_docx().unwrap(),
@@ -1120,10 +1107,7 @@ mod stateful {
         session
             .update_fields(FieldScope::Document, &host(), HashMap::new())
             .unwrap();
-        assert_eq!(
-            text(&session),
-            ["References", "[1] J. Jones, A source, 2020."]
-        );
+        assert_eq!(text(&session), ["[1] J. Jones, A source, 2020."]);
         let updated = session.document.export_docx().unwrap();
         session.undo();
         session.undo();
@@ -1461,11 +1445,16 @@ mod stateful {
                         session.set_bibliography_style(style)
                     }
                 }
-                CitationOp::Update => session.update_fields(
-                    jade_docx_editor::fields::FieldScope::Document,
-                    &host(),
-                    HashMap::new(),
-                ),
+                CitationOp::Update => {
+                    // Every operation leaves the results current, and an
+                    // update that changes nothing is no step.
+                    records_history = false;
+                    session.update_fields(
+                        jade_docx_editor::fields::FieldScope::Document,
+                        &host(),
+                        HashMap::new(),
+                    )
+                }
                 CitationOp::Undo | CitationOp::Redo => {
                     records_history = false;
                     let expected_changed = if matches!(op, CitationOp::Undo) {
@@ -1794,6 +1783,16 @@ mod stateful {
     struct State {
         field: Option<FieldInfo>,
         plain: String,
+    }
+
+    /// What a field's result adds to the text there is to edit: not a date,
+    /// which follows the clock.
+    fn plain(code: &str, result: &str) -> String {
+        if code.trim_start().starts_with("DATE") {
+            String::new()
+        } else {
+            result.to_string()
+        }
     }
 
     fn observe(session: &mut Session) -> State {
@@ -2167,11 +2166,7 @@ mod stateful {
                             result: code.result(version),
                             locked: false,
                         });
-                        state.plain = if matches!(code, Code::Fill) {
-                            code.result(version)
-                        } else {
-                            String::new()
-                        };
+                        state.plain = plain(code.instruction(), &code.result(version));
                     }
                     session.insert_field_code(code.instruction(), &environment(version))
                 }
@@ -2185,11 +2180,7 @@ mod stateful {
                         {
                             field.result = code.result(version);
                         }
-                        state.plain = if matches!(code, Code::Fill) {
-                            field.result.clone()
-                        } else {
-                            String::new()
-                        };
+                        state.plain = plain(&field.code, &field.result);
                     } else {
                         expected_success = false;
                     }
@@ -2223,10 +2214,10 @@ mod stateful {
                                 field.result = code.result(version);
                             }
                         }
-                        if field.name == "FILLIN" {
-                            state.plain = field.result.clone();
-                        }
+                        state.plain = plain(&field.code, &field.result);
                     }
+                    // An update that changes nothing is no step.
+                    records_history = state != before;
                     session.update_fields(
                         session.field_scope(),
                         &environment(version),
@@ -2469,9 +2460,9 @@ mod stateful {
             prop_assert_eq!(&observe(&mut session).plain, &text);
             session.selection = Some(SelectionRange::collapsed(TextPosition::new(0, before.len())));
             session.insert_field_code("= 42", &host()).unwrap();
-            prop_assert_eq!(&observe(&mut session).plain, &text);
-            session.unlink_fields().unwrap();
             let expected = format!("{before}42{after}");
+            prop_assert_eq!(&observe(&mut session).plain, &expected);
+            session.unlink_fields().unwrap();
             prop_assert_eq!(&observe(&mut session).plain, &expected);
             let bytes = session.document.export_docx().unwrap();
             capture(&bytes, &format!("before={before:?}, after={after:?}"));
@@ -2580,6 +2571,8 @@ mod stateful {
         results: [String; 4],
         locked: [bool; 4],
         bookmark: String,
+        /// The field that assigned it last: the bookmark is in its result.
+        assigned_by: usize,
     }
 
     fn assignment_code(value: u16, ask: bool) -> String {
@@ -2765,6 +2758,7 @@ mod stateful {
             results: std::array::from_fn(|_| "0".into()),
             locked: [false; 4],
             bookmark: "0".into(),
+            assigned_by: 0,
         };
         let mut undo = Vec::new();
         let mut redo = Vec::new();
@@ -2779,6 +2773,7 @@ mod stateful {
                     if !model.locked[field] {
                         model.bookmark = value.to_string();
                         model.results[field] = model.bookmark.clone();
+                        model.assigned_by = field;
                     }
                     select_assignment(&mut session, index * 2);
                     session
@@ -2790,6 +2785,7 @@ mod stateful {
                         if (index == 4 || usize::from(index) == field) && !model.locked[field] {
                             if field % 2 == 0 {
                                 model.bookmark = model.values[field / 2].to_string();
+                                model.assigned_by = field;
                             }
                             model.results[field] = model.bookmark.clone();
                         }
@@ -2800,6 +2796,8 @@ mod stateful {
                         select_assignment(&mut session, index);
                         FieldScope::Selection(session.selection.unwrap())
                     };
+                    // An update that changes nothing is no step.
+                    record = model != before;
                     session
                         .update_fields(scope, &host(), HashMap::new())
                         .unwrap();
@@ -3052,6 +3050,7 @@ mod stateful {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct LiteralState {
         result: String,
+        nested: String,
         locked: bool,
     }
 
@@ -3073,6 +3072,7 @@ mod stateful {
         };
         let mut model = LiteralState {
             result: "Old".into(),
+            nested: "Owner".into(),
             locked: false,
         };
         let mut undo = Vec::new();
@@ -3095,8 +3095,13 @@ mod stateful {
                     if !model.locked {
                         model.result = value.clone();
                     }
-                    undo.push(before);
-                    redo.clear();
+                    // The lock is the outer field's alone.
+                    model.nested.clone_from(value);
+                    // An update that changes nothing is no step.
+                    if model != before {
+                        undo.push(before);
+                        redo.clear();
+                    }
                 }
                 LiteralOp::Lock(locked) => {
                     session.lock_fields(*locked).unwrap();
@@ -3234,12 +3239,10 @@ mod stateful {
                 session.type_text(text);
                 session.caret(offset);
                 session.insert_field_code("= 42", &host()).unwrap();
-                assert_eq!(observe(&mut session).plain, text);
+                let expected = format!("{}42{}", &text[..offset], &text[offset..]);
+                assert_eq!(observe(&mut session).plain, expected);
                 session.unlink_fields().unwrap();
-                assert_eq!(
-                    observe(&mut session).plain,
-                    format!("{}42{}", &text[..offset], &text[offset..])
-                );
+                assert_eq!(observe(&mut session).plain, expected);
             }
         }
     }
@@ -3251,7 +3254,7 @@ mod stateful {
         session.type_text(text);
         session.insert_field_code("= 42", &host()).unwrap();
         session.whole_paragraph();
-        assert_eq!(observe(&mut session).plain, text);
+        assert_eq!(observe(&mut session).plain, format!("{text}42"));
         capture(&session.document.export_docx().unwrap(), text);
         session.unlink_fields().unwrap();
         assert_eq!(observe(&mut session).plain, format!("{text}42"));

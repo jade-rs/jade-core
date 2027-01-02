@@ -1164,6 +1164,13 @@ impl WordDocument {
             }
             None => from,
         };
+        let (from, to) = if collapsed {
+            (from, to)
+        } else {
+            let parent_element = xml.element(parent).ok_or("no parent")?;
+            with_whole_fields(parent_element, from, to)
+                .ok_or("選択範囲の一部だけをコンテンツ コントロールで囲むことはできません。")?
+        };
         let placeholder = collapsed
             .then(|| default_placeholder(kind, japanese))
             .flatten();
@@ -1383,6 +1390,25 @@ enum Mark {
     Before(XmlNodeId),
     /// At the end of this element's children.
     End(XmlNodeId),
+}
+
+/// The children `from..to` of `parent` with the rest of the fields that begin
+/// or end among them. `None` when a field goes on outside `parent`.
+fn with_whole_fields(
+    parent: &XmlElement,
+    mut from: usize,
+    mut to: usize,
+) -> Option<(usize, usize)> {
+    loop {
+        let cut = cut_fields(&parent.children[from..to]);
+        if cut.closes > 0 {
+            from = from.checked_sub(1)?;
+        } else if cut.opens > 0 {
+            to = Some(to + 1).filter(|to| *to <= parent.children.len())?;
+        } else {
+            return Some((from, to));
+        }
+    }
 }
 
 impl Mark {

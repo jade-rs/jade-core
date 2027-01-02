@@ -1,5 +1,6 @@
 use super::{Command, CommandContext, CommandError, CommandResult};
 use crate::commands::snapshot_edit::{EditCheckpoint, EditScope, SnapshotEditCommand};
+use crate::word_document::{ParagraphStory, WordDocument};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// Replaces one footnote body as an atomic, undoable package edit.
@@ -11,20 +12,22 @@ pub fn update_footnote_command(footnote_id: String, text: String) -> SnapshotEdi
 
 /// Deletes one footnote and every reference to it as an atomic, undoable
 /// package edit.
-pub fn delete_footnote_command(footnote_id: String) -> SnapshotEditCommand {
-    SnapshotEditCommand::new("delete_footnote", move |document| {
-        document.delete_footnote(&footnote_id)
-    })
+pub fn delete_footnote_command(footnote_id: String) -> TakeNoteAwayCommand {
+    TakeNoteAwayCommand {
+        inner: SnapshotEditCommand::new("delete_footnote", move |document| {
+            document.delete_footnote(&footnote_id)
+        }),
+    }
 }
 
 /// Converts either kind of note as one undoable package edit.
-pub fn convert_note_command(note_id: String, to_endnote: bool) -> ConvertNoteCommand {
+pub fn convert_note_command(note_id: String, to_endnote: bool) -> TakeNoteAwayCommand {
     let name = if to_endnote {
         "convert_footnote_to_endnote"
     } else {
         "convert_endnote_to_footnote"
     };
-    ConvertNoteCommand {
+    TakeNoteAwayCommand {
         inner: SnapshotEditCommand::new(name, move |document| {
             if to_endnote {
                 document.convert_footnote_to_endnote(&note_id)
@@ -36,11 +39,13 @@ pub fn convert_note_command(note_id: String, to_endnote: bool) -> ConvertNoteCom
     }
 }
 
-pub struct ConvertNoteCommand {
-    inner: SnapshotEditCommand,
+/// An edit after which a note is not where it was. A caret that was in it
+/// goes to its reference; any other stays by its text.
+pub struct TakeNoteAwayCommand {
+    pub(super) inner: SnapshotEditCommand,
 }
 
-impl Command for ConvertNoteCommand {
+impl Command for TakeNoteAwayCommand {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -50,14 +55,14 @@ impl Command for ConvertNoteCommand {
         let positions = previous.map(|range| {
             [range.anchor, range.focus].map(|position| {
                 (
-                    position,
+                    ctx.document.rendered_to_model_text_position(position),
                     ctx.document.story_position_for_surface(position.paragraph),
                 )
             })
         });
         // Removing a note changes the editable surface indices. Keep the
         // story-local position of other notes, and return to the reference if
-        // the selected note body was converted to the other note kind.
+        // the selected note is gone.
         let reference = positions.as_ref().and_then(|positions| {
             positions.iter().find_map(|(_, story)| {
                 let story = story.as_ref()?;
@@ -91,8 +96,8 @@ impl Command for ConvertNoteCommand {
                 });
                 surface
                     .map(|paragraph| TextPosition::new(paragraph, position.offset))
-                    .or(reference
-                        .map(|position| ctx.document.model_to_rendered_text_position(position)))
+                    .or(reference)
+                    .map(|position| ctx.document.model_to_rendered_text_position(position))
                     .or_else(|| {
                         ctx.document
                             .surface_index_for_body(0)
@@ -111,13 +116,25 @@ impl Command for ConvertNoteCommand {
     }
 }
 
+/// The caret after the text of a note just inserted, where typing goes on
+/// writing it.
+pub(super) fn caret_in_new_note(
+    document: &WordDocument,
+    note: &ParagraphStory,
+) -> Option<SelectionRange> {
+    let paragraph = document.paragraph_story_surface(note)?;
+    let end = document.paragraph_text_len_at(paragraph)?;
+    Some(SelectionRange::collapsed(
+        document.model_to_rendered_text_position(TextPosition::new(paragraph, end)),
+    ))
+}
+
 /// Inserts a WordprocessingML footnote at the current caret position.
 pub struct InsertFootnoteCommand {
     range: SelectionRange,
     initial_text: String,
     undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
-    inserted_id: Option<String>,
     custom_mark: Option<String>,
 }
 
@@ -128,7 +145,6 @@ impl InsertFootnoteCommand {
             initial_text,
             undo: None,
             previous_selection: None,
-            inserted_id: None,
             custom_mark: None,
         }
     }
@@ -147,12 +163,8 @@ impl Command for InsertFootnoteCommand {
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let previous_selection = *ctx.selection;
-        if !self.range.is_collapsed() {
-            return Err(CommandError::Custom(
-                "footnote insertion requires a collapsed selection".into(),
-            ));
-        }
-        let rendered_position = self.range.focus;
+        // The mark goes after the selected text.
+        let rendered_position = self.range.normalized().1;
         if !ctx
             .document
             .is_body_paragraph_surface(rendered_position.paragraph)
@@ -224,30 +236,22 @@ impl Command for InsertFootnoteCommand {
             }
         };
 
-        self.inserted_id = Some(id);
-        let Some(footnote_paragraph) = ctx
-            .document
-            .footnote_paragraph_index(self.inserted_id.as_deref().unwrap_or_default())
-        else {
+        let Some(caret) = caret_in_new_note(
+            ctx.document,
+            &ParagraphStory::Footnote {
+                note_id: id,
+                paragraph: 0,
+            },
+        ) else {
             checkpoint.abort(ctx)?;
             *ctx.selection = previous_selection;
             return Err(CommandError::Custom(
                 "inserted footnote paragraph is missing".into(),
             ));
         };
-        let footnote_offset = ctx
-            .document
-            .paragraph_text_len_at(footnote_paragraph)
-            .unwrap_or(0);
-        let rendered_focus = ctx
-            .document
-            .model_to_rendered_text_position(TextPosition::new(
-                footnote_paragraph,
-                footnote_offset,
-            ));
         self.undo = Some(checkpoint.finish(ctx));
         self.previous_selection = previous_selection;
-        *ctx.selection = Some(SelectionRange::collapsed(rendered_focus));
+        *ctx.selection = Some(caret);
         Ok(())
     }
 

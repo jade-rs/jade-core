@@ -53,7 +53,7 @@ impl WordDocument {
             .or_else(|| rest.iter().find(|rel| rel.r#type == settings))
     }
 
-    pub(super) fn saved_change_tracking_enabled(&self) -> bool {
+    pub(crate) fn saved_change_tracking_enabled(&self) -> bool {
         let Some(xml) = self.read_xml_part_content(&self.tracking_settings_path()) else {
             return false;
         };
@@ -101,15 +101,40 @@ impl WordDocument {
         if session.is_none() && self.tracking_locked() {
             return Err("tracking is locked".into());
         }
+        self.save_change_tracking(session.is_some())?;
+        self.set_revision_session(session);
+        Ok(())
+    }
+
+    /// Puts the saved switch back to `enabled` after an undo or redo, which
+    /// can bring back settings from before the switch was set.
+    pub(crate) fn keep_saved_change_tracking(&mut self, enabled: bool) -> Result<(), String> {
+        if self.saved_change_tracking_enabled() == enabled
+            && (!enabled || self.settings_part_is_registered())
+        {
+            return Ok(());
+        }
+        self.save_change_tracking(enabled)
+    }
+
+    fn settings_part_is_registered(&self) -> bool {
+        self.document_part.as_ref().is_some_and(|part| {
+            part.relationships
+                .iter()
+                .any(|rel| rel.r#type == RelationshipTypes::Settings.as_str())
+        }) && self
+            .read_xml_part_content("[Content_Types].xml")
+            .is_some_and(|types| types.contains("wordprocessingml.settings+xml"))
+    }
+
+    fn save_change_tracking(&mut self, enabled: bool) -> Result<(), String> {
         // Synthetic semantic documents have no OPC package to write.
         if self.package.is_none() {
-            self.set_revision_session(session);
             return Ok(());
         }
         let path = self.tracking_settings_path();
         let existing = self.read_xml_part_content(&path);
-        if existing.is_none() && session.is_none() {
-            self.set_revision_session(None);
+        if existing.is_none() && !enabled {
             return Ok(());
         }
         let xml = existing.unwrap_or_else(|| {
@@ -122,9 +147,8 @@ impl WordDocument {
             .split_once(':')
             .map(|(prefix, _)| format!("{prefix}:"))
             .unwrap_or_default();
-        let new_element = session
-            .as_ref()
-            .map(|_| doc.create_element(format!("{prefix}trackRevisions"), Vec::new(), Vec::new()));
+        let new_element = enabled
+            .then(|| doc.create_element(format!("{prefix}trackRevisions"), Vec::new(), Vec::new()));
         let root_id = doc.root().id;
         let root = doc.element_mut(root_id).ok_or("settings root is missing")?;
         root.children.retain(|child| {
@@ -136,9 +160,7 @@ impl WordDocument {
         }
         doc.rebuild_index();
         let content = doc.to_string().map_err(|error| error.to_string())?;
-        self.write_tracking_settings_xml(&path, content)?;
-        self.set_revision_session(session);
-        Ok(())
+        self.write_tracking_settings_xml(&path, content)
     }
 
     /// Registers and writes a settings part atomically, including its OPC metadata.
@@ -398,7 +420,13 @@ mod tests {
             }
             assert_eq!(
                 doc.document_part.as_ref().unwrap().relationships.len(),
-                previous.document_part.unwrap().relationships.len()
+                previous
+                    .document_part
+                    .as_ref()
+                    .as_ref()
+                    .unwrap()
+                    .relationships
+                    .len()
             );
             assert!(doc.settings_xml_content().is_none());
             assert!(doc.revision_session().is_none());

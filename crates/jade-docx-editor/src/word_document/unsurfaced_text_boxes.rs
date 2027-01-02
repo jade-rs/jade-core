@@ -9,18 +9,18 @@ use super::*;
 /// The changes a mark or a run can carry.
 const CHANGES: [&str; 4] = ["ins", "del", "moveFrom", "moveTo"];
 
-fn local(element: &XmlElement) -> &str {
+pub(super) fn local(element: &XmlElement) -> &str {
     element.name.rsplit(':').next().unwrap_or_default()
 }
 
-fn child_elements(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+pub(super) fn child_elements(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     element.children.iter().filter_map(|node| match node {
         XmlNode::Element(child) => Some(child),
         _ => None,
     })
 }
 
-fn kind(change: &str) -> Option<RevisionKind> {
+pub(super) fn kind(change: &str) -> Option<RevisionKind> {
     match change {
         "ins" => Some(RevisionKind::Inserted),
         "del" => Some(RevisionKind::Deleted),
@@ -30,7 +30,7 @@ fn kind(change: &str) -> Option<RevisionKind> {
     }
 }
 
-fn revision_id(element: &XmlElement) -> Option<String> {
+pub(super) fn revision_id(element: &XmlElement) -> Option<String> {
     element
         .attributes
         .iter()
@@ -195,7 +195,7 @@ fn holds_runs(element: &XmlElement) -> bool {
     !matches!(local(element), "pPr" | "r" | "txbxContent")
 }
 
-fn is_change(element: &XmlElement) -> bool {
+pub(super) fn is_change(element: &XmlElement) -> bool {
     CHANGES.contains(&local(element))
 }
 
@@ -854,7 +854,7 @@ fn decide_run_changes(
 /// Turns the deleted text of a rejected deletion back into text, but for
 /// that of a deletion inside it, which is still tracked, and of a box
 /// inside it, a story of its own.
-fn restore_deleted_text(nodes: &mut [XmlNode]) {
+pub(super) fn restore_deleted_text(nodes: &mut [XmlNode]) {
     for node in nodes {
         let XmlNode::Element(element) = node else {
             continue;
@@ -879,9 +879,12 @@ fn restore_deleted_text(nodes: &mut [XmlNode]) {
 /// Joins `paragraph` with the paragraph after it, as Word does when its
 /// mark goes: the next paragraph's runs move to its end, and the next
 /// paragraph's mark changes take the place of its own (the next mark is the
-/// one the joined paragraph ends with). Nothing follows a box's last
-/// paragraph, or a cell's.
-fn join_with_next(raw: &mut DocxXmlDocument, paragraph: XmlNodeId) -> Result<(), String> {
+/// one the joined paragraph ends with). A paragraph without content leaves
+/// the next one as it is. Nothing follows a box's last paragraph, or a cell's.
+pub(super) fn join_with_next(
+    raw: &mut DocxXmlDocument,
+    paragraph: XmlNodeId,
+) -> Result<(), String> {
     let parent = raw
         .parent_id(paragraph)
         .ok_or("text box paragraph XML was lost")?;
@@ -895,7 +898,8 @@ fn join_with_next(raw: &mut DocxXmlDocument, paragraph: XmlNodeId) -> Result<(),
         .iter()
         .position(|node| matches!(node, XmlNode::Element(element) if element.id == paragraph))
         .ok_or("text box paragraph XML was lost")?;
-    // Bookmarks and comment ranges between the two stay where they are.
+    // Bookmarks and the ranges of comments and moves between the two stay
+    // where they are.
     let Some(next_at) = container.children[at + 1..]
         .iter()
         .position(|node| match node {
@@ -905,6 +909,10 @@ fn join_with_next(raw: &mut DocxXmlDocument, paragraph: XmlNodeId) -> Result<(),
                     | "bookmarkEnd"
                     | "commentRangeStart"
                     | "commentRangeEnd"
+                    | "moveFromRangeStart"
+                    | "moveFromRangeEnd"
+                    | "moveToRangeStart"
+                    | "moveToRangeEnd"
                     | "permStart"
                     | "permEnd"
                     | "proofErr"
@@ -921,6 +929,13 @@ fn join_with_next(raw: &mut DocxXmlDocument, paragraph: XmlNodeId) -> Result<(),
     let XmlNode::Element(next) = container.children.remove(next_at) else {
         unreachable!("checked to be an element above");
     };
+    if let XmlNode::Element(head) = &mut container.children[at] {
+        if super::is_emptied_paragraph(head) {
+            head.children = next.children;
+            raw.rebuild_index_for_subtree(parent);
+            return Ok(());
+        }
+    }
     let mut next_marks = Vec::new();
     let mut moved = Vec::new();
     for node in next.children {

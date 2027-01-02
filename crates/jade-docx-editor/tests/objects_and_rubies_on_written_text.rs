@@ -73,7 +73,7 @@ fn a_ruby_ends_at_a_note_mark() {
 }
 
 #[test]
-fn a_shape_inside_a_new_date_goes_after_it() {
+fn a_shape_inside_a_new_date_leaves_it_whole() {
     let mut session = Session::open("<w:p><w:r><w:t>ab</w:t></w:r></w:p>", &[]);
     session.run(Box::new(InsertFieldCommand::new(
         SelectionRange::collapsed(TextPosition::new(0, 2)),
@@ -81,24 +81,18 @@ fn a_shape_inside_a_new_date_goes_after_it() {
         "2026/01/01".into(),
     )));
     let before = session.document.paragraph_text_len_at(0).unwrap();
-    session.document.insert_text_box_at(0, 4).unwrap();
+    // No text holds the date: every place inside it is the one it is at.
+    let inside = (session.document).rendered_to_model_text_position(TextPosition::new(0, 6));
+    session
+        .document
+        .insert_text_box_at(0, inside.offset)
+        .unwrap();
     assert_eq!(session.document.paragraph_text_len_at(0).unwrap(), before);
     assert_eq!(session.xml().matches(" DATE ").count(), 1);
-    let boxes = session
-        .document
-        .paragraph(0)
-        .unwrap()
-        .runs
-        .iter()
-        .rposition(|run| run.text_box.is_some())
-        .unwrap();
-    let field = session
-        .document
-        .paragraph(0)
-        .unwrap()
-        .runs
-        .iter()
-        .rposition(|run| run.field.is_some())
-        .unwrap();
-    assert!(boxes > field);
+    assert_eq!(session.xml().matches("2026/01/01").count(), 1);
+    for document in [&session.document, &session.reopened()] {
+        let runs = &document.paragraph(0).unwrap().runs;
+        assert_eq!(runs.iter().filter(|run| run.field.is_some()).count(), 1);
+        assert_eq!(runs.iter().filter(|run| run.text_box.is_some()).count(), 1);
+    }
 }

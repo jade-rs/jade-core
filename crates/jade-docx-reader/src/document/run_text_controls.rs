@@ -1,4 +1,4 @@
-use super::Run;
+use super::{Paragraph, PositionalTab, Run};
 use crate::docx_xml::XmlNodeId;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -32,7 +32,8 @@ pub struct RunTextControls {
     /// run. A paragraph break at this offset keeps that drawing with the text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trailing_floating_drawing: bool,
-    /// Authored `w:sym` glyphs, ordered by their byte offsets.
+    /// Characters whose element says more than the character, ordered by their
+    /// byte offsets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<RunSymbol>,
     /// Source branch for a fragment that no longer owns the original run ID.
@@ -66,12 +67,25 @@ pub struct RunTextControls {
     pub starts_print_record: bool,
 }
 
-/// A glyph whose Word symbol font and code are part of the source markup.
+/// A character whose element says more than the character: a glyph's font and
+/// code (`w:sym`), what a position tab aligns to (`w:ptab`), the side a break
+/// clears (`w:br` with `w:clear`). It is written back with its attributes
+/// wherever an edit puts the character.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSymbol {
     pub offset: usize,
     pub character: char,
     pub attributes: Vec<(String, String)>,
+}
+
+impl RunSymbol {
+    pub fn element_name(&self) -> &'static str {
+        match self.character {
+            '\t' => "w:ptab",
+            '\n' => "w:br",
+            _ => "w:sym",
+        }
+    }
 }
 
 /// Which piece of a split run takes a drawing sitting right at the split.
@@ -133,6 +147,38 @@ impl RunTextControls {
                 ..self.clone()
             }
             .is_empty()
+    }
+}
+
+impl Paragraph {
+    /// Numbers the position tabs for the layout again: an edit that puts a tab
+    /// before them, or splits the paragraph, moves them.
+    pub fn renumber_positional_tabs(&mut self) {
+        let has_tabs = (self.properties.as_ref())
+            .is_some_and(|properties| properties.positional_tabs.is_some());
+        if !has_tabs && self.runs.iter().all(|run| run.symbols().is_empty()) {
+            return;
+        }
+        let mut before = 0;
+        let mut tabs = Vec::new();
+        for run in &self.runs {
+            for (offset, _) in run.text.match_indices('\t') {
+                let symbol = run.symbols().iter().find(|symbol| symbol.offset == offset);
+                if let Some(symbol) = symbol.filter(|symbol| symbol.character == '\t') {
+                    let attributes = symbol.attributes.iter();
+                    tabs.push(PositionalTab::from_attributes(
+                        before,
+                        attributes.map(|(name, value)| (name.as_str(), value.as_str())),
+                    ));
+                }
+                before += 1;
+            }
+        }
+        if has_tabs || !tabs.is_empty() {
+            self.properties
+                .get_or_insert_with(Default::default)
+                .positional_tabs = (!tabs.is_empty()).then_some(tabs);
+        }
     }
 }
 
@@ -200,6 +246,27 @@ impl Run {
                 attributes,
             });
         self.text.push(character);
+    }
+
+    /// Gives the plain `character` at `offset` the element with `attributes`.
+    pub fn tell_symbol(
+        &mut self,
+        character: char,
+        offset: usize,
+        attributes: Vec<(String, String)>,
+    ) {
+        let controls = self.text_controls.get_or_insert_with(Default::default);
+        let at = controls
+            .symbols
+            .partition_point(|symbol| symbol.offset < offset);
+        controls.symbols.insert(
+            at,
+            RunSymbol {
+                offset,
+                character,
+                attributes,
+            },
+        );
     }
 
     pub fn symbols(&self) -> &[RunSymbol] {
@@ -485,6 +552,9 @@ impl Run {
     pub fn replace_text_range(&mut self, range: Range<usize>, replacement: &str) {
         assert!(range.start <= range.end && range.end <= self.text.len());
         assert!(self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end));
+        if !range.is_empty() || !replacement.is_empty() {
+            self.forget_worked_out_result();
+        }
         if let Some(controls) = self.text_controls.as_mut() {
             let rebase = |offset: &mut usize| {
                 if *offset < range.start {
@@ -611,7 +681,8 @@ impl Run {
             || text_controls
                 .as_ref()
                 .is_some_and(|controls| !controls.object_offsets.is_empty());
-        Self {
+        let cut = text.len() != self.text.len();
+        let mut slice = Self {
             text,
             text_controls,
             properties: self.properties.clone(),
@@ -630,7 +701,11 @@ impl Run {
             has_footnote_ref: self.has_footnote_ref,
             has_endnote_ref: self.has_endnote_ref,
             revision: self.revision.clone(),
+        };
+        if cut {
+            slice.forget_worked_out_result();
         }
+        slice
     }
 }
 

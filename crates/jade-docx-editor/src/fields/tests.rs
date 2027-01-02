@@ -4,9 +4,30 @@
 use super::*;
 use crate::commands::CommandExecutor;
 use crate::Options;
+use futures::executor::block_on;
 use std::io::Write as _;
 
 const W: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+
+/// The files `doc` is saved as.
+fn unpack(doc: &WordDocument) -> Result<HashMap<String, Vec<u8>>, String> {
+    use std::io::Read;
+    let bytes = doc.export_docx().map_err(|error| error.to_string())?;
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let mut files = HashMap::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|error| error.to_string())?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)
+            .map_err(|error| error.to_string())?;
+        files.insert(
+            file.name().map_err(|err| err.to_string())?.into_owned(),
+            contents,
+        );
+    }
+    Ok(files)
+}
 
 fn package(body: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     let document = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document {W}><w:body>{body}<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:body></w:document>");
@@ -335,7 +356,7 @@ fn deferred_grouped_fields_keep_raw_bindings_and_code_display_outside_text() {
     );
     let paragraph = doc.paragraph(0).unwrap();
     for run in &paragraph.runs {
-        if !run.text.is_empty() {
+        if run.field.is_none() && !run.text.is_empty() {
             assert!(!display.contains_key(&run.node_id.unwrap()));
         }
     }
@@ -406,8 +427,8 @@ fn selection_distinguishes_fields_and_surrounding_text_in_one_run() {
         "<w:fldChar w:fldCharType=\"end\"/><w:t>後</w:t></w:r>"
     ));
     let bytes = package(&body, &[]);
-    // Computed results occupy no model text; the second field follows 前:.
-    let caret = SelectionRange::collapsed(TextPosition::new(0, "前:".len()));
+    // The caret counts the first field's result.
+    let caret = SelectionRange::collapsed(TextPosition::new(0, "前one:".len()));
     let mut doc = load(&bytes);
     assert_eq!(
         fields_at(&doc, caret)
@@ -724,9 +745,11 @@ fn regenerated_field_blocks_preserve_their_section_break() {
                             .iter()
                             .flat_map(|p| &p.tabs)
                         {
+                            // Word sets a table of contents' tab half a
+                            // point inside the margin.
                             assert_eq!(
                                 tab.position,
-                                Some(702.0),
+                                Some(if kind == "TOC" { 701.5 } else { 702.0 }),
                                 "{operation}: tab width changed during regeneration"
                             );
                         }
@@ -758,7 +781,7 @@ fn inserted_field_tabs_follow_their_own_section() {
             "<w:p><w:pPr>{}</w:pPr><w:r><w:t>Tail</w:t></w:r></w:p>",
             "<w:p><w:pPr><w:pStyle w:val=\"1\"/></w:pPr><w:r><w:t>Heading</w:t></w:r>{}</w:p>"
         ), ending, field("XE \"Term\"", ""));
-        for operation in ["TOC", "TOC-leader", "INDEX", "generic-INDEX", "manual"] {
+        for operation in ["TOC", "TOC-leader", "INDEX", "manual"] {
             let mut doc = load(&package(&body, &[]));
             match operation {
                 "TOC" => {
@@ -774,9 +797,6 @@ fn inserted_field_tabs_follow_their_own_section() {
                     .unwrap();
                 }
                 "INDEX" => {
-                    doc.insert_index_after_paragraph(1).unwrap();
-                }
-                "generic-INDEX" => {
                     doc.insert_field_block(
                         1,
                         "INDEX",
@@ -798,6 +818,13 @@ fn inserted_field_tabs_follow_their_own_section() {
                     .unwrap();
                 }
             }
+            // Word sets a table of contents' tab half a point inside the
+            // margin.
+            let expected = if operation.contains("INDEX") {
+                expected
+            } else {
+                expected - 0.5
+            };
             for _ in 0..2 {
                 assert_eq!(doc.document.as_ref().unwrap().sections.len(), section_count);
                 let tabs = (0..doc.paragraph_count())
@@ -2017,6 +2044,52 @@ fn code_display_shows_each_field_once_in_braces() {
     assert_eq!(one.len(), all.len());
 }
 
+/// A field over several paragraphs has its code in the first alone; the
+/// others are in it to their last mark but one.
+#[test]
+fn code_display_shows_a_field_over_paragraphs_once() {
+    let text = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+    let (open, close) = field("TOC \\o \"1-3\"", "一")
+        .split_once(&text("一"))
+        .map(|(open, close)| (open.to_string(), close.to_string()))
+        .unwrap_or_else(|| {
+            let whole = field("TOC \\o \"1-3\"", "一");
+            let at = whole.rfind("<w:r><w:t").unwrap();
+            let end = at + whole[at..].find("</w:r>").unwrap() + "</w:r>".len();
+            (whole[..at].to_string(), whole[end..].to_string())
+        });
+    let body = [
+        paragraph(&format!("{open}{}", text("一"))),
+        paragraph(&text("二")),
+        paragraph(&format!("{close}{}", text("後"))),
+    ]
+    .concat();
+    let doc = load(&package(&body, &[]));
+    let display = field_code_display(
+        &doc,
+        &FieldCodeView {
+            all: true,
+            toggled: HashSet::new(),
+        },
+    );
+    let shown = |index: usize| -> Vec<Option<&str>> {
+        doc.paragraph(index)
+            .unwrap()
+            .runs
+            .iter()
+            .map(|run| display.get(&run.node_id.unwrap()).map(|(_, code)| &**code))
+            .collect()
+    };
+    let code = Some("{ TOC \\o \"1-3\" }");
+    assert!(shown(0).iter().all(|text| *text == code), "{:?}", shown(0));
+    assert_eq!(shown(1), [Some("")]);
+    assert_eq!(shown(2), [Some(""), None]);
+    let hides_mark: Vec<bool> = (0..3)
+        .map(|index| display.contains_key(&doc.paragraph(index).unwrap().node_id.unwrap()))
+        .collect();
+    assert_eq!(hides_mark, [true, true, false]);
+}
+
 #[test]
 fn shading_runs_are_those_of_the_field_the_selection_is_in() {
     let body = paragraph(concat!(
@@ -2041,4 +2114,114 @@ fn shading_runs_are_those_of_the_field_the_selection_is_in() {
         .all(|run| run.node_id.is_some_and(|id| runs.contains(&id))));
     let outside = SelectionRange::collapsed(TextPosition::new(0, 0));
     assert!(field_shading_runs(&doc, outside).is_empty());
+}
+
+/// A header or a footer takes every reference the body does. An update finds
+/// what it refers to in the body, and leaves it as it was inserted.
+#[test]
+fn a_header_takes_every_cross_reference() {
+    use crate::word_document::{
+        CrossReferenceForm, CrossReferenceKind as Kind, HeaderFooterRole, HeaderFooterVariant,
+    };
+    let body = concat!(
+        "<w:p><w:pPr><w:pStyle w:val=\"1\"/></w:pPr><w:r><w:t>総則</w:t></w:r></w:p>",
+        "<w:p><w:r><w:t>本文</w:t></w:r></w:p>",
+    );
+    let labels = HashMap::from([(0, "4".to_string())]);
+    let pages = FieldEnvironment {
+        japanese: false,
+        paragraph_pages: HashMap::from([(0, 1), (1, 1)]),
+        page_labels: vec![PageLabel {
+            text: "4".into(),
+            value: 4,
+        }],
+        ..environment()
+    };
+    for role in [HeaderFooterRole::Header, HeaderFooterRole::Footer] {
+        let place = match role {
+            HeaderFooterRole::Header => "below",
+            HeaderFooterRole::Footer => "above",
+        };
+        for (kind, hyperlink, include_position, code, shown) in [
+            (Kind::Text, true, false, "REF", "総則".to_string()),
+            (Kind::Text, false, false, "REF", "総則".to_string()),
+            (Kind::Page, true, false, "PAGEREF", "4".to_string()),
+            (
+                Kind::Page,
+                true,
+                true,
+                "PAGEREF \\p",
+                "on page 4".to_string(),
+            ),
+            (
+                Kind::ParagraphNumber,
+                true,
+                false,
+                "REF \\r",
+                "0".to_string(),
+            ),
+            (
+                Kind::ParagraphNumberAlone,
+                false,
+                true,
+                "REF \\n \\p",
+                format!("0 {place}"),
+            ),
+            (
+                Kind::FullParagraphNumber,
+                true,
+                false,
+                "REF \\w",
+                "0".to_string(),
+            ),
+            (Kind::Position, false, false, "REF \\p", place.to_string()),
+        ] {
+            let context = format!("{role:?} {kind:?} link={hyperlink} position={include_position}");
+            let mut doc = load(&package(body, &[]));
+            let variant = HeaderFooterVariant::Default;
+            doc.ensure_hf_part_for_edit(role, variant).unwrap();
+            let target = doc.cross_reference_targets().remove(0);
+            let end = doc
+                .insert_hf_story_target_cross_reference(
+                    role,
+                    variant,
+                    SelectionRange::collapsed(TextPosition::new(0, 0)),
+                    &target,
+                    kind,
+                    CrossReferenceForm {
+                        hyperlink,
+                        include_position,
+                        page_labels: Some(&labels),
+                    },
+                )
+                .unwrap();
+            assert_eq!(end, Some(TextPosition::new(0, shown.len())), "{context}");
+            let saved = |doc: &WordDocument| {
+                let files = unpack(doc).unwrap();
+                let mut found: Vec<(String, String)> = Vec::new();
+                for part in other_stories(&files) {
+                    let story = scan::scan_story(parse_part(&files, &part).unwrap().root());
+                    found.extend(story.fields.iter().map(|field| {
+                        let code: String = field
+                            .display_code(&story.fields)
+                            .split_whitespace()
+                            .filter(|word| !word.starts_with("_Ref"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        (code, field.result_text.clone())
+                    }));
+                }
+                found
+            };
+            let code = if hyperlink {
+                format!("{code} \\h")
+            } else {
+                code.to_string()
+            };
+            let expected = vec![(code, shown)];
+            assert_eq!(saved(&doc), expected, "{context}");
+            update_fields(&mut doc, FieldScope::Document, &pages).unwrap();
+            assert_eq!(saved(&doc), expected, "{context}: updated");
+        }
+    }
 }

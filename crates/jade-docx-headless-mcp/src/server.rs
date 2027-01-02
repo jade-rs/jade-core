@@ -9770,7 +9770,8 @@ mod tests {
         /// the anchor and produces a comment Word will not show. The comment
         /// here is on `beta`; the replacement is aimed at each of the three
         /// words in turn, so the case where the edit is nowhere near the
-        /// comment is covered too.
+        /// comment is covered too. Only when `beta` itself is replaced by
+        /// nothing does its comment go with it, as in Word.
         #[test]
         fn replacing_text_never_unanchors_a_comment(
             target in prop::sample::select(vec!["alpha", "beta", "gamma"]),
@@ -9788,7 +9789,8 @@ mod tests {
 
             let bytes = export_bytes(&mut server, &session);
             assert_docx_is_consistent(&bytes, &format!("after replacing {target:?}"));
-            prop_assert_eq!(comments(&mut server, &session).len(), 1);
+            let is_deleted = target == "beta" && replacement.is_empty();
+            prop_assert_eq!(comments(&mut server, &session).len(), usize::from(!is_deleted));
         }
 
         /// With change tracking on, only the changed part becomes a redline;
@@ -10410,12 +10412,27 @@ mod tests {
                 prop_assert_eq!(&found["end_offset"], &json!("契約😀".len() + cached.len()));
                 prop_assert_eq!(&found["matched_text"], &json!(cached));
             }
+            // The layout works a date out, so its value is no text to edit. A
+            // reference shows its saved result, which is.
             for regex in [false, true] {
-                let replacement = try_tool(&mut server, "replace_text", json!({
-                    "session_id": session, "find": cached, "replace": "変更",
-                    "regex": regex, "dry_run": true, "end_paragraph": 1,
-                })).unwrap();
-                prop_assert_eq!(&replacement["replaced"], &json!(0));
+                let mut replace = |first: usize, dry_run: bool| {
+                    let copy = reopen(&mut server, &bytes);
+                    let replacement = try_tool(&mut server, "replace_text", json!({
+                        "session_id": copy, "find": cached, "replace": "変更",
+                        "regex": regex, "dry_run": dry_run,
+                        "start_paragraph": first, "end_paragraph": first + 1,
+                    })).unwrap();
+                    let saved = export_bytes(&mut server, &copy);
+                    let reopened = reopen(&mut server, &saved);
+                    let texts = all_paragraph_text(&mut server, &reopened);
+                    (replacement["replaced"].clone(), texts[first..first + 2].to_vec())
+                };
+                let kept = vec![format!("契約😀{cached}"); 2];
+                for dry_run in [true, false] {
+                    prop_assert_eq!(replace(0, dry_run), (json!(0), kept.clone()));
+                }
+                prop_assert_eq!(replace(4, true), (json!(2), kept));
+                prop_assert_eq!(replace(4, false), (json!(2), vec!["契約😀変更".to_owned(); 2]));
             }
             let before = export_bytes(&mut server, &session);
             let error = protected_batch(&mut server, &session, json!([

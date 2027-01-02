@@ -18,17 +18,23 @@ use web_sys::{
 };
 
 use crate::canvas_renderer::{
-    CanvasRenderer, EditRenderKind, FieldDateTime, LazyEditPaint, RenderSource,
-    TableResizeHandleKind, TableResizeMetadata, TableRowResizeHandleKind,
+    CanvasRenderer, CaretAffinity, CaretPlace, EditRenderKind, FieldDateTime, LazyEditPaint,
+    RenderSource, TableResizeHandleKind, TableResizeMetadata, TableRowResizeHandleKind,
 };
 use crate::commands::apply_underline::ApplyUnderlineCommand;
 use crate::commands::bookmark::{
     CreateBookmarkCommand, DeleteBookmarkCommand, InsertCrossReferenceCommand,
 };
+use crate::commands::clear_formatting::clear_visual_formatting;
+use crate::commands::cut_field::is_at_field_edge;
 use crate::commands::delete_object::DeleteObjectCommand;
 use crate::commands::delete_text::DeleteDirection;
 use crate::commands::format_image::{FormatImageCommand, ImageFormatSpec, ImageLayoutPreset};
 use crate::commands::format_text_box::{FormatTextBoxCommand, TextBoxFormatSpec};
+use crate::commands::header_footer_edit::{
+    EditPlace, FromHeaderFooterCommand, HeaderFooterEditCommand, HeaderFooterPlace, HfEditCursor,
+    HfSegment,
+};
 use crate::commands::hyperlink::{InsertHyperlinkCommand, RemoveHyperlinkCommand};
 use crate::commands::insert_chart::InsertChartCommand;
 use crate::commands::insert_citation::AddCitationSourceCommand;
@@ -46,12 +52,17 @@ use crate::commands::resize_table_column::ResizeTableColumnCommand;
 use crate::commands::resize_table_row::visual_height_for_resize;
 use crate::commands::set_document_protection::SetDocumentProtectionCommand;
 use crate::commands::set_ink_annotations::SetInkAnnotationsCommand;
-use crate::commands::snapshot_edit::PackageSnapshotCommand;
+use crate::commands::shown_result::{end_of_result, text_in_result};
+use crate::commands::snapshot_edit::{
+    package_edit_command, PackageEditCaret, PackageSnapshotCommand,
+};
+use crate::commands::text_edit::{is_note_mark, run_after_mark, HiddenText};
 use crate::commands::transform_object::TransformObjectCommand;
 use crate::commands::unmerge_table_cells::UnmergeTableCellsCommand;
 use crate::commands::update_chart::UpdateChartCommand;
 use crate::commands::{
-    ChangedParagraphs, Command, CommandContext, CommandExecutor, HistoryRenderFootprint,
+    undo_preview, ChangedParagraphs, Command, CommandContext, CommandExecutor,
+    HistoryRenderFootprint, TypingRun,
 };
 use crate::document::{
     resolve_cell_margin_edge_points, ImageCrop, ParagraphProperties, RunChart, RunImageKind,
@@ -60,30 +71,34 @@ use crate::document::{
 };
 use crate::headless_api::{
     apply_headless_commands_with_executor_to_document, apply_headless_text_replacement,
-    include_named_move_partners, next_revision_from, plain_text_paste_commands,
-    rebase_position_after_decision, revision_snapshots, revision_targets_for, select_revisions,
-    RevisionSelector,
+    copy_with_text_over, include_named_move_partners, next_revision_from,
+    plain_text_paste_commands, rebase_position_after_decision, revision_filters_show,
+    revision_keys, revision_snapshots, revision_targets_among, select_revisions, RevisionSelector,
 };
 use crate::render_host::{BoxedRenderHost, OffscreenRenderHost};
 use crate::styles::{merge_paragraph_properties_override, merge_run_properties_override};
 use crate::word::references::citations::{insert_bibliography_command, insert_citation_command};
+use crate::word::WordSession as _;
 use crate::word_document::{
-    ChartInsertSpec, CitationSourceInfo, CrossReferenceKind, CrossReferenceTarget,
-    DocumentProtectionInfo, FloatingObjectKind, FloatingObjectTarget, FloatingObjectTransform,
-    HeaderFooterAlignment, HeaderFooterRole, HeaderFooterVariant, HeaderLine, HfRunFormat,
-    HfRunState, InkAnnotationInfo, RevisionSession, ShapeInsertSpec, WordDocument,
+    ChartInsertSpec, CitationSourceInfo, CrossReferenceForm, CrossReferenceKind,
+    CrossReferenceTarget, DocumentProtectionInfo, EditReach, FloatingObjectKind,
+    FloatingObjectTarget, FloatingObjectTransform, HeaderFooterAlignment, HeaderFooterRole,
+    HeaderFooterVariant, HeaderLine, HfRunFormat, HfRunState, InkAnnotationInfo, RevisionSession,
+    ShapeInsertSpec, StoryLinePosition, StoryTextEdit, WordDocument,
 };
-use crate::{Options, DEFAULT_AUTHOR_NAME};
+use crate::word_document::{PackageElement, PackagePosition};
+use crate::Options;
 use jade_docx_headless_api::{
     HeadlessBorderEdge, HeadlessChangeCaseMode, HeadlessCommand, HeadlessCoverParagraph,
     HeadlessCustomNumberingLevel, HeadlessDeleteDirection, HeadlessDocumentTheme,
     HeadlessDropCapKind, HeadlessEditRequest, HeadlessEquationPlacement, HeadlessFieldKind,
-    HeadlessMultilevelListPreset, HeadlessRevisionSnapshot, HeadlessSectionBreakType,
-    HeadlessTableCellDeleteDirection, HeadlessTableCellInsertDirection, HeadlessTableCellSelection,
-    HeadlessTableFitMode, HeadlessTableTextWrapping,
+    HeadlessMultilevelListPreset, HeadlessRevisionSnapshot, HeadlessRevisionTarget,
+    HeadlessRunFormat, HeadlessSectionBreakType, HeadlessTableCellDeleteDirection,
+    HeadlessTableCellInsertDirection, HeadlessTableCellSelection, HeadlessTableFitMode,
+    HeadlessTableTextWrapping,
 };
 use jade_docx_layout::layout_cache::{DirtyRect, SelectionRect};
-use jade_docx_layout::selection::{CaretMovement, SelectionRange, TextPosition};
+use jade_docx_layout::selection::{CaretMovement, LayoutOffset, SelectionRange, TextPosition};
 use jade_docx_reader::docx_xml::DocxXmlIncrementalParser;
 
 /// Tracks which document area is currently being edited.
@@ -106,6 +121,40 @@ struct RuntimeTextPosition {
     anchor_paragraph: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note_id: Option<String>,
+    /// Past the text of a wrapped line: the end of that line, not the start
+    /// of the next, which has the same offset.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    at_line_end: bool,
+}
+
+/// A place as `selection_range` gives it, back from the host: its paragraph
+/// is counted in its story, not among all paragraphs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeTextPositionInput {
+    paragraph: usize,
+    offset: usize,
+    story: Option<String>,
+    anchor_paragraph: Option<usize>,
+    note_id: Option<String>,
+}
+
+impl RuntimeTextPositionInput {
+    fn read(value: JsValue) -> Result<Self, JsValue> {
+        serde_wasm_bindgen::from_value(value)
+            .map_err(|error| JsValue::from_str(&format!("invalid text position: {error}")))
+    }
+
+    /// `None` for a place `document` does not have.
+    fn position_in(&self, document: &WordDocument) -> Option<TextPosition> {
+        let paragraph = document.surface_index_for_story(
+            self.story.as_deref().unwrap_or("body"),
+            self.paragraph,
+            self.anchor_paragraph,
+            self.note_id.as_deref(),
+        )?;
+        Some(TextPosition::new(paragraph, self.offset))
+    }
 }
 
 #[derive(Serialize)]
@@ -402,15 +451,6 @@ pub enum HfVariant {
     Even,
 }
 
-/// Which segment of a header/footer line the cursor is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum HfSegment {
-    Left,
-    Center,
-    Right,
-}
-
 /// Which paragraphs `apply_inline_style_with_scope` repaints after its command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InlineEditScope {
@@ -421,16 +461,6 @@ enum InlineEditScope {
     FullDocument,
     /// One paragraph the caller names. The selection stays where it is.
     Paragraph(usize),
-}
-
-/// Cursor state when editing a header or footer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HfEditCursor {
-    page_index: usize,
-    line_index: usize,
-    segment: HfSegment,
-    offset: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -478,6 +508,9 @@ struct CanvasDocumentState {
     page_export_original_raster_scale: Option<f64>,
     command_executor: CommandExecutor,
     composition_preview: Option<CompositionPreviewState>,
+    /// [`CanvasRenderer::selection_moves`] after the last typed text. What is
+    /// typed over a field's result stays in it until the caret moves.
+    typed_at_selection_move: u64,
     selection: Option<SelectionRange>,
     object_selection: Option<FloatingObjectTarget>,
     inline_formatting: InlineFormattingState,
@@ -498,9 +531,6 @@ struct CanvasDocumentState {
     /// Other end of a header/footer selection (Shift+arrows, drag). A
     /// selection exists when this and the cursor sit on the same segment.
     hf_selection_anchor: Option<HfEditCursor>,
-    hf_undo_stack: Vec<HfHistoryEntry>,
-    hf_redo_stack: Vec<HfHistoryEntry>,
-    hf_history_revision: u64,
     hf_provisional_recording: bool,
     /// Pages a pass settled that no payload has reported yet
     /// ([`word_session::KeptPages`]).
@@ -558,6 +588,8 @@ struct HfDirtyBefore {
     bands: Vec<HfDirtyBand>,
     /// The active page's measured header and footer heights.
     extent: Option<(Option<f64>, Option<f64>)>,
+    /// Which pages show headers and footers of their own.
+    page_rules: (bool, Vec<bool>),
 }
 
 /// Whether two renders measured the same header and footer heights, so the
@@ -614,7 +646,21 @@ fn merge_hf_dirty_bands(
 fn command_mutates_header_footer_stories(name: &str) -> bool {
     matches!(
         name,
-        "set_watermark" | "set_document_theme" | "set_header_footer_variants"
+        "set_watermark"
+            | "set_document_theme"
+            | "set_header_footer_variants"
+            | "set_header_footer_link"
+            | "accept_revisions"
+            | "reject_revisions"
+    )
+}
+
+/// A header/footer setting, such as a different first page or 前と同じヘッダー:
+/// its undo keeps the user in the story it is set from.
+fn command_sets_header_footer_options(name: &str) -> bool {
+    matches!(
+        name,
+        "set_watermark" | "set_header_footer_variants" | "set_header_footer_link"
     )
 }
 
@@ -624,20 +670,26 @@ fn command_mutates_style_definitions(name: &str) -> bool {
     matches!(name, "edit_document_package" | "set_document_theme") || name.starts_with("word_")
 }
 
+/// Commands that number pages from the whole layout. The view completes it
+/// for them, and for their undo and redo.
+fn command_completes_layout(name: &str) -> bool {
+    matches!(
+        name,
+        "insert_table_of_contents"
+            | "replace_table_of_contents"
+            | "update_table_of_contents"
+            | "remove_table_of_contents"
+            | "update_fields"
+    )
+}
+
 fn sync_renderer_header_footer_stories(renderer: &mut CanvasRenderer, word_doc: &WordDocument) {
     renderer.sync_document_header_footer_stories(word_doc);
 }
 
-/// Maximum number of header/footer undo steps retained. Each entry holds two
-/// full `WordDocument` clones, so this is intentionally smaller than the body
-/// command-history cap; it bounds memory on large documents while keeping a
-/// generous header/footer undo depth.
-const MAX_HF_UNDO_HISTORY: usize = 50;
-
-#[derive(Clone)]
+/// A header/footer edit just made, as its undo step needs it.
 struct HfHistoryEntry {
     before_doc: WordDocument,
-    after_doc: WordDocument,
     before_cursor: Option<HfEditCursor>,
     after_cursor: Option<HfEditCursor>,
     before_selection_anchor: Option<HfEditCursor>,
@@ -972,12 +1024,109 @@ fn extract_optional_string(object: &Object, key: &str) -> Result<Option<String>,
     }
 }
 
+/// The command that accepts or rejects tracked changes: those named by
+/// position or by id, or without either all of them.
+fn revision_decision(
+    accept: bool,
+    revision_targets: Option<Vec<HeadlessRevisionTarget>>,
+    revision_ids: Option<Vec<String>>,
+) -> HeadlessCommand {
+    if accept {
+        HeadlessCommand::AcceptRevisions {
+            kind: None,
+            start_paragraph: None,
+            end_paragraph: None,
+            revision_id: None,
+            revision_ids,
+            revision_targets,
+        }
+    } else {
+        HeadlessCommand::RejectRevisions {
+            kind: None,
+            start_paragraph: None,
+            end_paragraph: None,
+            revision_id: None,
+            revision_ids,
+            revision_targets,
+        }
+    }
+}
+
+/// The rendered position of a model `position`, or of the end of the text
+/// before it when `document` does not reach it.
+fn rendered_position_within(document: &WordDocument, position: TextPosition) -> TextPosition {
+    let last = document.paragraph_count().saturating_sub(1);
+    let end = |paragraph| document.paragraph_text_len_at(paragraph).unwrap_or(0);
+    let position = if position.paragraph > last {
+        TextPosition::new(last, end(last))
+    } else {
+        TextPosition::new(
+            position.paragraph,
+            position.offset.min(end(position.paragraph)),
+        )
+    };
+    document.model_to_rendered_text_position(position)
+}
+
+/// The editing mode of a header/footer story; see
+/// `OffscreenDocumentView::hf_role_variant` for the reverse.
+fn hf_mode_variant(
+    role: HeaderFooterRole,
+    variant: HeaderFooterVariant,
+) -> (EditingMode, HfVariant) {
+    let mode = match role {
+        HeaderFooterRole::Header => EditingMode::Header,
+        HeaderFooterRole::Footer => EditingMode::Footer,
+    };
+    let variant = match variant {
+        HeaderFooterVariant::Default => HfVariant::Default,
+        HeaderFooterVariant::First => HfVariant::First,
+        HeaderFooterVariant::Even => HfVariant::Even,
+    };
+    (mode, variant)
+}
+
 impl CanvasDocumentState {
     fn enter_hf_editing_mode(&mut self, mode: EditingMode) {
         if self.editing_mode == EditingMode::Body {
             self.hf_body_selection = self.selection;
         }
         self.editing_mode = mode;
+    }
+
+    /// Where the user is, as a history step keeps it.
+    fn edit_place(&self) -> EditPlace {
+        OffscreenDocumentView::hf_role_variant(self.editing_mode, self.hf_variant).map_or(
+            EditPlace::Body,
+            |(role, variant)| {
+                EditPlace::HeaderFooter(HeaderFooterPlace {
+                    role,
+                    variant,
+                    section: self
+                        .word_doc
+                        .as_ref()
+                        .and_then(|document| document.hf_edit_section),
+                    cursor: self.hf_edit_cursor,
+                    selection_anchor: self.hf_selection_anchor,
+                })
+            },
+        )
+    }
+
+    /// Opens the header or footer `place` names, at its caret.
+    fn enter_place(&mut self, place: HeaderFooterPlace) -> EditingMode {
+        let (mode, variant) = hf_mode_variant(place.role, place.variant);
+        self.enter_hf_editing_mode(mode);
+        self.hf_variant = variant;
+        if let Some(document) = self.word_doc.as_mut() {
+            document.hf_edit_section = place.section;
+        }
+        self.hf_edit_cursor = place.cursor;
+        self.hf_selection_anchor = place.selection_anchor;
+        self.selection = None;
+        self.object_selection = None;
+        self.caret_goal_x = None;
+        mode
     }
 
     fn exit_hf_editing_mode(&mut self) -> Option<SelectionRange> {
@@ -994,15 +1143,51 @@ impl CanvasDocumentState {
         self.selection
     }
 
-    fn history_flags(&self) -> (bool, bool) {
+    fn history_flags(&self) -> HistoryFlags {
+        let recording = self.is_recording();
         if let Some(live) = &self.crdt {
-            return (live.inner.can_undo(), live.inner.can_redo());
+            return HistoryFlags {
+                can_undo: live.inner.can_undo(),
+                can_redo: live.inner.can_redo(),
+                recording,
+            };
         }
-        (
-            self.command_executor.can_undo() || !self.hf_undo_stack.is_empty(),
-            self.command_executor.can_redo() || !self.hf_redo_stack.is_empty(),
-        )
+        HistoryFlags {
+            can_undo: self.command_executor.can_undo(),
+            can_redo: self.command_executor.can_redo(),
+            recording,
+        }
     }
+
+    /// 変更履歴の記録. The open document has the switch, which its file or a
+    /// restriction can turn on; without one the options say how the next
+    /// document opens.
+    fn is_recording(&self) -> bool {
+        self.word_doc
+            .as_ref()
+            .map_or(self.options.record_changes(), |document| {
+                document.revision_session().is_some()
+            })
+    }
+}
+
+/// Opening a document settles 変更履歴の記録: on when its file or the host
+/// asks for it, and then saved. The options keep what the host asked for, so
+/// that a file's switch does not pass to the next document.
+fn save_recording_switch(document: &mut WordDocument) {
+    let recording = document.revision_session().is_some();
+    if let Err(error) = document.keep_saved_change_tracking(recording) {
+        web_sys::console::warn_1(&JsValue::from_str(&error));
+    }
+}
+
+/// What every edit reports to the host's undo, redo and 変更履歴の記録
+/// buttons.
+#[derive(Clone, Copy)]
+struct HistoryFlags {
+    can_undo: bool,
+    can_redo: bool,
+    recording: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1018,10 +1203,49 @@ struct InlineFormattingState {
     font_family: Option<String>,
     color: Option<String>,
     highlight: Option<String>,
-    /// Caret position the pending formatting was armed at. Word discards
-    /// pending formatting as soon as the caret moves, so consumers only honor
-    /// this state while the collapsed caret still sits exactly here.
-    armed_at: Option<TextPosition>,
+    /// 倍率 in percent (`w:w`).
+    scale: Option<f32>,
+    /// The text takes no direct formatting from what is beside it: its
+    /// paragraph's style, and the fields above.
+    clears_direct: bool,
+    armed_at: Option<ArmedCaret>,
+}
+
+/// The caret pending formatting was armed at. Word discards the formatting as
+/// soon as the caret moves, also when it comes back, so consumers only honor
+/// it while the selection is still the same one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ArmedCaret {
+    position: TextPosition,
+    /// [`CanvasRenderer::selection_moves`] then.
+    selection_move: u64,
+}
+
+/// The direct formatting the caret at `offset` stands in: Word's is that of
+/// the character BEFORE it. At a run boundary the preceding run governs what a
+/// toggle sees, or turning a flag off at the end of a styled run could never
+/// settle.
+fn formatting_at_caret(
+    paragraph: &crate::document::Paragraph,
+    offset: usize,
+) -> Option<&RunProperties> {
+    let mut run_start = 0usize;
+    for run in &paragraph.runs {
+        let run_end = run_start + run.text.len();
+        if offset <= run_end {
+            return run.properties.as_ref();
+        }
+        run_start = run_end;
+    }
+    None
+}
+
+/// What `setTypingFormat` takes.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TypingFormatJs {
+    scale: Option<f32>,
+    clear_direct: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1092,6 +1316,11 @@ impl InlineFormattingState {
             has_value = true;
         }
 
+        if let Some(value) = self.scale {
+            props.text_scale = Some(value);
+            has_value = true;
+        }
+
         if has_value {
             Some(props)
         } else {
@@ -1099,29 +1328,181 @@ impl InlineFormattingState {
         }
     }
 
-    /// Pending formatting is only live while the collapsed caret still sits at
-    /// the position it was armed at; any caret move discards it, like Word.
-    fn is_armed_for(&self, selection: &SelectionRange) -> bool {
-        selection.is_collapsed() && self.armed_at == Some(selection.focus)
+    /// Keeps what `update` sets for the text typed at `caret`.
+    fn arm(&mut self, caret: ArmedCaret, update: impl FnOnce(&mut Self)) {
+        if self.armed_at != Some(caret) {
+            self.clear();
+        }
+        update(self);
+        self.armed_at = Some(caret);
     }
 
-    fn pending_run_properties_for(&self, selection: &SelectionRange) -> Option<RunProperties> {
-        if !self.is_armed_for(selection) {
-            return None;
-        }
-        self.as_run_properties()
+    /// Pending formatting is only live while the collapsed caret still sits
+    /// where it was armed; any caret move discards it, like Word.
+    fn is_armed_for(&self, selection: &SelectionRange, selection_move: u64) -> bool {
+        selection.is_collapsed()
+            && self.armed_at
+                == Some(ArmedCaret {
+                    position: selection.focus,
+                    selection_move,
+                })
+    }
+
+    fn pending_for(&self, selection: &SelectionRange, selection_move: u64) -> Option<&Self> {
+        (self.is_armed_for(selection, selection_move)
+            && (self.clears_direct || self.as_run_properties().is_some()))
+        .then_some(self)
     }
 
     /// Consumes the pending formatting for a text insertion at `selection`.
-    /// The caret advances past the inserted text, so the armed position can
-    /// never match again; disarming keeps a later caret return from reviving
-    /// stale state.
-    fn take_pending_for(&mut self, selection: &SelectionRange) -> Option<RunProperties> {
-        let props = self.pending_run_properties_for(selection);
-        if props.is_some() {
+    fn take_pending_for(
+        &mut self,
+        selection: &SelectionRange,
+        selection_move: u64,
+    ) -> Option<Self> {
+        let pending = self.pending_for(selection, selection_move).cloned();
+        if pending.is_some() {
             self.armed_at = None;
         }
-        props
+        pending
+    }
+
+    /// The formatting beside the caret, as text typed there takes it before
+    /// the fields of [`Self::as_run_properties`].
+    fn inherited(&self, beside: Option<&RunProperties>) -> Option<RunProperties> {
+        let mut properties = beside.cloned()?;
+        if self.clears_direct {
+            clear_visual_formatting(&mut properties);
+        }
+        Some(properties)
+    }
+
+    /// Gives the text just typed from `start` to `end` this formatting. It
+    /// carries explicit OFF states too (Word: toggle bold off at the end of
+    /// bold text, then type — the new text must NOT inherit bold from the run
+    /// it splits), so every `Some(..)` maps to a command, not just the
+    /// enabling ones.
+    fn commands(&self, start: TextPosition, end: TextPosition) -> Vec<HeadlessCommand> {
+        let (start_paragraph, start_offset) = (start.paragraph, start.offset);
+        let (end_paragraph, end_offset) = (end.paragraph, end.offset);
+        let mut commands = Vec::new();
+        if self.clears_direct {
+            commands.push(HeadlessCommand::ClearFormatting {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+            });
+        }
+        if let Some(enabled) = self.bold {
+            commands.push(HeadlessCommand::ApplyBold {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                enabled,
+            });
+        }
+        if let Some(enabled) = self.italic {
+            commands.push(HeadlessCommand::ApplyItalic {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                enabled,
+            });
+        }
+        if let Some(enabled) = self.underline {
+            commands.push(HeadlessCommand::ApplyUnderline {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                kind: enabled.then(|| self.underline_kind.clone()).flatten(),
+                enabled,
+            });
+        }
+        if self.strike.is_some() || self.double_strike.is_some() {
+            commands.push(HeadlessCommand::ApplyStrike {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                double: self.double_strike == Some(true),
+                enabled: self.strike == Some(true) || self.double_strike == Some(true),
+            });
+        }
+        if let Some(baseline) = self.baseline.as_deref() {
+            // The explicit off state (`"baseline"`) clears whichever vertical
+            // alignment the split run would hand down.
+            if baseline != "subscript" {
+                commands.push(HeadlessCommand::ApplySuperscript {
+                    start_paragraph,
+                    start_offset,
+                    end_paragraph,
+                    end_offset,
+                    enabled: baseline == "superscript",
+                });
+            }
+            if baseline != "superscript" {
+                commands.push(HeadlessCommand::ApplySubscript {
+                    start_paragraph,
+                    start_offset,
+                    end_paragraph,
+                    end_offset,
+                    enabled: baseline == "subscript",
+                });
+            }
+        }
+        if let Some(font_size) = self.font_size {
+            commands.push(HeadlessCommand::SetFontSize {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                font_size,
+            });
+        }
+        if let Some(font_family) = self.font_family.clone() {
+            commands.push(HeadlessCommand::SetFontFamily {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                font_family,
+            });
+        }
+        if let Some(color) = self.color.clone() {
+            commands.push(HeadlessCommand::SetFontColor {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                color,
+            });
+        }
+        if let Some(color) = self.highlight.clone() {
+            commands.push(HeadlessCommand::SetHighlightColor {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                color,
+            });
+        }
+        if self.scale.is_some() {
+            commands.push(HeadlessCommand::SetRunFormat {
+                start_paragraph,
+                start_offset,
+                end_paragraph,
+                end_offset,
+                format: Box::new(HeadlessRunFormat {
+                    scale: self.scale,
+                    ..Default::default()
+                }),
+            });
+        }
+        commands
     }
 
     fn set_color(&mut self, value: String) {
@@ -1182,18 +1563,16 @@ impl InlineFormattingState {
     }
 
     fn clear(&mut self) {
-        self.bold = None;
-        self.italic = None;
-        self.underline = None;
-        self.underline_kind = None;
-        self.strike = None;
-        self.double_strike = None;
-        self.baseline = None;
-        self.font_size = None;
-        self.font_family = None;
-        self.color = None;
-        self.highlight = None;
-        self.armed_at = None;
+        *self = Self::default();
+    }
+
+    /// 書式のクリア at the caret.
+    fn clear_direct(&mut self) {
+        *self = Self {
+            clears_direct: true,
+            armed_at: self.armed_at,
+            ..Self::default()
+        };
     }
 }
 
@@ -1283,6 +1662,8 @@ mod word_references;
 mod word_review;
 #[path = "canvas_view/word_session.rs"]
 mod word_session;
+#[cfg(test)]
+pub(crate) use word_session::reference_edit;
 #[path = "canvas_view/word_tools.rs"]
 mod word_tools;
 
@@ -1760,9 +2141,40 @@ struct HfFormatPreviewState {
     mode: EditingMode,
     variant: HfVariant,
     revision: u64,
-    body_revision: u64,
 }
 
+/// A document laid out and painted in a worker, and the calls that edit it.
+///
+/// # Offsets
+///
+/// Every offset this class takes or returns counts UTF-8 bytes of the
+/// document's text, **including text the view hides**: a tracked deletion in
+/// the final view, an insertion in the original view, hidden text. An offset
+/// names the same character in every view. It also counts what a paragraph
+/// draws that its text does not hold: a footnote mark, a field's shown value,
+/// and one U+FFFC for an inline picture or equation. `selectionOffsetText`
+/// returns the text these offsets index.
+///
+/// Three calls return *shown* text, without what the view hides, so it must
+/// not be indexed with an offset: `selection_text`, `text` of a layout line
+/// and `paragraph_debug_texts`.
+/// For 甲乙丙 with 乙 deleted, in the final view:
+///
+/// | call | gives |
+/// |---|---|
+/// | `set_selection_range(0, 0, 0, 9)`, then `selection_range()` | 0 to 9 |
+/// | `selection_text()` | `甲丙` (6 bytes, not 9) |
+/// | `selectionOffsetText(0)` | `甲乙丙`: 丙 is at 6 |
+/// | `paragraph_text(0)` | `甲乙丙` |
+/// | `layout_debug_lines()[0]` | `start` 0, `end` 9, `text` `甲丙` |
+/// | `searchText("丙", 9)` | 6 to 9 |
+///
+/// Finding goes by what is shown: `searchText` gives no match in hidden text,
+/// and one that hidden text lies inside covers it.
+///
+/// An offset inside hidden text moves after it. A selection's ends leave out
+/// hidden text beside them, so `selection_range` can differ from what
+/// `set_selection_range` was given: 3 to 9 becomes 6 to 9.
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct OffscreenDocumentView {
@@ -1835,6 +2247,8 @@ fn stepped_start_indent_chars(
 struct RendererDocumentCacheGuard {
     renderer: Rc<RefCell<CanvasRenderer>>,
     state: Rc<RefCell<CanvasDocumentState>>,
+    /// The document was changed, and the caller lays it out later.
+    changed: bool,
 }
 
 impl Drop for RendererDocumentCacheGuard {
@@ -1854,7 +2268,11 @@ impl Drop for RendererDocumentCacheGuard {
             .as_ref()
             .and_then(|word_doc| word_doc.document.as_ref())
         {
-            renderer.restore_document_cache(Rc::clone(document));
+            if self.changed {
+                renderer.restore_document_cache(Rc::clone(document));
+            } else {
+                renderer.restore_document_cache_unchanged(Rc::clone(document));
+            }
         }
     }
 }
@@ -1895,15 +2313,15 @@ impl OffscreenDocumentView {
             .ok_or_else(|| JsValue::from_str("No document loaded"))?;
         let mut selection = state.selection;
         let mut clear_error = None;
+        // The preview is not recorded: a snapshot it goes back to says so.
+        let revision_session = word_doc.revision_session().cloned();
         {
             let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
-            for command in preview.commands.iter_mut().rev() {
-                if let Err(err) = command.undo(&mut ctx) {
-                    clear_error = Some(err.to_string());
-                    break;
-                }
+            if let Err(err) = undo_preview(&mut preview.commands, &mut ctx) {
+                clear_error = Some(err.to_string());
             }
         }
+        word_doc.set_revision_session(revision_session);
         if let Some(error) = clear_error {
             // A command that was successfully applied must be undoable. If an
             // invariant violation still makes undo fail, keep the best-effort
@@ -1934,7 +2352,44 @@ impl OffscreenDocumentView {
         RendererDocumentCacheGuard {
             renderer: Rc::clone(&self.renderer),
             state: Rc::clone(&self.state),
+            changed: false,
         }
+    }
+
+    /// Before typing: a caret that has moved since the last typed text is
+    /// beside the field that text is in, no longer in it.
+    fn leave_result_after_move(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.typed_at_selection_move != self.renderer.borrow().selection_moves() {
+            state.command_executor.set_caret_in_result(None);
+        }
+    }
+
+    /// After typing, or taking back a composition: the caret is where the
+    /// typed text left it.
+    fn stay_in_result(&self) {
+        self.state.borrow_mut().typed_at_selection_move = self.renderer.borrow().selection_moves();
+    }
+
+    /// The formatting armed at the caret, if `selection` is still that caret.
+    fn pending_format<'a>(
+        &self,
+        state: &'a CanvasDocumentState,
+        selection: &SelectionRange,
+    ) -> Option<&'a InlineFormattingState> {
+        let selection_move = self.renderer.borrow().selection_moves();
+        state
+            .inline_formatting
+            .pending_for(selection, selection_move)
+    }
+
+    /// The formatting armed at the caret, for the text that goes in there.
+    fn take_pending_format(&self, selection: &SelectionRange) -> Option<InlineFormattingState> {
+        let selection_move = self.renderer.borrow().selection_moves();
+        self.state
+            .borrow_mut()
+            .inline_formatting
+            .take_pending_for(selection, selection_move)
     }
 
     fn clear_composition_preview(&self) -> Result<Option<SelectionRange>, JsValue> {
@@ -1959,14 +2414,17 @@ impl OffscreenDocumentView {
                     })
                 })
         };
-        let _document_cache = self.drop_renderer_document_cache();
+        let mut document_cache = self.drop_renderer_document_cache();
         let mut state = self.state.borrow_mut();
         let selection = Self::clear_composition_preview_in_state(&mut state)?;
+        document_cache.changed = true;
         if let Some(((cache, index), word_doc)) = edit_cache.zip(state.word_doc.as_ref()) {
             self.renderer
                 .borrow_mut()
                 .restore_local_text_edit_cache(cache, word_doc, index);
         }
+        drop(state);
+        self.stay_in_result();
         Ok(selection)
     }
 
@@ -2067,6 +2525,7 @@ impl OffscreenDocumentView {
         HfDirtyBefore {
             bands: self.hf_dirty_bands(mode),
             extent: self.hf_active_page_extent(),
+            page_rules: self.renderer.borrow().header_footer_page_rules(),
         }
     }
 
@@ -2085,13 +2544,16 @@ impl OffscreenDocumentView {
     /// growing footer), so every page in range is dirty as a whole: a presenter
     /// that copies only the changed rectangles (WebGPU) otherwise kept the body
     /// where it was, with the header's new lines painted over its first lines.
+    /// The pages are also dirty as a whole when they came to show another
+    /// header, and with it another footer.
     fn hf_dirty_regions_to_js(&self, mode: EditingMode, before: HfDirtyBefore) -> JsValue {
         let after = self.hf_dirty_bands(mode);
-        let body_moved = !same_hf_extent(before.extent, self.hf_active_page_extent());
+        let whole_pages = !same_hf_extent(before.extent, self.hf_active_page_extent())
+            || before.page_rules != self.renderer.borrow().header_footer_page_rules();
         let page_height = self.renderer.borrow().page_height_css().max(1.0);
         let page_width = self.renderer.borrow().page_width().max(1.0);
         let array = Array::new();
-        for band in merge_hf_dirty_bands(before.bands, after, body_moved, page_height) {
+        for band in merge_hf_dirty_bands(before.bands, after, whole_pages, page_height) {
             let obj = Object::new();
             let _ = Reflect::set(&obj, &JsValue::from_str("x"), &JsValue::from_f64(0.0));
             let _ = Reflect::set(&obj, &JsValue::from_str("y"), &JsValue::from_f64(band.y));
@@ -2865,6 +3327,11 @@ impl OffscreenDocumentView {
         line_index: usize,
         full_text: &str,
     ) -> Result<(), String> {
+        if Self::hf_role_variant(mode, variant).is_some_and(|(role, variant)| {
+            !word_doc.hf_line_is_a_paragraph(role, variant, line_index)
+        }) {
+            return Err("Cannot edit a table in a header or footer line".into());
+        }
         match (mode, variant) {
             (EditingMode::Header, HfVariant::Default) => {
                 word_doc.replace_header_paragraph_text(line_index, full_text)
@@ -3073,6 +3540,86 @@ impl OffscreenDocumentView {
         }
         *document = before;
         Err("Cannot map the caret after deleting the story selection".to_owned())
+    }
+
+    /// Edits the text between two story carets with the body's commands when
+    /// the edit records changes, or meets some or an object; see
+    /// [`WordDocument::edit_hf_story_as_body`]. `None` when it does neither;
+    /// otherwise the document as it was and the caret.
+    fn edit_hf_with_revisions(
+        document: &mut WordDocument,
+        mode: EditingMode,
+        variant: HfVariant,
+        anchor: HfEditCursor,
+        cursor: HfEditCursor,
+        edit: StoryTextEdit<'_>,
+    ) -> Result<Option<(WordDocument, HfEditCursor)>, String> {
+        let Some((role, hf_variant)) = Self::hf_role_variant(mode, variant) else {
+            return Ok(None);
+        };
+        let (first, last) = (
+            anchor.line_index.min(cursor.line_index),
+            anchor.line_index.max(cursor.line_index),
+        );
+        // Backspace and Delete reach the paragraph next to the caret's.
+        if !document.hf_edit_needs_body_commands(
+            role,
+            hf_variant,
+            first.saturating_sub(1)..=last + 1,
+        ) {
+            return Ok(None);
+        }
+        // The body's commands leave the equations and pictures of a line alone.
+        let shown = WordDocument::hf_shown_paragraph_text;
+        let Some(range) = Self::hf_mapped_range(document, mode, variant, anchor, cursor, shown)
+        else {
+            return Ok(None);
+        };
+        let before = document.clone();
+        let Some(position) = document.edit_hf_story_as_body(role, hf_variant, range, edit)? else {
+            return Ok(None);
+        };
+        match Self::hf_cursor_at_field_display_offset(document, mode, variant, cursor, position) {
+            Some(after) => Ok(Some((before, after))),
+            None => {
+                *document = before;
+                Err("Cannot map the caret after the story edit".to_owned())
+            }
+        }
+    }
+
+    /// [`Self::edit_hf_with_revisions`] at the caret, which it moves.
+    fn edit_hf_at_caret_with_revisions(
+        &self,
+        mode: EditingMode,
+        edit: StoryTextEdit<'_>,
+    ) -> Result<Option<(WordDocument, HfEditCursor)>, JsValue> {
+        let Some(cursor) = self.state.borrow().hf_edit_cursor else {
+            return Ok(None);
+        };
+        self.edit_hf_at_with_revisions(mode, cursor, edit)
+    }
+
+    /// [`Self::edit_hf_with_revisions`] at `cursor`, from where it moves the
+    /// caret.
+    fn edit_hf_at_with_revisions(
+        &self,
+        mode: EditingMode,
+        cursor: HfEditCursor,
+        edit: StoryTextEdit<'_>,
+    ) -> Result<Option<(WordDocument, HfEditCursor)>, JsValue> {
+        let mut state = self.state.borrow_mut();
+        let variant = state.hf_variant;
+        let Some(document) = state.word_doc.as_mut() else {
+            return Ok(None);
+        };
+        let edited = Self::edit_hf_with_revisions(document, mode, variant, cursor, cursor, edit)
+            .map_err(|error| JsValue::from_str(&error))?;
+        if let Some((_, after)) = &edited {
+            state.hf_edit_cursor = Some(*after);
+            state.hf_selection_anchor = None;
+        }
+        Ok(edited)
     }
 
     /// Use actual caret offsets when the rendered line maps to ordinary story text.
@@ -3325,6 +3872,15 @@ impl OffscreenDocumentView {
             .unwrap_or(position)
     }
 
+    /// Puts the header/footer caret where the pointer opened the story. The
+    /// render that opens a story is the one that lays out its lines, so the
+    /// place found before it may have come from the text alone.
+    fn place_hf_caret_at_point(&self, x: f64, y: f64, mode: EditingMode, variant: HfVariant) {
+        if let Some(cursor) = self.resolve_hf_cursor(x, y, mode, variant) {
+            self.state.borrow_mut().hf_edit_cursor = Some(cursor);
+        }
+    }
+
     /// Resolves which header/footer segment and offset the pointer is closest to.
     fn resolve_hf_cursor(
         &self,
@@ -3353,11 +3909,11 @@ impl OffscreenDocumentView {
             mode == EditingMode::Header,
             x,
             y,
-            |index, text| {
+            |index, paragraph| {
                 lines
                     .get(index)
                     .and_then(Self::hf_single_segment)
-                    .is_some_and(|(_, segment_text)| segment_text == text)
+                    .is_some_and(|(_, text)| paragraph.is_layout_of(text))
             },
         ) {
             let (segment, _) = Self::hf_single_segment(&lines[position.paragraph])?;
@@ -3746,6 +4302,20 @@ impl OffscreenDocumentView {
         anchor: HfEditCursor,
         cursor: HfEditCursor,
     ) -> Option<SelectionRange> {
+        let text = WordDocument::hf_field_edit_paragraph_text;
+        Self::hf_mapped_range(document, mode, variant, anchor, cursor, text)
+    }
+
+    /// The range between two carets in the text `text_of` reads from a
+    /// paragraph.
+    fn hf_mapped_range(
+        document: &WordDocument,
+        mode: EditingMode,
+        variant: HfVariant,
+        anchor: HfEditCursor,
+        cursor: HfEditCursor,
+        text_of: fn(&crate::document::Paragraph) -> Option<String>,
+    ) -> Option<SelectionRange> {
         if anchor.page_index != cursor.page_index {
             return None;
         }
@@ -3753,7 +4323,7 @@ impl OffscreenDocumentView {
         let mut positions = Vec::new();
         for endpoint in [anchor, cursor] {
             let paragraph = document.hf_ruler_paragraph(role, hf_variant, endpoint.line_index)?;
-            let text = WordDocument::hf_field_edit_paragraph_text(&paragraph)?;
+            let text = text_of(&paragraph)?;
             let parts: Vec<_> = text.split('\t').collect();
             let prefix = if parts.len() == 1 {
                 0
@@ -3829,13 +4399,12 @@ impl OffscreenDocumentView {
                 .ok_or_else(|| JsValue::from_str("field insertion cursor is unavailable"))?;
         {
             let mut state = self.state.borrow_mut();
-            state.word_doc = Some(after_doc.clone());
+            state.word_doc = Some(after_doc);
             state.hf_edit_cursor = Some(after_cursor);
             state.hf_selection_anchor = None;
         }
         self.push_hf_history_entry(HfHistoryEntry {
             before_doc,
-            after_doc,
             before_cursor: Some(cursor),
             after_cursor: Some(after_cursor),
             before_selection_anchor: anchor,
@@ -3910,13 +4479,12 @@ impl OffscreenDocumentView {
         };
         {
             let mut state = self.state.borrow_mut();
-            state.word_doc = Some(after_doc.clone());
+            state.word_doc = Some(after_doc);
             state.hf_edit_cursor = Some(after_cursor);
             state.hf_selection_anchor = after_anchor;
         }
         self.push_hf_history_entry(HfHistoryEntry {
             before_doc,
-            after_doc,
             before_cursor: Some(cursor),
             after_cursor: Some(after_cursor),
             before_selection_anchor: anchor,
@@ -3973,6 +4541,7 @@ impl OffscreenDocumentView {
         mode: EditingMode,
         variant: HfVariant,
         range: SelectionRange,
+        options: &Options,
     ) -> Option<String> {
         let (role, hf_variant) = Self::hf_role_variant(mode, variant)?;
         let (start, end) = range.normalized();
@@ -3989,9 +4558,30 @@ impl OffscreenDocumentView {
             } else {
                 text.len()
             };
-            selected.push(text.get(from..to)?.to_owned());
+            let hidden = Self::hf_paragraph_hidden(document, mode, variant, index, options)
+                .map(|(_, hidden)| hidden)
+                .unwrap_or_default();
+            selected.push(Self::text_beside(&text, from..to, &hidden)?);
         }
         Some(selected.join("\n"))
+    }
+
+    /// `text[range]` without what `hidden` covers.
+    fn text_beside(
+        text: &str,
+        range: std::ops::Range<usize>,
+        hidden: &[std::ops::Range<usize>],
+    ) -> Option<String> {
+        let mut out = String::new();
+        let mut at = range.start;
+        for hidden in hidden {
+            if hidden.end > at && hidden.start < range.end {
+                out.push_str(text.get(at..hidden.start.max(at))?);
+                at = hidden.end.min(range.end);
+            }
+        }
+        out.push_str(text.get(at..range.end)?);
+        Some(out)
     }
 
     fn delete_hf_adjacent_field(
@@ -4029,6 +4619,19 @@ impl OffscreenDocumentView {
             selection.focus,
         )
         .ok_or("Cannot map the end of the adjacent header/footer field")?;
+        let marked = Self::edit_hf_with_revisions(
+            document,
+            mode,
+            variant,
+            anchor,
+            focus,
+            StoryTextEdit::Replace(""),
+        )?;
+        if marked.is_some() {
+            // A field marked as deleted stays; the caret steps over it.
+            let stays = document.revision_session().is_some();
+            return Ok(Some(if stays && !backward { focus } else { anchor }));
+        }
         Self::delete_hf_mapped_field_selection(document, mode, variant, anchor, focus)
     }
 
@@ -4412,7 +5015,7 @@ impl OffscreenDocumentView {
                     state.hf_edit_cursor.unwrap().page_index,
                     state.editing_mode == EditingMode::Header,
                     range,
-                    |index, expected| {
+                    |index, paragraph| {
                         lines
                             .get(index)
                             .and_then(|line| {
@@ -4424,7 +5027,7 @@ impl OffscreenDocumentView {
                                     line,
                                 )
                             })
-                            .is_some_and(|(_, text)| text == expected)
+                            .is_some_and(|(_, text)| paragraph.is_layout_of(text))
                     },
                 ) {
                     return rects
@@ -4546,6 +5149,30 @@ impl OffscreenDocumentView {
     /// start. The caller records the complete edit as one history entry.
     /// Returns whether text was removed.
     fn delete_hf_selection(&self, mode: EditingMode) -> Result<bool, JsValue> {
+        {
+            let mut state = self.state.borrow_mut();
+            let selection = state
+                .hf_selection_anchor
+                .zip(state.hf_edit_cursor)
+                .filter(|(anchor, cursor)| anchor != cursor);
+            let variant = state.hf_variant;
+            if let Some(((anchor, cursor), document)) = selection.zip(state.word_doc.as_mut()) {
+                let edited = Self::edit_hf_with_revisions(
+                    document,
+                    mode,
+                    variant,
+                    anchor,
+                    cursor,
+                    StoryTextEdit::Replace(""),
+                )
+                .map_err(|error| JsValue::from_str(&error))?;
+                if let Some((_, after)) = edited {
+                    state.hf_edit_cursor = Some(after);
+                    state.hf_selection_anchor = None;
+                    return Ok(true);
+                }
+            }
+        }
         {
             let mut state = self.state.borrow_mut();
             if let Some((anchor, cursor)) = state.hf_selection_anchor.zip(state.hf_edit_cursor) {
@@ -4723,7 +5350,6 @@ impl OffscreenDocumentView {
     fn push_hf_history(
         &self,
         before_doc: WordDocument,
-        after_doc: WordDocument,
         before_cursor: Option<HfEditCursor>,
         after_cursor: Option<HfEditCursor>,
         mode: EditingMode,
@@ -4731,7 +5357,6 @@ impl OffscreenDocumentView {
     ) {
         self.push_hf_history_entry(HfHistoryEntry {
             before_doc,
-            after_doc,
             before_cursor,
             after_cursor,
             before_selection_anchor: None,
@@ -4742,23 +5367,79 @@ impl OffscreenDocumentView {
     }
 
     fn push_hf_history_entry(&self, entry: HfHistoryEntry) {
+        let place = |section, cursor, selection_anchor| {
+            Self::hf_role_variant(entry.mode, entry.variant).map(|(role, variant)| {
+                HeaderFooterPlace {
+                    role,
+                    variant,
+                    section,
+                    cursor,
+                    selection_anchor,
+                }
+            })
+        };
+        let before = place(
+            entry.before_doc.hf_edit_section,
+            entry.before_cursor,
+            entry.before_selection_anchor,
+        );
+        self.record_hf_edit(
+            entry.before_doc,
+            EditReach::Parts,
+            before.map_or(EditPlace::Body, EditPlace::HeaderFooter),
+            entry.after_cursor,
+            entry.after_selection_anchor,
+        );
+    }
+
+    /// Records the edit that took `before_doc` to the document as it is now
+    /// as the newest step of the document's history.
+    fn record_hf_edit(
+        &self,
+        before_doc: WordDocument,
+        reach: EditReach,
+        before: EditPlace,
+        cursor: Option<HfEditCursor>,
+        selection_anchor: Option<HfEditCursor>,
+    ) {
         let mut state = self.state.borrow_mut();
         if state.hf_provisional_recording {
             return;
         }
-        state.hf_history_revision = state.hf_history_revision.wrapping_add(1);
-        state.hf_undo_stack.push(entry);
-        // Each entry retains TWO full `WordDocument` clones (before + after), so
-        // an unbounded stack grows memory steeply over a long header/footer
-        // editing session — especially on large documents. Bound it to a small
-        // number of recent steps, dropping the oldest. (The deeper fix is to stop
-        // snapshotting whole documents for header/footer undo; this cap keeps
-        // memory bounded in the meantime.)
-        if state.hf_undo_stack.len() > MAX_HF_UNDO_HISTORY {
-            let overflow = state.hf_undo_stack.len() - MAX_HF_UNDO_HISTORY;
-            state.hf_undo_stack.drain(0..overflow);
+        let after = match state.edit_place() {
+            EditPlace::HeaderFooter(place) => EditPlace::HeaderFooter(HeaderFooterPlace {
+                cursor,
+                selection_anchor,
+                ..place
+            }),
+            EditPlace::Body => EditPlace::Body,
+        };
+        let Some(document) = state.word_doc.as_mut() else {
+            return;
+        };
+        if let (EditReach::Parts, EditPlace::HeaderFooter(place)) = (reach, after) {
+            if let Err(error) = document.track_hf_formatting(&before_doc, place.role, place.variant)
+            {
+                web_sys::console::warn_1(&JsValue::from_str(&error));
+            }
         }
-        state.hf_redo_stack.clear();
+        if reach == EditReach::Parts {
+            if let Err(error) = document.record_hf_changes(&before_doc) {
+                // An edit that cannot be marked is not made.
+                web_sys::console::warn_1(&JsValue::from_str(&error));
+                *document = before_doc;
+                if let EditPlace::HeaderFooter(place) = before {
+                    state.hf_edit_cursor = place.cursor;
+                    state.hf_selection_anchor = place.selection_anchor;
+                }
+                return;
+            }
+        }
+        let command =
+            HeaderFooterEditCommand::from_applied(before_doc, document, reach, before, after);
+        if let Some(command) = command {
+            state.command_executor.record_applied(Box::new(command));
+        }
     }
 
     async fn begin_hf_editing_async(
@@ -4782,7 +5463,7 @@ impl OffscreenDocumentView {
             .renderer
             .borrow()
             .section_index_for_zero_based_page(page_index);
-        let (before_doc, before_cursor, mut updated_doc, created_part) = {
+        let (before_doc, before_place, mut updated_doc, created_part) = {
             let state = self.state.borrow();
             let mut before_doc = state
                 .word_doc
@@ -4794,7 +5475,7 @@ impl OffscreenDocumentView {
                 .is_none();
             (
                 before_doc.clone(),
-                state.hf_edit_cursor,
+                state.edit_place(),
                 before_doc,
                 created_part,
             )
@@ -4804,7 +5485,7 @@ impl OffscreenDocumentView {
             .map_err(|error| JsValue::from_str(&error))?;
         {
             let mut state = self.state.borrow_mut();
-            state.word_doc = Some(updated_doc.clone());
+            state.word_doc = Some(updated_doc);
             state.enter_hf_editing_mode(mode);
             state.hf_variant = variant;
             state.selection = None;
@@ -4816,13 +5497,12 @@ impl OffscreenDocumentView {
         self.state.borrow_mut().hf_selection_anchor = None;
         self.renderer.borrow_mut().set_selection_range(None);
         if created_part {
-            self.push_hf_history(
+            self.record_hf_edit(
                 before_doc,
-                updated_doc,
-                before_cursor,
+                EditReach::Parts,
+                before_place,
                 Some(cursor),
-                mode,
-                variant,
+                None,
             );
         }
         self.prepare_hf_edit_rerender(mode, page_index);
@@ -4845,21 +5525,21 @@ impl OffscreenDocumentView {
             .renderer
             .borrow()
             .section_index_for_zero_based_page(page_index);
-        let (before_doc, before_cursor, mut updated_doc) = {
+        let (before_doc, before_place, mut updated_doc) = {
             let state = self.state.borrow();
             let mut before_doc = state
                 .word_doc
                 .clone()
                 .ok_or_else(|| JsValue::from_str("document is not loaded"))?;
             before_doc.hf_edit_section = Some(edit_section);
-            (before_doc.clone(), state.hf_edit_cursor, before_doc)
+            (before_doc.clone(), state.edit_place(), before_doc)
         };
         updated_doc
             .set_hf_page_number(hf_role, hf_variant, hf_alignment)
             .map_err(|error| JsValue::from_str(&error))?;
         {
             let mut state = self.state.borrow_mut();
-            state.word_doc = Some(updated_doc.clone());
+            state.word_doc = Some(updated_doc);
             state.enter_hf_editing_mode(mode);
             state.hf_variant = variant;
             state.selection = None;
@@ -4870,16 +5550,49 @@ impl OffscreenDocumentView {
         self.state.borrow_mut().hf_edit_cursor = Some(cursor);
         self.state.borrow_mut().hf_selection_anchor = None;
         self.renderer.borrow_mut().set_selection_range(None);
-        self.push_hf_history(
+        self.record_hf_edit(
             before_doc,
-            updated_doc,
-            before_cursor,
+            EditReach::Parts,
+            before_place,
             Some(cursor),
-            mode,
-            variant,
+            None,
         );
         self.prepare_hf_edit_rerender(mode, page_index);
         self.finish_hf_edit_result_async(mode).await
+    }
+
+    /// Runs a command on the document's settings from the body or from the
+    /// header or footer being edited, where undo then returns. Gives the
+    /// editing mode and the page to repaint.
+    fn execute_document_command(
+        &self,
+        command: Box<dyn Command>,
+    ) -> Result<(EditingMode, usize), JsValue> {
+        let selection = self.renderer.borrow().selection_range();
+        let _document_cache = self.drop_renderer_document_cache();
+        let mut state = self.state.borrow_mut();
+        let command = match state.edit_place() {
+            EditPlace::Body => {
+                state.selection = selection;
+                state.caret_goal_x = None;
+                command
+            }
+            EditPlace::HeaderFooter(place) => {
+                Box::new(FromHeaderFooterCommand::new(command, place)) as Box<dyn Command>
+            }
+        };
+        let mut document = state
+            .word_doc
+            .take()
+            .ok_or_else(|| JsValue::from_str("document is not loaded"))?;
+        let mut executor = std::mem::take(&mut state.command_executor);
+        let mut context = CommandContext::new(&mut document, &mut state.selection);
+        let result = executor.execute(command, &mut context);
+        state.command_executor = executor;
+        state.word_doc = Some(document);
+        result.map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let page_index = state.hf_edit_cursor.map_or(0, |cursor| cursor.page_index);
+        Ok((state.editing_mode, page_index))
     }
 
     async fn set_page_number_format_async(
@@ -4891,45 +5604,11 @@ impl OffscreenDocumentView {
         // caret (or the footer being edited) belongs to, so front matter can
         // number in roman numerals while the body restarts at 1.
         let section = self.ribbon_target_section();
-        let (mode, variant, cursor, before_doc) = {
-            let state = self.state.borrow();
-            (
-                state.editing_mode,
-                state.hf_variant,
-                state.hf_edit_cursor,
-                state
-                    .word_doc
-                    .clone()
-                    .ok_or_else(|| JsValue::from_str("document is not loaded"))?,
-            )
-        };
-        let page_index = cursor.map(|cursor| cursor.page_index).unwrap_or(0);
-        if mode == EditingMode::Body {
-            let mut state = self.state.borrow_mut();
-            let mut document = state.word_doc.take().unwrap();
-            let mut executor = std::mem::take(&mut state.command_executor);
-            let mut context = CommandContext::new(&mut document, &mut state.selection);
-            let result = executor.execute(
-                Box::new(
-                    crate::commands::set_page_number_format::SetPageNumberFormatCommand::new(
-                        format, start, section,
-                    ),
-                ),
-                &mut context,
-            );
-            state.command_executor = executor;
-            state.word_doc = Some(document);
-            result.map_err(|error| JsValue::from_str(&error.to_string()))?;
-        } else {
-            let mut updated_doc = before_doc.clone();
-            let changed = updated_doc
-                .set_page_number_format(&format, start, section)
-                .map_err(|error| JsValue::from_str(&error))?;
-            self.state.borrow_mut().word_doc = Some(updated_doc.clone());
-            if changed {
-                self.push_hf_history(before_doc, updated_doc, cursor, cursor, mode, variant);
-            }
-        }
+        let (mode, page_index) = self.execute_document_command(Box::new(
+            crate::commands::set_page_number_format::SetPageNumberFormatCommand::new(
+                format, start, section,
+            ),
+        ))?;
         self.finish_hf_package_result_async(mode, page_index).await
     }
 
@@ -4942,76 +5621,19 @@ impl OffscreenDocumentView {
         section: Option<usize>,
     ) -> Result<JsValue, JsValue> {
         let section = section.or_else(|| self.ribbon_target_section());
-        let (mode, variant, cursor, before_doc) = {
-            let state = self.state.borrow();
-            (
-                state.editing_mode,
-                state.hf_variant,
-                state.hf_edit_cursor,
-                state
-                    .word_doc
-                    .clone()
-                    .ok_or_else(|| JsValue::from_str("document is not loaded"))?,
-            )
-        };
-        let page_index = cursor.map(|cursor| cursor.page_index).unwrap_or(0);
+        let (mode, page_index) = self.execute_document_command(Box::new(
+            crate::commands::set_note_numbering::SetNoteNumberingCommand::new(
+                is_footnote,
+                format,
+                start,
+                restart,
+                section,
+            ),
+        ))?;
         if mode == EditingMode::Body {
-            let selection = self.renderer.borrow().selection_range();
-            let mut state = self.state.borrow_mut();
-            state.selection = selection;
-            state.caret_goal_x = None;
-            let mut document = state.word_doc.take().unwrap();
-            let mut executor = std::mem::take(&mut state.command_executor);
-            let mut context = CommandContext::new(&mut document, &mut state.selection);
-            let result = executor.execute(
-                Box::new(
-                    crate::commands::set_note_numbering::SetNoteNumberingCommand::new(
-                        is_footnote,
-                        format,
-                        start,
-                        restart,
-                        section,
-                    ),
-                ),
-                &mut context,
-            );
-            state.command_executor = executor;
-            state.word_doc = Some(document);
-            result.map_err(|error| JsValue::from_str(&error.to_string()))?;
-        } else {
-            let mut updated_doc = before_doc.clone();
-            let changed = updated_doc
-                .set_note_numbering(is_footnote, &format, start, &restart, section)
-                .map_err(|error| JsValue::from_str(&error))?;
-            self.state.borrow_mut().word_doc = Some(updated_doc.clone());
-            if changed {
-                self.push_hf_history(before_doc, updated_doc, cursor, cursor, mode, variant);
-            }
+            return self.finish_body_package_result_async(page_index).await;
         }
-        let result = self
-            .finish_hf_package_result_async(mode, page_index)
-            .await?;
-        if mode == EditingMode::Body {
-            let (selection, preview_mode) = {
-                let state = self.state.borrow();
-                (state.selection, state.preview_mode)
-            };
-            let mut renderer = self.renderer.borrow_mut();
-            renderer.set_selection_range(selection);
-            let caret = if preview_mode {
-                JsValue::NULL
-            } else {
-                renderer
-                    .caret_metrics()
-                    .and_then(|metrics| to_value(&metrics).ok())
-                    .unwrap_or(JsValue::NULL)
-            };
-            let result = result.dyn_into::<Object>()?;
-            Reflect::set(&result, &JsValue::from_str("caret"), &caret)?;
-            Self::write_selection_rects(&result, &renderer, selection)?;
-            return Ok(result.into());
-        }
-        Ok(result)
+        self.finish_hf_package_result_async(mode, page_index).await
     }
 
     async fn set_endnote_position_async(
@@ -5020,72 +5642,44 @@ impl OffscreenDocumentView {
         section: Option<usize>,
     ) -> Result<JsValue, JsValue> {
         let section = section.or_else(|| self.ribbon_target_section());
-        let (mode, variant, cursor, before_doc) = {
-            let state = self.state.borrow();
-            (
-                state.editing_mode,
-                state.hf_variant,
-                state.hf_edit_cursor,
-                state
-                    .word_doc
-                    .clone()
-                    .ok_or_else(|| JsValue::from_str("document is not loaded"))?,
-            )
-        };
-        let page_index = cursor.map(|cursor| cursor.page_index).unwrap_or(0);
+        let (mode, page_index) = self.execute_document_command(Box::new(
+            crate::commands::set_endnote_position::SetEndnotePositionCommand::new(
+                position, section,
+            ),
+        ))?;
         if mode == EditingMode::Body {
-            let selection = self.renderer.borrow().selection_range();
-            let mut state = self.state.borrow_mut();
-            state.selection = selection;
-            state.caret_goal_x = None;
-            let mut document = state.word_doc.take().unwrap();
-            let mut executor = std::mem::take(&mut state.command_executor);
-            let mut context = CommandContext::new(&mut document, &mut state.selection);
-            let result = executor.execute(
-                Box::new(
-                    crate::commands::set_endnote_position::SetEndnotePositionCommand::new(
-                        position, section,
-                    ),
-                ),
-                &mut context,
-            );
-            state.command_executor = executor;
-            state.word_doc = Some(document);
-            result.map_err(|error| JsValue::from_str(&error.to_string()))?;
-        } else {
-            let mut updated_doc = before_doc.clone();
-            let changed = updated_doc
-                .set_endnote_position(position, section)
-                .map_err(|error| JsValue::from_str(&error))?;
-            self.state.borrow_mut().word_doc = Some(updated_doc.clone());
-            if changed {
-                self.push_hf_history(before_doc, updated_doc, cursor, cursor, mode, variant);
-            }
+            return self.finish_body_package_result_async(page_index).await;
         }
+        self.finish_hf_package_result_async(mode, page_index).await
+    }
+
+    /// [`Self::finish_hf_package_result_async`] in the body, with its caret
+    /// and selection.
+    async fn finish_body_package_result_async(
+        &self,
+        page_index: usize,
+    ) -> Result<JsValue, JsValue> {
         let result = self
-            .finish_hf_package_result_async(mode, page_index)
+            .finish_hf_package_result_async(EditingMode::Body, page_index)
             .await?;
-        if mode == EditingMode::Body {
-            let (selection, preview_mode) = {
-                let state = self.state.borrow();
-                (state.selection, state.preview_mode)
-            };
-            let mut renderer = self.renderer.borrow_mut();
-            renderer.set_selection_range(selection);
-            let caret = if preview_mode {
-                JsValue::NULL
-            } else {
-                renderer
-                    .caret_metrics()
-                    .and_then(|metrics| to_value(&metrics).ok())
-                    .unwrap_or(JsValue::NULL)
-            };
-            let result = result.dyn_into::<Object>()?;
-            Reflect::set(&result, &JsValue::from_str("caret"), &caret)?;
-            Self::write_selection_rects(&result, &renderer, selection)?;
-            return Ok(result.into());
-        }
-        Ok(result)
+        let (selection, preview_mode) = {
+            let state = self.state.borrow();
+            (state.selection, state.preview_mode)
+        };
+        let mut renderer = self.renderer.borrow_mut();
+        renderer.set_selection_range(selection);
+        let caret = if preview_mode {
+            JsValue::NULL
+        } else {
+            renderer
+                .caret_metrics()
+                .and_then(|metrics| to_value(&metrics).ok())
+                .unwrap_or(JsValue::NULL)
+        };
+        let result = result.dyn_into::<Object>()?;
+        Reflect::set(&result, &JsValue::from_str("caret"), &caret)?;
+        Self::write_selection_rects(&result, &renderer, selection)?;
+        Ok(result.into())
     }
 
     async fn finish_hf_package_result_async(
@@ -5118,7 +5712,7 @@ impl OffscreenDocumentView {
     }
 
     async fn remove_page_numbers_async(&self) -> Result<JsValue, JsValue> {
-        let (before_doc, before_cursor, mode, variant, page_index, mut updated_doc) = {
+        let (before_doc, before_place, mode, page_index, mut updated_doc) = {
             let state = self.state.borrow();
             let before_doc = state
                 .word_doc
@@ -5126,9 +5720,8 @@ impl OffscreenDocumentView {
                 .ok_or_else(|| JsValue::from_str("document is not loaded"))?;
             (
                 before_doc.clone(),
-                state.hf_edit_cursor,
+                state.edit_place(),
                 state.editing_mode,
-                state.hf_variant,
                 state
                     .hf_edit_cursor
                     .map(|cursor| cursor.page_index)
@@ -5144,94 +5737,96 @@ impl OffscreenDocumentView {
         }
         {
             let mut state = self.state.borrow_mut();
-            state.word_doc = Some(updated_doc.clone());
+            state.word_doc = Some(updated_doc);
             if let Some(cursor) = state.hf_edit_cursor.as_mut() {
                 cursor.offset = 0;
             }
         }
         let after_cursor = self.state.borrow().hf_edit_cursor;
-        self.push_hf_history(
+        self.record_hf_edit(
             before_doc,
-            updated_doc,
-            before_cursor,
+            EditReach::Parts,
+            before_place,
             after_cursor,
-            mode,
-            variant,
+            None,
         );
         self.finish_hf_package_result_async(mode, page_index).await
     }
 
+    /// Undoes or redoes the newest edit when it was made in a header or
+    /// footer, and leaves the user there. `None` for an edit of the body.
     async fn perform_hf_history_action_async(
         &self,
         action: HistoryAction,
     ) -> Result<Option<JsValue>, JsValue> {
-        let should_try_hf = {
+        let next = {
             let state = self.state.borrow();
-            let has_hf_history = match action {
-                HistoryAction::Undo => !state.hf_undo_stack.is_empty(),
-                HistoryAction::Redo => !state.hf_redo_stack.is_empty(),
-            };
-            let has_body_history = match action {
-                HistoryAction::Undo => state.command_executor.can_undo(),
-                HistoryAction::Redo => state.command_executor.can_redo(),
-            };
-            has_hf_history && (state.editing_mode != EditingMode::Body || !has_body_history)
-        };
-        if !should_try_hf {
-            return Ok(None);
-        }
-
-        let Some(mode) = ({
-            let mut state = self.state.borrow_mut();
-            let Some(entry) = (match action {
-                HistoryAction::Undo => state.hf_undo_stack.pop(),
-                HistoryAction::Redo => state.hf_redo_stack.pop(),
-            }) else {
-                return Ok(None);
-            };
-            let (word_doc, cursor, selection_anchor) = match action {
-                HistoryAction::Undo => (
-                    entry.before_doc.clone(),
-                    entry.before_cursor,
-                    entry.before_selection_anchor,
-                ),
-                HistoryAction::Redo => (
-                    entry.after_doc.clone(),
-                    entry.after_cursor,
-                    entry.after_selection_anchor,
-                ),
-            };
-            state.word_doc = Some(word_doc);
-            state.hf_edit_cursor = cursor;
-            state.hf_selection_anchor = selection_anchor;
-            state.enter_hf_editing_mode(entry.mode);
-            state.hf_variant = entry.variant;
-            state.selection = None;
-            state.object_selection = None;
-            state.caret_goal_x = None;
-            state.paged_images.clear();
-            let mode = entry.mode;
+            let executor = &state.command_executor;
             match action {
-                HistoryAction::Undo => state.hf_redo_stack.push(entry),
-                HistoryAction::Redo => state.hf_undo_stack.push(entry),
+                HistoryAction::Undo => executor.next_undo_place(),
+                HistoryAction::Redo => executor.next_redo_place(),
             }
-            Some(mode)
-        }) else {
+        };
+        let Some(place) = next else {
             return Ok(None);
         };
-
-        let anchor_page_index = {
-            let mut renderer = self.renderer.borrow_mut();
-            renderer.set_selection_range(None);
-            renderer.clear_object_transform_preview();
-            self.state
-                .borrow()
-                .hf_edit_cursor
-                .map(|cursor| cursor.page_index)
-                .unwrap_or(0)
+        let document_cache = self.drop_renderer_document_cache();
+        let (footprint, leaves_story) = {
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
+            let document = state
+                .word_doc
+                .as_mut()
+                .ok_or_else(|| JsValue::from_str("No document loaded"))?;
+            let mut context = CommandContext::new(document, &mut state.selection);
+            let footprint = match action {
+                HistoryAction::Undo => state.command_executor.undo_with_footprint(&mut context),
+                HistoryAction::Redo => state.command_executor.redo_with_footprint(&mut context),
+            }
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            state.paged_images.clear();
+            let leaves_story = place == EditPlace::Body && state.editing_mode != EditingMode::Body;
+            match place {
+                EditPlace::Body if leaves_story => {
+                    state.exit_hf_editing_mode();
+                }
+                EditPlace::Body => {}
+                EditPlace::HeaderFooter(place) => {
+                    state.enter_place(place);
+                }
+            }
+            (footprint, leaves_story)
         };
-        self.prepare_hf_edit_rerender(mode, anchor_page_index);
-        self.finish_hf_edit_result_async(mode).await.map(Some)
+        drop(document_cache);
+        let (mode, page_index, selection) = {
+            let state = self.state.borrow();
+            let page_index = state.hf_edit_cursor.map_or(0, |cursor| cursor.page_index);
+            (state.editing_mode, page_index, state.selection)
+        };
+        {
+            let mut renderer = self.renderer.borrow_mut();
+            renderer.set_selection_range(selection);
+            renderer.clear_object_transform_preview();
+            if footprint != Some(HistoryRenderFootprint::HeaderFooterStory) {
+                renderer.invalidate_layout_from(0);
+                renderer.clear_paragraph_render_cache();
+            }
+        }
+        if mode != EditingMode::Body {
+            if self.state.borrow().hf_edit_cursor.is_some() {
+                // The step may change which header the page shows.
+                let variant = self.variant_for_page_index(page_index, mode == EditingMode::Header);
+                self.state.borrow_mut().hf_variant = variant;
+            }
+            self.prepare_hf_edit_rerender(mode, page_index);
+            return self.finish_hf_edit_result_async(mode).await.map(Some);
+        }
+        if leaves_story {
+            self.renderer.borrow_mut().set_editing_mode(mode);
+        }
+        self.finish_body_package_result_async(page_index)
+            .await
+            .map(Some)
     }
 
     /// Replace the selection and apply an insertion as one history/paint update.
@@ -5264,19 +5859,15 @@ impl OffscreenDocumentView {
                 return other;
             }
         };
-        let after_doc = self.state.borrow().word_doc.clone();
-        if let Some(after_doc) = after_doc {
-            self.push_hf_history_entry(HfHistoryEntry {
-                before_doc,
-                after_doc,
-                before_cursor: Some(before_cursor),
-                after_cursor: Some(cursor),
-                before_selection_anchor,
-                after_selection_anchor: None,
-                mode,
-                variant,
-            });
-        }
+        self.push_hf_history_entry(HfHistoryEntry {
+            before_doc,
+            before_cursor: Some(before_cursor),
+            after_cursor: Some(cursor),
+            before_selection_anchor,
+            after_selection_anchor: None,
+            mode,
+            variant,
+        });
         self.prepare_hf_edit_rerender(mode, cursor.page_index);
         Ok(Some(cursor))
     }
@@ -5287,13 +5878,14 @@ impl OffscreenDocumentView {
         expected: Vec<u8>,
         part_path: String,
         caret: TextPosition,
+        after_paste: bool,
     ) -> Result<JsValue, JsValue> {
         let (mode, variant, before_cursor, before_anchor, target, options) = {
             let state = self.state.borrow();
             let target = Self::hf_package_target(&state)
                 .filter(|target| target.part_path == part_path)
                 .ok_or_else(|| JsValue::from_str("The story paste destination is unavailable"))?;
-            if state.preview_mode || state.options.record_changes() {
+            if state.preview_mode || state.is_recording() {
                 return Err(JsValue::from_str(
                     "Package edits require an editable untracked story",
                 ));
@@ -5310,15 +5902,18 @@ impl OffscreenDocumentView {
         let replacement = WordDocument::load(&bytes, &options)
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let snapshot = replacement
-            .into_replacement_snapshot()
-            .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
-        let (before_doc, after_doc, after_cursor) = {
+        let snapshot = {
+            let state = self.state.borrow();
+            let current = (state.word_doc.as_ref())
+                .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
+            (replacement.snapshot_to_replace(current)).map_err(|error| JsValue::from_str(&error))?
+        };
+        let (before_doc, before_place, after_cursor) = {
             let mut state = self.state.borrow_mut();
             // Loading images yields to other messages. Recheck both the story
             // destination and the entire source before changing document/history.
             if state.preview_mode
-                || state.options.record_changes()
+                || state.is_recording()
                 || state.editing_mode != mode
                 || state.hf_variant != variant
                 || state.hf_edit_cursor != before_cursor
@@ -5333,8 +5928,9 @@ impl OffscreenDocumentView {
                 .word_doc
                 .as_ref()
                 .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
+            let heights = self.renderer.borrow().resolved_text_box_heights_for_docx();
             if before_doc
-                .export_docx()
+                .export_docx_with_layout(&[], &heights)
                 .map_err(|error| JsValue::from_str(&error.to_string()))?
                 != expected
             {
@@ -5361,31 +5957,39 @@ impl OffscreenDocumentView {
                 .ok_or_else(|| {
                     JsValue::from_str("The pasted caret is not an ordinary story paragraph")
                 })?;
-            let after_cursor = Self::hf_cursor_at_paragraph_offset(
-                &after_doc,
-                mode,
-                variant,
-                before_cursor.unwrap(),
-                caret,
-            )
-            .ok_or_else(|| JsValue::from_str("The pasted caret cannot address a story segment"))?;
-            state.word_doc = Some(after_doc.clone());
+            // Where pasted content ends is never a reason to refuse it: when the
+            // line does not have the offset, the caret goes to the last one
+            // before it.
+            let nearest = if after_paste { 0 } else { caret.offset };
+            let after_cursor = (nearest..=caret.offset)
+                .rev()
+                .find_map(|offset| {
+                    Self::hf_cursor_at_paragraph_offset(
+                        &after_doc,
+                        mode,
+                        variant,
+                        before_cursor.unwrap(),
+                        TextPosition { offset, ..caret },
+                    )
+                })
+                .ok_or_else(|| {
+                    JsValue::from_str("The pasted caret cannot address a story segment")
+                })?;
+            let before_place = state.edit_place();
+            state.word_doc = Some(after_doc);
             state.hf_edit_cursor = Some(after_cursor);
             state.hf_selection_anchor = None;
             state.selection = None;
             state.object_selection = None;
-            (before_doc, after_doc, after_cursor)
+            (before_doc, before_place, after_cursor)
         };
-        self.push_hf_history_entry(HfHistoryEntry {
+        self.record_hf_edit(
             before_doc,
-            after_doc,
-            before_cursor,
-            after_cursor: Some(after_cursor),
-            before_selection_anchor: before_anchor,
-            after_selection_anchor: None,
-            mode,
-            variant,
-        });
+            EditReach::Package,
+            before_place,
+            Some(after_cursor),
+            None,
+        );
         // Package imports can change shared styles and numbering used by body pages.
         self.renderer.borrow_mut().invalidate_layout_from(0);
         self.renderer.borrow_mut().clear_paragraph_render_cache();
@@ -5447,6 +6051,11 @@ impl OffscreenDocumentView {
         text: &str,
         mode: EditingMode,
     ) -> Result<Option<HfEditCursor>, JsValue> {
+        if let Some((_, cursor)) =
+            self.edit_hf_at_caret_with_revisions(mode, StoryTextEdit::Replace(text))?
+        {
+            return Ok(Some(cursor));
+        }
         let (cursor, variant) = {
             let state = self.state.borrow();
             match state.hf_edit_cursor {
@@ -5628,6 +6237,11 @@ impl OffscreenDocumentView {
         mode: EditingMode,
     ) -> Result<Option<HfEditCursor>, JsValue> {
         let break_count = count.max(1);
+        if let Some((_, cursor)) =
+            self.edit_hf_at_caret_with_revisions(mode, StoryTextEdit::Break(break_count))?
+        {
+            return Ok(Some(cursor));
+        }
         let (cursor, variant) = {
             let state = self.state.borrow();
             match state.hf_edit_cursor {
@@ -5891,22 +6505,15 @@ impl OffscreenDocumentView {
                 Ok(JsValue::NULL)
             };
         };
-        let after_doc = {
+        let changed = {
             let mut state = self.state.borrow_mut();
             let doc = state.word_doc.as_mut().unwrap();
-            if doc
-                .adjust_hf_list_level(role, hf_variant, start, end, backward)
+            doc.adjust_hf_list_level(role, hf_variant, start, end, backward)
                 .map_err(|error| JsValue::from_str(&error))?
-            {
-                Some(doc.clone())
-            } else {
-                None
-            }
         };
-        if let Some(after_doc) = after_doc {
+        if changed {
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor: Some(cursor),
                 before_selection_anchor: anchor,
@@ -5942,14 +6549,10 @@ impl OffscreenDocumentView {
                 )
             };
             if self.delete_hf_selection(mode)? {
-                let (after_doc, after_cursor) = {
-                    let state = self.state.borrow();
-                    (state.word_doc.clone(), state.hf_edit_cursor)
-                };
-                if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
+                let after_cursor = self.state.borrow().hf_edit_cursor;
+                if let Some(before_doc) = before_doc {
                     self.push_hf_history_entry(HfHistoryEntry {
                         before_doc,
-                        after_doc,
                         before_cursor,
                         after_cursor,
                         before_selection_anchor,
@@ -5981,6 +6584,39 @@ impl OffscreenDocumentView {
                 None => return Ok(JsValue::NULL),
             }
         };
+        let cursor = HfEditCursor {
+            offset: self
+                .renderer
+                .borrow()
+                .hf_story_delete_origin(
+                    cursor.page_index,
+                    mode == EditingMode::Header,
+                    TextPosition::new(cursor.line_index, cursor.offset),
+                    backward,
+                    &self
+                        .hf_segment_text(mode, variant, &cursor)
+                        .unwrap_or_default(),
+                )
+                .offset,
+            ..cursor
+        };
+        // Before the story's own layout is there, which knows this too.
+        let hidden = self.hf_hidden_ranges(mode, variant, cursor.line_index, cursor.segment);
+        let beside = hidden.into_iter().find(|range| {
+            if backward {
+                range.start < cursor.offset && cursor.offset <= range.end
+            } else {
+                range.contains(&cursor.offset)
+            }
+        });
+        let cursor = HfEditCursor {
+            offset: match beside {
+                Some(range) if backward => range.start,
+                Some(range) => range.end,
+                None => cursor.offset,
+            },
+            ..cursor
+        };
         let adjacent_edit = {
             let mut state = self.state.borrow_mut();
             let before_anchor = state.hf_selection_anchor;
@@ -5988,12 +6624,12 @@ impl OffscreenDocumentView {
                 let before = document.clone();
                 Self::delete_hf_adjacent_field(document, mode, variant, cursor, backward)
                     .map_err(|error| JsValue::from_str(&error))?
-                    .map(|after| (before, document.clone(), after, before_anchor))
+                    .map(|after| (before, after, before_anchor))
             } else {
                 None
             }
         };
-        if let Some((before_doc, after_doc, after, before_selection_anchor)) = adjacent_edit {
+        if let Some((before_doc, after, before_selection_anchor)) = adjacent_edit {
             {
                 let mut state = self.state.borrow_mut();
                 state.hf_edit_cursor = Some(after);
@@ -6001,7 +6637,6 @@ impl OffscreenDocumentView {
             }
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor: Some(after),
                 before_selection_anchor,
@@ -6041,15 +6676,10 @@ impl OffscreenDocumentView {
                     .map_err(|error| JsValue::from_str(&error))?
                     .unwrap_or(false);
                 if changed {
-                    let after_doc = {
-                        let mut state = self.state.borrow_mut();
-                        state.hf_selection_anchor = None;
-                        state.word_doc.clone()
-                    };
-                    if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
+                    self.state.borrow_mut().hf_selection_anchor = None;
+                    if let Some(before_doc) = before_doc {
                         self.push_hf_history_entry(HfHistoryEntry {
                             before_doc,
-                            after_doc,
                             before_cursor: Some(cursor),
                             after_cursor: Some(cursor),
                             before_selection_anchor: before_anchor,
@@ -6063,13 +6693,24 @@ impl OffscreenDocumentView {
                 }
             }
         }
+        let direction = if backward {
+            DeleteDirection::Backward
+        } else {
+            DeleteDirection::Forward
+        };
+        if let Some((before_doc, after)) =
+            self.edit_hf_at_with_revisions(mode, cursor, StoryTextEdit::Delete(direction))?
+        {
+            self.push_hf_history(before_doc, Some(cursor), Some(after), mode, variant);
+            return self.finish_hf_delete_result(mode);
+        }
         let merge_target = self.state.borrow().word_doc.as_ref().and_then(|word_doc| {
             Self::hf_paragraph_merge_target(word_doc, mode, variant, cursor, backward)
         });
         if let Some((merge_index, merged_cursor)) = merge_target {
             let before_doc = self.state.borrow().word_doc.clone();
             let before_cursor = Some(cursor);
-            let (after_doc, after_cursor) = {
+            let after_cursor = {
                 let mut state_mut = self.state.borrow_mut();
                 let Some(word_doc) = state_mut.word_doc.as_mut() else {
                     return Ok(JsValue::NULL);
@@ -6084,17 +6725,10 @@ impl OffscreenDocumentView {
                 .map_err(|err| JsValue::from_str(&err))?;
                 state_mut.hf_edit_cursor = Some(merged_cursor);
                 state_mut.hf_selection_anchor = None;
-                (state_mut.word_doc.clone(), state_mut.hf_edit_cursor)
+                state_mut.hf_edit_cursor
             };
-            if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
-                self.push_hf_history(
-                    before_doc,
-                    after_doc,
-                    before_cursor,
-                    after_cursor,
-                    mode,
-                    variant,
-                );
+            if let Some(before_doc) = before_doc {
+                self.push_hf_history(before_doc, before_cursor, after_cursor, mode, variant);
             }
             return self.finish_hf_delete_result(mode);
         }
@@ -6137,7 +6771,7 @@ impl OffscreenDocumentView {
 
         let before_doc = self.state.borrow().word_doc.clone();
         let before_cursor = Some(cursor);
-        let (after_doc, after_cursor) = {
+        let after_cursor = {
             let mut state_mut = self.state.borrow_mut();
             if let Some(word_doc) = state_mut.word_doc.as_mut() {
                 let result = Self::edit_hf_line_range(
@@ -6161,17 +6795,10 @@ impl OffscreenDocumentView {
                 offset: new_offset,
             });
             state_mut.hf_selection_anchor = None;
-            (state_mut.word_doc.clone(), state_mut.hf_edit_cursor)
+            state_mut.hf_edit_cursor
         };
-        if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
-            self.push_hf_history(
-                before_doc,
-                after_doc,
-                before_cursor,
-                after_cursor,
-                mode,
-                variant,
-            );
+        if let Some(before_doc) = before_doc {
+            self.push_hf_history(before_doc, before_cursor, after_cursor, mode, variant);
         }
 
         self.finish_hf_delete_result(mode)
@@ -6333,7 +6960,7 @@ impl OffscreenDocumentView {
         {
             return Ok(JsValue::NULL);
         }
-        let after_doc = {
+        {
             let mut state_mut = self.state.borrow_mut();
             let Some(word_doc) = state_mut.word_doc.as_mut() else {
                 return Ok(JsValue::NULL);
@@ -6393,12 +7020,10 @@ impl OffscreenDocumentView {
                         .map_err(|error| JsValue::from_str(&error))?;
                 }
             }
-            state_mut.word_doc.clone()
-        };
-        if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
+        }
+        if let Some(before_doc) = before_doc {
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor: Some(cursor),
                 before_selection_anchor: selection_anchor,
@@ -6448,7 +7073,7 @@ impl OffscreenDocumentView {
         let Some(selection) = selection else {
             return Ok(JsValue::NULL);
         };
-        let (after_doc, after_cursor, after_anchor) = {
+        let (after_cursor, after_anchor) = {
             let mut state = self.state.borrow_mut();
             let Some(word_doc) = state.word_doc.as_mut() else {
                 return Ok(JsValue::NULL);
@@ -6462,16 +7087,11 @@ impl OffscreenDocumentView {
             };
             state.hf_edit_cursor = Some(after_cursor);
             state.hf_selection_anchor = Some(after_anchor);
-            (
-                state.word_doc.clone(),
-                state.hf_edit_cursor,
-                state.hf_selection_anchor,
-            )
+            (state.hf_edit_cursor, state.hf_selection_anchor)
         };
-        if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
+        if let Some(before_doc) = before_doc {
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor,
                 before_selection_anchor: Some(anchor),
@@ -6651,7 +7271,7 @@ impl OffscreenDocumentView {
             let state = self.state.borrow();
             (state.word_doc.clone(), state.hf_selection_anchor)
         };
-        let (after_doc, after_cursor, after_selection_anchor) = {
+        let (after_cursor, after_selection_anchor) = {
             let mut state = self.state.borrow_mut();
             let Some(doc) = state.word_doc.as_mut() else {
                 return Ok(JsValue::NULL);
@@ -6670,12 +7290,11 @@ impl OffscreenDocumentView {
             };
             state.hf_edit_cursor = Some(after_cursor);
             state.hf_selection_anchor = after_anchor;
-            (state.word_doc.clone(), Some(after_cursor), after_anchor)
+            (Some(after_cursor), after_anchor)
         };
-        if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
+        if let Some(before_doc) = before_doc {
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor,
                 before_selection_anchor,
@@ -6741,7 +7360,7 @@ impl OffscreenDocumentView {
             jade_docx_headless_api::HeadlessFontSizeStep::Ladder => FontSizeStep::Ladder,
             jade_docx_headless_api::HeadlessFontSizeStep::Point => FontSizeStep::Point,
         };
-        let after_doc = {
+        {
             let mut state = self.state.borrow_mut();
             let Some(doc) = state.word_doc.as_mut() else {
                 return Ok(JsValue::NULL);
@@ -6776,12 +7395,10 @@ impl OffscreenDocumentView {
             if !applied {
                 return Ok(JsValue::NULL);
             }
-            state.word_doc.clone()
-        };
-        if let (Some(before_doc), Some(after_doc)) = (before_doc, after_doc) {
+        }
+        if let Some(before_doc) = before_doc {
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor: Some(cursor),
                 before_selection_anchor: anchor,
@@ -6847,6 +7464,7 @@ impl OffscreenDocumentView {
                     renderer_mut.set_editing_mode(zone);
                 }
                 self.rerender_document()?;
+                self.place_hf_caret_at_point(x, y, zone, variant);
                 let result = Object::new();
                 Reflect::set(
                     &result,
@@ -6942,21 +7560,23 @@ impl OffscreenDocumentView {
                 let manager = renderer.selection_manager();
                 let start = manager.move_paragraph_start(range.focus);
                 let end = manager.move_paragraph_end(range.focus);
-                (start.paragraph, start.offset, end.offset)
+                (start, end)
             })
         };
-        if let Some((paragraph, start, end)) = paragraph {
+        if let Some((start, end)) = paragraph {
             let end = {
                 let state = self.state.borrow();
-                state
-                    .word_doc
-                    .as_ref()
-                    .map_or(TextPosition::new(paragraph, end), |word_doc| {
-                        paragraph_selection_end(word_doc, paragraph, end)
-                    })
+                state.word_doc.as_ref().map_or(end, |word_doc| {
+                    paragraph_selection_end(word_doc, end.paragraph, end.offset)
+                })
             };
-            self.set_selection_range_surface_async(paragraph, start, end.paragraph, end.offset)
-                .await?;
+            self.set_selection_range_surface_async(
+                start.paragraph,
+                start.offset,
+                end.paragraph,
+                end.offset,
+            )
+            .await?;
         }
         Ok(JsValue::undefined())
     }
@@ -7016,7 +7636,8 @@ impl OffscreenDocumentView {
             HfSegment::Center => line.center.as_deref().unwrap_or(""),
             HfSegment::Right => line.right.as_deref().unwrap_or(""),
         };
-        let before_cursor = &text[..cursor.offset.min(text.len())];
+        // Another edit can have replaced the text the offset was counted in.
+        let before_cursor = &text[..text.floor_char_boundary(cursor.offset)];
 
         let text_before_width = renderer.measure_header_footer_display_text_width(before_cursor);
 
@@ -7102,6 +7723,7 @@ impl OffscreenDocumentView {
                         renderer_mut.set_editing_mode(zone);
                     }
                     self.rerender_document()?;
+                    self.place_hf_caret_at_point(x, y, zone, variant);
                     return Ok(());
                 }
             }
@@ -7140,9 +7762,9 @@ impl OffscreenDocumentView {
             if edit_selected_text_box {
                 let position = {
                     let mut renderer_mut = self.renderer.borrow_mut();
-                    let position = renderer_mut
-                        .hit_test_position(x, y)
-                        .map(|pos| renderer_mut.clamp_text_position(pos))
+                    let place = renderer_mut.caret_at_point(x, y);
+                    let position = place
+                        .map(|place| renderer_mut.clamp_text_position(place.position))
                         .and_then(|pos| {
                             let state_ref = self.state.borrow();
                             state_ref.word_doc.as_ref().and_then(|doc| {
@@ -7164,6 +7786,9 @@ impl OffscreenDocumentView {
                             renderer_mut.clamp_text_position(TextPosition::default())
                         });
                     renderer_mut.set_selection_range(Some(SelectionRange::collapsed(position)));
+                    if let Some(place) = place.filter(|place| place.position == position) {
+                        renderer_mut.set_caret_affinity(place.affinity);
+                    }
                     renderer_mut.clear_object_transform_preview();
                     position
                 };
@@ -7201,10 +7826,8 @@ impl OffscreenDocumentView {
 
         let (selection, anchor, anchor_cell, cell_mode) = {
             let mut renderer_mut = self.renderer.borrow_mut();
-            let position = renderer_mut
-                .hit_test_position(x, y)
-                .map(|pos| renderer_mut.clamp_text_position(pos))
-                .unwrap_or_else(|| renderer_mut.clamp_text_position(TextPosition::default()));
+            let place = renderer_mut.caret_at_point(x, y).unwrap_or_default();
+            let position = renderer_mut.clamp_text_position(place.position);
             let position = self.clamp_body_position_to_document(position);
             renderer_mut.clear_object_transform_preview();
 
@@ -7219,6 +7842,7 @@ impl OffscreenDocumentView {
                 let collapsed = SelectionRange::collapsed(position);
                 // Update selection state without full re-render - selection overlay handles display
                 renderer_mut.set_selection_range(Some(collapsed));
+                renderer_mut.set_caret_affinity(place.affinity);
 
                 // Resolve the cell under the pointer using geometry first and
                 // fall back to the anchor paragraph's cell (covers clicks on
@@ -7262,9 +7886,24 @@ impl OffscreenDocumentView {
                 return Ok(());
             }
             if let Some(cursor) = self.resolve_hf_cursor(x, y, mode, variant) {
+                // Without the text the view hides at the selection's edges.
+                let shown = self.renderer.borrow().hf_story_shown_range(
+                    cursor.page_index,
+                    mode == EditingMode::Header,
+                    SelectionRange::new(
+                        TextPosition::new(anchor.line_index, anchor.offset),
+                        TextPosition::new(cursor.line_index, cursor.offset),
+                    ),
+                );
                 let mut state_mut = self.state.borrow_mut();
-                state_mut.hf_edit_cursor = Some(cursor);
-                state_mut.hf_selection_anchor = Some(anchor);
+                state_mut.hf_edit_cursor = Some(HfEditCursor {
+                    offset: shown.focus.offset,
+                    ..cursor
+                });
+                state_mut.hf_selection_anchor = Some(HfEditCursor {
+                    offset: shown.anchor.offset,
+                    ..anchor
+                });
                 state_mut.caret_goal_x = None;
             }
             return Ok(());
@@ -7291,10 +7930,8 @@ impl OffscreenDocumentView {
 
         let range = {
             let mut renderer_mut = self.renderer.borrow_mut();
-            let focus = renderer_mut
-                .hit_test_position(x, y)
-                .map(|pos| renderer_mut.clamp_text_position(pos))
-                .unwrap_or_else(|| renderer_mut.clamp_text_position(TextPosition::default()));
+            let place = renderer_mut.caret_at_point(x, y).unwrap_or_default();
+            let focus = renderer_mut.clamp_text_position(place.position);
             let focus = self.clamp_body_position_to_document(focus);
 
             let mut range = SelectionRange::new(anchor, focus);
@@ -7345,7 +7982,10 @@ impl OffscreenDocumentView {
                 renderer_mut.set_selection_range(Some(range));
             }
 
-            range
+            renderer_mut.set_caret_affinity(place.affinity);
+
+            // As the renderer holds it: without hidden text at its edges.
+            renderer_mut.selection_range().unwrap_or(range)
         };
 
         {
@@ -8017,8 +8657,9 @@ impl OffscreenDocumentView {
 
     fn runtime_text_position(
         document: &WordDocument,
-        position: TextPosition,
+        place: CaretPlace,
     ) -> Option<RuntimeTextPosition> {
+        let position = place.position;
         let story = document.story_position_for_surface(position.paragraph)?;
         Some(RuntimeTextPosition {
             paragraph: story.index,
@@ -8026,7 +8667,43 @@ impl OffscreenDocumentView {
             story: story.story,
             anchor_paragraph: story.anchor_paragraph,
             note_id: story.note_id,
+            at_line_end: place.affinity == CaretAffinity::Upstream,
         })
+    }
+
+    /// Lays out enough pages to hold `paragraphs`.
+    ///
+    /// SelectionManager clamps against registered layout paragraphs. In lazy
+    /// mode a valid model paragraph after a section break may not be registered
+    /// yet; clamping it would silently redirect the next edit to an earlier
+    /// paragraph. A selection is installed after this.
+    async fn layout_through(&self, paragraphs: &[usize]) -> Result<(), JsValue> {
+        let limit_before = self.renderer.borrow().layout_page_limit();
+        loop {
+            let next_page = {
+                let renderer = self.renderer.borrow();
+                if renderer.last_layout_complete() {
+                    return Ok(());
+                }
+                if (paragraphs.iter()).all(|&paragraph| renderer.has_selection_paragraph(paragraph))
+                {
+                    break;
+                }
+                word_session::next_layout_limit(renderer.layout_page_limit())
+            };
+            self.extend_layout_for_selection(next_page).await?;
+        }
+        // The last step can end far past the paragraphs. An undo lays out
+        // through the limit, so it must not stay there.
+        let mut renderer = self.renderer.borrow_mut();
+        let reached = (paragraphs.iter())
+            .map(|&paragraph| renderer.cached_paragraph_end_page(paragraph))
+            .try_fold(1, |last, page| Some(page?.max(last)));
+        if let (Some(limit), Some(reached)) = (renderer.layout_page_limit(), reached) {
+            let needed = reached.max(limit_before.unwrap_or(reached));
+            renderer.set_layout_page_limit(Some(limit.min(needed)));
+        }
+        Ok(())
     }
 
     async fn set_selection_range_surface_async(
@@ -8036,32 +8713,22 @@ impl OffscreenDocumentView {
         focus_paragraph: usize,
         focus_offset: usize,
     ) -> Result<(), JsValue> {
-        // SelectionManager clamps against registered layout paragraphs. In lazy
-        // mode a valid model paragraph after a section break may not be registered
-        // yet; clamping it would silently redirect the next edit to an earlier
-        // paragraph. Extend through the target before installing the selection.
-        loop {
-            let next_page = {
-                let renderer = self.renderer.borrow();
-                if renderer.last_layout_complete()
-                    || (renderer.has_selection_paragraph(anchor_paragraph)
-                        && renderer.has_selection_paragraph(focus_paragraph))
-                {
-                    break;
-                }
-                renderer.layout_page_limit().unwrap_or(0).saturating_add(1)
-            };
-            self.extend_layout_for_selection(next_page).await?;
-        }
+        self.layout_through(&[anchor_paragraph, focus_paragraph])
+            .await?;
 
         let range = SelectionRange::new(
             TextPosition::new(anchor_paragraph, anchor_offset),
             TextPosition::new(focus_paragraph, focus_offset),
         );
+        let range = (self.state.borrow().word_doc.as_ref())
+            .map_or(range, |word_doc| word_doc.range_outside_units(range));
 
         let (changed, use_overlay, needs_rerender, selection_after) = {
             let mut renderer_mut = self.renderer.borrow_mut();
             renderer_mut.clear_cell_selection();
+            if self.state.borrow().selection != Some(range) {
+                self.state.borrow_mut().command_executor.end_typing();
+            }
             let changed = renderer_mut.set_selection_range(Some(range));
             let selection_after = renderer_mut.selection_range();
             let use_overlay = renderer_mut.use_selection_overlay();
@@ -8478,19 +9145,64 @@ impl OffscreenDocumentView {
         self.insert_text_with_autoformat_async(text, None).await
     }
 
+    /// Types `text` at the caret. What is typed in a row, with no caret move,
+    /// other edit or pause between, is one undo step, as in Word.
     async fn insert_text_with_autoformat_async(
         &self,
         text: String,
         autoformat: Option<(String, String)>,
     ) -> Result<JsValue, JsValue> {
+        let is_line = !text.contains(['\n', '\r']);
+        let from = self.typing_place();
+        let (revision, continues) = {
+            let state = self.state.borrow();
+            let executor = &state.command_executor;
+            (
+                executor.history_revision(),
+                is_line && executor.continues_typing(&from),
+            )
+        };
+        let (result, starts_list) = self.insert_text_as_one_step_async(text, autoformat).await?;
+        // Undo takes a list that typing started back to its marker as typed.
+        if is_line && !starts_list {
+            let end = self.typing_place();
+            self.state
+                .borrow_mut()
+                .command_executor
+                .record_typing(revision, continues, end);
+        }
+        Ok(result)
+    }
+
+    fn typing_place(&self) -> TypingRun {
+        let state = self.state.borrow();
+        let place = state.edit_place();
+        TypingRun {
+            place,
+            selection: match place {
+                EditPlace::Body => state
+                    .selection
+                    .or_else(|| self.renderer.borrow().selection_range()),
+                EditPlace::HeaderFooter(_) => None,
+            },
+            at: js_sys::Date::now(),
+        }
+    }
+
+    /// Also returns whether the text started a list.
+    async fn insert_text_as_one_step_async(
+        &self,
+        text: String,
+        autoformat: Option<(String, String)>,
+    ) -> Result<(JsValue, bool), JsValue> {
         let _manual_span = info_span!("insert_text_async_manual", text_len = text.len()).entered();
 
         if text.is_empty() {
-            return Ok(JsValue::NULL);
+            return Ok((JsValue::NULL, false));
         }
 
         if self.state.borrow().preview_mode {
-            return Ok(JsValue::NULL);
+            return Ok((JsValue::NULL, false));
         }
 
         // Resolve context inside the serialized worker mutation, so preceding
@@ -8504,6 +9216,16 @@ impl OffscreenDocumentView {
                 .as_u64()?
                 .min(context["focusOffset"].as_u64()?) as usize;
             if let Some(surface) = context["surface"].as_u64() {
+                let hides_text = self
+                    .renderer
+                    .borrow()
+                    .selection_manager()
+                    .paragraphs()
+                    .get(surface as usize)
+                    .is_some_and(|layout| !layout.hidden_text().is_empty());
+                if hides_text {
+                    return text.get(..start).map(str::to_owned);
+                }
                 let state = self.state.borrow();
                 let document = state.word_doc.as_ref()?;
                 let position = document
@@ -8544,11 +9266,13 @@ impl OffscreenDocumentView {
         {
             let editing_mode = self.state.borrow().editing_mode;
             if editing_mode != EditingMode::Body {
-                return self.insert_hf_text(text, editing_mode).await;
+                let result = self.insert_hf_text(text, editing_mode).await?;
+                return Ok((result, false));
             }
         }
 
         self.clear_composition_preview()?;
+        self.leave_result_after_move();
 
         let selected_text_box_caret = {
             let state_ref = self.state.borrow();
@@ -8592,12 +9316,7 @@ impl OffscreenDocumentView {
             renderer.cached_paragraph_height(edited_paragraph_index)
         };
 
-        let inline_properties = {
-            let mut state_ref = self.state.borrow_mut();
-            state_ref
-                .inline_formatting
-                .take_pending_for(&selection_before)
-        };
+        let pending_format = self.take_pending_format(&selection_before);
         let (mut selection_start, selection_end) = selection_before.normalized();
         let list_start = list_start.filter(|_| {
             selection_start == selection_end
@@ -8614,7 +9333,7 @@ impl OffscreenDocumentView {
                             .is_none()
                     })
         });
-        let grouped_autoformat = list_start.is_some();
+        let starts_list = list_start.is_some();
         let text = if let Some((_, remainder)) = list_start.as_ref() {
             selection_start.offset = 0;
             let (_, capitalization) = autoformat.as_ref().expect("typed list options");
@@ -8627,7 +9346,7 @@ impl OffscreenDocumentView {
         } else {
             text
         };
-        let replacement_start = if grouped_autoformat {
+        let replacement_start = if list_start.is_some() {
             selection_start
         } else {
             replacement_start
@@ -8637,7 +9356,7 @@ impl OffscreenDocumentView {
         // after the new text (Word), or the next command and keystroke would
         // act on — and replace — what was just typed.
         let caret_after_formatted_insert =
-            (inline_properties.is_some() && !text.is_empty()).then(|| {
+            (pending_format.is_some() && !text.is_empty()).then(|| {
                 SelectionRange::collapsed(TextPosition::new(
                     replacement_start.paragraph,
                     replacement_start.offset.saturating_add(text.len()),
@@ -8659,114 +9378,13 @@ impl OffscreenDocumentView {
                 level: 0,
             });
         }
-        if !text.is_empty() {
-            let insert_end = replacement_start.offset.saturating_add(text.len());
-            if let Some(props) = inline_properties.as_ref() {
-                // Pending formatting carries explicit OFF states too (Word:
-                // toggle bold off at the end of bold text, then type — the
-                // new text must NOT inherit bold from the run it splits), so
-                // every Some(..) maps to a command, not just the enabling
-                // ones.
-                if let Some(enabled) = props.bold {
-                    commands.push(HeadlessCommand::ApplyBold {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        enabled,
-                    });
-                }
-                if let Some(enabled) = props.italic {
-                    commands.push(HeadlessCommand::ApplyItalic {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        enabled,
-                    });
-                }
-                if let Some(enabled) = props.underline {
-                    commands.push(HeadlessCommand::ApplyUnderline {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        kind: enabled
-                            .then(|| props.underline_kind.as_deref().map(str::to_owned))
-                            .flatten(),
-                        enabled,
-                    });
-                }
-                if props.strike.is_some() || props.double_strike.is_some() {
-                    let enabled = props.strike == Some(true) || props.double_strike == Some(true);
-                    commands.push(HeadlessCommand::ApplyStrike {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        double: props.double_strike == Some(true),
-                        enabled,
-                    });
-                }
-                match props.baseline.as_deref() {
-                    Some("superscript") => {
-                        commands.push(HeadlessCommand::ApplySuperscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: true,
-                        });
-                    }
-                    Some("subscript") => {
-                        commands.push(HeadlessCommand::ApplySubscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: true,
-                        });
-                    }
-                    // The explicit off state (`"baseline"`): clear whichever
-                    // vertical alignment the split run would hand down.
-                    Some(_) => {
-                        commands.push(HeadlessCommand::ApplySuperscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: false,
-                        });
-                        commands.push(HeadlessCommand::ApplySubscript {
-                            start_paragraph: replacement_start.paragraph,
-                            start_offset: replacement_start.offset,
-                            end_paragraph: replacement_start.paragraph,
-                            end_offset: insert_end,
-                            enabled: false,
-                        });
-                    }
-                    None => {}
-                }
-                if let Some(font_size) = props.font_size {
-                    commands.push(HeadlessCommand::SetFontSize {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        font_size,
-                    });
-                }
-                if let Some(font_family) = props.font_family.as_deref().map(str::to_string) {
-                    commands.push(HeadlessCommand::SetFontFamily {
-                        start_paragraph: replacement_start.paragraph,
-                        start_offset: replacement_start.offset,
-                        end_paragraph: replacement_start.paragraph,
-                        end_offset: insert_end,
-                        font_family,
-                    });
-                }
-            }
-        }
+        let format = pending_format.filter(|_| !text.is_empty()).map(|format| {
+            let end = replacement_start.offset.saturating_add(text.len());
+            format.commands(
+                replacement_start,
+                TextPosition::new(replacement_start.paragraph, end),
+            )
+        });
 
         // Only ordinary insertion can carry absence facts across this edit.
         // Formatting/autoformat batches, replacements and structural edits keep
@@ -8774,6 +9392,7 @@ impl OffscreenDocumentView {
         let text_edit_cache = (!editing_text_box
             && selection_before.is_collapsed()
             && commands.len() == 1
+            && format.is_none()
             && !text.contains(['\r', '\n']))
         .then(|| {
             let state = self.state.borrow();
@@ -8801,29 +9420,44 @@ impl OffscreenDocumentView {
             state.selection = Some(selection_before);
             {
                 // Reuse the same executor to keep undo/redo history coherent in the interactive UI.
+                // Typing with formatting set at the caret, or that starts a
+                // list, is one step however many commands it takes.
+                let is_grouped = commands.len() > 1 || format.is_some();
                 let request = HeadlessEditRequest { commands };
                 let mut command_executor = std::mem::take(&mut state.command_executor);
-                if grouped_autoformat {
+                if is_grouped {
                     command_executor.begin_group();
                 }
-                let apply_result = if let [replacement @ HeadlessCommand::ReplaceRange { .. }] =
-                    request.commands.as_slice()
-                {
-                    apply_headless_text_replacement(
-                        &mut word_doc,
-                        &mut command_executor,
-                        state.selection,
-                        replacement,
-                    )
-                } else {
-                    apply_headless_commands_with_executor_to_document(
-                        &mut word_doc,
-                        &mut command_executor,
-                        state.selection,
-                        &request,
-                    )
-                };
-                if grouped_autoformat {
+                let mut apply_result =
+                    if let [replacement @ HeadlessCommand::ReplaceRange { .. }] =
+                        request.commands.as_slice()
+                    {
+                        apply_headless_text_replacement(
+                            &mut word_doc,
+                            &mut command_executor,
+                            state.selection,
+                            replacement,
+                        )
+                    } else {
+                        apply_headless_commands_with_executor_to_document(
+                            &mut word_doc,
+                            &mut command_executor,
+                            state.selection,
+                            &request,
+                        )
+                    };
+                if let (Ok(selection), Some(commands)) = (&apply_result, format) {
+                    let (selection, request) = (*selection, HeadlessEditRequest { commands });
+                    apply_result = command_executor.formatting_new_text(|executor| {
+                        apply_headless_commands_with_executor_to_document(
+                            &mut word_doc,
+                            executor,
+                            selection,
+                            &request,
+                        )
+                    });
+                }
+                if is_grouped {
                     if apply_result.is_ok() {
                         command_executor.end_group();
                     } else {
@@ -9040,6 +9674,7 @@ impl OffscreenDocumentView {
             let mut renderer = self.renderer.borrow_mut();
             renderer.set_selection_range(Some(range));
         }
+        self.stay_in_result();
         let caret_metrics = {
             let renderer = self.renderer.borrow();
             renderer.caret_metrics()
@@ -9132,7 +9767,7 @@ impl OffscreenDocumentView {
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
 
-        Ok(result.into())
+        Ok((result.into(), starts_list))
     }
 
     fn write_completed_pagination_edit_metadata(
@@ -9214,6 +9849,9 @@ impl OffscreenDocumentView {
                 preview.is_none_or(|preview| preview.preserves_auxiliary_story_surfaces),
             )
         };
+        if !had_preview {
+            self.leave_result_after_move();
+        }
         let edit_cache = self.renderer.borrow().local_text_edit_cache();
         // Undo of the previous preview is part of this edit. A prior structural
         // preview must therefore force a fresh count even if the new text is
@@ -9232,6 +9870,7 @@ impl OffscreenDocumentView {
         };
         let _document_cache =
             (had_preview || !text.is_empty()).then(|| self.drop_renderer_document_cache());
+        let armed;
         let (
             options,
             numbering_part,
@@ -9247,7 +9886,8 @@ impl OffscreenDocumentView {
                 Self::clear_composition_preview_in_state(&mut state)?.unwrap_or(fallback_selection);
             let dirty_from = base_selection.normalized().0.paragraph;
             let edited_paragraph_index = base_selection.focus.paragraph;
-            let inline_properties = state.inline_formatting.take_pending_for(&base_selection);
+            let pending = (self.pending_format(&state, &base_selection)).cloned();
+            armed = pending.is_some().then_some(base_selection.focus);
             let word_doc = state
                 .word_doc
                 .as_ref()
@@ -9267,12 +9907,32 @@ impl OffscreenDocumentView {
                     .take()
                     .ok_or_else(|| JsValue::from_str("No document loaded"))?;
                 let mut selection = Some(base_selection);
+                let replaced = Some(base_selection.focus)
+                    .filter(|&caret| {
+                        base_selection.is_collapsed()
+                            && state.command_executor.caret_in_result() == Some(caret)
+                    })
+                    .and_then(|caret| end_of_result(&word_doc, caret))
+                    .unwrap_or(base_selection);
                 let mut applied_commands: Vec<Box<dyn Command>> = Vec::new();
                 let revision_session = word_doc.revision_session().cloned();
                 word_doc.set_revision_session(None);
+                let inline_properties = pending
+                    .as_ref()
+                    .and_then(InlineFormattingState::as_run_properties);
+                let cleared = (pending.as_ref().filter(|pending| pending.clears_direct))
+                    .zip(word_doc.paragraph(base_selection.focus.paragraph))
+                    .map(|(pending, paragraph)| {
+                        let at = word_doc.rendered_to_model_text_position(base_selection.focus);
+                        pending.inherited(formatting_at_caret(paragraph, at.offset))
+                    });
                 let apply_result = (|| -> Result<Option<SelectionRange>, JsValue> {
-                    let insert_command =
-                        InsertTextCommand::new(base_selection, text.clone(), inline_properties);
+                    let mut insert_command =
+                        InsertTextCommand::new(base_selection, text.clone(), inline_properties)
+                            .replacing(replaced);
+                    if let Some(format) = cleared {
+                        insert_command = insert_command.formatted_as(format);
+                    }
                     let mut insert_command: Box<dyn Command> = Box::new(insert_command);
                     {
                         let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
@@ -9283,13 +9943,12 @@ impl OffscreenDocumentView {
                     applied_commands.push(insert_command);
 
                     let selection_after_insert = selection;
-                    let (selection_start, _) = base_selection.normalized();
-                    let insert_end = selection_start.offset.saturating_add(text.len());
-                    if insert_end > selection_start.offset {
-                        let underline_range = SelectionRange::new(
-                            selection_start,
-                            TextPosition::new(selection_start.paragraph, insert_end),
-                        );
+                    // In front of the caret: over a part of a field, the text
+                    // is beside it, not where the selection starts.
+                    if let Some(caret) = selection_after_insert.map(|range| range.focus) {
+                        let start = caret.offset.saturating_sub(text.len());
+                        let underline_range =
+                            SelectionRange::new(TextPosition::new(caret.paragraph, start), caret);
                         let mut underline_command: Box<dyn Command> =
                             Box::new(ApplyUnderlineCommand::new(underline_range));
                         {
@@ -9311,11 +9970,8 @@ impl OffscreenDocumentView {
                         let mut rollback_error = None;
                         {
                             let mut ctx = CommandContext::new(&mut word_doc, &mut selection);
-                            for command in applied_commands.iter_mut().rev() {
-                                if let Err(undo_err) = command.undo(&mut ctx) {
-                                    rollback_error = Some(undo_err.to_string());
-                                    break;
-                                }
+                            if let Err(undo_err) = undo_preview(&mut applied_commands, &mut ctx) {
+                                rollback_error = Some(undo_err.to_string());
                             }
                         }
                         state.selection = Some(base_selection);
@@ -9551,6 +10207,14 @@ impl OffscreenDocumentView {
             }
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
+        if let Some(position) = armed {
+            // The caret after the preview is still the one the formatting was
+            // armed at, for the next preview and the text typed in the end.
+            self.state.borrow_mut().inline_formatting.armed_at = Some(ArmedCaret {
+                position,
+                selection_move: self.renderer.borrow().selection_moves(),
+            });
+        }
         Reflect::set(
             &result,
             &JsValue::from_str("compositionPreview"),
@@ -9571,7 +10235,7 @@ impl OffscreenDocumentView {
         Ok(result.into())
     }
 
-    fn history_flags(&self) -> (bool, bool) {
+    fn history_flags(&self) -> HistoryFlags {
         let state = self.state.borrow();
         state.history_flags()
     }
@@ -9605,18 +10269,14 @@ impl OffscreenDocumentView {
             .collect()
     }
 
-    fn write_history_flags(result: &Object, flags: (bool, bool)) -> Result<(), JsValue> {
-        let (can_undo, can_redo) = flags;
-        Reflect::set(
-            result,
-            &JsValue::from_str("canUndo"),
-            &JsValue::from_bool(can_undo),
-        )?;
-        Reflect::set(
-            result,
-            &JsValue::from_str("canRedo"),
-            &JsValue::from_bool(can_redo),
-        )?;
+    fn write_history_flags(result: &Object, flags: HistoryFlags) -> Result<(), JsValue> {
+        for (name, value) in [
+            ("canUndo", flags.can_undo),
+            ("canRedo", flags.can_redo),
+            ("recordChanges", flags.recording),
+        ] {
+            Reflect::set(result, &JsValue::from_str(name), &JsValue::from_bool(value))?;
+        }
         Ok(())
     }
 
@@ -9637,7 +10297,9 @@ impl OffscreenDocumentView {
             return Ok(result);
         }
 
-        let (can_undo, can_redo) = self.history_flags();
+        let HistoryFlags {
+            can_undo, can_redo, ..
+        } = self.history_flags();
         if matches!(action, HistoryAction::Undo) && !can_undo
             || matches!(action, HistoryAction::Redo) && !can_redo
         {
@@ -9645,7 +10307,7 @@ impl OffscreenDocumentView {
         }
         self.clear_composition_preview()?;
 
-        let (refresh_header_footer_stories, refresh_styles) = {
+        let (refresh_header_footer_stories, refresh_styles, completes_layout, leaves_story, place) = {
             let state = self.state.borrow();
             let command_name = match action {
                 HistoryAction::Undo => state.command_executor.next_undo_name(),
@@ -9654,8 +10316,22 @@ impl OffscreenDocumentView {
             (
                 command_name.is_some_and(command_mutates_header_footer_stories),
                 command_name.is_some_and(command_mutates_style_definitions),
+                command_name.is_some_and(command_completes_layout),
+                state.editing_mode != EditingMode::Body
+                    && !command_name.is_some_and(command_sets_header_footer_options),
+                state.edit_place(),
             )
         };
+        if leaves_story {
+            // The newest edit is in the body, so the undo shows it there.
+            let selection = self.state.borrow_mut().exit_hf_editing_mode();
+            {
+                let mut renderer = self.renderer.borrow_mut();
+                renderer.set_selection_range(selection);
+                renderer.set_editing_mode(EditingMode::Body);
+            }
+            self.rerender_document()?;
+        }
 
         let (selection_before, selected_object_before) = {
             let state_ref = self.state.borrow();
@@ -9730,6 +10406,10 @@ impl OffscreenDocumentView {
             (footprint, cache, band, changed)
         };
         let _document_cache = self.drop_renderer_document_cache();
+        let mut failure = None;
+        // The first paragraph a structural step can have laid out anew, as far
+        // as its command says.
+        let mut stepped_from = None;
         let maybe_context = {
             let mut state_mut = self.state.borrow_mut();
             let mut word_doc = state_mut
@@ -9758,8 +10438,9 @@ impl OffscreenDocumentView {
             let footprint = match action_result {
                 Ok(footprint) => footprint,
                 Err(err) => {
-                    state_mut.word_doc = Some(word_doc);
-                    return Err(JsValue::from_str(&err.to_string()));
+                    failure = Some(JsValue::from_str(&err.to_string()));
+                    state_mut.object_selection = selected_object_before;
+                    None
                 }
             };
 
@@ -9785,7 +10466,12 @@ impl OffscreenDocumentView {
                         // A cell's row and a note's page can change above it.
                         if !state_mut.lazy_mode || !word_doc.is_body_paragraph_surface(index) {
                             footprint = HistoryRenderFootprint::Structural;
+                            stepped_from = Some(index);
                         }
+                    }
+                    if footprint == HistoryRenderFootprint::Structural {
+                        let changed = state_mut.command_executor.step_changed_paragraph(&word_doc);
+                        stepped_from = stepped_from.into_iter().chain(changed).min();
                     }
                     if let Some(selection) = restore_selection {
                         state_mut.selection = Some(selection);
@@ -9809,6 +10495,15 @@ impl OffscreenDocumentView {
             }
         };
 
+        if let Some(error) = failure {
+            // The step changed nothing, so the user stays where they were.
+            if let (true, EditPlace::HeaderFooter(place)) = (leaves_story, place) {
+                let mode = self.state.borrow_mut().enter_place(place);
+                self.renderer.borrow_mut().set_editing_mode(mode);
+                self.rerender_document()?;
+            }
+            return Err(error);
+        }
         let Some((
             mut options,
             numbering_part,
@@ -9838,8 +10533,15 @@ impl OffscreenDocumentView {
                 let (after_start, _) = range.normalized();
                 dirty = dirty.min(after_start.paragraph);
             }
-            if let HistoryRenderFootprint::FromParagraph { index } = footprint {
+            if let HistoryRenderFootprint::FromParagraph { index }
+            | HistoryRenderFootprint::SingleParagraph { index } = footprint
+            {
                 dirty = dirty.min(index);
+            }
+            // The caret can be far from what the step changed: what moves a
+            // heading leaves it where it was.
+            if let Some(from) = stepped_from {
+                dirty = dirty.min(from);
             }
             if matches!(footprint, HistoryRenderFootprint::Structural) {
                 // With the caret in the text beside a drop cap, the letter's
@@ -9900,6 +10602,12 @@ impl OffscreenDocumentView {
             _ => None,
         };
 
+        // The page an edit that resumes at the visible pages hands over.
+        let mut paint = LazyEditPaint::Nothing;
+        // As for Enter, such an edit lays out the visible pages, and the host
+        // the ones after them when it is idle.
+        let mut resumed_page_limit = None;
+
         {
             let mut renderer = self.renderer.borrow_mut();
             let retained_height = retained_paragraph.and_then(|index| {
@@ -9938,6 +10646,7 @@ impl OffscreenDocumentView {
                         end_page,
                         retained_height,
                     );
+                    paint = LazyEditPaint::Page(anchor_page);
                 } else {
                     if let Some((index, height)) = retained_height {
                         renderer.arm_fast_replay_for_complete_layout_edit(index, height);
@@ -9997,11 +10706,10 @@ impl OffscreenDocumentView {
                             lazy_mode,
                             anchor_page,
                         );
-                        renderer.invalidate_layout_from(dirty_from);
-                        renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
                         let end_page = Self::lazy_visible_end(&renderer, anchor_page);
-                        renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page);
-                        renderer.prefer_visible_window_seek_once();
+                        renderer.prepare_lazy_structural_edit(dirty_from, end_page);
+                        paint = LazyEditPaint::Page(anchor_page);
+                        resumed_page_limit = Some(end_page);
                     }
                     None => renderer.mark_paragraph_dirty(dirty_from),
                 }
@@ -10032,7 +10740,7 @@ impl OffscreenDocumentView {
                     }
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     if lazy_mode {
-                        renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
+                        renderer.paint_lazy_edit_once(paint);
                     }
                     let prior_layout_page_limit = renderer.layout_page_limit();
                     if trailing_join.is_some() {
@@ -10040,6 +10748,8 @@ impl OffscreenDocumentView {
                         // previous lazy limit. The walk ends at the document
                         // tail, and the visible range still limits painting.
                         renderer.set_layout_page_limit(None);
+                    } else if resumed_page_limit.is_some() {
+                        renderer.set_layout_page_limit(resumed_page_limit);
                     }
                     let result = renderer.render_with_numbering_rc(
                         Rc::clone(document),
@@ -10049,7 +10759,7 @@ impl OffscreenDocumentView {
                         footer_lines.as_deref(),
                         Some(&word_doc.comments),
                     );
-                    if trailing_join.is_some() {
+                    if trailing_join.is_some() || resumed_page_limit.is_some() {
                         renderer.set_layout_page_limit(prior_layout_page_limit);
                     }
                     result?;
@@ -10107,6 +10817,9 @@ impl OffscreenDocumentView {
         };
 
         self.store_paged_images(snapshots);
+        if completes_layout {
+            self.complete_layout()?;
+        }
 
         let retained_object_selection = selected_object_before.and_then(|target| {
             let renderer = self.renderer.borrow();
@@ -10159,8 +10872,41 @@ impl OffscreenDocumentView {
             )?;
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
+        let mode = self.state.borrow().editing_mode;
+        if leaves_story || mode != EditingMode::Body {
+            Reflect::set(
+                &result,
+                &JsValue::from_str("editingMode"),
+                &JsValue::from_str(Self::hf_editing_mode_name(mode)),
+            )?;
+        }
+        if mode != EditingMode::Body {
+            self.follow_hf_story_of_page();
+            self.write_hf_caret_to_result(&result)?;
+        }
 
         Ok(result.into())
+    }
+
+    /// Moves the caret into the story its page shows now, after a setting
+    /// such as a different first page gave the page another one.
+    fn follow_hf_story_of_page(&self) {
+        let (mode, variant, cursor) = {
+            let state = self.state.borrow();
+            let Some(cursor) = state.hf_edit_cursor else {
+                return;
+            };
+            (state.editing_mode, state.hf_variant, cursor)
+        };
+        let shown = self.variant_for_page_index(cursor.page_index, mode == EditingMode::Header);
+        if shown == variant {
+            return;
+        }
+        let cursor = self.hf_cursor_at_segment_end(cursor.page_index, mode, shown, cursor.segment);
+        let mut state = self.state.borrow_mut();
+        state.hf_variant = shown;
+        state.hf_edit_cursor = Some(cursor);
+        state.hf_selection_anchor = None;
     }
 
     fn apply_inline_style<F, G>(
@@ -10257,7 +11003,15 @@ impl OffscreenDocumentView {
             state.selection = Some(selection_before);
             let mut command_executor = std::mem::take(&mut state.command_executor);
             let command = command_factory(selection_before);
-            let refresh_styles = command_mutates_style_definitions(command.name());
+            let mut refresh_styles = command_mutates_style_definitions(command.name());
+            // Any command can add a built-in style the document lacked.
+            let style_count = |document: &WordDocument| {
+                document
+                    .styles_part
+                    .as_ref()
+                    .map_or(0, |styles| styles.style_count())
+            };
+            let styles_before = style_count(&word_doc);
             edits_in_place = state.lazy_mode
                 && matches!(scope, InlineEditScope::Selection)
                 && matches!(
@@ -10281,6 +11035,7 @@ impl OffscreenDocumentView {
                 return Err(JsValue::from_str(&err.to_string()));
             }
 
+            refresh_styles |= style_count(&word_doc) != styles_before;
             state.paged_images.clear();
 
             let options = state.options.clone();
@@ -10439,6 +11194,54 @@ impl OffscreenDocumentView {
         Ok(result.into())
     }
 
+    /// Keeps formatting for the text typed next at the caret `selection`.
+    fn arm_typing_format(
+        &self,
+        selection: SelectionRange,
+        update: impl FnOnce(&mut InlineFormattingState),
+    ) -> Result<JsValue, JsValue> {
+        {
+            let mut state_mut = self.state.borrow_mut();
+            let caret = ArmedCaret {
+                position: selection.focus,
+                selection_move: self.renderer.borrow().selection_moves(),
+            };
+            state_mut.inline_formatting.arm(caret, update);
+            // What is typed with it is a step of its own.
+            state_mut.command_executor.end_typing();
+            state_mut.selection = Some(selection);
+        }
+
+        let caret_metrics = self.renderer.borrow().caret_metrics();
+        let result = Object::new();
+        if let Some(metrics) = caret_metrics {
+            let caret_value = to_value(&metrics).map_err(|e| JsValue::from_str(&format!("{e}")))?;
+            Reflect::set(&result, &JsValue::from_str("caret"), &caret_value)?;
+        }
+        Self::write_history_flags(&result, self.history_flags())?;
+        self.write_object_selection(&result)?;
+        Ok(result.into())
+    }
+
+    /// Gives the text just put in from `start` to `end` the formatting that
+    /// was armed at its caret, in the history group the caller holds open.
+    fn format_inserted_text(
+        &self,
+        format: &InlineFormattingState,
+        start: TextPosition,
+        end: TextPosition,
+    ) -> Result<JsValue, JsValue> {
+        self.apply_paragraph_style_headless_many_with(
+            |_, _| format.commands(start, end),
+            HeadlessApplyOverrides {
+                dirty_from: Some(start.paragraph),
+                dirty_to: None,
+                selection_after: Some(Box::new(move |_| Some(SelectionRange::collapsed(end)))),
+                formats_new_text: true,
+            },
+        )
+    }
+
     fn apply_inline_style_headless<F, G>(
         &self,
         update_inline: F,
@@ -10490,25 +11293,7 @@ impl OffscreenDocumentView {
             .max(selection_before.focus.paragraph);
 
         if selection_before.is_collapsed() {
-            {
-                let mut state_mut = self.state.borrow_mut();
-                update_inline(&mut state_mut.inline_formatting);
-                // Arm the pending formatting at this caret; it dies as soon as
-                // the caret moves, matching Word.
-                state_mut.inline_formatting.armed_at = Some(selection_before.focus);
-                state_mut.selection = Some(selection_before);
-            }
-
-            let caret_metrics = self.renderer.borrow().caret_metrics();
-            let result = Object::new();
-            if let Some(metrics) = caret_metrics {
-                let caret_value =
-                    to_value(&metrics).map_err(|e| JsValue::from_str(&format!("{e}")))?;
-                Reflect::set(&result, &JsValue::from_str("caret"), &caret_value)?;
-            }
-            Self::write_history_flags(&result, self.history_flags())?;
-            self.write_object_selection(&result)?;
-            return Ok(result.into());
+            return self.arm_typing_format(selection_before, update_inline);
         }
 
         // Run formatting touches only the text of the selected paragraphs.
@@ -10849,6 +11634,9 @@ fn paragraph_style_options(styles: &jade_docx_reader::styles::StylesPart) -> Vec
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RevisionJs {
+    /// Names the change among all of the document's, as `decideRevisions`
+    /// takes it. A `w:id` can be on other changes too.
+    key: String,
     id: Option<String>,
     /// `"inserted"` / `"deleted"` / `"movedFrom"` / `"movedTo"`.
     kind: String,
@@ -10862,11 +11650,49 @@ struct RevisionJs {
     end_offset: usize,
     text: String,
     paragraph_mark: bool,
+    /// Where `setSelectionRange` selects the change.
+    place: Option<RevisionPlaceJs>,
 }
 
-impl From<&HeadlessRevisionSnapshot> for RevisionJs {
-    fn from(snapshot: &HeadlessRevisionSnapshot) -> Self {
+/// A tracked change as a selection: its story, its paragraph there, and the
+/// offsets the view shows its text at.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevisionPlaceJs {
+    story: &'static str,
+    paragraph: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_paragraph: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note_id: Option<String>,
+    start_offset: usize,
+    end_offset: usize,
+}
+
+impl RevisionJs {
+    /// `listed`, all the changes of `document`, for the view.
+    fn list(document: &WordDocument, listed: &[HeadlessRevisionSnapshot]) -> Vec<Self> {
+        listed
+            .iter()
+            .zip(revision_keys(document, listed))
+            .map(|(snapshot, key)| Self::new(document, snapshot, key))
+            .collect()
+    }
+
+    fn new(document: &WordDocument, snapshot: &HeadlessRevisionSnapshot, key: String) -> Self {
+        let shown = document.revision_shown_at(snapshot);
+        let place = document
+            .story_position_for_surface(snapshot.paragraph)
+            .map(|story| RevisionPlaceJs {
+                story: story.story,
+                paragraph: story.index,
+                anchor_paragraph: story.anchor_paragraph,
+                note_id: story.note_id,
+                start_offset: shown.start,
+                end_offset: shown.end,
+            });
         Self {
+            key,
             id: snapshot.id.clone(),
             kind: snapshot.kind.clone(),
             author: snapshot.author.clone(),
@@ -10877,6 +11703,7 @@ impl From<&HeadlessRevisionSnapshot> for RevisionJs {
             end_offset: snapshot.end_offset,
             text: snapshot.text.clone(),
             paragraph_mark: snapshot.paragraph_mark,
+            place,
         }
     }
 }
@@ -10887,6 +11714,8 @@ impl From<&HeadlessRevisionSnapshot> for RevisionJs {
 struct RevisionDecisionOptionsJs {
     /// `"selection"` (the default) or `"all"`.
     scope: Option<String>,
+    /// The keys of the changes to decide, in place of a scope.
+    changes: Option<Vec<String>>,
     /// Revision kinds to decide; omitted means every kind.
     kinds: Option<Vec<String>>,
     /// Reviewers to decide; `null` in the list is an unattributed revision.
@@ -10919,92 +11748,8 @@ struct HeadlessApplyOverrides {
     /// The selection after the command, from the edited document. `None`
     /// from the closure keeps the executor's selection.
     selection_after: Option<SelectionAfterEdit>,
-}
-
-/// Maps a selection endpoint from the editor's display space to the model
-/// offsets revisions are reported in.
-///
-/// No Markup and Original drop the hidden side of each revision from layout,
-/// so a display offset skips those runs. `after_hidden` decides which side
-/// of a hidden run a boundary offset lands on: a selection start moves past
-/// it and a selection end stays before it, so a selection never reaches a
-/// change the reader could not see at its edge.
-fn display_to_model_position(
-    doc: &WordDocument,
-    position: TextPosition,
-    render_changes: bool,
-    render_original: bool,
-    after_hidden: bool,
-) -> TextPosition {
-    let position = doc.rendered_to_model_text_position(position);
-    if render_changes {
-        return position;
-    }
-    let Some(paragraph) = doc.paragraph(position.paragraph) else {
-        return position;
-    };
-    let target = position.offset;
-    let (mut visible, mut model) = (0usize, 0usize);
-    for run in &paragraph.runs {
-        let len = run.text.len();
-        if crate::canvas_renderer::run_is_hidden_revision(run, render_changes, render_original) {
-            if visible == target && !after_hidden {
-                return TextPosition::new(position.paragraph, model);
-            }
-            model += len;
-            continue;
-        }
-        if target < visible + len || (target == visible + len && !after_hidden) {
-            return TextPosition::new(position.paragraph, model + (target - visible));
-        }
-        visible += len;
-        model += len;
-    }
-    TextPosition::new(position.paragraph, model)
-}
-
-/// The inverse of [`display_to_model_position`]: where a model position
-/// shows in the editor's display space. A position inside a run the markup
-/// mode hides lands where that run would have been.
-fn model_to_display_position(
-    doc: &WordDocument,
-    position: TextPosition,
-    render_changes: bool,
-    render_original: bool,
-) -> TextPosition {
-    let last = doc.paragraph_count().saturating_sub(1);
-    let paragraph_index = position.paragraph.min(last);
-    let Some(paragraph) = doc.paragraph(paragraph_index) else {
-        return TextPosition::default();
-    };
-    let text_len: usize = paragraph.runs.iter().map(|run| run.text.len()).sum();
-    let target = if position.paragraph > last {
-        text_len
-    } else {
-        position.offset.min(text_len)
-    };
-    let mut visible = 0usize;
-    if render_changes {
-        visible = target;
-    } else {
-        let mut model = 0usize;
-        for run in &paragraph.runs {
-            let run_end = model + run.text.len();
-            if crate::canvas_renderer::run_is_hidden_revision(run, render_changes, render_original)
-            {
-                if target < run_end {
-                    break;
-                }
-            } else if target <= run_end {
-                visible += target - model;
-                break;
-            } else {
-                visible += run.text.len();
-            }
-            model = run_end;
-        }
-    }
-    doc.model_to_rendered_text_position(TextPosition::new(paragraph_index, visible))
+    /// See [`CommandExecutor::formatting_new_text`].
+    formats_new_text: bool,
 }
 
 /// A comment surfaced to the IDE comments panel via
@@ -11289,6 +12034,7 @@ impl OffscreenDocumentView {
             page_export_original_raster_scale: None,
             command_executor: CommandExecutor::new(),
             composition_preview: None,
+            typed_at_selection_move: 0,
             selection: None,
             object_selection: None,
             inline_formatting: InlineFormattingState::default(),
@@ -11300,9 +12046,6 @@ impl OffscreenDocumentView {
             hf_body_selection: None,
             hf_exit_on_body_click: false,
             hf_selection_anchor: None,
-            hf_undo_stack: Vec::new(),
-            hf_redo_stack: Vec::new(),
-            hf_history_revision: 0,
             hf_provisional_recording: false,
             kept_settled_pages: Default::default(),
         }));
@@ -11347,12 +12090,12 @@ impl OffscreenDocumentView {
 
     #[wasm_bindgen]
     pub fn can_undo(&self) -> bool {
-        self.history_flags().0
+        self.history_flags().can_undo
     }
 
     #[wasm_bindgen]
     pub fn can_redo(&self) -> bool {
-        self.history_flags().1
+        self.history_flags().can_redo
     }
 
     #[wasm_bindgen]
@@ -11376,7 +12119,7 @@ impl OffscreenDocumentView {
                 return view.crdt_history(false).await;
             }
             let ended = JsFuture::from(view.end_style_preview()).await?;
-            if !view.history_flags().0 && ended.is_object() {
+            if !view.history_flags().can_undo && ended.is_object() {
                 return Ok(ended);
             }
             let protection_history = {
@@ -11454,13 +12197,14 @@ impl OffscreenDocumentView {
         let view = self.clone();
         future_to_promise(async move {
             let story_preview = view.hf_format_preview.borrow_mut().take();
-            if let Some(preview) = story_preview {
+            if let Some(mut preview) = story_preview {
                 {
                     let mut state = view.state.borrow_mut();
-                    if state.hf_history_revision != preview.revision
-                        || state.command_executor.history_revision() != preview.body_revision
-                    {
+                    if state.command_executor.history_revision() != preview.revision {
                         return Ok(JsValue::NULL);
+                    }
+                    if let Some(current) = state.word_doc.as_ref() {
+                        preview.document.keep_recording_of(current);
                     }
                     state.word_doc = Some(preview.document);
                     state.hf_edit_cursor = Some(preview.cursor);
@@ -11501,7 +12245,7 @@ impl OffscreenDocumentView {
                 return view.crdt_history(true).await;
             }
             let ended = JsFuture::from(view.end_style_preview()).await?;
-            if !view.history_flags().1 && ended.is_object() {
+            if !view.history_flags().can_redo && ended.is_object() {
                 return Ok(ended);
             }
             let protection_history = {
@@ -11549,7 +12293,7 @@ impl OffscreenDocumentView {
                 let mut options = { state.borrow().options.clone() };
                 options.set_collapsed_blocks(Vec::new());
 
-                let word_doc = WordDocument::load(&data_vec, &options)
+                let mut word_doc = WordDocument::load(&data_vec, &options)
                     .await
                     .map_err(|e| JsValue::from_str(&format!("{e}")))?;
                 options.apply_saved_revision_view(
@@ -11558,6 +12302,7 @@ impl OffscreenDocumentView {
                         .as_ref()
                         .and_then(|doc| doc.display_content_revisions),
                 );
+                save_recording_switch(&mut word_doc);
                 install_document_font_substitutes(&word_doc);
 
                 let (pending_images, metadata) = {
@@ -11689,7 +12434,7 @@ impl OffscreenDocumentView {
                 let mut options = { state.borrow().options.clone() };
                 options.set_collapsed_blocks(Vec::new());
 
-                let word_doc = WordDocument::load(&data_vec, &options)
+                let mut word_doc = WordDocument::load(&data_vec, &options)
                     .await
                     .map_err(|e| JsValue::from_str(&format!("{e}")))?;
                 options.apply_saved_revision_view(
@@ -11698,6 +12443,7 @@ impl OffscreenDocumentView {
                         .as_ref()
                         .and_then(|doc| doc.display_content_revisions),
                 );
+                save_recording_switch(&mut word_doc);
                 install_document_font_substitutes(&word_doc);
 
                 let (pending_images, metadata, page_count) = {
@@ -11907,18 +12653,23 @@ impl OffscreenDocumentView {
                 let mut options = { state.borrow().options.clone() };
                 options.set_collapsed_blocks(Vec::new());
 
-                let word_doc = if defer_roundtrip_xml {
+                let mut word_doc = if defer_roundtrip_xml {
                     WordDocument::load_for_initial_render(&data_vec, &options).await
                 } else {
                     WordDocument::load(&data_vec, &options).await
                 }
                 .map_err(|e| JsValue::from_str(&format!("{e}")))?;
+                if word_doc.shows_values_its_runs_do_not_hold() {
+                    // XML that cannot be read fails the edit that needs it.
+                    let _ = word_doc.ensure_roundtrip_xml();
+                }
                 options.apply_saved_revision_view(
                     word_doc
                         .document
                         .as_ref()
                         .and_then(|doc| doc.display_content_revisions),
                 );
+                save_recording_switch(&mut word_doc);
                 install_document_font_substitutes(&word_doc);
 
                 let (pending_images, metadata, page_count, complete) = {
@@ -12517,44 +13268,16 @@ impl OffscreenDocumentView {
 
             state.selection = Some(selection_before);
             {
-                // Normalize selection first, then execute paragraph breaks from a deterministic caret.
-                let mut commands = Vec::new();
                 let mut command_executor = std::mem::take(&mut state.command_executor);
-                let mut collapsed = state
-                    .selection
-                    .unwrap_or_else(|| SelectionRange::collapsed(TextPosition::default()));
-                if !collapsed.is_collapsed() {
-                    let (start, end) = collapsed.normalized();
-                    commands.push(HeadlessCommand::ReplaceRange {
-                        start_paragraph: start.paragraph,
-                        start_offset: start.offset,
-                        end_paragraph: end.paragraph,
-                        end_offset: end.offset,
-                        text: String::new(),
-                    });
-                    collapsed = SelectionRange::collapsed(start);
-                }
-
-                if break_count > 1 {
-                    let start_index = collapsed.focus.paragraph;
-                    for offset in 0..break_count {
-                        break_paragraph_indices.push(start_index.saturating_add(offset));
-                    }
-                } else {
-                    break_paragraph_indices.push(collapsed.focus.paragraph);
-                }
-                commands.push(HeadlessCommand::InsertParagraphBreak {
-                    paragraph: collapsed.focus.paragraph,
-                    offset: collapsed.focus.offset,
-                    count: break_count,
-                });
-                let request = HeadlessEditRequest { commands };
+                let start = selection_before.normalized().0;
+                break_paragraph_indices
+                    .extend((0..break_count).map(|offset| start.paragraph.saturating_add(offset)));
                 let history_before = command_executor.history_revision();
-                let command_result = apply_headless_commands_with_executor_to_document(
+                let command_result = crate::headless_api::break_paragraph_at_selection(
                     &mut word_doc,
                     &mut command_executor,
-                    state.selection,
-                    &request,
+                    selection_before,
+                    break_count,
                 );
                 if let Some((_, count_before)) = split_edit_cache.as_ref() {
                     if word_doc.paragraph_count() == count_before + break_count {
@@ -12885,7 +13608,7 @@ impl OffscreenDocumentView {
                         );
                     }
                     if lazy_mode {
-                        renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
+                        renderer.paint_lazy_edit_once(LazyEditPaint::Page(anchor_page));
                     }
                     // Use _rc variant to avoid cloning the document.
                     renderer.render_with_numbering_rc(
@@ -12988,6 +13711,7 @@ impl OffscreenDocumentView {
 
     #[wasm_bindgen]
     pub fn move_caret(&self, direction: String, extend: bool) -> Result<JsValue, JsValue> {
+        self.state.borrow_mut().command_executor.end_typing();
         {
             let state = self.state.borrow();
             if state.preview_mode {
@@ -13001,14 +13725,59 @@ impl OffscreenDocumentView {
 
         let movement = Self::caret_movement(&direction)?;
 
-        let stored_goal = { self.state.borrow().caret_goal_x };
+        let (selection, next_goal) = {
+            let state = self.state.borrow();
+            let Some(document) = state.word_doc.as_ref() else {
+                return Ok(JsValue::NULL);
+            };
+            let mut renderer = self.renderer.borrow_mut();
+            let current_range = renderer.selection_range();
+            renderer.navigate_selection(
+                document,
+                current_range,
+                movement,
+                extend,
+                state.caret_goal_x,
+            )
+        };
+        self.finish_caret_move(selection, next_goal)
+    }
 
+    /// Word's Page Up and Page Down: `y` is a screen above or below the caret.
+    #[wasm_bindgen(js_name = moveCaretToPoint)]
+    pub fn move_caret_to_point(&self, x: f64, y: f64, extend: bool) -> Result<JsValue, JsValue> {
+        let (selection, next_goal) = {
+            let state = self.state.borrow();
+            let Some(document) = state.word_doc.as_ref() else {
+                return Ok(JsValue::NULL);
+            };
+            if state.preview_mode || state.editing_mode != EditingMode::Body {
+                return Ok(JsValue::NULL);
+            }
+            let mut renderer = self.renderer.borrow_mut();
+            let current_range = renderer.selection_range();
+            renderer.navigate_selection_to_point(
+                document,
+                current_range,
+                (x, y),
+                extend,
+                state.caret_goal_x,
+            )
+        };
+        self.finish_caret_move(selection, next_goal)
+    }
+
+    fn finish_caret_move(
+        &self,
+        mut selection: SelectionRange,
+        next_goal: Option<f64>,
+    ) -> Result<JsValue, JsValue> {
         let mut renderer = self.renderer.borrow_mut();
         let use_overlay = renderer.use_selection_overlay();
         let current_range = renderer.selection_range();
-        let (selection, next_goal) =
-            renderer.navigate_selection(current_range, movement, extend, stored_goal);
-
+        if let Some(word_doc) = self.state.borrow().word_doc.as_ref() {
+            selection = word_doc.navigated_outside_units(selection, current_range);
+        }
         let mut changed = false;
         if current_range != Some(selection) {
             changed = renderer.set_selection_range(Some(selection));
@@ -13124,6 +13893,94 @@ impl OffscreenDocumentView {
         Some(())
     }
 
+    /// Selects from the header/footer caret to the end of the word beside it.
+    /// At the edge of a line it stays a caret, which joins the lines.
+    fn select_hf_word(&self, movement: CaretMovement) {
+        let place = |state: &CanvasDocumentState| (state.hf_edit_cursor, state.hf_selection_anchor);
+        let before = place(&self.state.borrow());
+        let _ = self.navigate_hf_caret(movement, true);
+        let mut state = self.state.borrow_mut();
+        let one_line = match place(&state) {
+            (Some(cursor), Some(anchor)) => {
+                cursor.line_index == anchor.line_index && cursor.segment == anchor.segment
+            }
+            _ => false,
+        };
+        if !one_line {
+            (state.hf_edit_cursor, state.hf_selection_anchor) = before;
+        }
+    }
+
+    /// The stretches of a header/footer segment's text that the view leaves
+    /// out of its line.
+    fn hf_hidden_ranges(
+        &self,
+        mode: EditingMode,
+        variant: HfVariant,
+        line_index: usize,
+        segment: HfSegment,
+    ) -> Vec<std::ops::Range<usize>> {
+        let state = self.state.borrow();
+        let document = state.word_doc.as_ref();
+        let place = document.and_then(|document| {
+            let lines = Self::variant_lines(document, mode, variant)?;
+            let line = lines.get(line_index)?;
+            let [left, center, right] =
+                [&line.left, &line.center, &line.right].map(|text| text.as_deref().unwrap_or(""));
+            let (text, hidden) =
+                Self::hf_paragraph_hidden(document, mode, variant, line_index, &state.options)?;
+            let (prefix, shown) = if text.contains('\t') {
+                match segment {
+                    HfSegment::Left => (0, left),
+                    HfSegment::Center => (left.len() + 1, center),
+                    HfSegment::Right => (left.len() + center.len() + 2, right),
+                }
+            } else {
+                (
+                    0,
+                    Self::hf_single_segment(line)
+                        .filter(|found| found.0 == segment)?
+                        .1,
+                )
+            };
+            let own = prefix..prefix + shown.len();
+            (text.get(own.clone()) == Some(shown)).then_some((own, hidden))
+        });
+        let Some((own, hidden)) = place else {
+            return Vec::new();
+        };
+        (hidden.into_iter())
+            .filter(|range| range.start < own.end && own.start < range.end)
+            .map(|range| range.start.max(own.start) - own.start..range.end.min(own.end) - own.start)
+            .collect()
+    }
+
+    /// The text of a header or footer paragraph as its line holds it, fields
+    /// as their placeholders, and the stretches of it the view leaves out.
+    fn hf_paragraph_hidden(
+        document: &WordDocument,
+        mode: EditingMode,
+        variant: HfVariant,
+        index: usize,
+        options: &Options,
+    ) -> Option<(String, Vec<std::ops::Range<usize>>)> {
+        let (role, hf_variant) = Self::hf_role_variant(mode, variant)?;
+        let paragraph = document.hf_ruler_paragraph(role, hf_variant, index)?;
+        let mut text = String::new();
+        let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
+        for run in &paragraph.runs {
+            let start = text.len();
+            text.push_str(&WordDocument::hf_field_edit_run_text(run)?);
+            if start < text.len() && crate::canvas_renderer::view_leaves_out(run, options) {
+                match hidden.last_mut() {
+                    Some(last) if last.end == start => last.end = text.len(),
+                    _ => hidden.push(start..text.len()),
+                }
+            }
+        }
+        Some((text, hidden))
+    }
+
     fn move_hf_caret(&self, movement: CaretMovement, extend: bool) -> Result<JsValue, JsValue> {
         if self.navigate_hf_caret(movement, extend).is_some() {
             let result = Object::new();
@@ -13180,23 +14037,37 @@ impl OffscreenDocumentView {
                 .unwrap_or_default()
         };
 
+        // The places the caret can stand: past what the view leaves out at once.
+        let stops_at = |line_index: usize, segment: HfSegment| -> Vec<usize> {
+            let hidden = self.hf_hidden_ranges(mode, variant, line_index, segment);
+            Self::hf_caret_boundaries(&text_at(line_index, segment))
+                .into_iter()
+                .filter(|stop| {
+                    !(hidden.iter()).any(|range| range.start < *stop && *stop <= range.end)
+                })
+                .collect()
+        };
+        for range in self.hf_hidden_ranges(mode, variant, cursor.line_index, cursor.segment) {
+            if range.start < cursor.offset && cursor.offset <= range.end {
+                cursor.offset = range.start;
+            }
+        }
+
         match movement {
             CaretMovement::Left | CaretMovement::WordLeft => {
-                let text = text_at(cursor.line_index, cursor.segment);
-                let previous = Self::hf_caret_boundaries(&text)
+                let previous = stops_at(cursor.line_index, cursor.segment)
                     .into_iter()
                     .rfind(|boundary| *boundary < cursor.offset);
                 if let Some(offset) = previous {
                     cursor.offset = offset;
                 } else if cursor.line_index > 0 {
                     cursor.line_index -= 1;
-                    let previous_text = text_at(cursor.line_index, cursor.segment);
-                    cursor.offset = previous_text.len();
+                    let stops = stops_at(cursor.line_index, cursor.segment);
+                    cursor.offset = stops.last().copied().unwrap_or(0);
                 }
             }
             CaretMovement::Right | CaretMovement::WordRight => {
-                let text = text_at(cursor.line_index, cursor.segment);
-                let next = Self::hf_caret_boundaries(&text)
+                let next = stops_at(cursor.line_index, cursor.segment)
                     .into_iter()
                     .find(|boundary| *boundary > cursor.offset);
                 if let Some(offset) = next {
@@ -13209,15 +14080,19 @@ impl OffscreenDocumentView {
             CaretMovement::Up => {
                 if cursor.line_index > 0 {
                     cursor.line_index -= 1;
-                    let text = text_at(cursor.line_index, cursor.segment);
-                    cursor.offset = Self::nearest_hf_caret_boundary(&text, cursor.offset);
+                    let stops = stops_at(cursor.line_index, cursor.segment);
+                    cursor.offset = (stops.into_iter())
+                        .min_by_key(|stop| stop.abs_diff(cursor.offset))
+                        .unwrap_or(0);
                 }
             }
             CaretMovement::Down => {
                 if cursor.line_index + 1 < line_count {
                     cursor.line_index += 1;
-                    let text = text_at(cursor.line_index, cursor.segment);
-                    cursor.offset = Self::nearest_hf_caret_boundary(&text, cursor.offset);
+                    let stops = stops_at(cursor.line_index, cursor.segment);
+                    cursor.offset = (stops.into_iter())
+                        .min_by_key(|stop| stop.abs_diff(cursor.offset))
+                        .unwrap_or(0);
                 }
             }
             CaretMovement::LineStart
@@ -13230,7 +14105,8 @@ impl OffscreenDocumentView {
             | CaretMovement::ParagraphEnd
             | CaretMovement::DocumentEnd
             | CaretMovement::ParagraphNext => {
-                cursor.offset = text_at(cursor.line_index, cursor.segment).len();
+                let stops = stops_at(cursor.line_index, cursor.segment);
+                cursor.offset = stops.last().copied().unwrap_or(0);
             }
         }
 
@@ -13358,10 +14234,9 @@ impl OffscreenDocumentView {
         let Some(word_doc) = state.word_doc.as_ref() else {
             return DEFAULT_FONT_SIZE_PT;
         };
-        if state.inline_formatting.is_armed_for(&selection) {
-            if let Some(size) = state.inline_formatting.font_size {
-                return size;
-            }
+        let pending = self.pending_format(&state, &selection);
+        if let Some(size) = pending.and_then(|pending| pending.font_size) {
+            return size;
         }
         let position = if selection.is_collapsed() {
             selection.focus
@@ -13371,22 +14246,9 @@ impl OffscreenDocumentView {
         let Some(paragraph) = word_doc.paragraph(position.paragraph) else {
             return DEFAULT_FONT_SIZE_PT;
         };
-        let mut run_start = 0usize;
-        let mut direct: Option<&RunProperties> = None;
-        for run in &paragraph.runs {
-            let run_end = run_start + run.text.len();
-            if position.offset < run_end || (position.offset == run_end && run_end == run_start) {
-                direct = run.properties.as_ref();
-                break;
-            }
-            if position.offset == run_end {
-                // Word's caret formatting follows the character before the
-                // caret, so a boundary reports the preceding run's size.
-                direct = run.properties.as_ref();
-                break;
-            }
-            run_start = run_end;
-        }
+        let direct = formatting_at_caret(paragraph, position.offset);
+        let inherited = pending.map(|pending| pending.inherited(direct));
+        let direct = inherited.as_ref().map_or(direct, Option::as_ref);
         let para_style_id = paragraph
             .properties
             .as_ref()
@@ -13424,7 +14286,7 @@ impl OffscreenDocumentView {
 
     #[wasm_bindgen]
     pub fn clear_formatting(&self) -> Result<JsValue, JsValue> {
-        self.apply_inline_style_headless(InlineFormattingState::clear, |range| {
+        self.apply_inline_style_headless(InlineFormattingState::clear_direct, |range| {
             HeadlessCommand::ClearFormatting {
                 start_paragraph: range.anchor.paragraph,
                 start_offset: range.anchor.offset,
@@ -13641,6 +14503,15 @@ impl OffscreenDocumentView {
                     | HeadlessCommand::SetHeaderFooterVariants { .. }
                     | HeadlessCommand::SetHeaderFooterLink { .. }
                     | HeadlessCommand::SetSectionLayout { .. }
+                    // Targets name body paragraphs only.
+                    | HeadlessCommand::AcceptRevisions {
+                        revision_targets: None,
+                        ..
+                    }
+                    | HeadlessCommand::RejectRevisions {
+                        revision_targets: None,
+                        ..
+                    }
             )
         });
         let mut refresh_styles = commands
@@ -13812,12 +14683,20 @@ impl OffscreenDocumentView {
                 // One ribbon click, one undo step — even when the selected cell
                 // range turned it into several commands.
                 command_executor.begin_group();
-                let apply_result = apply_headless_commands_with_executor_to_document(
-                    &mut word_doc,
-                    &mut command_executor,
-                    state.selection,
-                    &request,
-                );
+                let selection = state.selection;
+                let mut apply = |executor: &mut CommandExecutor| {
+                    apply_headless_commands_with_executor_to_document(
+                        &mut word_doc,
+                        executor,
+                        selection,
+                        &request,
+                    )
+                };
+                let apply_result = if overrides.formats_new_text {
+                    command_executor.formatting_new_text(apply)
+                } else {
+                    apply(&mut command_executor)
+                };
                 match apply_result {
                     Ok(selection_after) => {
                         command_executor.end_group();
@@ -14115,8 +14994,7 @@ impl OffscreenDocumentView {
         text_italic: Option<bool>,
         text_alignment: Option<String>,
     ) -> Result<JsValue, JsValue> {
-        if self.state.borrow().preview_mode || self.state.borrow().editing_mode != EditingMode::Body
-        {
+        if self.state.borrow().preview_mode {
             return Ok(JsValue::NULL);
         }
 
@@ -14151,6 +15029,18 @@ impl OffscreenDocumentView {
                 })
             })
             .transpose()?;
+        if self.edits_header_footer() {
+            return self.run_hf_session("insert_text_box", |session| {
+                let caret = session.selection_range().ok_or("no caret")?.focus;
+                let command: Box<dyn Command> = match shape_spec {
+                    Some(spec) => {
+                        Box::new(InsertShapeCommand::new(caret.paragraph, caret.offset, spec))
+                    }
+                    None => Box::new(InsertTextBoxCommand::new(caret.paragraph, caret.offset)),
+                };
+                session.execute_command(command, true)
+            });
+        }
         let inserting_shape = shape_spec.is_some();
         let textbox_order_before = {
             let state_ref = self.state.borrow();
@@ -14333,9 +15223,25 @@ impl OffscreenDocumentView {
         title: Option<String>,
         description: Option<String>,
     ) -> Result<JsValue, JsValue> {
-        if self.state.borrow().preview_mode || self.state.borrow().editing_mode != EditingMode::Body
-        {
+        if self.state.borrow().preview_mode {
             return Ok(JsValue::NULL);
+        }
+        if self.edits_header_footer() {
+            return self.run_hf_session("insert_image", |session| {
+                let caret = session.selection_range().ok_or("no caret")?;
+                session.execute_command(
+                    Box::new(InsertImageCommand::new(
+                        caret,
+                        image_bytes,
+                        mime_type,
+                        width_px,
+                        height_px,
+                        title,
+                        description,
+                    )),
+                    false,
+                )
+            });
         }
 
         let selection_before = {
@@ -14450,6 +15356,8 @@ impl OffscreenDocumentView {
             renderer.mark_full_repaint();
         }
 
+        // The command leaves the caret behind the picture.
+        renderer.set_selection_range_for_render(self.state.borrow().selection);
         {
             let state_ref = self.state.borrow();
             if let Some(word_doc) = state_ref.word_doc.as_ref() {
@@ -15885,8 +16793,9 @@ impl OffscreenDocumentView {
         Ok(result.into())
     }
 
-    /// Insert a generated table of contents after the paragraph containing the
-    /// caret (Word's References ▸ Table of Contents). Collects headings in the
+    /// Insert a generated table of contents at the caret (Word's References ▸
+    /// Table of Contents): before the paragraph when the caret is at its
+    /// start, between its halves inside it. Collects headings in the
     /// inclusive outline-level range `[outline_min, outline_max]` (defaults
     /// 1..=3 when 0 is passed). Returns an error when there are no headings.
     #[wasm_bindgen(js_name = insertTableOfContents)]
@@ -15902,23 +16811,9 @@ impl OffscreenDocumentView {
             outline_max.max(min)
         };
         if self.document_commands_allowed() {
-            // The layout completed first and the entries labelled with the
-            // number their heading's page displays (`WordToc::build_toc`).
-            let after = self.current_selection().normalized().0.paragraph;
-            self.complete_layout()?;
-            return self.run_word_session_at(
-                "insert_table_of_contents",
-                Some(after),
-                move |session| {
-                    use crate::word::references::toc::WordToc;
-                    session.build_toc(
-                        "insert_table_of_contents",
-                        None,
-                        after,
-                        crate::document::TocOptions::headings(min, max),
-                        "dot".to_string(),
-                    )
-                },
+            return self.insert_toc_at_caret(
+                crate::document::TocOptions::headings(min, max),
+                "dot".to_string(),
             );
         }
         self.apply_paragraph_style_headless(|start, _end| HeadlessCommand::InsertTableOfContents {
@@ -15928,19 +16823,14 @@ impl OffscreenDocumentView {
         })
     }
 
-    /// Regenerate the first table of contents in the document from the current
-    /// headings (Word's References ▸ Update Table / right-click ▸ update field).
-    /// Returns an error when the document has no TOC field.
+    /// Regenerate the table of contents at the caret, else the first one,
+    /// from the current headings (Word's References ▸ Update Table /
+    /// right-click ▸ update field). Returns an error when the document has
+    /// no TOC field.
     #[wasm_bindgen(js_name = updateTableOfContents)]
     pub fn update_table_of_contents(&self) -> Result<JsValue, JsValue> {
         if self.document_commands_allowed() {
-            // As 目次の更新: the layout completed first, the entries labelled.
-            let caret = self.current_selection().normalized().0.paragraph;
-            self.complete_layout()?;
-            return self.run_word_session_at("update_table_of_contents", Some(caret), |session| {
-                use crate::word::references::toc::WordToc;
-                session.update_toc_at(0, false).map(|_| ())
-            });
+            return self.update_table_of_contents_at(None, false);
         }
         self.apply_paragraph_style_headless(|_start, _end| HeadlessCommand::UpdateTableOfContents)
     }
@@ -16068,6 +16958,13 @@ impl OffscreenDocumentView {
         different_odd_even_pages: bool,
     ) -> Result<JsValue, JsValue> {
         let section = self.ribbon_target_section();
+        if self.state.borrow().editing_mode != EditingMode::Body {
+            return self.set_variants_while_editing_hf(
+                different_first_page,
+                different_odd_even_pages,
+                section,
+            );
+        }
         self.apply_paragraph_style_headless(move |_start, _end| {
             HeadlessCommand::SetHeaderFooterVariants {
                 different_first_page,
@@ -16075,6 +16972,66 @@ impl OffscreenDocumentView {
                 section,
             }
         })
+    }
+
+    /// [`Self::set_header_footer_variants`] from inside a header or footer.
+    /// Where the page comes to show another header, the caret goes into that
+    /// one, as in Word; the text it was in stays in its own.
+    fn set_variants_while_editing_hf(
+        &self,
+        different_first_page: bool,
+        different_odd_even_pages: bool,
+        section: Option<usize>,
+    ) -> Result<JsValue, JsValue> {
+        let (mode, variant, cursor, anchor, before_doc) = {
+            let state = self.state.borrow();
+            let (Some(document), Some(cursor), false) = (
+                state.word_doc.as_ref(),
+                state.hf_edit_cursor,
+                state.preview_mode,
+            ) else {
+                return Ok(JsValue::NULL);
+            };
+            (
+                state.editing_mode,
+                state.hf_variant,
+                cursor,
+                state.hf_selection_anchor,
+                document.clone(),
+            )
+        };
+        let mut after_doc = before_doc.clone();
+        let changed = after_doc
+            .set_header_footer_variants(different_first_page, different_odd_even_pages, section)
+            .map_err(|error| JsValue::from_str(&error))?;
+        if changed {
+            self.state.borrow_mut().word_doc = Some(after_doc);
+            let shown = self.variant_for_page_index(cursor.page_index, mode == EditingMode::Header);
+            let (after_cursor, after_anchor) = if shown == variant {
+                (cursor, anchor)
+            } else {
+                let start =
+                    self.hf_cursor_at_segment_end(cursor.page_index, mode, shown, HfSegment::Left);
+                (start, None)
+            };
+            {
+                let mut state = self.state.borrow_mut();
+                state.hf_variant = shown;
+                state.hf_edit_cursor = Some(after_cursor);
+                state.hf_selection_anchor = after_anchor;
+            }
+            self.push_hf_history_entry(HfHistoryEntry {
+                before_doc,
+                before_cursor: Some(cursor),
+                after_cursor: Some(after_cursor),
+                before_selection_anchor: anchor,
+                after_selection_anchor: after_anchor,
+                mode,
+                variant,
+            });
+        }
+        self.prepare_hf_edit_rerender(mode, cursor.page_index);
+        self.finish_hf_edit_result_sync(mode)
     }
 
     /// The caret's paragraph when the selection is collapsed at its start
@@ -16429,19 +17386,30 @@ impl OffscreenDocumentView {
                 ));
             }
         };
+        let labels = self.cross_reference_page_labels(kind)?;
         if !self.body_commands_allowed() {
             return self.apply_hf_field_edit(|document, role, variant, range| {
-                document.insert_hf_story_cross_reference(role, variant, range, &bookmark_name, kind)
+                document.insert_hf_story_cross_reference(
+                    role,
+                    variant,
+                    range,
+                    &bookmark_name,
+                    kind,
+                    CrossReferenceForm {
+                        hyperlink: true,
+                        include_position: false,
+                        page_labels: Some(&labels),
+                    },
+                )
             });
         }
         self.apply_inline_style(
             |_| {},
             move |range| {
-                Box::new(InsertCrossReferenceCommand::new(
-                    range,
-                    bookmark_name.clone(),
-                    kind,
-                ))
+                Box::new(
+                    InsertCrossReferenceCommand::new(range, bookmark_name.clone(), kind)
+                        .with_page_labels(labels.clone()),
+                )
             },
         )
     }
@@ -16451,32 +17419,53 @@ impl OffscreenDocumentView {
         &self,
         target: JsValue,
         reference_kind: String,
+        options: JsValue,
     ) -> Result<JsValue, JsValue> {
+        /// Word's dialog's two boxes; a caller without them gets a link.
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+        struct Options {
+            hyperlink: Option<bool>,
+            include_position: bool,
+        }
+        let options: Option<Options> = serde_wasm_bindgen::from_value(options)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let options = options.unwrap_or_default();
+        let hyperlink = options.hyperlink.unwrap_or(true);
         let target: CrossReferenceTarget = serde_wasm_bindgen::from_value(target)
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let kind = match reference_kind.as_str() {
-            "text" => CrossReferenceKind::Text,
-            "page" => CrossReferenceKind::Page,
-            "number" => CrossReferenceKind::Number,
-            _ => {
-                return Err(JsValue::from_str(
-                    "cross-reference kind must be text, page or number",
-                ))
-            }
-        };
+        let kind = CrossReferenceKind::from_name(&reference_kind).ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "unknown cross-reference kind {reference_kind}; use text, page, number, \
+                 labelAndNumber, captionText, paragraphNumber, paragraphNumberAlone, \
+                 fullParagraphNumber or position"
+            ))
+        })?;
+        let labels = self.cross_reference_page_labels(kind)?;
         if !self.body_commands_allowed() {
             return self.apply_hf_field_edit(|document, role, variant, range| {
-                document.insert_hf_story_target_cross_reference(role, variant, range, &target, kind)
+                document.insert_hf_story_target_cross_reference(
+                    role,
+                    variant,
+                    range,
+                    &target,
+                    kind,
+                    CrossReferenceForm {
+                        hyperlink,
+                        include_position: options.include_position,
+                        page_labels: Some(&labels),
+                    },
+                )
             });
         }
         self.apply_inline_style(
             |_| {},
             move |range| {
-                Box::new(InsertCrossReferenceCommand::for_target(
-                    range,
-                    target.clone(),
-                    kind,
-                ))
+                Box::new(
+                    InsertCrossReferenceCommand::for_target(range, target.clone(), kind)
+                        .with_page_labels(labels.clone())
+                        .with_options(hyperlink, options.include_position),
+                )
             },
         )
     }
@@ -16512,13 +17501,6 @@ impl OffscreenDocumentView {
             |_| {},
             move |range| Box::new(MarkIndexEntryCommand::new(range, term.clone())),
         )
-    }
-
-    #[wasm_bindgen(js_name = insertIndex)]
-    pub fn insert_index(&self) -> Result<JsValue, JsValue> {
-        self.apply_paragraph_style_headless(|start, _end| HeadlessCommand::InsertIndex {
-            after_paragraph: start,
-        })
     }
 
     /// Returns the Word bibliography source catalog in document order.
@@ -16688,6 +17670,20 @@ impl OffscreenDocumentView {
                     .unwrap_or_else(|| SelectionRange::collapsed(TextPosition::default()))
             })
         };
+        if self.edits_header_footer() {
+            return self.run_hf_session("insert_equation", |session| {
+                let caret = session.selection_range().ok_or("no caret")?.focus;
+                session.apply_command(
+                    HeadlessCommand::InsertEquation {
+                        paragraph: caret.paragraph,
+                        offset: caret.offset,
+                        omml,
+                        placement,
+                    },
+                    false,
+                )
+            });
+        }
         if !selection.is_collapsed() {
             return Err(JsValue::from_str(
                 "equation insertion requires a collapsed selection",
@@ -16725,7 +17721,7 @@ impl OffscreenDocumentView {
     /// runtime pastes plain text through the tracked text path instead.
     #[wasm_bindgen(js_name = isRecordingChanges)]
     pub fn is_recording_changes(&self) -> bool {
-        self.state.borrow().options.record_changes()
+        self.state.borrow().is_recording()
     }
 
     /// Word's plain-text paste at the selection: one undo step, blank lines
@@ -16758,31 +17754,48 @@ impl OffscreenDocumentView {
                 .begin_group()
                 .map_err(|e| JsValue::from_str(&e))?;
         }
-        state.command_executor.begin_group();
+        state.command_executor.begin_replacement();
         drop(state);
+        let in_result = (self.state.borrow().word_doc.as_ref())
+            .is_some_and(|document| text_in_result(document, selection).is_some());
         let result = (|| {
-            let caret = if selection.is_collapsed() {
-                selection.focus
-            } else {
-                // Replace the selection first; under change tracking the old
-                // text stays struck through and the caret lands after it.
-                let (start, end) = selection.normalized();
-                self.apply_paragraph_style_headless_many(|_, _| {
-                    vec![HeadlessCommand::ReplaceRange {
-                        start_paragraph: start.paragraph,
-                        start_offset: start.offset,
-                        end_paragraph: end.paragraph,
-                        end_offset: end.offset,
-                        text: String::new(),
-                    }]
+            if selection.is_collapsed() {
+                let format = self.take_pending_format(&selection);
+                let pasted = self.apply_paragraph_style_headless_many(|_, _| {
+                    plain_text_paste_commands(selection.focus, &text)
                 })?;
-                self.state
-                    .borrow()
-                    .selection
-                    .map(|range| range.focus)
-                    .unwrap_or(start)
+                let end = (self.state.borrow().selection).map(|range| range.focus);
+                return match format.zip(end) {
+                    Some((format, end)) => self.format_inserted_text(&format, selection.focus, end),
+                    None => Ok(pasted),
+                };
+            }
+            // At the edge of a field, or in its result, the first line replaces
+            // the selection as typing does, on its side of the field. Text that
+            // breaks a result apart takes the place of the field. Elsewhere the
+            // text takes the format in front of it.
+            let line = text.find(['\r', '\n']).unwrap_or(text.len());
+            let replaces = match in_result {
+                true => line == text.len(),
+                false => (self.state.borrow_mut().word_doc.as_mut())
+                    .is_some_and(|document| is_at_field_edge(document, selection)),
             };
-            self.apply_paragraph_style_headless_many(|_, _| plain_text_paste_commands(caret, &text))
+            let (line, rest) = text.split_at(if replaces { line } else { 0 });
+            let (start, end) = selection.normalized();
+            let replaced = self.apply_paragraph_style_headless_many(|_, _| {
+                vec![HeadlessCommand::ReplaceRange {
+                    start_paragraph: start.paragraph,
+                    start_offset: start.offset,
+                    end_paragraph: end.paragraph,
+                    end_offset: end.offset,
+                    text: line.to_string(),
+                }]
+            })?;
+            if rest.is_empty() {
+                return Ok(replaced);
+            }
+            let caret = (self.state.borrow().selection).map_or(start, |range| range.focus);
+            self.apply_paragraph_style_headless_many(|_, _| plain_text_paste_commands(caret, rest))
         })();
         // A failed batch has already been rolled back by the inner group;
         // closing the outer one records the paste as a single history entry.
@@ -16801,9 +17814,15 @@ impl OffscreenDocumentView {
     /// Applies an optimistic, undoable replacement including source package parts.
     /// `caret_paragraph` / `caret_offset` place the caret afterwards (a paste
     /// leaves it right after the pasted content, as in Word); without them it
-    /// goes to the document start. Header/footer edits require their resolved
-    /// `part_path` and a caret in that story; body edits may omit `part_path`.
+    /// goes to the document start. `caret_element` says which element of the
+    /// caret's paragraph in `bytes` follows the caret, as `element` of
+    /// `packageRange` does, null at the paragraph's end. With it,
+    /// `caret_paragraph` counts the part's `w:p` elements, and `caret_offset`
+    /// is used only if there is no such element. Header/footer edits require
+    /// their resolved `part_path` and a caret in that story, whose offsets are
+    /// those of its XML; body edits may omit `part_path`.
     #[wasm_bindgen(js_name = applyPackageEdit)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn apply_package_edit(
         &self,
         bytes: Vec<u8>,
@@ -16811,14 +17830,25 @@ impl OffscreenDocumentView {
         caret_paragraph: Option<usize>,
         caret_offset: Option<usize>,
         part_path: Option<String>,
+        caret_element: JsValue,
     ) -> Result<JsValue, JsValue> {
+        let caret_element = (!caret_element.is_undefined())
+            .then(|| serde_wasm_bindgen::from_value::<Option<PackageElement>>(caret_element))
+            .transpose()
+            .map_err(|error| JsValue::from_str(&format!("invalid caret: {error}")))?;
         if let Some(part_path) = part_path {
             if self.state.borrow().editing_mode != EditingMode::Body {
                 let caret = caret_paragraph
                     .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0)))
                     .ok_or_else(|| JsValue::from_str("A story package edit requires a caret"))?;
                 return self
-                    .apply_hf_package_edit(bytes, expected, part_path, caret)
+                    .apply_hf_package_edit(
+                        bytes,
+                        expected,
+                        part_path,
+                        caret,
+                        caret_element.is_some(),
+                    )
                     .await;
             }
             if part_path != "word/document.xml" {
@@ -16833,7 +17863,7 @@ impl OffscreenDocumentView {
             ));
         }
         let options = self.state.borrow().options.clone();
-        if options.record_changes() {
+        if self.state.borrow().is_recording() {
             return Err(JsValue::from_str(
                 "変更履歴の記録をオフにしてから実行してください。",
             ));
@@ -16841,30 +17871,50 @@ impl OffscreenDocumentView {
         let replacement = WordDocument::load(&bytes, &options)
             .await
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let snapshot = replacement
-            .into_replacement_snapshot()
-            .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
-        // The one command built below takes these; neither is worth copying.
-        let expected = Cell::new(expected);
-        let snapshot = Cell::new(Some(snapshot));
+        let place = caret_paragraph
+            .zip(caret_element)
+            .and_then(|(paragraph, element)| {
+                let position = PackagePosition { paragraph, element };
+                replacement.place_after_edit(&position, caret_offset.unwrap_or(0))
+            });
+        let caret = place.map(PackageEditCaret::Place).or_else(|| {
+            let position = TextPosition::new(caret_paragraph?, caret_offset.unwrap_or(0));
+            Some(PackageEditCaret::Offset(position))
+        });
+        let snapshot = {
+            let state = self.state.borrow();
+            let current = (state.word_doc.as_ref())
+                .ok_or_else(|| JsValue::from_str("Document is unavailable"))?;
+            (replacement.snapshot_to_replace(current)).map_err(|error| JsValue::from_str(&error))?
+        };
+        // Moved, not copied, into the one command made below.
+        let heights = self.renderer.borrow().resolved_text_box_heights_for_docx();
+        let edit = package_edit_command(expected, heights, snapshot, caret);
+        let edit = Cell::new(Some(edit));
         // Package edits may insert blocks before the caret, so invalidate from
         // the document start instead of reusing paragraph-local layout caches.
         self.renderer.borrow_mut().invalidate_layout_from(0);
         self.renderer.borrow_mut().clear_paragraph_render_cache();
-        let caret = caret_paragraph
-            .map(|paragraph| TextPosition::new(paragraph, caret_offset.unwrap_or(0)));
         let payload = self.apply_inline_style_with_scope(
             |_| {},
-            move |_| {
-                crate::commands::snapshot_edit::package_edit_command(
-                    expected.take(),
-                    snapshot.take().expect("one command replaces the document"),
-                    caret,
-                )
-            },
+            |_| edit.take().expect("the edit is applied once"),
             InlineEditScope::FullDocument,
         )?;
         self.wait_for_pending_images().await?;
+        if let Some(place) = place {
+            self.layout_through(&[place.paragraph]).await?;
+            let caret = (self.state.borrow().word_doc.as_ref())
+                .map(|document| document.position_of(place))
+                .unwrap_or_default();
+            self.set_selection_range_surface_async(
+                caret.paragraph,
+                caret.offset,
+                caret.paragraph,
+                caret.offset,
+            )
+            .await?;
+            Reflect::set(&payload, &JsValue::from_str("caret"), &self.caret_rect())?;
+        }
         if !self.state.borrow().lazy_mode {
             let (snapshots, dirty_regions) = {
                 let mut renderer = self.renderer.borrow_mut();
@@ -17074,34 +18124,17 @@ impl OffscreenDocumentView {
             let Some(paragraph) = word_doc.paragraph(position.paragraph) else {
                 return Ok(false);
             };
-            let mut run_start = 0usize;
-            let mut direct: Option<&RunProperties> = None;
-            for run in &paragraph.runs {
-                let run_end = run_start + run.text.len();
-                if position.offset < run_end || (position.offset == run_end && run_end == run_start)
-                {
-                    direct = run.properties.as_ref();
-                    break;
-                }
-                if position.offset == run_end {
-                    // Word's caret formatting is the character BEFORE the
-                    // caret: at a run boundary the preceding run governs what
-                    // a toggle sees, or turning a flag off at the end of a
-                    // styled run could never settle.
-                    direct = run.properties.as_ref();
-                    break;
-                }
-                run_start = run_end;
-            }
+            let direct = formatting_at_caret(paragraph, position.offset);
             let para_style_id = paragraph
                 .properties
                 .as_ref()
                 .and_then(|props| props.style.as_deref());
+            let pending = self.pending_format(&state, &selection);
+            let inherited = pending.map(|pending| pending.inherited(direct));
+            let direct = inherited.as_ref().map_or(direct, Option::as_ref);
             let mut effective = cascade(para_style_id, direct).unwrap_or_default();
-            if state.inline_formatting.is_armed_for(&selection) {
-                if let Some(pending) = state.inline_formatting.as_run_properties() {
-                    merge_run_properties_override(&mut effective, &pending);
-                }
+            if let Some(pending) = pending.and_then(InlineFormattingState::as_run_properties) {
+                merge_run_properties_override(&mut effective, &pending);
             }
             return Ok(run_has_inline_flag(&effective, kind));
         }
@@ -17324,6 +18357,152 @@ impl OffscreenDocumentView {
         Ok(js_sys::Uint8Array::from(bytes.as_slice()))
     }
 
+    /// A range in the XML `export_docx` saves, for a host that edits the
+    /// package: `{start, end, kept}`. The ends are two positions of
+    /// `selection_range` for `word/document.xml`, and of a `packageTarget`
+    /// for its header or footer `part_path`.
+    ///
+    /// Each end is `{paragraph, element}`, `element` being
+    /// `{index, name, units}` or null at the paragraph's end
+    /// ([`crate::word_document::PackagePosition`]). `kept` is what an edit of
+    /// the range leaves as it is, and whether the view shows it
+    /// ([`crate::word_document::KeptElement`]). Null outside the part.
+    #[wasm_bindgen(js_name = packageRange)]
+    pub fn package_range(
+        &self,
+        start: JsValue,
+        end: JsValue,
+        part_path: String,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct PackageRangeJs {
+            start: PackagePosition,
+            end: PackagePosition,
+            kept: Vec<crate::word_document::KeptElement>,
+        }
+        let (start, end) = (
+            RuntimeTextPositionInput::read(start)?,
+            RuntimeTextPositionInput::read(end)?,
+        );
+        let mut state = self.state.borrow_mut();
+        let document = state
+            .word_doc
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("document is not loaded"))?;
+        document
+            .ensure_roundtrip_xml()
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let state = &*state;
+        let story = (part_path != "word/document.xml").then_some(part_path.as_str());
+        let range = state.word_doc.as_ref().and_then(|document| {
+            let (start, end) = match story {
+                None => {
+                    let (start, end) = (start.position_in(document)?, end.position_in(document)?);
+                    let text = document.after_split_field(start);
+                    let start = if text <= end { text } else { end };
+                    (
+                        document.package_position(start)?,
+                        document.package_position(end)?,
+                    )
+                }
+                Some(_) => {
+                    let at = |place: &RuntimeTextPositionInput| {
+                        PackagePosition::in_paragraph(place.paragraph, place.offset)
+                    };
+                    (at(&start), at(&end))
+                }
+            };
+            let renderer = self.renderer.borrow();
+            let kept = document.kept_elements(
+                story,
+                start.paragraph..=end.paragraph,
+                |paragraph, run, table_switches| {
+                    renderer.hides_run(paragraph, run, table_switches, &state.options)
+                },
+            )?;
+            Some(PackageRangeJs { start, end, kept })
+        });
+        to_value(&range).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// The document as [`Self::export_docx`] saves it, with `text` in place of
+    /// a range of it, for a host that puts blocks of its own where the text is
+    /// ([`copy_with_text_over`]). The ends are two positions of
+    /// `selection_range`; in a header or footer that is edited, the range is
+    /// what is selected there. The document here stays as it is.
+    #[wasm_bindgen(js_name = docxWithTextOver)]
+    pub fn docx_with_text_over(
+        &self,
+        start: JsValue,
+        end: JsValue,
+        text: &str,
+        breaks_line: bool,
+    ) -> Result<Option<js_sys::Uint8Array>, JsValue> {
+        let error = |error: &dyn std::fmt::Display| JsValue::from_str(&error.to_string());
+        let (start, end) = (
+            RuntimeTextPositionInput::read(start)?,
+            RuntimeTextPositionInput::read(end)?,
+        );
+        let mode = {
+            let mut state = self.state.borrow_mut();
+            let document = (state.word_doc.as_mut())
+                .ok_or_else(|| JsValue::from_str("document is not loaded"))?;
+            document
+                .ensure_roundtrip_xml()
+                .map_err(|failed| error(&failed))?;
+            state.editing_mode
+        };
+        let copy = if mode == EditingMode::Body {
+            let state = self.state.borrow();
+            let range = state.word_doc.as_ref().and_then(|document| {
+                let (start, end) = (start.position_in(document)?, end.position_in(document)?);
+                Some((document, SelectionRange::new(start, end)))
+            });
+            range.map_or(Ok(None), |(document, range)| {
+                copy_with_text_over(document, range, text, breaks_line)
+                    .map_err(|failed| error(&failed))
+            })?
+        } else {
+            self.copy_with_hf_text_over(text, mode)?
+        };
+        let Some(copy) = copy else {
+            return Ok(None);
+        };
+        let bytes = copy
+            .export_docx_with_layout(
+                &[],
+                &self.renderer.borrow().resolved_text_box_heights_for_docx(),
+            )
+            .map_err(|failed| error(&failed))?;
+        Ok(Some(js_sys::Uint8Array::from(bytes.as_slice())))
+    }
+
+    /// A copy of the document with `text` typed over what is selected in the
+    /// header or footer that is edited.
+    fn copy_with_hf_text_over(
+        &self,
+        text: &str,
+        mode: EditingMode,
+    ) -> Result<Option<WordDocument>, JsValue> {
+        let (document, cursor, anchor) = {
+            let mut state = self.state.borrow_mut();
+            let copy = state.word_doc.as_ref().map(WordDocument::clone_apart);
+            (
+                std::mem::replace(&mut state.word_doc, copy),
+                state.hf_edit_cursor,
+                state.hf_selection_anchor,
+            )
+        };
+        let typed = self
+            .delete_hf_selection(mode)
+            .and_then(|_| self.insert_hf_text_at_caret(text, mode));
+        let mut state = self.state.borrow_mut();
+        let copy = std::mem::replace(&mut state.word_doc, document);
+        state.hf_edit_cursor = cursor;
+        state.hf_selection_anchor = anchor;
+        Ok(typed?.and(copy))
+    }
+
     /// Ensures edit/export preservation metadata is ready after a deferred
     /// initial load. Returns true only when this call completed preparation.
     #[wasm_bindgen(js_name = prepareRoundtripDocument)]
@@ -17365,7 +18544,7 @@ impl OffscreenDocumentView {
                 let parser = state.roundtrip_parser.as_mut().expect("parser initialized");
                 match parser.advance(budget) {
                     Ok(None) => return Ok(false),
-                    Ok(Some(xml)) if parser.source() == source.as_str() => {
+                    Ok(Some(xml)) if *source == *parser.source() => {
                         state.roundtrip_parser = None;
                         Some(xml)
                     }
@@ -17381,7 +18560,7 @@ impl OffscreenDocumentView {
             } else if let Some(mut parser) = state
                 .roundtrip_parser
                 .take()
-                .filter(|parser| parser.source() == source.as_str())
+                .filter(|parser| *source == *parser.source())
             {
                 parser
                     .advance(usize::MAX)
@@ -17442,11 +18621,20 @@ impl OffscreenDocumentView {
         {
             let editing_mode = self.state.borrow().editing_mode;
             if editing_mode != EditingMode::Body {
-                let backward = direction == "backward";
+                let word = match direction.as_str() {
+                    "word_backward" => Some(CaretMovement::WordLeft),
+                    "word_forward" => Some(CaretMovement::WordRight),
+                    _ => None,
+                };
+                if let Some(word) = word.filter(|_| self.hf_selection().is_none()) {
+                    self.select_hf_word(word);
+                }
+                let backward = matches!(direction.as_str(), "backward" | "word_backward");
                 return self.delete_hf_text(backward, editing_mode);
             }
         }
         self.clear_composition_preview()?;
+        self.leave_result_after_move();
 
         // Word's Ctrl+Backspace / Ctrl+Delete remove the word before or
         // after the caret; with a selection they delete the selection like
@@ -17473,17 +18661,59 @@ impl OffscreenDocumentView {
                         renderer.selection_manager().move_word_right(caret)
                     }
                 };
-                if target != caret {
+                // The paragraph before the first after a note is the note's.
+                let one_story = self
+                    .state
+                    .borrow()
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|document| {
+                        target.paragraph == caret.paragraph
+                            || document.is_note_paragraph_surface(target.paragraph)
+                                == document.is_note_paragraph_surface(caret.paragraph)
+                    });
+                if target != caret && one_story {
+                    let mut state = self.state.borrow_mut();
+                    let range = SelectionRange::new(caret, target);
+                    let range = (state.word_doc.as_ref())
+                        .map_or(range, |word_doc| word_doc.range_outside_units(range));
                     let mut renderer = self.renderer.borrow_mut();
-                    renderer.set_selection_range(Some(SelectionRange::new(caret, target)));
-                    self.state.borrow_mut().selection = Some(SelectionRange::new(caret, target));
+                    renderer.set_selection_range(Some(range));
+                    state.selection = renderer.selection_range();
                 }
             }
         }
 
+        // Past what the view hides beside the caret, to what Backspace or
+        // Delete takes. That can be in a paragraph the view hides whole, which
+        // no selection of the renderer can be in.
+        let delete_caret = self
+            .state
+            .borrow()
+            .object_selection
+            .is_none()
+            .then(|| {
+                let renderer = self.renderer.borrow();
+                let state = self.state.borrow();
+                let caret = renderer.selection_range().filter(|r| r.is_collapsed())?;
+                let at = renderer.delete_origin(
+                    state.word_doc.as_ref()?,
+                    caret.focus,
+                    direction == "backward",
+                    &state.options,
+                );
+                Some(SelectionRange::collapsed(at))
+            })
+            .flatten();
+
         // Word's Backspace at the start of a list item first removes the
         // number or bullet; only the next Backspace joins the paragraphs.
-        if direction == "backward" && self.caret_at_list_item_start().is_some() {
+        let at_list_start = || {
+            let selection = self.body_list_selection()?;
+            let state = self.state.borrow();
+            list_item_at_caret(state.word_doc.as_ref()?, delete_caret.unwrap_or(selection))
+        };
+        if direction == "backward" && at_list_start().is_some() {
             return self.apply_paragraph_style_headless(|s, e| HeadlessCommand::SetNumbering {
                 start_paragraph: s,
                 end_paragraph: e,
@@ -17506,9 +18736,8 @@ impl OffscreenDocumentView {
         let selection_before = if let Some(target) = selected_object {
             SelectionRange::collapsed(TextPosition::new(target.paragraph_index, 0))
         } else {
-            let renderer = self.renderer.borrow();
-            renderer
-                .selection_range()
+            delete_caret
+                .or_else(|| self.renderer.borrow().selection_range())
                 .unwrap_or_else(|| SelectionRange::collapsed(TextPosition::default()))
         };
         // Backspace at the start of the document changes neither the model nor
@@ -17637,6 +18866,24 @@ impl OffscreenDocumentView {
                 .unwrap_or_default();
             (edit, tail, band, state.command_executor.history_revision())
         };
+        // Whether everything before `dirty_from` stays as it is if the edit
+        // takes paragraphs away. One that ends a section does not count: the
+        // text before it takes the properties of the section it joins.
+        let joins_from_body = {
+            let last = if selection_before.is_collapsed() {
+                dirty_from + 1
+            } else {
+                selection_before.normalized().1.paragraph
+            };
+            selected_object.is_none()
+                && !joins_across_stories
+                && self
+                    .state
+                    .borrow()
+                    .word_doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.body_paragraphs_end_no_section(dirty_from, last))
+        };
         // Drop the renderer's document cache before mutating.
         let _document_cache = self.drop_renderer_document_cache();
 
@@ -17740,6 +18987,9 @@ impl OffscreenDocumentView {
                         after: 1,
                     },
                 );
+                if joins_from_body {
+                    command_executor.limit_latest_render_footprint(history_revision, dirty_from);
+                }
             }
             state.command_executor = command_executor;
             state.selection = match command_result {
@@ -17812,13 +19062,18 @@ impl OffscreenDocumentView {
         // Ensure the edited page stays visible even if the range is stale.
         let lazy_mode = self.state.borrow().lazy_mode;
         let trailing_join = lazy_mode && trailing_join && merged_paragraphs;
+        let resumes_join = lazy_mode && merged_paragraphs && joins_from_body && !trailing_join;
         Self::ensure_visible_page_range_for_edit(&mut renderer, lazy_mode, anchor_page);
 
         if !trailing_join {
             renderer.set_selection_range(new_selection);
         }
         renderer.set_incremental_dirty_from(dirty_from);
-        if trailing_join {
+        if resumes_join {
+            // Nothing before the joined paragraph changed.
+            let end_page = Self::lazy_visible_end(&renderer, anchor_page);
+            renderer.prepare_lazy_structural_edit(dirty_from, end_page);
+        } else if trailing_join {
             Self::prepare_lazy_trailing_paragraph_edit(
                 &mut renderer,
                 dirty_from,
@@ -17829,22 +19084,8 @@ impl OffscreenDocumentView {
         } else if lazy_mode {
             // A delete that leaves the paragraph count unchanged is
             // layout-equivalent to typing, so it takes the same visible-window
-            // seek as insert-text. So does one across paragraphs from a
-            // top-level one: nothing before it changed. A band of that
-            // paragraph never holds, because the lines below it move up.
-            // Other joins can shift surviving indices.
-            let deletes_range_from_body = merged_paragraphs
-                && !selection_before.is_collapsed()
-                && self
-                    .state
-                    .borrow()
-                    .word_doc
-                    .as_ref()
-                    .is_some_and(|doc| doc.top_level_body_index(dirty_from).is_some());
-            if deletes_range_from_body {
-                renderer.set_band_redraw_suppressed_for_structural_edit(true);
-                renderer.prefer_visible_window_seek_once();
-            } else if merged_paragraphs {
+            // seek as insert-text. Other joins can shift surviving indices.
+            if merged_paragraphs {
                 renderer.disable_seek_replay_once();
             } else {
                 renderer.prefer_visible_window_seek_once();
@@ -17859,7 +19100,9 @@ impl OffscreenDocumentView {
                 renderer.invalidate_layout_from(dirty_from);
             }
         }
-        if !trailing_join {
+        // Both of these joins are prepared whole above.
+        let prepared = resumes_join || trailing_join;
+        if !prepared {
             renderer.invalidate_paragraph_wrap_cache_from(dirty_from);
         }
 
@@ -17868,7 +19111,7 @@ impl OffscreenDocumentView {
         let merged_one_adjacent_paragraph =
             merged_paragraphs && selection_before.is_collapsed() && !joins_across_stories;
         // Apply cache optimizations based on operation type
-        if !trailing_join && (will_merge_with_previous || merged_one_adjacent_paragraph) {
+        if !prepared && (will_merge_with_previous || merged_one_adjacent_paragraph) {
             // Paragraph merge: use specialized optimization that handles
             // render cache gap removal and layout cache updates
             // Without lazy mode nothing extends the layout after this render,
@@ -17878,7 +19121,7 @@ impl OffscreenDocumentView {
                 dirty_from,
                 joined_old_height.filter(|_| lazy_mode),
             );
-        } else if !trailing_join {
+        } else if !prepared {
             renderer.mark_paragraph_dirty(dirty_from);
             if !merged_paragraphs {
                 if let Some(old_height) = old_height {
@@ -17893,7 +19136,7 @@ impl OffscreenDocumentView {
                 }
             }
         }
-        if lazy_mode && !trailing_join {
+        if lazy_mode && !prepared {
             let end_page_1idx = Self::lazy_visible_end(&renderer, anchor_page);
             renderer.mark_dirty_from_paragraph_to_end_bounded(dirty_from, end_page_1idx);
         } else if !lazy_mode && merged_paragraphs {
@@ -17913,7 +19156,7 @@ impl OffscreenDocumentView {
                     } else {
                         None
                     };
-                    if lazy_mode && defer_snapshots && edits_one_body_paragraph {
+                    if lazy_mode && defer_snapshots && (resumes_join || edits_one_body_paragraph) {
                         // A line disappearing can invalidate the band. As for typing,
                         // let the worker present the edited page with this reply.
                         renderer.paint_lazy_edit_once(LazyEditPaint::Page(anchor_page));
@@ -17963,7 +19206,8 @@ impl OffscreenDocumentView {
         // A merge can pull content back from the next page. Keep the snapshot
         // capture plan for this case so a full repaint reports all painted
         // visible pages, including when the host fetches their pixels lazily.
-        let skip_snapshots = lazy_mode && (!merged_paragraphs || trailing_join);
+        let hands_over_join = resumes_join && defer_snapshots;
+        let skip_snapshots = lazy_mode && (!merged_paragraphs || trailing_join || hands_over_join);
         let defer_merge_snapshots = lazy_mode && defer_snapshots && !skip_snapshots;
         let (snapshots, dirty_regions) = if skip_snapshots {
             let dirty_regions_js =
@@ -17973,6 +19217,7 @@ impl OffscreenDocumentView {
             self.capture_paged_images_with_policy(&mut renderer, defer_merge_snapshots)?
         };
         drop(renderer);
+        self.stay_in_result();
 
         self.store_paged_images(snapshots);
         if defer_merge_snapshots {
@@ -18014,7 +19259,7 @@ impl OffscreenDocumentView {
             if lazy_mode && edits_one_body_paragraph {
                 Self::write_completed_pagination_edit_metadata(&result, &renderer_ref)?;
             }
-            if trailing_join || (lazy_mode && !merged_paragraphs) {
+            if skip_snapshots {
                 Self::write_edit_render_metadata(
                     &result,
                     &renderer_ref,
@@ -18408,6 +19653,11 @@ impl OffscreenDocumentView {
         result.into()
     }
 
+    /// Selects body text by document offsets, which count the text the view
+    /// hides (see the class's *Offsets*). Offsets past a paragraph's end mean
+    /// its end. One inside hidden text goes after it, and hidden text at
+    /// either end is left out, so a range of hidden text alone is a caret.
+    /// Read `selection_range` for what was selected.
     #[wasm_bindgen]
     pub fn set_selection_range(
         &self,
@@ -18449,6 +19699,16 @@ impl OffscreenDocumentView {
             .await?;
             Ok(JsValue::undefined())
         })
+    }
+
+    /// Puts the caret, at an offset where a line wraps, at the end of the line
+    /// above instead of the start of the one below: for a `hit_test` result
+    /// with `atLineEnd`, after it was selected.
+    #[wasm_bindgen(js_name = setCaretAtLineEnd)]
+    pub fn set_caret_at_line_end(&self) {
+        self.renderer
+            .borrow_mut()
+            .set_caret_affinity(CaretAffinity::Upstream);
     }
 
     #[wasm_bindgen(js_name = setSelectionRangeInStory)]
@@ -18507,6 +19767,11 @@ impl OffscreenDocumentView {
         })
     }
 
+    /// The selected text as shown, which is what a copy gives. Text the view
+    /// hides is left out, so its length is not that of `selection_range`, and
+    /// a place in it is not an offset. To find a place in a paragraph, search
+    /// `selectionOffsetText`; selecting the paragraph and searching this text
+    /// is wrong once the view hides something in it.
     #[wasm_bindgen]
     pub fn selection_text(&self) -> Option<String> {
         let (mode, variant) = {
@@ -18522,14 +19787,21 @@ impl OffscreenDocumentView {
                         if let Some(range) =
                             Self::hf_mapped_story_selection(document, mode, variant, anchor, cursor)
                         {
-                            return Self::hf_mapped_selection_text(document, mode, variant, range);
+                            return Self::hf_mapped_selection_text(
+                                document,
+                                mode,
+                                variant,
+                                range,
+                                &state.options,
+                            );
                         }
                     }
                 }
             }
             let (start, end) = self.hf_selection()?;
             let text = self.hf_segment_text(mode, variant, &start)?;
-            return text.get(start.offset..end.offset).map(str::to_owned);
+            let hidden = self.hf_hidden_ranges(mode, variant, start.line_index, start.segment);
+            return Self::text_beside(&text, start.offset..end.offset, &hidden);
         }
         self.renderer.borrow().selection_text()
     }
@@ -18596,8 +19868,11 @@ impl OffscreenDocumentView {
             return None;
         }
         let surface = range.focus.paragraph;
+        // The text and the offsets into it are what the view shows.
+        let paragraph = renderer.selection_manager().laid_out(surface)?;
+        let shown = |offset| paragraph.layout_offset(offset).get();
         let story = document.story_position_for_surface(surface)?;
-        let text = renderer.selection_paragraph_text(surface)?;
+        let text = paragraph.text.as_str();
         let properties: serde_json::Value =
             serde_wasm_bindgen::from_value(self.run_properties_at_caret()).ok()?;
         let language = properties.get("run").and_then(|run| {
@@ -18606,7 +19881,8 @@ impl OffscreenDocumentView {
                 .or_else(|| run.get("east_asia_language").filter(|v| v.is_string()))
         });
         Some(serde_json::json!({
-            "text": text, "anchorOffset": range.anchor.offset, "focusOffset": range.focus.offset,
+            "text": text, "anchorOffset": shown(range.anchor.offset),
+            "focusOffset": shown(range.focus.offset),
             "language": language, "editingMode": "body", "surface": surface,
             "story": story.story, "paragraph": story.index,
             "anchorParagraph": story.anchor_paragraph, "noteId": story.note_id,
@@ -18673,6 +19949,16 @@ impl OffscreenDocumentView {
                     .as_u64()
                     .ok_or_else(|| JsValue::from_str("Missing spelling story"))?
                     as usize;
+                let (start, end) = {
+                    let renderer = view.renderer.borrow();
+                    let paragraph = renderer
+                        .selection_manager()
+                        .laid_out(surface)
+                        .ok_or_else(|| JsValue::from_str("Missing spelling story"))?;
+                    let range =
+                        paragraph.document_span(LayoutOffset::new(start), LayoutOffset::new(end));
+                    (range.start, range.end)
+                };
                 {
                     let state = view.state.borrow();
                     let document = state
@@ -18696,6 +19982,8 @@ impl OffscreenDocumentView {
         })
     }
 
+    /// The selection in document offsets, which count the text the view hides
+    /// (see the class's *Offsets*). The same in every view.
     #[wasm_bindgen]
     pub fn selection_range(&self) -> JsValue {
         let renderer = self.renderer.borrow();
@@ -18705,32 +19993,17 @@ impl OffscreenDocumentView {
                 let Some(document) = state.word_doc.as_ref() else {
                     return JsValue::NULL;
                 };
-                let Some(anchor_story) =
-                    document.story_position_for_surface(range.anchor.paragraph)
-                else {
+                let place = |position| {
+                    let place = CaretPlace {
+                        position,
+                        ..CaretPlace::default()
+                    };
+                    Self::runtime_text_position(document, place)
+                };
+                let (Some(anchor), Some(focus)) = (place(range.anchor), place(range.focus)) else {
                     return JsValue::NULL;
                 };
-                let Some(focus_story) = document.story_position_for_surface(range.focus.paragraph)
-                else {
-                    return JsValue::NULL;
-                };
-                to_value(&RuntimeSelectionRange {
-                    anchor: RuntimeTextPosition {
-                        paragraph: anchor_story.index,
-                        offset: range.anchor.offset,
-                        story: anchor_story.story,
-                        anchor_paragraph: anchor_story.anchor_paragraph,
-                        note_id: anchor_story.note_id,
-                    },
-                    focus: RuntimeTextPosition {
-                        paragraph: focus_story.index,
-                        offset: range.focus.offset,
-                        story: focus_story.story,
-                        anchor_paragraph: focus_story.anchor_paragraph,
-                        note_id: focus_story.note_id,
-                    },
-                })
-                .unwrap_or(JsValue::NULL)
+                to_value(&RuntimeSelectionRange { anchor, focus }).unwrap_or(JsValue::NULL)
             }
             None => JsValue::NULL,
         }
@@ -18940,12 +20213,17 @@ impl OffscreenDocumentView {
         metadata
     }
 
+    /// The lines the selection touches, `start` and `end` in document offsets.
     #[wasm_bindgen]
     pub fn selection_debug_lines(&self) -> JsValue {
         let renderer = self.renderer.borrow();
         to_value(&renderer.selection_debug_lines()).unwrap_or(JsValue::NULL)
     }
 
+    /// Every laid-out line. `start` and `end`, and those of its fragments and
+    /// glyphs, are document offsets that count the text the view hides; `text`
+    /// is only what the line shows. Text hidden between two glyphs leaves a
+    /// gap between the end of one and the start of the next.
     #[wasm_bindgen]
     pub fn layout_debug_lines(&self) -> JsValue {
         let renderer = self.renderer.borrow();
@@ -18971,7 +20249,7 @@ impl OffscreenDocumentView {
         to_value(&snapshot).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
-    /// Layout lines for the given paragraph indices only. Search highlighting
+    /// [`Self::layout_debug_lines`] for the given paragraph indices only. Search highlighting
     /// asks for the matched paragraphs instead of every glyph in the document.
     #[wasm_bindgen]
     pub fn layout_debug_lines_for_paragraphs(&self, paragraphs: &[u32]) -> JsValue {
@@ -18980,6 +20258,9 @@ impl OffscreenDocumentView {
         to_value(&renderer.layout_debug_lines_for_paragraphs(&indices)).unwrap_or(JsValue::NULL)
     }
 
+    /// The text each paragraph shows, by paragraph: what `layout_debug_lines`
+    /// has as `text`. Hidden text is not in it, so document offsets do not
+    /// index it; see [Offsets](Self#offsets).
     #[wasm_bindgen]
     pub fn paragraph_debug_texts(&self) -> js_sys::Array {
         let renderer = self.renderer.borrow();
@@ -19021,6 +20302,8 @@ impl OffscreenDocumentView {
         to_value(&renderer.line_overflow_debug_regions()).unwrap_or(JsValue::NULL)
     }
 
+    /// Where each text link is drawn, `start` and `end` in document offsets,
+    /// which count the text the view hides.
     #[wasm_bindgen]
     pub fn hyperlink_regions(&self) -> JsValue {
         let renderer = self.renderer.borrow();
@@ -19087,6 +20370,8 @@ impl OffscreenDocumentView {
             end_paragraph: usize,
             end_offset: usize,
             preview: String,
+            /// Word's dialog lists these (`_Ref…`, `_Toc…`) only when asked.
+            hidden: bool,
         }
 
         let state = self.state.borrow();
@@ -19126,6 +20411,7 @@ impl OffscreenDocumentView {
                     .collect();
                 BookmarkInfo {
                     name: bookmark.name.clone(),
+                    hidden: bookmark.name.starts_with('_'),
                     start_paragraph: start.map_or_else(
                         || {
                             word_doc
@@ -19261,12 +20547,30 @@ impl OffscreenDocumentView {
             .unwrap_or(0)
     }
 
+    /// A body paragraph's text as its runs hold it, the text the view hides
+    /// included (a document snapshot's `paragraphs`). Selection offsets index
+    /// it directly in a paragraph without footnote marks, fields and inline
+    /// objects; `selectionOffsetText` holds for every paragraph.
     #[wasm_bindgen]
     pub fn paragraph_text(&self, index: usize) -> Option<String> {
         let state = self.state.borrow();
         let doc = state.word_doc.as_ref()?;
         let paragraph = doc.paragraph(doc.surface_index_for_body(index)?)?;
         Some(paragraph.runs.iter().map(|run| run.text.as_str()).collect())
+    }
+
+    /// A body paragraph's text as selection offsets count it: the text the
+    /// view hides, footnote marks, the values fields show, and one U+FFFC for
+    /// an inline picture or equation. Byte `n` of it (in UTF-8) is offset `n`
+    /// of `set_selection_range`, in every view. It does not move the
+    /// selection.
+    #[wasm_bindgen(js_name = selectionOffsetText)]
+    pub fn selection_offset_text(&self, index: usize) -> Option<String> {
+        let state = self.state.borrow();
+        let doc = state.word_doc.as_ref()?;
+        let surface = doc.surface_index_for_body(index)?;
+        doc.paragraph(surface)?;
+        Some(doc.rendered_paragraph_text(surface))
     }
 
     /// Body text for extraction, including cached computed fields. Search and
@@ -19290,41 +20594,36 @@ impl OffscreenDocumentView {
     }
 
     /// Searches the body for `query`, returning up to `max_results` matches as
-    /// `[{paragraph, startOffset, endOffset}]` in rendered UTF-8 selection
-    /// coordinates. Used by the IDE 検索/置換 panel.
+    /// `[{paragraph, startOffset, endOffset}]` in the offsets
+    /// `set_selection_range` takes. Used by the IDE 検索/置換 panel.
+    ///
+    /// What the view shows is searched: no match is in a deletion the view
+    /// hides, and one can run across it, with the hidden text inside its
+    /// offsets.
     #[wasm_bindgen(js_name = "searchText")]
     pub fn search_text(&self, query: &str, max_results: usize) -> JsValue {
         if query.is_empty() {
             return to_value(&Vec::<SearchMatchJs>::new()).unwrap_or(JsValue::NULL);
         }
+        let limit = max_results.max(1);
+        let mut matches: Vec<SearchMatchJs> = Vec::new();
         let state = self.state.borrow();
         let Some(doc) = state.word_doc.as_ref() else {
             return JsValue::NULL;
         };
-        let total = doc.body_paragraph_count();
-        let limit = max_results.max(1);
-        let mut matches: Vec<SearchMatchJs> = Vec::new();
-        'paragraphs: for paragraph_index in 0..total {
-            let Some(surface_index) = doc.surface_index_for_body(paragraph_index) else {
+        let renderer = self.renderer.borrow();
+        'paragraphs: for paragraph in 0..doc.body_paragraph_count() {
+            let Some(surface) = doc.surface_index_for_body(paragraph) else {
                 continue;
             };
-            let Some(paragraph) = doc.paragraph(surface_index) else {
-                continue;
-            };
-            let mut text = String::new();
-            for run in &paragraph.runs {
-                text.push_str(&run.text);
-            }
-            for (start_offset, matched) in text.match_indices(query) {
-                let (start_offset, end_offset) = doc.model_text_range_to_rendered(
-                    surface_index,
-                    start_offset,
-                    start_offset + matched.len(),
-                );
+            let shown = doc
+                .shown_paragraph_text(surface, &renderer.hidden_text(doc, surface, &state.options));
+            for (start, matched) in shown.as_str().match_indices(query) {
+                let range = shown.document_range(start..start + matched.len());
                 matches.push(SearchMatchJs {
-                    paragraph: paragraph_index,
-                    start_offset,
-                    end_offset,
+                    paragraph,
+                    start_offset: range.start,
+                    end_offset: range.end,
                 });
                 if matches.len() >= limit {
                     break 'paragraphs;
@@ -19334,7 +20633,42 @@ impl OffscreenDocumentView {
         to_value(&matches).unwrap_or(JsValue::NULL)
     }
 
-    /// Map a browser-side text search match to the same coordinates as searchText.
+    /// A body paragraph's text as the view shows it: what `searchText`
+    /// searches. A note mark is U+0002, and an inline object or a computed
+    /// field U+FFFC. `renderedSearchMatch` gives the offsets of a range of
+    /// it.
+    #[wasm_bindgen(js_name = "searchableText")]
+    pub fn searchable_text(&self, index: usize) -> Option<String> {
+        self.shown_body_text(index)
+            .map(|shown| shown.as_str().to_string())
+    }
+
+    /// Maps a range of `searchableText` (UTF-8 bytes) to the offsets
+    /// `set_selection_range` takes.
+    #[wasm_bindgen(js_name = "searchableRange")]
+    pub fn searchable_range(&self, paragraph: usize, start: usize, end: usize) -> JsValue {
+        let Some(shown) = self.shown_body_text(paragraph) else {
+            return JsValue::NULL;
+        };
+        let range = shown.document_range(start..end);
+        to_value(&SearchMatchJs {
+            paragraph,
+            start_offset: range.start,
+            end_offset: range.end,
+        })
+        .unwrap_or(JsValue::NULL)
+    }
+
+    fn shown_body_text(&self, index: usize) -> Option<crate::word::ShownText> {
+        let state = self.state.borrow();
+        let doc = state.word_doc.as_ref()?;
+        let surface = doc.surface_index_for_body(index)?;
+        let hidden = (self.renderer.borrow()).hidden_text(doc, surface, &state.options);
+        Some(doc.shown_paragraph_text(surface, &hidden))
+    }
+
+    /// Maps a range of `paragraph_text` to the offsets `set_selection_range`
+    /// takes, as `searchText` gives them.
     #[wasm_bindgen(js_name = "renderedSearchMatch")]
     pub fn rendered_search_match(&self, paragraph: usize, start: usize, end: usize) -> JsValue {
         let state = self.state.borrow();
@@ -20368,14 +21702,32 @@ impl OffscreenDocumentView {
         // Walk runs to find the one containing `position.offset`.
         let mut run_start: usize = 0;
         let mut target_props: Option<&RunProperties> = None;
-        for run in &paragraph.runs {
+        let typed_at_mark;
+        for (index, run) in paragraph.runs.iter().enumerate() {
             let run_end = run_start + run.text.len();
+            // Text typed at a note mark is formatted like the text beside it.
+            if position.offset == run_start && is_note_mark(run) {
+                let (before, after) = paragraph.runs.split_at(index);
+                let hidden = HiddenText::formatted_in(
+                    paragraph,
+                    word_doc.styles_part.as_ref(),
+                    word_doc.table_switches_hidden_text(position.paragraph),
+                );
+                typed_at_mark = run_after_mark(run, before, &after[1..], "", &hidden);
+                target_props = typed_at_mark.properties.as_ref();
+                break;
+            }
             if position.offset < run_end || (position.offset == run_end && run_end == run_start) {
                 target_props = run.properties.as_ref();
                 break;
             }
             if position.offset == run_end {
+                // The caret is formatted like the character before it, a
+                // selection like its own first one.
                 target_props = run.properties.as_ref();
+                if selection.is_collapsed() && !is_note_mark(run) {
+                    break;
+                }
             }
             run_start = run_end;
         }
@@ -20384,6 +21736,12 @@ impl OffscreenDocumentView {
             .properties
             .as_ref()
             .and_then(|p| p.style.as_deref());
+
+        // Pending inline formatting counts only while the caret still sits
+        // where it was armed.
+        let pending = self.pending_format(&state, &selection);
+        let inherited = pending.map(|pending| pending.inherited(target_props));
+        let target_props = inherited.as_ref().map_or(target_props, Option::as_ref);
 
         // Use the renderer's cascade so style toggles and direct overrides
         // report the same formatting in the ribbon as on the canvas.
@@ -20394,10 +21752,8 @@ impl OffscreenDocumentView {
             .or_else(|| target_props.cloned())
             .unwrap_or_default();
 
-        // Layer 4: pending inline formatting — only while the caret still
-        // sits where the pending formatting was armed.
-        if state.inline_formatting.is_armed_for(&selection) {
-            let inline = &state.inline_formatting;
+        // Layer 4: pending inline formatting.
+        if let Some(inline) = pending {
             let overrides = RunProperties {
                 bold: inline.bold,
                 italic: inline.italic,
@@ -20408,6 +21764,7 @@ impl OffscreenDocumentView {
                 font_family: inline.font_family.as_deref().map(Rc::from),
                 color: inline.color.as_deref().map(Rc::from),
                 highlight: inline.highlight.as_deref().map(Rc::from),
+                text_scale: inline.scale,
                 ..RunProperties::default()
             };
             merge_run_properties_override(&mut effective_run, &overrides);
@@ -20649,6 +22006,13 @@ impl OffscreenDocumentView {
     }
 
     /// Drains paragraph cache misses for the embedder's decoration plugins.
+    ///
+    /// `text` is a paragraph's `paragraph_text`, the text the view hides
+    /// included, and the ranges of `applyDecorationResults` are offsets into
+    /// it, not selection offsets. A mark is drawn on what its range shows.
+    /// Paragraphs drawn as one, the mark between them hidden, are each asked
+    /// about on their own. Paragraphs in table cells and text boxes are asked
+    /// about in the same way.
     #[wasm_bindgen(js_name = takePendingDecorations)]
     pub fn take_pending_decorations(&self) -> Result<JsValue, JsValue> {
         let texts = self.renderer.borrow().take_pending_decorations();
@@ -21293,48 +22657,50 @@ impl OffscreenDocumentView {
     #[wasm_bindgen(js_name = setRecordChanges)]
     pub fn set_record_changes(&self, enabled: bool, metadata: JsValue) -> Result<JsValue, JsValue> {
         let metadata = parse_revision_metadata(metadata)?;
-        let mut session_to_apply: Option<RevisionSession> = None;
-
-        {
-            let mut state_mut = self.state.borrow_mut();
-            state_mut.options.set_record_changes(enabled);
-
-            if enabled {
-                if let Some(author) = metadata.author.clone() {
-                    state_mut.options.set_revision_author(Some(author));
-                } else if state_mut.options.revision_author_internal().is_none() {
-                    state_mut
-                        .options
-                        .set_revision_author(Some(DEFAULT_AUTHOR_NAME.to_string()));
-                }
-
-                if let Some(date) = metadata.date.clone() {
-                    state_mut.options.set_revision_date(Some(date));
-                }
-
-                if let Some(date_utc) = metadata.date_utc.clone() {
-                    state_mut.options.set_revision_date_utc(Some(date_utc));
-                }
-
-                let mut session = RevisionSession {
-                    author: state_mut.options.revision_author_internal(),
-                    date: state_mut.options.revision_date_internal(),
-                    date_utc: state_mut.options.revision_date_utc_internal(),
-                };
-
-                if session.author.is_none() {
-                    session.author = Some(DEFAULT_AUTHOR_NAME.to_string());
-                }
-
-                session_to_apply = Some(session);
-            } else {
-                state_mut.options.clear_revision_metadata();
+        let mut state = self.state.borrow_mut();
+        // 変更履歴のロック: a document restricted to tracked changes keeps
+        // recording whatever the switch is set to.
+        let locked = state
+            .word_doc
+            .as_ref()
+            .is_some_and(WordDocument::tracking_locked);
+        let enabled = enabled || locked;
+        state.options.set_record_changes(enabled);
+        if enabled {
+            if metadata.author.is_some() {
+                state.options.set_revision_author(metadata.author);
             }
-
-            if let Some(word_doc) = state_mut.word_doc.as_mut() {
-                word_doc.set_revision_session(session_to_apply.clone());
+            if metadata.date.is_some() {
+                state.options.set_revision_date(metadata.date);
+            }
+            if metadata.date_utc.is_some() {
+                state.options.set_revision_date_utc(metadata.date_utc);
+            }
+        } else {
+            state.options.clear_revision_dates();
+        }
+        let session = enabled.then(|| RevisionSession {
+            author: Some(state.options.author_name_or_default()),
+            date: state.options.revision_date_internal(),
+            date_utc: state.options.revision_date_utc_internal(),
+        });
+        let was_recording = state
+            .word_doc
+            .as_ref()
+            .is_some_and(|document| document.revision_session().is_some());
+        if was_recording != enabled {
+            state.command_executor.end_typing();
+        }
+        if let Some(word_doc) = state.word_doc.as_mut() {
+            if word_doc.saved_change_tracking_enabled() == enabled {
+                word_doc.set_revision_session(session);
+            } else {
+                word_doc
+                    .set_saved_revision_session(session)
+                    .map_err(|error| JsValue::from_str(&error))?;
             }
         }
+        drop(state);
 
         Ok(self.history_state())
     }
@@ -21358,6 +22724,12 @@ impl OffscreenDocumentView {
     /// The review workflow this exists for is per-change: a returned draft is
     /// worked through one revision at a time, and "accept everything" is the
     /// exception rather than the rule.
+    ///
+    /// `startOffset` and `endOffset` are offsets into `paragraph_text` and do
+    /// not depend on the view. They are selection offsets too, except in a
+    /// paragraph with footnote marks, fields or inline objects before them.
+    /// A deletion the final view hides is listed, and selecting it there
+    /// gives a caret after it.
     #[wasm_bindgen(js_name = "listRevisions")]
     pub fn list_revisions(&self) -> Result<JsValue, JsValue> {
         let mut state = self.state.borrow_mut();
@@ -21366,22 +22738,20 @@ impl OffscreenDocumentView {
         };
         doc.ensure_roundtrip_xml()
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
-        let revisions: Vec<RevisionJs> = crate::headless_api::revision_snapshots(doc)
-            .into_iter()
-            .map(|snapshot| RevisionJs {
-                id: snapshot.id,
-                kind: snapshot.kind,
-                author: snapshot.author,
-                date: snapshot.date,
-                date_utc: snapshot.date_utc,
-                paragraph: snapshot.paragraph,
-                start_offset: snapshot.start_offset,
-                end_offset: snapshot.end_offset,
-                text: snapshot.text,
-                paragraph_mark: snapshot.paragraph_mark,
-            })
-            .collect();
+        let revisions = RevisionJs::list(doc, &revision_snapshots(doc));
         to_value(&revisions).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Lists the tracked changes in the headers, footers and comments, which
+    /// have no body paragraph [`Self::list_revisions`] could name. Their ids
+    /// go to `acceptRevision` and `rejectRevision` like the others.
+    #[wasm_bindgen(js_name = "listStoryRevisions")]
+    pub fn list_story_revisions(&self) -> Result<JsValue, JsValue> {
+        let state = self.state.borrow();
+        let Some(document) = state.word_doc.as_ref() else {
+            return Ok(JsValue::NULL);
+        };
+        to_value(&document.story_revisions()).map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
     /// Lists the paragraph styles the document defines (Word のスタイル
@@ -21468,10 +22838,9 @@ impl OffscreenDocumentView {
             {
                 return Ok(JsValue::NULL);
             }
-            self.state.borrow_mut().word_doc = Some(after_doc.clone());
+            self.state.borrow_mut().word_doc = Some(after_doc);
             self.push_hf_history_entry(HfHistoryEntry {
                 before_doc,
-                after_doc,
                 before_cursor: Some(cursor),
                 after_cursor: Some(cursor),
                 before_selection_anchor: Some(anchor),
@@ -21531,17 +22900,24 @@ impl OffscreenDocumentView {
     ///
     /// `options.scope = "selection"` (the default) takes every revision the
     /// selection overlaps, or the one at the caret; `"all"` takes every
-    /// revision in the document. `kinds` and `authors` narrow either scope
-    /// the way Word's 「変更履歴とコメントの表示」 filters do. With
-    /// `moveToNext` the result names the revision to select afterwards.
+    /// revision in the document. While a header or footer is edited the
+    /// selection is the one in it, and it stays open. `kinds` and `authors` narrow either scope
+    /// the way Word's 「変更履歴とコメントの表示」 filters do.
+    /// `options.changes` names the changes to decide in place of a scope, by
+    /// the `key` `listRevisions` and `listStoryRevisions` give each: no other
+    /// change is decided, whatever is selected, but for the other end of a
+    /// named move and the rest of a field. A key that is no longer listed
+    /// names nothing. With `moveToNext` the result names the revision to
+    /// select afterwards.
     ///
     /// The payload carries `revisionDecision` with the counts. A decision
     /// that selects nothing changes nothing and records no undo step.
     #[wasm_bindgen(js_name = "decideRevisions")]
     pub fn decide_revisions(&self, accept: bool, options: JsValue) -> Result<JsValue, JsValue> {
-        if self.state.borrow().preview_mode || !self.body_commands_allowed() {
+        if self.state.borrow().preview_mode {
             return Ok(JsValue::NULL);
         }
+        let in_body = self.body_commands_allowed();
         let options: RevisionDecisionOptionsJs = if options.is_undefined() || options.is_null() {
             RevisionDecisionOptionsJs::default()
         } else {
@@ -21568,8 +22944,11 @@ impl OffscreenDocumentView {
                     | "paragraphFormat"
                     | "sectionFormat"
                     | "formatted"
+                    | "tableFormat"
                     | "insertedRow"
                     | "deletedRow"
+                    | "insertedCell"
+                    | "deletedCell"
             )
         }) {
             return Err(JsValue::from_str(&format!(
@@ -21584,21 +22963,25 @@ impl OffscreenDocumentView {
                 .or_else(|| self.renderer.borrow().selection_range())
                 .unwrap_or_else(|| SelectionRange::collapsed(TextPosition::default()))
         };
-        let (render_changes, render_original) = {
-            let state = self.state.borrow();
-            (state.options.render_changes, state.options.render_original)
-        };
-        let (display_start, display_end) = selection_before.normalized();
+        let (start, end) = selection_before.normalized();
         let forward = selection_before.anchor <= selection_before.focus;
+        let named: Option<std::collections::HashSet<String>> =
+            (options.changes).map(|changes| changes.into_iter().collect());
         let selector = RevisionSelector {
             range: None,
             kinds: options.kinds.clone(),
             authors: options.authors.clone(),
         };
+        let scope_all = scope_all && named.is_none();
         let unfiltered_all = scope_all && options.kinds.is_none() && options.authors.is_none();
+        let in_open_story = if scope_all || in_body || named.is_some() {
+            Vec::new()
+        } else {
+            self.open_story_revision_keys(&selector)
+        };
         // Everything below is read from the document before the decision:
         // which revisions it takes, and where the selection lands afterwards.
-        let (selected, rebased_start, rebased_end) = {
+        let (selected, targets, story_keys, next_from, rebased_start, rebased_end) = {
             let mut state = self.state.borrow_mut();
             let doc = state
                 .word_doc
@@ -21606,101 +22989,154 @@ impl OffscreenDocumentView {
                 .ok_or_else(|| JsValue::from_str("No document loaded"))?;
             doc.ensure_roundtrip_xml()
                 .map_err(|err| JsValue::from_str(&err.to_string()))?;
-            let model_start = display_to_model_position(
-                doc,
-                display_start,
-                render_changes,
-                render_original,
-                true,
-            );
-            let model_end = if display_start == display_end {
-                model_start
-            } else {
-                display_to_model_position(doc, display_end, render_changes, render_original, false)
-                    .max(model_start)
-            };
+            let model_start = doc.rendered_to_model_text_position(start);
+            let model_end = doc.rendered_to_model_text_position(end);
             let snapshots = revision_snapshots(doc);
-            let selector = RevisionSelector {
-                range: (!scope_all).then_some((model_start, model_end)),
-                ..selector.clone()
+            let taken: Vec<bool> = if let Some(named) = &named {
+                (revision_keys(doc, &snapshots).iter().zip(&snapshots))
+                    .map(|(key, revision)| {
+                        named.contains(key)
+                            && revision_filters_show(&revision.kind, &revision.author, &selector)
+                    })
+                    .collect()
+            } else if scope_all {
+                let shown = |revision: &HeadlessRevisionSnapshot| {
+                    revision_filters_show(&revision.kind, &revision.author, &selector)
+                };
+                snapshots.iter().map(shown).collect()
+            } else if in_body {
+                // A picture, a field or a note's mark has no text, only a
+                // place in what the view shows.
+                let shown: Vec<_> = snapshots
+                    .iter()
+                    .map(|revision| {
+                        let shown = doc.revision_shown_at(revision);
+                        HeadlessRevisionSnapshot {
+                            start_offset: shown.start,
+                            end_offset: shown.end,
+                            ..revision.clone()
+                        }
+                    })
+                    .collect();
+                let selector = RevisionSelector {
+                    range: Some((start, end)),
+                    ..selector.clone()
+                };
+                let selected: std::collections::HashSet<*const _> =
+                    select_revisions(&shown, &selector)
+                        .into_iter()
+                        .map(std::ptr::from_ref)
+                        .collect();
+                (shown.iter())
+                    .map(|revision| selected.contains(&std::ptr::from_ref(revision)))
+                    .collect()
+            } else {
+                vec![false; snapshots.len()]
             };
-            let mut selected = select_revisions(&snapshots, &selector);
+            let mut selected: Vec<_> = (snapshots.iter().zip(taken))
+                .filter_map(|(revision, taken)| taken.then_some(revision))
+                .collect();
             if !scope_all && selector.kinds.is_none() && selector.authors.is_none() {
                 include_named_move_partners(doc, &mut selected, &snapshots);
             }
             let rebased_start = rebase_position_after_decision(doc, &selected, accept, model_start);
             let rebased_end = rebase_position_after_decision(doc, &selected, accept, model_end);
+            // The change after a named one is after where that one is.
+            let next_from = match selected.first().filter(|_| named.is_some()) {
+                Some(first) => rebase_position_after_decision(
+                    doc,
+                    &selected,
+                    accept,
+                    TextPosition::new(first.paragraph, first.start_offset),
+                ),
+                None => rebased_start,
+            };
+            // A selection is in one story: only a whole-document decision
+            // takes every header, footer and comment.
+            let story_keys: Vec<_> = if scope_all || named.is_some() {
+                doc.story_revisions()
+                    .into_iter()
+                    .filter(|revision| {
+                        named
+                            .as_ref()
+                            .is_none_or(|named| named.contains(&revision.key))
+                            && revision_filters_show(revision.kind, &revision.author, &selector)
+                    })
+                    .map(|revision| revision.key)
+                    .collect()
+            } else {
+                in_open_story
+            };
+            let chosen: std::collections::HashSet<*const _> =
+                selected.iter().copied().map(std::ptr::from_ref).collect();
+            let targets = revision_targets_among(&snapshots, |index| {
+                chosen.contains(&std::ptr::from_ref(&snapshots[index]))
+            });
             (
                 selected.into_iter().cloned().collect::<Vec<_>>(),
+                targets,
+                story_keys,
+                next_from,
                 rebased_start,
                 rebased_end,
             )
         };
-        let decided = selected.len();
+        let decided = selected.len() + story_keys.len();
 
         let mut payload = JsValue::NULL;
         if decided > 0 {
             // The unfiltered whole-document decision is Word's 「すべての変更を
             // 反映」 and keeps the engine's whole-document path. Every narrower
-            // one names its revisions by position and id: an id alone would
+            // one names its revisions by position or key: an id alone would
             // also reach any other revision the file gave the same id.
-            let revision_targets = (!unfiltered_all)
-                .then(|| revision_targets_for(&selected.iter().collect::<Vec<_>>()));
             let first_paragraph = selected.iter().map(|revision| revision.paragraph).min();
-            let command = if accept {
-                HeadlessCommand::AcceptRevisions {
-                    kind: None,
-                    start_paragraph: None,
-                    end_paragraph: None,
-                    revision_id: None,
-                    revision_ids: None,
-                    revision_targets,
-                }
+            let mut commands = Vec::new();
+            if unfiltered_all {
+                commands.push(revision_decision(accept, None, None));
             } else {
-                HeadlessCommand::RejectRevisions {
-                    kind: None,
-                    start_paragraph: None,
-                    end_paragraph: None,
-                    revision_id: None,
-                    revision_ids: None,
-                    revision_targets,
+                if !targets.is_empty() {
+                    commands.push(revision_decision(accept, Some(targets), None));
                 }
-            };
-            // The selection stays where the user put it (and is what undo
-            // restores); only its offsets follow the text the decision
-            // removed. The repaint starts at the first decided paragraph,
-            // which for a filtered decision can sit above the selection.
-            payload = self.apply_paragraph_style_headless_many_with(
-                move |_start, _end| vec![command],
-                HeadlessApplyOverrides {
-                    dirty_from: first_paragraph,
-                    dirty_to: None,
-                    selection_after: Some(Box::new(move |doc: &WordDocument| {
-                        let to_display = |position| {
-                            model_to_display_position(
-                                doc,
-                                position,
-                                render_changes,
-                                render_original,
-                            )
-                        };
-                        let (start, end) = (to_display(rebased_start), to_display(rebased_end));
-                        Some(if forward {
-                            SelectionRange::new(start, end)
-                        } else {
-                            SelectionRange::new(end, start)
-                        })
-                    })),
-                },
-            )?;
+                if !story_keys.is_empty() {
+                    commands.push(revision_decision(accept, None, Some(story_keys)));
+                }
+            }
+            if !in_body {
+                payload = self.decide_from_open_story(commands, accept, &selected)?;
+            } else {
+                // The selection stays where the user put it (and is what undo
+                // restores); only its offsets follow the text the decision
+                // removed. The repaint starts at the first decided paragraph,
+                // which for a filtered decision can sit above the selection.
+                payload = self.apply_paragraph_style_headless_many_with(
+                    move |_start, _end| commands,
+                    HeadlessApplyOverrides {
+                        dirty_from: first_paragraph,
+                        dirty_to: None,
+                        formats_new_text: false,
+                        selection_after: Some(Box::new(move |doc: &WordDocument| {
+                            let start = rendered_position_within(doc, rebased_start);
+                            let end = rendered_position_within(doc, rebased_end);
+                            Some(if forward {
+                                SelectionRange::new(start, end)
+                            } else {
+                                SelectionRange::new(end, start)
+                            })
+                        })),
+                    },
+                )?;
+            }
         }
 
-        let next = if options.move_to_next {
+        let next = if options.move_to_next && in_body {
             let mut state = self.state.borrow_mut();
             state.word_doc.as_mut().and_then(|doc| {
                 doc.ensure_roundtrip_xml().ok()?;
                 let snapshots = revision_snapshots(doc);
-                next_revision_from(&snapshots, rebased_start, &selector).map(RevisionJs::from)
+                let next = next_revision_from(&snapshots, next_from, &selector)?;
+                let at = (snapshots.iter()).position(|revision| std::ptr::eq(revision, next))?;
+                let key = revision_keys(doc, &snapshots).swap_remove(at);
+                Some(RevisionJs::new(doc, next, key))
             })
         } else {
             None
@@ -21733,6 +23169,13 @@ impl OffscreenDocumentView {
                 .map_err(|error| JsValue::from_str(&error))?;
         }
 
+        if !self.body_commands_allowed() {
+            let in_body =
+                self.body_revisions(|revision| revision.id.as_ref() == Some(&revision_id))?;
+            let command = revision_decision(accept, None, Some(vec![revision_id]));
+            return self.decide_from_open_story(vec![command], accept, &in_body);
+        }
+
         // Same reasoning as `apply_revision_decision_all`: a single revision can
         // span runs on pages before the caret, and dropping deleted runs reflows
         // everything after it. Anchor the dirty region at the top so the
@@ -21743,27 +23186,167 @@ impl OffscreenDocumentView {
         }
 
         self.apply_paragraph_style_headless(move |_start, _end| {
-            let revision_id = Some(revision_id.clone());
-            if accept {
-                HeadlessCommand::AcceptRevisions {
-                    kind: None,
-                    start_paragraph: None,
-                    end_paragraph: None,
-                    revision_id,
-                    revision_ids: None,
-                    revision_targets: None,
-                }
-            } else {
-                HeadlessCommand::RejectRevisions {
-                    kind: None,
-                    start_paragraph: None,
-                    end_paragraph: None,
-                    revision_id,
-                    revision_ids: None,
-                    revision_targets: None,
-                }
-            }
+            revision_decision(accept, None, Some(vec![revision_id]))
         })
+    }
+
+    /// The tracked changes `listRevisions` gives that `taken` takes.
+    fn body_revisions(
+        &self,
+        taken: impl Fn(&HeadlessRevisionSnapshot) -> bool,
+    ) -> Result<Vec<HeadlessRevisionSnapshot>, JsValue> {
+        let mut state = self.state.borrow_mut();
+        let document = state
+            .word_doc
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("No document loaded"))?;
+        document
+            .ensure_roundtrip_xml()
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        Ok(revision_snapshots(document)
+            .into_iter()
+            .filter(taken)
+            .collect())
+    }
+
+    /// Accepts or rejects tracked changes, wherever they are, while a header
+    /// or footer is being edited: it stays open, with the caret where its
+    /// text now is, and undo comes back to it. `in_body` are the changes
+    /// among them that `listRevisions` gives, for the caret the body gets
+    /// back later.
+    fn decide_from_open_story(
+        &self,
+        commands: Vec<HeadlessCommand>,
+        accept: bool,
+        in_body: &[HeadlessRevisionSnapshot],
+    ) -> Result<JsValue, JsValue> {
+        let document_cache = self.drop_renderer_document_cache();
+        let (mode, cursor, before_doc, before_place) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            let (Some(cursor), Some(before)) = (state.hf_edit_cursor, state.word_doc.clone())
+            else {
+                return Ok(JsValue::NULL);
+            };
+            let before_place = state.edit_place();
+            let (mode, variant) = (state.editing_mode, state.hf_variant);
+            let mut after = before.clone();
+            apply_headless_commands_with_executor_to_document(
+                &mut after,
+                &mut CommandExecutor::new(),
+                None,
+                &HeadlessEditRequest { commands },
+            )
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+            after.hf_edit_section = before.hf_edit_section;
+            let lines = |document: &WordDocument| {
+                Self::variant_lines(document, mode, variant).unwrap_or_default()
+            };
+            let cursor = cursor.carried(&lines(&before), &lines(&after));
+            let in_body: Vec<_> = in_body.iter().collect();
+            state.hf_body_selection = state.hf_body_selection.map(|selection| {
+                let [anchor, focus] = [selection.anchor, selection.focus].map(|position| {
+                    let position = before.rendered_to_model_text_position(position);
+                    let position =
+                        rebase_position_after_decision(&before, &in_body, accept, position);
+                    rendered_position_within(&after, position)
+                });
+                SelectionRange::new(anchor, focus)
+            });
+            state.word_doc = Some(after);
+            state.hf_edit_cursor = Some(cursor);
+            state.hf_selection_anchor = None;
+            (mode, cursor, before, before_place)
+        };
+        drop(document_cache);
+        // Accepting or rejecting is not itself an edit to record.
+        self.record_hf_edit(
+            before_doc,
+            EditReach::Package,
+            before_place,
+            Some(cursor),
+            None,
+        );
+        {
+            let mut renderer = self.renderer.borrow_mut();
+            renderer.invalidate_layout_from(0);
+            renderer.clear_paragraph_render_cache();
+        }
+        self.prepare_hf_edit_rerender(mode, cursor.page_index);
+        let mut payload = self.finish_hf_edit_result_sync(mode)?;
+        let last_page = {
+            let renderer = self.renderer.borrow();
+            renderer
+                .last_layout_complete()
+                .then(|| renderer.page_count().saturating_sub(1))
+        };
+        if let Some(page) = last_page.filter(|page| *page < cursor.page_index) {
+            // The body lost the page whose header was open.
+            let variant = self.variant_for_page_index(page, mode == EditingMode::Header);
+            let section = self
+                .renderer
+                .borrow()
+                .section_index_for_zero_based_page(page);
+            {
+                let mut state = self.state.borrow_mut();
+                state.hf_variant = variant;
+                if let Some(document) = state.word_doc.as_mut() {
+                    document.hf_edit_section = Some(section);
+                }
+                let lines = (state.word_doc.as_ref())
+                    .and_then(|document| Self::variant_lines(document, mode, variant))
+                    .unwrap_or_default();
+                let cursor = HfEditCursor {
+                    page_index: page,
+                    ..cursor
+                };
+                state.hf_edit_cursor = Some(cursor.carried(&lines, &lines));
+            }
+            self.prepare_hf_edit_rerender(mode, page);
+            payload = self.finish_hf_edit_result_sync(mode)?;
+        }
+        if !in_body.is_empty() {
+            let renderer = self.renderer.borrow();
+            let shown = renderer.visible_page_range().clone();
+            let pages = shown
+                .into_iter()
+                .flatten()
+                .map(|page| page.saturating_sub(1))
+                .collect();
+            let regions = word_session::whole_page_rects(&renderer, &pages);
+            Reflect::set(
+                &payload,
+                &JsValue::from_str("dirtyRegions"),
+                &Self::dirty_regions_to_js(&regions),
+            )?;
+        }
+        Ok(payload)
+    }
+
+    /// The changes at the caret of the header or footer being edited, or
+    /// those its selection overlaps, as `listStoryRevisions` names them.
+    fn open_story_revision_keys(&self, selector: &RevisionSelector) -> Vec<String> {
+        let state = self.state.borrow();
+        let (Some(document), Some(cursor)) = (state.word_doc.as_ref(), state.hf_edit_cursor) else {
+            return Vec::new();
+        };
+        let anchor = state.hf_selection_anchor.unwrap_or(cursor);
+        if anchor.page_index != cursor.page_index {
+            return Vec::new();
+        }
+        let range = [anchor, cursor].map(|cursor| StoryLinePosition {
+            line: cursor.line_index,
+            segment: match cursor.segment {
+                HfSegment::Left => 0,
+                HfSegment::Center => 1,
+                HfSegment::Right => 2,
+            },
+            offset: cursor.offset,
+        });
+        Self::hf_role_variant(state.editing_mode, state.hf_variant)
+            .map_or_else(Vec::new, |(role, variant)| {
+                document.hf_revision_keys_in(role, variant, range, selector)
+            })
     }
 
     fn apply_revision_decision_all(&self, accept: bool) -> Result<JsValue, JsValue> {
@@ -21773,6 +23356,15 @@ impl OffscreenDocumentView {
         if let Some(doc) = self.state.borrow().word_doc.as_ref() {
             doc.ensure_revision_decision_supported_for(accept, None, None)
                 .map_err(|error| JsValue::from_str(&error))?;
+        }
+
+        if !self.body_commands_allowed() {
+            let in_body = self.body_revisions(|_| true)?;
+            return self.decide_from_open_story(
+                vec![revision_decision(accept, None, None)],
+                accept,
+                &in_body,
+            );
         }
 
         // Accept/Reject touches the whole document — paragraphs before the
@@ -21785,25 +23377,7 @@ impl OffscreenDocumentView {
         }
 
         self.apply_paragraph_style_headless(move |_start, _end| {
-            if accept {
-                HeadlessCommand::AcceptRevisions {
-                    kind: None,
-                    start_paragraph: None,
-                    end_paragraph: None,
-                    revision_id: None,
-                    revision_ids: None,
-                    revision_targets: None,
-                }
-            } else {
-                HeadlessCommand::RejectRevisions {
-                    kind: None,
-                    start_paragraph: None,
-                    end_paragraph: None,
-                    revision_id: None,
-                    revision_ids: None,
-                    revision_targets: None,
-                }
-            }
+            revision_decision(accept, None, None)
         })
     }
 
@@ -22168,6 +23742,7 @@ impl OffscreenDocumentView {
                 dirty_from: Some(target),
                 dirty_to: Some(target),
                 selection_after: Some(Box::new(move |_| selection)),
+                ..Default::default()
             },
         )
     }
@@ -22439,12 +24014,6 @@ impl OffscreenDocumentView {
         })
     }
 
-    /// Sets the name written into comments and tracked changes.
-    ///
-    /// Word stores the editing user's name on every `w:comment` / `w:ins` /
-    /// `w:del`, and review flows are unusable when every change claims the same
-    /// author. Hosts call this once the signed-in user is known; passing `None`
-    /// (or a blank string) clears it and falls back to the generic name.
     /// Whether a single click in the body ends header/footer editing. Word
     /// keeps the header open until the body is double-clicked; embedding
     /// hosts whose users expect a click to leave it can turn this on.
@@ -22453,10 +24022,22 @@ impl OffscreenDocumentView {
         self.state.borrow_mut().hf_exit_on_body_click = enabled;
     }
 
+    /// Sets the name written into comments and tracked changes.
+    ///
+    /// Word stores the editing user's name on every `w:comment` / `w:ins` /
+    /// `w:del`, and review flows are unusable when every change claims the same
+    /// author. Hosts call this once the signed-in user is known; passing `None`
+    /// (or a blank string) clears it and falls back to the generic name. The
+    /// next change recorded carries the name, whether or not recording was on
+    /// before, and turning recording off and on keeps it.
     #[wasm_bindgen(js_name = "setAuthorName")]
     pub fn set_author_name(&self, name: Option<String>) {
-        let mut state_mut = self.state.borrow_mut();
-        state_mut.options.set_revision_author(name);
+        let mut state = self.state.borrow_mut();
+        state.options.set_revision_author(name);
+        let author = state.options.author_name_or_default();
+        if let Some(document) = state.word_doc.as_mut() {
+            document.set_recording_author(author);
+        }
     }
 
     /// Sets the initials written on comments (ユーザー名の頭文字); `None` or
@@ -22527,14 +24108,40 @@ impl OffscreenDocumentView {
     /// `word/footnotes.xml` entry (ECMA-376 Part 1 §17.11.10 footnoteReference).
     #[wasm_bindgen(js_name = "insertFootnote")]
     pub fn insert_footnote(&self, text: Option<String>) -> Result<JsValue, JsValue> {
-        self.insert_note(text, false)
+        Ok(self
+            .insert_note(text, false)?
+            .map_or(JsValue::NULL, |(payload, _)| payload))
     }
 
     /// Inserts an endnote reference at the caret and creates the corresponding
     /// `word/endnotes.xml` entry (ECMA-376 Part 1 §17.11.2 endnoteReference).
+    ///
+    /// The caret goes into the note. That stands at the end of its section or
+    /// of the document, so a lazy layout is first taken as far as it.
     #[wasm_bindgen(js_name = "insertEndnote")]
-    pub fn insert_endnote(&self, text: Option<String>) -> Result<JsValue, JsValue> {
-        self.insert_note(text, true)
+    pub fn insert_endnote(&self, text: Option<String>) -> js_sys::Promise {
+        let view = self.clone();
+        future_to_promise(async move {
+            let Some((payload, Some(note))) = view.insert_note(text, true)? else {
+                return Ok(JsValue::NULL);
+            };
+            let caret = note.focus;
+            if !view
+                .renderer
+                .borrow()
+                .has_selection_paragraph(caret.paragraph)
+            {
+                view.set_selection_range_surface_async(
+                    caret.paragraph,
+                    caret.offset,
+                    caret.paragraph,
+                    caret.offset,
+                )
+                .await?;
+                Reflect::set(&payload, &JsValue::from_str("caret"), &view.caret_rect())?;
+            }
+            Ok(payload)
+        })
     }
 
     /// Returns substantive endnotes in first-reference order for a host-side
@@ -22660,10 +24267,16 @@ impl OffscreenDocumentView {
         })
     }
 
-    fn insert_note(&self, text: Option<String>, endnote: bool) -> Result<JsValue, JsValue> {
+    /// Gives the payload and the caret in the note, which the selection has
+    /// only if the note is laid out. `None` where notes cannot be inserted.
+    fn insert_note(
+        &self,
+        text: Option<String>,
+        endnote: bool,
+    ) -> Result<Option<(JsValue, Option<SelectionRange>)>, JsValue> {
         if self.state.borrow().preview_mode || self.state.borrow().editing_mode != EditingMode::Body
         {
-            return Ok(JsValue::NULL);
+            return Ok(None);
         }
 
         let selection_before = {
@@ -22832,7 +24445,7 @@ impl OffscreenDocumentView {
             let renderer_ref = self.renderer.borrow();
             Self::write_selection_rects(&result, &renderer_ref, selection_after)?;
         }
-        Ok(result.into())
+        Ok(Some((result.into(), new_selection)))
     }
 
     /// Adds a reply under an existing comment (Word の「返信」).
@@ -22886,7 +24499,9 @@ impl OffscreenDocumentView {
     }
 
     /// Lists every comment in document order (by the body paragraph of its first
-    /// anchor) as `[{id, author, text, resolved, date, paragraph}]`.
+    /// anchor) as `[{id, author, text, resolved, date, paragraph, startOffset,
+    /// endOffset}]`. The offsets are those of `listRevisions`: into
+    /// `paragraph_text`, the text the view hides included.
     #[wasm_bindgen(js_name = "listComments")]
     pub fn list_comments(&self) -> JsValue {
         let state = self.state.borrow();
@@ -23810,99 +25425,6 @@ mod tests {
         assert_eq!(super::reanchor_outside_tables(2, Some(3), in_table), None);
     }
 
-    /// No Markup and Original drop one side of each revision from layout, so
-    /// a selection's display offsets have to skip those runs before they can
-    /// be compared with revision offsets. A boundary next to a hidden run
-    /// lands on the outer side for both selection ends.
-    #[test]
-    fn display_offsets_skip_revisions_the_markup_mode_hides() {
-        let bytes = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../public/fixtures/review-kinds.docx"),
-        )
-        .expect("read review-kinds fixture");
-        let doc = futures::executor::block_on(crate::word_document::WordDocument::load(
-            &bytes,
-            &crate::Options::default(),
-        ))
-        .expect("load review-kinds fixture");
-        // Model: "Base " [0,5) ins "inserted-A" [5,15) " mid " [15,20)
-        //        del "deleted-B" [20,29) " end" [29,33)
-        let map = |offset, render_changes, render_original, after_hidden| {
-            super::display_to_model_position(
-                &doc,
-                TextPosition::new(0, offset),
-                render_changes,
-                render_original,
-                after_hidden,
-            )
-            .offset
-        };
-        // All Markup hides nothing.
-        assert_eq!(map(22, true, false, true), 22);
-        // No Markup: "Base inserted-A mid  end" — the deletion is gone.
-        assert_eq!(map(20, false, false, true), 29);
-        assert_eq!(map(20, false, false, false), 20);
-        assert_eq!(map(21, false, false, true), 30);
-        assert_eq!(map(7, false, false, true), 7);
-        assert_eq!(map(24, false, false, true), 33);
-        // Original: "Base  mid deleted-B end" — the insertion is gone.
-        assert_eq!(map(5, false, true, true), 15);
-        assert_eq!(map(5, false, true, false), 5);
-        assert_eq!(map(10, false, true, true), 20);
-        assert_eq!(map(12, false, true, false), 22);
-    }
-
-    /// The selection a review decision leaves behind goes back to display
-    /// space through `model_to_display_position`; it has to undo
-    /// `display_to_model_position` and clamp past-the-end positions.
-    #[test]
-    fn model_offsets_map_back_to_display_offsets() {
-        let bytes = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../public/fixtures/review-kinds.docx"),
-        )
-        .expect("read review-kinds fixture");
-        let doc = futures::executor::block_on(crate::word_document::WordDocument::load(
-            &bytes,
-            &crate::Options::default(),
-        ))
-        .expect("load review-kinds fixture");
-        let back = |paragraph, offset, render_changes, render_original| {
-            let position = super::model_to_display_position(
-                &doc,
-                TextPosition::new(paragraph, offset),
-                render_changes,
-                render_original,
-            );
-            (position.paragraph, position.offset)
-        };
-        assert_eq!(back(0, 22, true, false), (0, 22));
-        // No Markup hides del#2 [20, 29): positions inside it collapse to 20.
-        assert_eq!(back(0, 24, false, false), (0, 20));
-        assert_eq!(back(0, 30, false, false), (0, 21));
-        // Original hides ins#1 [5, 15).
-        assert_eq!(back(0, 22, false, true), (0, 12));
-        for offset in [0, 3, 16, 21, 33] {
-            let model = super::display_to_model_position(
-                &doc,
-                TextPosition::new(0, offset.min(24)),
-                false,
-                false,
-                true,
-            );
-            assert_eq!(
-                back(model.paragraph, model.offset, false, false),
-                (0, offset.min(24))
-            );
-        }
-        // Past the end of the document clamps to the end of the last paragraph.
-        let last = doc.paragraph_count() - 1;
-        let last_len = doc.paragraph_text_len_at(last).unwrap();
-        assert_eq!(back(last + 3, 0, true, false), (last, last_len));
-        assert_eq!(back(0, 999, true, false), (0, 33));
-    }
-
     #[test]
     fn header_footer_commands_preserve_advanced_character_formats() {
         let clear = super::HeadlessCommand::ClearFormatting {
@@ -24193,9 +25715,12 @@ mod tests {
 
     #[test]
     fn pending_inline_formatting_dies_when_the_caret_moves() {
+        let caret = |move_count| super::ArmedCaret {
+            position: TextPosition::new(1, 4),
+            selection_move: move_count,
+        };
         let mut state = InlineFormattingState::default();
-        state.set_bold(true);
-        state.armed_at = Some(TextPosition::new(1, 4));
+        state.arm(caret(7), |state| state.set_bold(true));
 
         let armed = SelectionRange::collapsed(TextPosition::new(1, 4));
         let moved = SelectionRange::collapsed(TextPosition::new(2, 0));
@@ -24203,24 +25728,76 @@ mod tests {
 
         assert_eq!(
             state
-                .pending_run_properties_for(&armed)
+                .pending_for(&armed, 7)
+                .and_then(InlineFormattingState::as_run_properties)
                 .and_then(|props| props.bold),
             Some(true),
             "pending bold applies while the caret has not moved"
         );
         assert!(
-            state.pending_run_properties_for(&moved).is_none(),
+            state.pending_for(&moved, 7).is_none(),
             "a caret move discards pending formatting, like Word"
         );
         assert!(
-            state.pending_run_properties_for(&ranged).is_none(),
+            state.pending_for(&ranged, 7).is_none(),
             "a range selection never consumes pending caret formatting"
         );
+        assert!(
+            state.pending_for(&armed, 9).is_none(),
+            "nor does it come back with the caret"
+        );
+
+        // What is armed next starts from nothing, unless at the same caret.
+        let mut next = state.clone();
+        next.arm(caret(9), |state| state.scale = Some(50.0));
+        assert_eq!((next.bold, next.scale), (None, Some(50.0)));
+        next.arm(caret(9), |state| state.set_italic(true));
+        assert_eq!((next.italic, next.scale), (Some(true), Some(50.0)));
 
         // Consumption disarms so a later return to the same position cannot
         // revive stale formatting.
-        assert!(state.take_pending_for(&armed).is_some());
-        assert!(state.pending_run_properties_for(&armed).is_none());
+        assert!(state.take_pending_for(&armed, 7).is_some());
+        assert!(state.pending_for(&armed, 7).is_none());
+    }
+
+    #[test]
+    fn typed_text_takes_all_the_pending_formatting() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/fixtures/hello.docx");
+        let mut document = futures::executor::block_on(super::WordDocument::load(
+            &std::fs::read(path).unwrap(),
+            &Options::default(),
+        ))
+        .unwrap();
+        let mut beside = InlineFormattingState::default();
+        beside.set_bold(true);
+        beside.color = Some("FF0000".into());
+        beside.scale = Some(150.0);
+        let pending = InlineFormattingState {
+            clears_direct: true,
+            highlight: Some("yellow".into()),
+            scale: Some(50.0),
+            ..Default::default()
+        };
+        // "Hello", typed among formatted text: 1..3 is what was typed.
+        let mut apply = |format: &InlineFormattingState, start, end| {
+            let request = super::HeadlessEditRequest {
+                commands: format.commands(TextPosition::new(0, start), TextPosition::new(0, end)),
+            };
+            crate::headless_api::apply_headless_commands_to_document(&mut document, &request)
+                .unwrap();
+        };
+        apply(&beside, 0, 5);
+        apply(&pending, 1, 3);
+
+        let paragraph = document.paragraph(0).unwrap();
+        let typed = super::formatting_at_caret(paragraph, 3).unwrap();
+        assert_eq!((typed.bold, typed.color.as_deref()), (None, None));
+        assert_eq!(typed.text_scale, Some(50.0));
+        assert_eq!(typed.highlight.as_deref(), Some("yellow"));
+        let beside = super::formatting_at_caret(paragraph, 5).unwrap();
+        assert_eq!(beside.bold, Some(true));
+        assert_eq!((beside.text_scale, &beside.highlight), (Some(150.0), &None));
     }
 
     #[test]
@@ -24620,7 +26197,11 @@ mod tests {
                             );
                             assert_eq!(
                                 OffscreenDocumentView::hf_mapped_selection_text(
-                                    &doc, mode, variant, range
+                                    &doc,
+                                    mode,
+                                    variant,
+                                    range,
+                                    &Options::default()
                                 ),
                                 Some(selected.clone())
                             );
@@ -24728,7 +26309,8 @@ mod tests {
                                     &changed,
                                     mode,
                                     variant,
-                                    changed_range
+                                    changed_range,
+                                    &Options::default()
                                 ),
                                 Some(selected.to_lowercase())
                             );
@@ -27130,5 +28712,289 @@ mod tests {
         assert_eq!(track_index_after_delete(&[2, 3], 4), Some(1));
         assert_eq!(track_index_after_delete(&[0], 1), None);
         assert_eq!(track_index_after_delete(&[0, 1, 2], 3), None);
+    }
+}
+
+#[cfg(test)]
+mod header_objects_tests {
+    use super::*;
+
+    /// A document whose default header holds `content`.
+    fn document_with_header(content: &str) -> WordDocument {
+        use std::io::Write;
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let types = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let parts = [
+            (
+                "[Content_Types].xml",
+                format!(
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{types}.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="{types}.header+xml"/></Types>"#
+                ),
+            ),
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{r}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{r}/header" Target="header1.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "word/document.xml",
+                format!(
+                    r#"<w:document xmlns:w="{w}" xmlns:r="{r}"><w:body><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:body></w:document>"#
+                ),
+            ),
+            (
+                "word/header1.xml",
+                format!(
+                    r#"<w:hdr xmlns:w="{w}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">{content}</w:hdr>"#
+                ),
+            ),
+        ];
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (path, part) in parts {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(part.as_bytes()).unwrap();
+        }
+        futures::executor::block_on(WordDocument::load(
+            &zip.finish().unwrap().into_inner(),
+            &crate::Options::default(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn typing_in_a_header_beside_an_equation_leaves_the_change_of_another() {
+        let deleted =
+            r#"<w:del w:id="1" w:author="Other"><w:r><w:delText>gone</w:delText></w:r></w:del>"#;
+        let content = format!(
+            "<w:p>{deleted}<m:oMath><m:r><m:t>y</m:t></m:r></m:oMath><w:r><w:t>kept</w:t></w:r></w:p>"
+        );
+        for offset in 0.."gonekept".len() {
+            let mut document = document_with_header(&content);
+            document.set_revision_session(Some(crate::word_document::RevisionSession {
+                author: Some("Reviewer".into()),
+                ..Default::default()
+            }));
+            let cursor = HfEditCursor {
+                page_index: 0,
+                line_index: 0,
+                segment: HfSegment::Left,
+                offset,
+            };
+            OffscreenDocumentView::edit_hf_with_revisions(
+                &mut document,
+                EditingMode::Header,
+                HfVariant::Default,
+                cursor,
+                cursor,
+                StoryTextEdit::Replace("X"),
+            )
+            .unwrap()
+            .expect("the edit is recorded");
+            let xml = document.read_xml_part_content("word/header1.xml").unwrap();
+            // Rejected: the insertion goes, and what is left reads as before.
+            let start = xml.find("<w:ins ").expect("the letter is an insertion");
+            let end = xml.find("</w:ins>").unwrap() + "</w:ins>".len();
+            assert_eq!(xml[start..end].matches("<w:t").count(), 1, "{xml}");
+            let mut rest = format!("{}{}", &xml[..start], &xml[end..]);
+            assert!(!rest.contains('X'), "{xml}");
+            while let Some(tag) = rest.find('<') {
+                let close = tag + rest[tag..].find('>').unwrap() + 1;
+                rest.replace_range(tag..close, "");
+            }
+            assert_eq!(rest.trim(), "goneykept", "{xml}");
+            for deleted in xml.split("<w:del ").skip(1) {
+                let deleted = deleted.split("</w:del>").next().unwrap();
+                assert!(!deleted.contains("<w:t>"), "{xml}");
+            }
+        }
+    }
+
+    /// The line editor writes the text of a line, which an object is not in.
+    #[test]
+    fn an_edit_of_a_header_line_keeps_its_objects() {
+        let drawing = "http://schemas.openxmlformats.org/drawingml/2006";
+        let shape = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+        let inline = |uri: &str, content: &str| {
+            format!(
+                r#"<w:r><w:drawing><wp:inline xmlns:wp="{drawing}/wordprocessingDrawing"><wp:extent cx="9000" cy="9000"/><wp:docPr id="1" name="Object"/><a:graphic xmlns:a="{drawing}/main"><a:graphicData uri="{uri}">{content}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+            )
+        };
+        let picture = inline(
+            &format!("{drawing}/picture"),
+            &format!(
+                r#"<pic:pic xmlns:pic="{drawing}/picture"><pic:blipFill><a:blip r:embed="rId9" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></pic:blipFill><pic:spPr/></pic:pic>"#
+            ),
+        );
+        let text_box = inline(
+            shape,
+            &format!(
+                r#"<wps:wsp xmlns:wps="{shape}"><wps:spPr/><wps:txbx><w:txbxContent><w:p><w:r><w:t>in</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>"#
+            ),
+        );
+        let complex_field = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> AUTHOR </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>me</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let mut lost = Vec::new();
+        for (tag, object) in [
+            ("<w:drawing", picture.as_str()),
+            ("<w:drawing", text_box.as_str()),
+            ("<m:oMath>", "<m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>"),
+            (
+                "<w:footnoteReference",
+                r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
+            ),
+            ("<w:instrText", complex_field),
+            (
+                "<w:fldSimple",
+                r#"<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>"#,
+            ),
+            (
+                "<w:sym ",
+                r#"<w:r><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>"#,
+            ),
+            ("<w:br", "<w:r><w:br/></w:r>"),
+        ] {
+            let text = "<w:r><w:t>text</w:t></w:r>";
+            for (content, offset) in [
+                (format!("<w:p>{text}{object}</w:p>"), 1),
+                (format!("<w:p>{object}{text}</w:p>"), 0),
+                (format!("<w:p>{text}{object}{text}</w:p>"), 2),
+            ] {
+                for edit in [
+                    StoryTextEdit::Replace("X"),
+                    StoryTextEdit::Delete(DeleteDirection::Forward),
+                    StoryTextEdit::Break(1),
+                ] {
+                    let mut document = document_with_header(&content);
+                    let cursor = HfEditCursor {
+                        page_index: 0,
+                        line_index: 0,
+                        segment: HfSegment::Left,
+                        offset,
+                    };
+                    let (mode, variant) = (EditingMode::Header, HfVariant::Default);
+                    let edited = OffscreenDocumentView::edit_hf_with_revisions(
+                        &mut document,
+                        mode,
+                        variant,
+                        cursor,
+                        cursor,
+                        edit,
+                    );
+                    // What the editor does next, for typing.
+                    if let (Ok(None), StoryTextEdit::Replace(text)) = (&edited, edit) {
+                        let mut line = document
+                            .hf_lines_for_edit(
+                                HeaderFooterRole::Header,
+                                HeaderFooterVariant::Default,
+                            )
+                            .and_then(|lines| lines[0].left.clone())
+                            .unwrap_or_default();
+                        line.insert_str(offset, text);
+                        let _ = OffscreenDocumentView::insert_hf_text_with_cursor(
+                            &mut document,
+                            mode,
+                            variant,
+                            cursor,
+                            offset,
+                            text,
+                            &line,
+                        );
+                    }
+                    let xml = document.read_xml_part_content("word/header1.xml").unwrap();
+                    // Beside a note mark, a symbol or a break the editor
+                    // refuses to type.
+                    let refuses = ["<w:footnoteReference", "<w:sym ", "<w:br"].contains(&tag);
+                    let is_typed =
+                        refuses || !matches!(edit, StoryTextEdit::Replace(_)) || xml.contains('X');
+                    if !xml.contains(tag) || !is_typed {
+                        lost.push(format!("{tag} at {offset}: {:?}\n{xml}", edited.err()));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{}", lost.join("\n"));
+    }
+
+    #[test]
+    fn replacing_a_ruby_in_a_header_does_not_put_it_in_again() {
+        let content = r#"<w:p><w:r><w:t>a</w:t></w:r><w:r><w:ruby><w:rubyPr><w:rubyAlign w:val="center"/><w:hps w:val="10"/><w:hpsRaise w:val="18"/><w:hpsBaseText w:val="21"/><w:lid w:val="ja-JP"/></w:rubyPr><w:rt><w:r><w:t>G</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>BC</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>z</w:t></w:r></w:p>"#;
+        for (from, to, kept_base) in [(1, 3, ""), (0, 3, ""), (1, 2, "C"), (2, 4, "B")] {
+            let mut document = document_with_header(content);
+            document.set_revision_session(Some(crate::word_document::RevisionSession {
+                author: Some("Reviewer".into()),
+                ..Default::default()
+            }));
+            let [anchor, focus] = [from, to].map(|offset| HfEditCursor {
+                page_index: 0,
+                line_index: 0,
+                segment: HfSegment::Left,
+                offset,
+            });
+            OffscreenDocumentView::edit_hf_with_revisions(
+                &mut document,
+                EditingMode::Header,
+                HfVariant::Default,
+                anchor,
+                focus,
+                StoryTextEdit::Replace("X"),
+            )
+            .unwrap()
+            .expect("the edit is recorded");
+            let xml = document.read_xml_part_content("word/header1.xml").unwrap();
+            let mut left = xml.clone();
+            while let Some(start) = left.find("<w:del ") {
+                let end = left.find("</w:del>").unwrap() + "</w:del>".len();
+                assert!(start < end, "{xml}");
+                left.replace_range(start..end, "");
+            }
+            let rubies = usize::from(!kept_base.is_empty());
+            assert_eq!(
+                left.matches("<w:ruby>").count(),
+                rubies,
+                "{from}..{to} {xml}"
+            );
+            assert_eq!(
+                left.contains(&format!("{kept_base}</w:t></w:r></w:rubyBase>")),
+                rubies == 1,
+                "{xml}"
+            );
+            assert!(!left.contains("delText"), "{from}..{to} {xml}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_a_header_table_is_not_written_into_another_cell() {
+        let cell = |text: &str| format!("<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+        let row = |cells: &[&str]| {
+            let cells: String = cells.iter().map(|text| cell(text)).collect();
+            format!("<w:tr>{cells}</w:tr>")
+        };
+        let table = format!(
+            "<w:tbl>{}{}</w:tbl><w:p/>",
+            row(&["a", "b"]),
+            row(&["c", "d"])
+        );
+        let mut document = document_with_header(&table);
+        let replace = |document: &mut WordDocument, line, text| {
+            OffscreenDocumentView::replace_hf_line(
+                document,
+                EditingMode::Header,
+                HfVariant::Default,
+                line,
+                text,
+            )
+        };
+        assert!(replace(&mut document, 1, "cX\td").is_err());
+        let single = format!("<w:tbl>{}{}</w:tbl><w:p/>", row(&["a"]), row(&["c"]));
+        let mut document = document_with_header(&single);
+        replace(&mut document, 1, "cX").unwrap();
     }
 }

@@ -363,14 +363,9 @@ fn a_story_keeps_its_height_inside_a_collapsed_section_mark() {
 
 #[test]
 fn a_story_depending_on_its_page_is_laid_out_on_every_page() {
-    let mut page_field = run("1");
-    page_field.field = Some(RunField {
-        kind: RunFieldKind::PageNumber,
-        source_field_id: None,
-        cached_text: Some("1".into()),
-        resolved_value: None,
-        word_mac_body_result: None,
-    });
+    let mut page_field = run("");
+    page_field.field =
+        Some(RunField::new(RunFieldKind::PageNumber).with_saved_aside(Some("1".into())));
     let with_field = Body {
         elements: vec![paragraph_of(vec![run("Page "), page_field])],
     };

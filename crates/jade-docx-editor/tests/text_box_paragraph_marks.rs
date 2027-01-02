@@ -557,25 +557,42 @@ fn paragraph_count(copy: &str) -> usize {
         .sum()
 }
 
-/// The bookmark tags inside each `w:fldSimple` of `copy`, field by field.
+/// The bookmark tags inside each field of `copy`, field by field: in a
+/// `w:fldSimple`, or, when Enter went into its result, between its `begin`
+/// and `end`.
 fn bookmarks_by_field(copy: &str) -> Vec<Vec<&str>> {
-    copy.split("<w:fldSimple ")
-        .skip(1)
-        .map(|field| {
-            let field = &field[..field.find("</w:fldSimple>").unwrap()];
+    let forms = [
+        ("<w:fldSimple ", "</w:fldSimple>"),
+        (
+            r#"<w:fldChar w:fldCharType="begin""#,
+            r#"<w:fldChar w:fldCharType="end""#,
+        ),
+    ];
+    let mut fields = Vec::new();
+    let mut rest = copy;
+    while let Some((start, close)) = (forms.iter())
+        .filter_map(|(open, close)| Some((rest.find(open)?, close)))
+        .min()
+    {
+        let from = &rest[start..];
+        let field = &from[..from.find(close).unwrap()];
+        fields.push(
             field
                 .match_indices("<w:bookmark")
                 .map(|(at, _)| &field[at..at + field[at..].find("/>").unwrap() + 2])
-                .collect()
-        })
-        .collect()
+                .collect(),
+        );
+        rest = &from[field.len()..];
+    }
+    fields
 }
 
 /// Enter at every offset of a text box paragraph holding a simple field
 /// with a bookmark in it, alone or after a plain simple field, and two
 /// plain fields as a control, as AUTHOR and QUOTE, tracked or not, then
 /// Backspace to join the paragraphs again. In both copies of the box each
-/// field stays a field, holding its own bookmark, written once; a reload
+/// field stays a field, holding its own bookmark, written once, over both
+/// paragraphs when Enter went into its result; a reload
 /// gives back the same XML and text, and undo and redo are byte-exact.
 #[test]
 fn enter_and_backspace_keep_simple_fields_and_their_markers_in_both_text_box_copies() {

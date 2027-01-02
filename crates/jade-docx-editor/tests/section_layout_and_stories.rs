@@ -903,8 +903,8 @@ fn text_typed_into_a_tracked_table_break_goes_with_it_on_reject() {
 }
 
 #[test]
-fn a_leading_table_break_keeps_its_section_when_rejected_text_empties_it() {
-    let (mut document, mut executor, _) =
+fn a_leading_table_break_goes_with_the_text_typed_into_it() {
+    let (mut document, mut executor, with_table) =
         table_with_tracked_break(0, HeadlessSectionBreakType::NextPage);
     let at = break_paragraph(&document);
     run(
@@ -919,13 +919,11 @@ fn a_leading_table_break_keeps_its_section_when_rejected_text_empties_it() {
     let tracked = document.export_docx().unwrap();
     run(&mut document, &mut executor, vec![all_revisions(false)]);
     let xml = document_xml(&document);
-    assert_eq!(document.section_count(), 3);
-    assert_eq!(xml.matches("<w:tbl>").count(), 1);
-    assert!(!xml.contains(">hello</w:t>"), "{xml}");
-    assert!(!xml.contains("<w:ins "), "{xml}");
+    assert_eq!(document.section_count(), 2);
+    assert_eq!(xml, with_table);
     let (sections, reopened) = rejected_xml(&tracked);
-    assert_eq!(sections, 3);
-    assert_eq!(reopened, xml);
+    assert_eq!(sections, 2);
+    assert_eq!(reopened, with_table);
 }
 
 #[test]

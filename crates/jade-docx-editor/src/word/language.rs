@@ -121,11 +121,7 @@ pub trait WordLanguage: WordSession {
         let mut commands = Vec::new();
         if choice.detect {
             for paragraph in start.0..=end.0 {
-                let text: String = self
-                    .word_document()
-                    .paragraph(paragraph)
-                    .map(|p| p.runs.iter().map(|run| run.text.as_str()).collect())
-                    .unwrap_or_default();
+                let text: String = self.word_document().rendered_paragraph_text(paragraph);
                 let from = if paragraph == start.0 { start.1 } else { 0 };
                 let to = if paragraph == end.0 {
                     end.1
@@ -163,10 +159,10 @@ pub trait WordLanguage: WordSession {
     /// The language the text at `position` is marked in: its run's
     /// `w:lang`, East Asian for East Asian text.
     fn language_at(&self, position: Position) -> Option<String> {
-        let paragraph = self.word_document().paragraph(position.0)?;
-        let mut at = 0;
-        for run in &paragraph.runs {
-            let end = at + run.text.len();
+        let document = self.word_document();
+        let runs = &document.paragraph(position.0)?.runs;
+        for (run, range) in runs.iter().zip(document.rendered_run_ranges(position.0)) {
+            let (at, end) = (range.start, range.end);
             if position.1 >= at && position.1 <= end {
                 let props = run.properties.as_ref()?;
                 let ch = run
@@ -185,7 +181,6 @@ pub trait WordLanguage: WordSession {
                 };
                 return tag.map(str::to_string);
             }
-            at = end;
         }
         None
     }

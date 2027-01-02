@@ -122,7 +122,7 @@ fn spanning_toc_tracked_insertion_preserves_code() {
 }
 
 // Edit plain text beside atomic fields and inside a spanning TOC result.
-// Semantic IF results are immutable cached text, absent from public edit offsets.
+// An IF's saved result is text of its paragraph: public edit offsets count it.
 // Replacing a whole field, unlinking fields and splitting paragraphs have different
 // contracts and are deliberately outside this state machine.
 #[derive(Clone, Debug)]
@@ -460,11 +460,10 @@ impl Model {
                     api_base += api;
                     xml_base += xml;
                 }
-                Event::Fixed(value) => {
+                Event::Fixed(value) | Event::Cached(value) => {
                     api_base += value.len();
                     xml_base += value.len();
                 }
-                Event::Cached(value) => xml_base += value.len(),
                 Event::Deleted(value) => api_base += value.len(),
                 Event::Token(_) => {}
             }
@@ -517,8 +516,8 @@ impl Model {
             .iter()
             .map(|event| match event {
                 Event::Text { chars, .. } => chars.iter().map(|(c, _)| c).collect(),
-                Event::Fixed(value) | Event::Deleted(value) => value.clone(),
-                _ => String::new(),
+                Event::Fixed(value) | Event::Cached(value) | Event::Deleted(value) => value.clone(),
+                Event::Token(_) => String::new(),
             })
             .collect()
     }

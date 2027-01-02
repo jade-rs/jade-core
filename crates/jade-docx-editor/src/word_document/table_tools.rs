@@ -456,6 +456,16 @@ impl WordDocument {
                 ));
             }
         }
+        // Its pieces would go into cells of their own, and a field goes over
+        // none.
+        let has_part_of_field = (self.field_blocks().iter())
+            .any(|field| field.start < field.end && field.start <= last && first <= field.end);
+        if has_part_of_field {
+            return Err(
+                "the text holds a field of more than one paragraph; convert text outside it"
+                    .to_string(),
+            );
+        }
         let first_body = self
             .top_level_element_index(first)
             .ok_or("the first paragraph has no body position")?;
@@ -1531,17 +1541,12 @@ impl WordDocument {
                 else {
                     continue;
                 };
-                let Some(field) = run.field.as_mut() else {
-                    continue;
-                };
-                if run.text == value && field.cached_text.as_deref() == Some(value.as_str()) {
+                if run.field.is_none()
+                    || run.saved_result() == value && run.cached_display_text() == value
+                {
                     continue;
                 }
-                // As the reference fields are brought up to date: the run
-                // shows the result and the saved result follows it.
-                run.text = value.clone();
-                field.resolved_value = Some(value.clone());
-                field.cached_text = Some(value);
+                run.set_field_result(&value);
                 touched = true;
                 changed += 1;
             }
@@ -2976,6 +2981,41 @@ mod tests {
         );
     }
 
+    /// The end of an index went away with the paragraph it was in.
+    #[test]
+    fn a_part_of_a_field_over_paragraphs_does_not_become_a_table() {
+        let mark = |kind| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        let run = |text: &str| format!("<w:r><w:t>{text}</w:t></w:r>");
+        let index = format!(
+            "<w:p>{}<w:r><w:instrText> INDEX </w:instrText></w:r>{}{}</w:p><w:p>{}</w:p><w:p>{}{}</w:p>",
+            mark("begin"),
+            mark("separate"),
+            run("a,1"),
+            run("b,2"),
+            run("c,3"),
+            mark("end"),
+        );
+        let paragraph = |text| format!("<w:p>{}</w:p>", run(text));
+        let body = [
+            paragraph("x,y"),
+            index,
+            paragraph("z,w"),
+            "<w:p/>".to_string(),
+        ];
+        for first in 0..5 {
+            for last in first..5 {
+                let mut document = load(&package(&body.concat(), None));
+                document.ensure_roundtrip_xml().unwrap();
+                let before = part(&document.export_docx().unwrap(), "word/document.xml");
+                let done = document.convert_text_to_table(first, last, "comma", None);
+                let is_beside = last < 1 || first > 3;
+                assert_eq!(done.is_ok(), is_beside, "{first}..={last}: {done:?}");
+                let after = part(&document.export_docx().unwrap(), "word/document.xml");
+                assert_eq!(after != before, is_beside, "{first}..={last}");
+            }
+        }
+    }
+
     #[test]
     fn the_last_paragraphs_become_a_table_with_a_paragraph_after_it() {
         let body = "<w:p><w:r><w:t>a,b</w:t></w:r></w:p><w:p><w:r><w:t>c,d</w:t></w:r></w:p>";
@@ -3204,21 +3244,20 @@ mod tests {
             before
         );
 
-        // Tracked, each cell keeps its paragraph and its mark is deleted.
-        let mut document = load(&source);
-        track_changes(&mut document);
-        apply(&mut document, convert_first_table_with_tabs());
-        let expected: Vec<String> = std::iter::once("title".to_string())
-            .chain(cells.iter().flat_map(|row| {
-                [
-                    format!("{}\t", row[0]),
-                    format!("{}\t", row[1]),
-                    row[2].clone(),
-                ]
-            }))
-            .chain(tail.iter().cloned())
-            .collect();
-        assert_eq!(texts(&document), expected);
+        // Tracked, the table stays, deleted, until the conversion is accepted.
+        for accept in [true, false] {
+            let mut document = load(&source);
+            let table = texts(&document);
+            track_changes(&mut document);
+            apply(&mut document, convert_first_table_with_tabs());
+            if accept {
+                document.accept_revisions(None, None, None, None).unwrap();
+                assert_eq!(texts(&document), expected);
+            } else {
+                document.reject_revisions(None, None, None, None).unwrap();
+                assert_eq!(texts(&document), table);
+            }
+        }
     }
 
     #[test]

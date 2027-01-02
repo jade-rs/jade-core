@@ -8,7 +8,6 @@
 //! Prepend, Regional Indicator or Hangul syllable, and no CR to pair with an
 //! LF), and there clusters are characters.
 
-use std::str::CharIndices;
 use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
 
 /// Whether `ch` always forms a cluster on its own, whatever surrounds it.
@@ -45,7 +44,7 @@ fn stands_alone(ch: char) -> bool {
 /// and advance of its own. Combining dakuten still belong to their base.
 pub fn grapheme_indices(text: &str) -> Clusters<'_> {
     if text.chars().all(stands_alone) {
-        Clusters::Chars(text, text.char_indices())
+        Clusters::Chars(0, text)
     } else if text.contains(HALF_WIDTH_VOICING_MARKS) {
         Clusters::SplitVoicing(text.grapheme_indices(true), None)
     } else {
@@ -56,7 +55,8 @@ pub fn grapheme_indices(text: &str) -> Clusters<'_> {
 const HALF_WIDTH_VOICING_MARKS: [char; 2] = ['\u{ff9e}', '\u{ff9f}'];
 
 pub enum Clusters<'a> {
-    Chars(&'a str, CharIndices<'a>),
+    /// Every character a cluster: where the rest of the text starts, and it.
+    Chars(usize, &'a str),
     Segmented(GraphemeIndices<'a>),
     /// Clusters, and the voicing mark split off the last one.
     SplitVoicing(GraphemeIndices<'a>, Option<(usize, &'a str)>),
@@ -67,9 +67,19 @@ impl<'a> Iterator for Clusters<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Clusters::Chars(text, chars) => chars
-                .next()
-                .map(|(index, ch)| (index, &text[index..index + ch.len_utf8()])),
+            Clusters::Chars(at, rest) => {
+                // The first byte of a character tells its length.
+                let len = match *rest.as_bytes().first()? {
+                    0x00..=0x7F => 1,
+                    0x80..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    _ => 4,
+                };
+                let (cluster, after) = rest.split_at(len);
+                let start = *at;
+                (*at, *rest) = (start + len, after);
+                Some((start, cluster))
+            }
             Clusters::Segmented(graphemes) => graphemes.next(),
             Clusters::SplitVoicing(graphemes, mark) => mark.take().or_else(|| {
                 let (start, cluster) = graphemes.next()?;
@@ -87,7 +97,7 @@ impl<'a> Iterator for Clusters<'a> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Clusters::Chars(_, chars) => chars.size_hint(),
+            Clusters::Chars(_, rest) => (rest.len().div_ceil(4), Some(rest.len())),
             Clusters::Segmented(graphemes) => graphemes.size_hint(),
             Clusters::SplitVoicing(graphemes, _) => (graphemes.size_hint().0, None),
         }

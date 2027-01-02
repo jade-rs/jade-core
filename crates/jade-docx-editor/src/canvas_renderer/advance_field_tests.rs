@@ -40,15 +40,9 @@ fn render(switches: Option<&str>) -> Vec<Op> {
         if let Some(switches) = switches {
             let mut field = a.clone();
             field.text = String::new();
-            field.field = Some(RunField {
-                kind: RunFieldKind::Unsupported {
-                    instruction: format!("ADVANCE {switches}"),
-                },
-                source_field_id: None,
-                cached_text: None,
-                resolved_value: None,
-                word_mac_body_result: None,
-            });
+            field.field = Some(RunField::new(RunFieldKind::Unsupported {
+                instruction: format!("ADVANCE {switches}"),
+            }));
             runs.push(field);
         }
         runs.push(b);
@@ -153,15 +147,9 @@ fn render_paragraph(switches: Option<&str>, after: &str, indent_pt: f32) -> Vec<
         if let Some(switches) = switches {
             let mut field = a.clone();
             field.text = String::new();
-            field.field = Some(RunField {
-                kind: RunFieldKind::Unsupported {
-                    instruction: format!("ADVANCE {switches}"),
-                },
-                source_field_id: None,
-                cached_text: None,
-                resolved_value: None,
-                word_mac_body_result: None,
-            });
+            field.field = Some(RunField::new(RunFieldKind::Unsupported {
+                instruction: format!("ADVANCE {switches}"),
+            }));
             runs.push(field);
         }
         runs.push(rest);

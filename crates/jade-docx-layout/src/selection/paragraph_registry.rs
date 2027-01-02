@@ -12,7 +12,7 @@
 //! paragraph is either in `displaced` or still in its slot, and putting the
 //! tail back touches only the slots the pass registered over.
 
-use super::{LineLayout, ParagraphLayout};
+use super::{LayoutText, LineLayout, ParagraphLayout};
 use std::ops::{Deref, DerefMut};
 
 // A window of short paragraphs (such as a table of contents) needs
@@ -36,7 +36,7 @@ pub(super) struct ParagraphRegistry {
     /// keystroke's park does not allocate it again.
     spare: Vec<ParagraphLayout>,
     /// Cleared layouts whose text and line allocations can serve the next pass.
-    reusable: Vec<(String, Vec<LineLayout>)>,
+    reusable: Vec<(LayoutText, Vec<LineLayout>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +125,7 @@ impl ParagraphRegistry {
                 .map(|(text, lines)| storage(text.capacity(), lines.capacity()))
                 .sum::<usize>();
             let mut remaining = MAX_REUSABLE_BYTES.saturating_sub(retained);
+            self.reusable.reserve(end - len);
             // Registration normally walks the same range in document
             // order. Pop the corresponding buffers first, so a long
             // paragraph doesn't get a short neighbour's allocation.
@@ -388,9 +389,9 @@ mod tests {
         let mut allocations = Vec::new();
         for i in 0..96 {
             let p = registry.grow_to(i, ParagraphLayout::default);
-            p.text = "a".repeat(1 + i);
+            p.text = "a".repeat(1 + i).into();
             p.lines.reserve_exact(1 + i % 3);
-            allocations.push((p.text.as_ptr(), p.lines.as_ptr()));
+            allocations.push((p.text.as_str().as_ptr(), p.lines.as_ptr()));
         }
         let parked = registry.park(92).unwrap();
         registry.recycle_and_truncate(2);
@@ -398,7 +399,7 @@ mod tests {
         for (i, &(text, lines)) in allocations[2..92].iter().enumerate() {
             let p = registry.grow_to(i + 2, ParagraphLayout::default);
             assert!(p.text.is_empty() && p.lines.is_empty());
-            assert_eq!((p.text.as_ptr(), p.lines.as_ptr()), (text, lines));
+            assert_eq!((p.text.as_str().as_ptr(), p.lines.as_ptr()), (text, lines));
         }
         assert!(registry.restore_parked(parked, 92));
         assert_eq!(registry[1].text, "aa");
@@ -411,7 +412,7 @@ mod tests {
         for count in [400, 80, 210, 1] {
             for i in 0..count {
                 let p = registry.grow_to(i, ParagraphLayout::default);
-                p.text = String::with_capacity(MAX_REUSABLE_TEXT_CAPACITY);
+                p.text = String::with_capacity(MAX_REUSABLE_TEXT_CAPACITY).into();
                 p.lines = Vec::with_capacity(MAX_REUSABLE_LINE_CAPACITY);
             }
             registry.recycle_and_truncate(0);

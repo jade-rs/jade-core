@@ -522,6 +522,42 @@ fn a_picture_at_the_edge_of_the_range_stays() {
     }
 }
 
+/// A floating picture where the range begins inside the text stays: the
+/// deletion leaves the same objects whether changes are recorded or not.
+#[test]
+fn a_floating_picture_where_the_range_begins_stays() {
+    let plain = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let table = format!(
+        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>{}</w:tc></w:tr></w:tbl>"#,
+        plain("cell")
+    );
+    let pictures = |document: &WordDocument| all_objects_deleted(document).len();
+    for behind in ["", "after"] {
+        for middle in ["", table.as_str()] {
+            let host = format!(
+                "<w:p>{}{}{}</w:p>",
+                text("before"),
+                floating_picture(1, "rId10"),
+                text(behind)
+            );
+            let body = format!("{host}{middle}{}", plain("last"));
+            let bytes = common::package(&body, &[("a.png", common::png())]);
+            for how in [How::Delete, How::Replace] {
+                let mut recorded = common::Session::new(tracking(&bytes));
+                let last = recorded.document.paragraph_count() - 1;
+                let range = at((0, "before".len()), (last, 1));
+                delete(&mut recorded, range, how);
+                let accepted = common::load(&decided(&export(&recorded.document), true));
+                let mut unrecorded = common::Session::new(common::load(&bytes));
+                delete(&mut unrecorded, range, how);
+                let context = format!("{how:?} {behind:?} table: {}", !middle.is_empty());
+                assert_eq!(pictures(&unrecorded.document), 1, "{context}");
+                assert_eq!(pictures(&accepted), 1, "{context}");
+            }
+        }
+    }
+}
+
 /// Rejecting a tracked deletion of text inside a link gives the text back
 /// outside any `w:del`: the deletion's element stayed around the run, now
 /// holding `w:t`, and the text read as deleted again once reopened.

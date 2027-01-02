@@ -12,7 +12,7 @@ use jade_docx_headless_api::HeadlessRuby;
 
 use super::text_edit::{run_carries_content, split_runs_at_preserving_source};
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::document::{RubyAnnotation, RunFonts};
+use crate::document::{RevisionKind, RubyAnnotation, Run, RunFonts};
 use crate::docx_xml::XmlNodeId;
 use crate::word_document::WordDocumentSnapshot;
 use jade_docx_layout::selection::SelectionRange;
@@ -73,7 +73,7 @@ impl Command for SetRubyCommand {
             .ok_or_else(|| CommandError::Custom("document is unavailable".into()))?;
         let previous_selection = *ctx.selection;
 
-        let zero_width = ctx.document.zero_width_runs(self.paragraph);
+        let zero_width = ctx.document.begin_run_edit(self.paragraph);
         let paragraph = ctx
             .document
             .paragraph_mut(self.paragraph)
@@ -96,6 +96,22 @@ impl Command for SetRubyCommand {
             paragraph.runs.extend(tail);
             ctx.document.restore_snapshot(snapshot);
             return Err(CommandError::Custom("ruby can be set on text only".into()));
+        }
+        // Deleted text stays in a base around it, but has no ruby of its own.
+        let is_deleted = |run: &Run| {
+            run.revision.as_ref().is_some_and(|mark| {
+                matches!(mark.kind, RevisionKind::Deleted | RevisionKind::MovedFrom)
+            })
+        };
+        if self.ruby.is_some()
+            && (middle.iter())
+                .filter(|run| !run.text.is_empty())
+                .all(is_deleted)
+        {
+            ctx.document.restore_snapshot(snapshot);
+            return Err(CommandError::Custom(
+                "ruby cannot be set on deleted text".into(),
+            ));
         }
         let first_middle = paragraph.runs.len();
         paragraph.runs.extend(middle);

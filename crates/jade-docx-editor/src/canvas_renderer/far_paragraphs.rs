@@ -44,6 +44,8 @@ pub(super) struct FarParagraph {
     pub(super) numbering_region: Option<Box<NumberingDebugInfo>>,
     pub(super) text: String,
     pub(super) lines: Vec<SelectionLineLayout>,
+    /// What the view leaves out of the text.
+    pub(super) hidden: Vec<HiddenText>,
 }
 
 /// The last two placements of each paragraph, the latest first.
@@ -221,6 +223,7 @@ where
             .append_paragraph_text_and_lines_with_y_offset(
                 paragraph_index,
                 &far.text,
+                &far.hidden,
                 &far.lines,
                 0.0,
             );
@@ -320,8 +323,9 @@ where
                 .filter(|region| region.paragraph == paragraph_index)
                 .cloned()
                 .map(Box::new),
-            text: placed.text.clone(),
+            text: placed.text.to_string(),
             lines: placed.lines.clone(),
+            hidden: placed.hidden_text().to_vec(),
         };
         self.far_paragraphs.insert(paragraph_index, far);
     }

@@ -1,6 +1,7 @@
 //! An absolute position tab (`w:ptab`) stays the tab it is when the text
 //! around it changes, on screen and in the saved file.
 
+use jade_docx_editor::commands::insert_footnote::InsertFootnoteCommand;
 use jade_docx_editor::commands::insert_paragraph_break::InsertParagraphBreakCommand;
 use jade_docx_editor::commands::insert_positional_tab::InsertPositionalTabCommand;
 use jade_docx_editor::commands::insert_text::InsertTextCommand;
@@ -92,4 +93,39 @@ fn a_position_tab_put_right_before_another_keeps_both() {
     expect(&session, &[&[(0, Left), (1, Center), (2, Right)]]);
     session.undo();
     expect(&session, &[&[(0, Center), (1, Right)]]);
+}
+
+#[test]
+fn a_position_tab_in_a_footnote_is_saved_and_undone() {
+    let mut session = Session::open(BODY, &[]);
+    session.run(Box::new(InsertFootnoteCommand::new(
+        SelectionRange::collapsed(TextPosition::new(0, 1)),
+        "note".to_string(),
+    )));
+    let note = session.document.paragraph_count() - 1;
+    let saved_tabs = |session: &Session| {
+        let file = session.document.export_docx().expect("export");
+        common::part(&file, "word/footnotes.xml")
+            .matches("<w:ptab ")
+            .count()
+    };
+    let length = |document: &WordDocument| -> usize {
+        let runs = &document.paragraph(note).expect("the note").runs;
+        runs.iter().map(|run| run.text.len()).sum()
+    };
+    let before = length(&session.document);
+    session.run(Box::new(InsertPositionalTabCommand::new(
+        note,
+        before,
+        PositionalTab {
+            alignment: Right,
+            ..PositionalTab::default()
+        },
+    )));
+    assert_eq!(saved_tabs(&session), 1);
+    assert_eq!(tabs(&session.document, note), [(0, Right)]);
+    assert_eq!(tabs(&session.reopened(), note), [(0, Right)]);
+    session.undo();
+    assert_eq!(saved_tabs(&session), 0);
+    assert_eq!(length(&session.document), before);
 }

@@ -251,10 +251,9 @@ mod tests {
             let fields = (0..reopened.paragraph_count())
                 .filter_map(|paragraph| reopened.paragraph(paragraph))
                 .flat_map(|paragraph| paragraph.runs.iter())
-                .filter_map(|run| run.field.as_ref())
-                .filter_map(|field| match &field.kind {
+                .filter_map(|run| match &run.field.as_ref()?.kind {
                     RunFieldKind::Seq { identifier, .. } if identifier == label => {
-                        field.resolved_value.clone().or_else(|| field.cached_text.clone())
+                        Some(run.cached_display_text().to_string())
                     }
                     _ => None,
                 })

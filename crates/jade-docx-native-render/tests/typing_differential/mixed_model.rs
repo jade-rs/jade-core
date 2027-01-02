@@ -339,13 +339,13 @@ fn check_step(
             let query_chars: Vec<_> = query.chars().collect();
             let values: Vec<_> = model.text.iter().map(|character| character.value).collect();
             let mut next = Vec::new();
-            let mut matches = 0;
+            let mut hits = Vec::new();
             let mut at = 0;
             while at < values.len() {
                 if !query_chars.is_empty() && values[at..].starts_with(&query_chars) {
                     let flags = model.text[at].flags;
                     next.extend(replacement.chars().map(|value| Character { value, flags }));
-                    matches += 1;
+                    hits.push(range(&model.text, at, at + query_chars.len()));
                     at += query_chars.len();
                 } else {
                     next.push(model.text[at].clone());
@@ -354,20 +354,19 @@ fn check_step(
             }
             assert_eq!(
                 actual.replace_all(query, replacement, 1).unwrap(),
-                matches,
+                hits.len(),
                 "{context}: matches"
             );
-            if matches > 0 {
-                reference
-                    .apply_commands(
-                        vec![HeadlessCommand::ReplacePlaceholder {
-                            placeholder: query.into(),
-                            text: replacement.into(),
-                            max_replacements: None,
-                        }],
-                        false,
-                    )
-                    .unwrap();
+            if !hits.is_empty() {
+                // The same commands, so both have the text in the same runs.
+                let replaced = hits.iter().rev().map(|hit| HeadlessCommand::ReplaceRange {
+                    start_paragraph: 0,
+                    start_offset: hit.anchor.offset,
+                    end_paragraph: 0,
+                    end_offset: hit.focus.offset,
+                    text: replacement.into(),
+                });
+                reference.apply_commands(replaced.collect(), false).unwrap();
                 model.change(next);
             }
         }
@@ -533,6 +532,22 @@ fn failed_batch_after_a_rejected_collapsed_format_matches_the_reference() {
         Operation::Format(0, 0, 1),
         Operation::Format(0, 8, 8),
         Operation::FailedBatch,
+    ]);
+}
+
+#[test]
+fn a_caret_between_combining_marks_stays_within_their_run() {
+    // Found by CI: with both marks in one run, the caret between them stood
+    // past the end of the run, and with a run each it did not.
+    check_sequence(&[
+        Operation::Delete(4, 0),
+        Operation::Format(0, 2, 0),
+        Operation::ReplaceAll("日本", "😀"),
+        Operation::Replace(5, 5, "日本"),
+        Operation::Insert(23, "😀"),
+        Operation::ReplaceAll("😀", "e\u{301}"),
+        Operation::Replace(18, 12, "a"),
+        Operation::Delete(2, 3),
     ]);
 }
 

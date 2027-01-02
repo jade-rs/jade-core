@@ -51,6 +51,18 @@ pub(crate) struct DropCapEdits {
     bookmarks: Option<Vec<Bookmark>>,
 }
 
+impl DropCapEdits {
+    /// The first top-level body element they changed.
+    fn first_element(&self) -> Option<usize> {
+        let elements = self.steps.iter().map(|step| match step {
+            BodyStep::Inserted(element)
+            | BodyStep::Removed(element, _)
+            | BodyStep::Replaced(element, _) => *element,
+        });
+        elements.min()
+    }
+}
+
 /// How a caret moves with the text a drop cap edit moved.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CaretShift {
@@ -475,8 +487,16 @@ impl WordDocument {
         Ok(())
     }
 
+    /// Tells the step being run, if any, where `edits` start.
+    pub(crate) fn note_drop_cap_edits(&mut self, edits: &DropCapEdits) {
+        if let Some(element) = edits.first_element() {
+            self.note_step_change(element);
+        }
+    }
+
     /// Puts the body model back as it was before `edits`.
     pub(crate) fn undo_drop_cap_edits(&mut self, edits: DropCapEdits) {
+        self.note_drop_cap_edits(&edits);
         let Some(document) = self.document_mut() else {
             return;
         };

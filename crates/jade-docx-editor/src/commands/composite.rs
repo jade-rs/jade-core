@@ -8,7 +8,7 @@
 //! executor can record them as one entry: undo reverses them last-to-first,
 //! redo re-applies them first-to-last.
 
-use super::{Command, CommandContext, CommandResult};
+use super::{Command, CommandContext, CommandResult, HistoryRenderFootprint};
 
 /// A batch of commands that were applied in order and must undo as one.
 pub struct CompositeCommand {
@@ -51,20 +51,69 @@ impl Command for CompositeCommand {
         self.name
     }
 
+    fn switches_recording(&self) -> bool {
+        self.children.iter().any(|child| child.switches_recording())
+    }
+
+    #[allow(private_interfaces)]
+    fn place_after_undo(&self) -> Option<super::header_footer_edit::EditPlace> {
+        self.children
+            .iter()
+            .find_map(|child| child.place_after_undo())
+    }
+
+    #[allow(private_interfaces)]
+    fn place_after_redo(&self) -> Option<super::header_footer_edit::EditPlace> {
+        self.children
+            .iter()
+            .rev()
+            .find_map(|child| child.place_after_redo())
+    }
+
     /// Only ever reached as a redo — the children are applied before the group
     /// is built — so each child takes its own redo path.
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        for child in self.children.iter_mut() {
-            child.redo(ctx)?;
+        for at in 0..self.children.len() {
+            if let Err(error) = self.children[at].redo(ctx) {
+                for redone in self.children[..at].iter_mut().rev() {
+                    let _ = redone.undo(ctx);
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
 
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        for child in self.children.iter_mut().rev() {
-            child.undo(ctx)?;
+        for at in (0..self.children.len()).rev() {
+            if let Err(error) = self.children[at].undo(ctx) {
+                for undone in &mut self.children[at + 1..] {
+                    let _ = undone.redo(ctx);
+                }
+                return Err(error);
+            }
         }
         Ok(())
+    }
+
+    /// Edits of one paragraph, or of one kind of story, repaint as one.
+    fn history_render_footprint(&self) -> HistoryRenderFootprint {
+        let mut footprints = self
+            .children
+            .iter()
+            .map(|child| child.history_render_footprint());
+        let Some(
+            first @ (HistoryRenderFootprint::SingleParagraph { .. }
+            | HistoryRenderFootprint::HeaderFooterStory),
+        ) = footprints.next()
+        else {
+            return HistoryRenderFootprint::Structural;
+        };
+        if footprints.all(|footprint| footprint == first) {
+            first
+        } else {
+            HistoryRenderFootprint::Structural
+        }
     }
 
     fn should_record_history(&self) -> bool {

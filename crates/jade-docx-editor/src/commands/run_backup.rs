@@ -10,12 +10,13 @@ use super::{CommandContext, CommandError, CommandResult};
 pub(crate) struct ParagraphRunsBackup {
     pub paragraph_index: usize,
     pub runs: Vec<Run>,
+    /// By the element each puts back, a run or the whole paragraph.
     run_xml: Vec<(XmlNodeId, RunXmlBackup)>,
 }
 
 enum RunXmlBackup {
     Properties(Option<XmlElement>),
-    WholeRun(XmlElement),
+    Whole(XmlElement),
 }
 
 pub(crate) fn capture_paragraph_runs(
@@ -53,7 +54,10 @@ pub(crate) fn capture_paragraph_runs(
             ctx.document
                 .raw_document
                 .as_ref()
-                .map(|raw| capture_run_xml(raw, &paragraph.runs))
+                .map(|raw| match paragraph_kept_whole(raw, paragraph.node_id) {
+                    Some(source) => vec![(source.id, RunXmlBackup::Whole(source.clone()))],
+                    None => capture_run_xml(raw, &paragraph.runs),
+                })
                 .unwrap_or_default()
         };
         backups.push(ParagraphRunsBackup {
@@ -80,6 +84,7 @@ pub(crate) fn restore_paragraph_runs(
         // element whose `w:rPr` the edit rewrote; rebuild those. Drawings are
         // not changed by these edits and keep their source XML.
         let restyled = restyled_run_ids(&paragraph.runs, &backup.runs);
+        let paragraph_id = paragraph.node_id;
         paragraph.runs = backup.runs;
         if backup.run_xml.is_empty() {
             let next = backups
@@ -96,8 +101,16 @@ pub(crate) fn restore_paragraph_runs(
             continue;
         }
         ctx.document.flush_note_run_batch(note_runs.take());
-        ctx.document
-            .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
+        // A paragraph that goes back whole has the runs' elements in it.
+        // Writing the runs first could give them new ones.
+        let whole = matches!(backup.run_xml.as_slice(), [(id, RunXmlBackup::Whole(_))]
+            if Some(*id) == paragraph_id);
+        if whole {
+            ctx.document.refresh_text_box_surfaces();
+        } else {
+            ctx.document
+                .sync_paragraph_run_properties(backup.paragraph_index, &restyled);
+        }
         // The model normalizes some authored properties (for example, a font
         // name shadowed by its theme). Undo must restore that source XML too.
         if ctx
@@ -161,13 +174,32 @@ fn restyled_run_ids(current: &[Run], restored: &[Run]) -> Vec<XmlNodeId> {
         .collect()
 }
 
+/// The paragraph `id`, when writing its runs back from the model would not give
+/// the same: bookmarks, links or tracked changes stand between the runs and can
+/// end up on their other side, or a run is empty and would be left out.
+fn paragraph_kept_whole(raw: &DocxXmlDocument, id: Option<XmlNodeId>) -> Option<&XmlElement> {
+    fn elements(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+        element.children.iter().filter_map(|child| match child {
+            XmlNode::Element(child) => Some(child),
+            _ => None,
+        })
+    }
+    raw.element(id?).filter(|paragraph| {
+        elements(paragraph).any(|child| match child.name.as_str() {
+            "w:pPr" => false,
+            "w:r" => elements(child).all(|child| child.name == "w:rPr"),
+            _ => true,
+        })
+    })
+}
+
 fn capture_run_xml(raw: &DocxXmlDocument, runs: &[Run]) -> Vec<(XmlNodeId, RunXmlBackup)> {
     runs.iter()
         .filter_map(|run| {
             let id = run.node_id?;
             let element = raw.element(id)?;
-            if needs_full_run_xml(run, element) {
-                return Some((id, RunXmlBackup::WholeRun(element.clone())));
+            if needs_full_run_xml(run, element) || writes_otherwise(element) {
+                return Some((id, RunXmlBackup::Whole(element.clone())));
             }
             let properties = element.children.iter().find_map(|child| match child {
                 XmlNode::Element(element) if element.name == "w:rPr" => Some(element.clone()),
@@ -178,9 +210,28 @@ fn capture_run_xml(raw: &DocxXmlDocument, runs: &[Run]) -> Vec<(XmlNodeId, RunXm
         .collect()
 }
 
+/// Whether a run split and joined again is written with other elements than
+/// it had: the model has a break or a symbol, not how the source spells it.
+/// A drawing's run is told apart by [`needs_full_run_xml`].
+fn writes_otherwise(run: &XmlElement) -> bool {
+    let mut children = run.children.iter().filter_map(|child| match child {
+        XmlNode::Element(child) => Some(child.name.as_str()),
+        _ => None,
+    });
+    children.all(|name| {
+        !matches!(
+            name,
+            "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent"
+        )
+    }) && run.children.iter().any(|child| {
+        matches!(child, XmlNode::Element(child)
+            if !matches!(child.name.as_str(), "w:rPr" | "w:t" | "w:tab"))
+    })
+}
+
 fn restore_run_xml(raw: &mut DocxXmlDocument, snapshots: Vec<(XmlNodeId, RunXmlBackup)>) {
     raw.edit_subtrees(snapshots, |run, backup| match backup {
-        RunXmlBackup::WholeRun(source) => *run = source,
+        RunXmlBackup::Whole(source) => *run = source,
         RunXmlBackup::Properties(properties) => {
             run.children.retain(
                 |child| !matches!(child, XmlNode::Element(element) if element.name == "w:rPr"),

@@ -3975,7 +3975,10 @@ impl Painter for SkiaPainter {
                     )
                 });
             }
-            canvas.clip_path(&path, None, true);
+            // A mask rounds colours differently from the rectangle it stands
+            // for, so whole pixels are clipped as a region.
+            let whole_pixels = covers_whole_pixels(&path, &canvas.local_to_device_as_3x3());
+            canvas.clip_path(&path, None, !whole_pixels);
         });
     }
 
@@ -3983,6 +3986,25 @@ impl Painter for SkiaPainter {
         let fill = self.shared.style.borrow().fill;
         self.shared.style.borrow_mut().stroke = fill;
     }
+}
+
+/// Whether every edge of `path` runs along the edges of device pixels, so that
+/// no pixel is covered in part.
+fn covers_whole_pixels(path: &Path, to_device: &skia_safe::Matrix) -> bool {
+    let whole = |value: f32| (value - value.round()).abs() < 1e-3;
+    let device = path.with_transform(to_device);
+    let mut segments = skia_safe::path::Iter::new(&device, true);
+    segments.all(|(verb, points)| match verb {
+        skia_safe::path::Verb::Line => {
+            let (from, to) = (points[0], points[1]);
+            (from.x == to.x || from.y == to.y)
+                && [from.x, from.y, to.x, to.y].into_iter().all(whole)
+        }
+        skia_safe::path::Verb::Move
+        | skia_safe::path::Verb::Close
+        | skia_safe::path::Verb::Done => true,
+        _ => false,
+    })
 }
 
 #[cfg(test)]

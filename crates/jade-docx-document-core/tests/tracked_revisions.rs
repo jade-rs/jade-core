@@ -128,6 +128,7 @@ fn decide(
                     paragraph_mark: false,
                     id: Some(id),
                     format_change: None,
+                    change: None,
                 },
             )
             .collect()
@@ -559,13 +560,13 @@ fn typing_where_an_insertion_was_emptied_after_a_note_reference_is_plain() {
             count: 1,
         }],
     );
-    run(&mut word, vec![track("A"), insert(1, 0, "é")]);
-    // The reference renders one character before the typed text.
+    // After the reference, which counts as one character.
+    run(&mut word, vec![track("A"), insert(1, 1, "é")]);
     run(
         &mut word,
         vec![HeadlessCommand::StopChangeTracking, delete(1, 1, 3)],
     );
-    run(&mut word, vec![insert(1, 0, "日本")]);
+    run(&mut word, vec![insert(1, 1, "日本")]);
     assert_eq!(runs(&word, 1), ["日本"]);
     assert_eq!(runs(&reload(&word), 1), ["日本"]);
 }
@@ -638,6 +639,7 @@ fn tracked_formatting_survives_export_and_can_be_rejected_individually() {
                     id: revision.id.clone(),
                     paragraph_mark: false,
                     format_change: Some(kind.into()),
+                    change: None,
                 }]),
             }],
         );

@@ -5,7 +5,8 @@
 
 use super::snapshot_edit::{EditCheckpoint, EditScope};
 use super::{Command, CommandContext, CommandError, CommandResult};
-use jade_docx_layout::selection::SelectionRange;
+use crate::commands::insert_text::InsertTextCommand;
+use jade_docx_layout::selection::{SelectionRange, TextPosition};
 
 /// All a hyperlink edit changes in the body.
 fn selected_paragraphs(range: SelectionRange) -> EditScope {
@@ -40,6 +41,41 @@ impl InsertHyperlinkCommand {
     }
 }
 
+impl InsertHyperlinkCommand {
+    /// Puts the new text in place of the selected text as typing does, so
+    /// that the rest of the paragraph stays as it is, and links it.
+    fn insert(&self, ctx: &mut CommandContext<'_>) -> Result<SelectionRange, String> {
+        let text = self.display_text.as_deref().map(str::trim).unwrap_or("");
+        let (start, end) = self.range.normalized();
+        if start == end || start.paragraph != end.paragraph || text.is_empty() {
+            return ctx.document.insert_hyperlink_at_selection(
+                self.range,
+                self.display_text.as_deref(),
+                &self.target,
+                self.tooltip.as_deref(),
+            );
+        }
+        InsertTextCommand::new(self.range, text.to_owned(), None)
+            .apply(ctx)
+            .map_err(|error| error.to_string())?;
+        let after = ctx.selection.ok_or("the new text has no place")?.focus;
+        let typed = TextPosition::new(
+            after.paragraph,
+            after
+                .offset
+                .checked_sub(text.len())
+                .ok_or("the new text has no place")?,
+        );
+        ctx.document.insert_hyperlink_at_selection(
+            SelectionRange::new(typed, after),
+            None,
+            &self.target,
+            self.tooltip.as_deref(),
+        )?;
+        Ok(SelectionRange::collapsed(after))
+    }
+}
+
 impl Command for InsertHyperlinkCommand {
     fn name(&self) -> &'static str {
         "insert_hyperlink"
@@ -48,12 +84,7 @@ impl Command for InsertHyperlinkCommand {
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let checkpoint = EditCheckpoint::begin(ctx, selected_paragraphs(self.range))?;
         let previous_selection = *ctx.selection;
-        match ctx.document.insert_hyperlink_at_selection(
-            self.range,
-            self.display_text.as_deref(),
-            &self.target,
-            self.tooltip.as_deref(),
-        ) {
+        match self.insert(ctx) {
             Ok(selection_after) => {
                 self.undo = Some(checkpoint.finish(ctx));
                 self.previous_selection = previous_selection;

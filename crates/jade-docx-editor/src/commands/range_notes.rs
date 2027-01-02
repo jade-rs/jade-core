@@ -19,7 +19,8 @@ pub struct NoteMark {
 }
 
 /// The reference marks that lie wholly inside a rendered range of body
-/// paragraphs, in document order. Only the paragraphs of the story the range
+/// paragraphs, in document order, without those a deletion of the range
+/// leaves as they are (already deleted with changes tracked, or hidden). Only the paragraphs of the story the range
 /// starts in count as inside it; another story's paragraphs listed between
 /// its ends (a text box hosted in the range) are not part of the range. The
 /// ordinals still count every mark before.
@@ -41,11 +42,8 @@ pub fn note_marks_in_rendered_range(
     }
     let mut seen: HashMap<(String, bool), usize> = HashMap::new();
     for paragraph in 0..=end.paragraph {
-        let mut rendered = 0usize;
-        for span in document.reference_marker_spans(paragraph) {
-            let mark_start = span.model_offset + rendered;
+        for (mark_start, span) in document.rendered_reference_marks(paragraph) {
             let mark_end = mark_start + span.rendered_len;
-            rendered += span.rendered_len;
             let count = seen
                 .entry((span.note_id.clone(), span.is_footnote))
                 .or_default();
@@ -55,7 +53,7 @@ pub fn note_marks_in_rendered_range(
                 && document.paragraphs_share_a_story(start.paragraph, paragraph))
                 || (paragraph == start.paragraph && mark_start >= start.offset);
             let before_end = paragraph < end.paragraph || mark_end <= end.offset;
-            if after_start && before_end {
+            if after_start && before_end && !span.protected {
                 marks.push(NoteMark {
                     note_id: span.note_id,
                     is_footnote: span.is_footnote,
@@ -107,6 +105,14 @@ impl Command for DeleteRangeNotesCommand {
         "delete_range_notes"
     }
 
+    fn is_deletion(&self) -> bool {
+        self.inner.is_deletion()
+    }
+
+    fn records_by_comparison(&self, document: &crate::word_document::WordDocument) -> bool {
+        self.inner.records_by_comparison(document)
+    }
+
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let selection = *ctx.selection;
         let snapshot = ctx
@@ -130,6 +136,13 @@ impl Command for DeleteRangeNotesCommand {
                 }
                 return Ok(());
             }
+            // The caret after the edit counts the marks deleted now.
+            let caret = ctx.selection.map(|selection| {
+                (ctx.document).place_without_marks(selection.focus, |note_id, is_footnote| {
+                    (self.marks.iter())
+                        .any(|mark| mark.note_id == note_id && mark.is_footnote == is_footnote)
+                })
+            });
             let mut deleted: Vec<(&str, bool)> = Vec::new();
             for mark in &self.marks {
                 let note = (mark.note_id.as_str(), mark.is_footnote);
@@ -143,6 +156,10 @@ impl Command for DeleteRangeNotesCommand {
                     ctx.document.delete_endnote(&mark.note_id)
                 };
                 result.map_err(CommandError::Custom)?;
+            }
+            if let Some(caret) = caret {
+                let caret = ctx.document.position_of(caret);
+                *ctx.selection = Some(SelectionRange::collapsed(caret));
             }
             Ok(())
         });

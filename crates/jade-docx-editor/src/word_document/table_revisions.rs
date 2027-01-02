@@ -5,6 +5,7 @@
 //! takes the row out, the other way the mark goes.
 
 use super::review_tools::{child, local};
+use super::table_property_revisions::Nth;
 use super::*;
 
 const ROW_CHANGE_NAMESPACE: &str = "urn:jade:row-change:v1";
@@ -125,13 +126,26 @@ pub struct RowRevision {
     pub paragraphs: Vec<usize>,
 }
 
+/// The kind the row change `mark` is listed under.
+pub(crate) fn row_change_kind(mark: &RevisionMark) -> &'static str {
+    if mark.is_deletion() {
+        "deletedRow"
+    } else {
+        "insertedRow"
+    }
+}
+
 impl RevisionTargets {
-    /// Whether a target names a row revision `id` on one of `paragraphs`.
-    fn names_row(&self, paragraphs: &[usize], id: Option<&str>) -> bool {
-        paragraphs.iter().any(|paragraph| {
-            self.runs
-                .get(paragraph)
-                .is_some_and(|spans| spans.iter().any(|(_, _, span_id)| span_id.as_deref() == id))
+    /// Whether a target names `row`, the `nth` row change of its kind and id
+    /// listed at the row's first paragraph, or its id in one of its paragraphs.
+    fn names_row(&self, row: &RowRevision, nth: usize) -> bool {
+        row.paragraphs.iter().enumerate().any(|(at, paragraph)| {
+            self.runs.get(paragraph).is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    target.names(row_change_kind(&row.mark), &row.mark)
+                        && (target.change.is_none() || at == 0 && target.is_nth(nth))
+                })
+            })
         })
     }
 }
@@ -172,6 +186,172 @@ pub(super) fn collect_row_paragraphs(
             BodyElement::Math(_) => {}
         }
     }
+}
+
+/// The paragraph right after the paragraph `id`.
+/// The paragraph after `id`, in or out of a content control beside it. A
+/// decision may have emptied one between them.
+fn next_paragraph(raw: &DocxXmlDocument, id: XmlNodeId) -> Option<XmlNodeId> {
+    let (parent, at) = raw.parent_with_child_position(id)?;
+    let next = content_revisions::elements(&parent.children[at + 1..])
+        .filter(|next| is_block(next))
+        .find_map(first_block);
+    if let Some(next) = next {
+        return (local(&next.name) == "p").then_some(next.id);
+    }
+    if local(&parent.name) != "sdtContent" {
+        return None;
+    }
+    let (control, _) = raw.parent_with_child_position(parent.id)?;
+    next_paragraph(raw, control.id)
+}
+
+/// `block`, or what the content control `block` begins with.
+fn first_block(block: &XmlElement) -> Option<&XmlElement> {
+    if local(&block.name) != "sdt" {
+        return Some(block);
+    }
+    content_revisions::elements(&child(block, "sdtContent")?.children)
+        .filter(|block| is_block(block))
+        .find_map(first_block)
+}
+
+fn is_above_a_table(raw: &DocxXmlDocument, id: XmlNodeId) -> bool {
+    next_block(raw, id).is_some_and(|next| local(&next.name) == "tbl")
+}
+
+fn next_block(raw: &DocxXmlDocument, id: XmlNodeId) -> Option<&XmlElement> {
+    let (parent, at) = raw.parent_with_child_position(id)?;
+    parent.children[at + 1..]
+        .iter()
+        .find_map(|node| match node {
+            XmlNode::Element(next) if is_block(next) => Some(next),
+            _ => None,
+        })
+}
+
+fn is_block(element: &XmlElement) -> bool {
+    matches!(
+        local(&element.name),
+        "p" | "tbl" | "sdt" | "customXml" | "sectPr"
+    )
+}
+
+/// Whether `content` has nothing but markers in it.
+fn holds_nothing(content: &XmlElement) -> bool {
+    content.children.iter().all(|node| {
+        let XmlNode::Element(block) = node else {
+            return true;
+        };
+        let name = local(&block.name);
+        name.starts_with("bookmark") || name.contains("Range")
+    })
+}
+
+/// Takes the paragraph `id` out of `xml` and gives what was in it.
+fn take_paragraph(xml: &mut DocxXmlDocument, id: XmlNodeId) -> Vec<XmlNode> {
+    let Some((parent, at)) = xml
+        .parent_with_child_position(id)
+        .map(|(parent, at)| (parent.id, at))
+    else {
+        return Vec::new();
+    };
+    let taken = xml
+        .element_mut(parent)
+        .map(|parent| parent.children.remove(at));
+    xml.rebuild_index();
+    match taken {
+        Some(XmlNode::Element(paragraph)) => paragraph
+            .children
+            .into_iter()
+            .filter(|node| !matches!(node, XmlNode::Element(child) if local(&child.name) == "pPr"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `decision` on the changes left in `paragraph` takes something out,
+/// and whether nothing is in it then.
+fn what_goes(paragraph: &XmlElement, decision: RevisionDecision) -> (bool, bool) {
+    /// Whether something in `nodes` goes and whether something stays.
+    fn sort(nodes: &[XmlNode], decision: RevisionDecision, goes: &mut bool, stays: &mut bool) {
+        for node in nodes {
+            let XmlNode::Element(child) = node else {
+                continue;
+            };
+            match (local(&child.name), decision) {
+                ("del" | "moveFrom", RevisionDecision::Accept)
+                | ("ins" | "moveTo", RevisionDecision::Reject) => *goes = true,
+                (
+                    "ins" | "moveTo" | "del" | "moveFrom" | "hyperlink" | "sdt" | "sdtContent"
+                    | "smartTag" | "customXml" | "dir" | "bdo" | "fldSimple",
+                    _,
+                ) => sort(&child.children, decision, goes, stays),
+                ("pPr" | "sdtPr" | "sdtEndPr" | "proofErr", _) => {}
+                (name, _) if name.contains("Range") || name.starts_with("bookmark") => {}
+                _ => *stays = true,
+            }
+        }
+    }
+    let (mut goes, mut stays) = (false, false);
+    sort(&paragraph.children, decision, &mut goes, &mut stays);
+    (goes, !stays)
+}
+
+fn ends_section(paragraph: &XmlElement) -> bool {
+    child(paragraph, "pPr").is_some_and(|properties| child(properties, "sectPr").is_some())
+}
+
+/// Whether nothing is left of `paragraph` above a table, whose mark `decision`
+/// takes, once it is made on the changes left in it. A section break that was
+/// put in goes; one in a deleted paragraph stays.
+fn nothing_stays(paragraph: &XmlElement, decision: RevisionDecision) -> bool {
+    what_goes(paragraph, decision).1
+        && (decision == RevisionDecision::Reject || !ends_section(paragraph))
+}
+
+/// Whether nothing is left of `paragraph`, whose mark `decision` takes, once
+/// `decision` is made on the changes left in it.
+fn all_goes_with(paragraph: &XmlElement, decision: RevisionDecision) -> bool {
+    let (goes, is_empty) = what_goes(paragraph, decision);
+    // One that ends a section gives its formatting to the next paragraph, as
+    // it does with nothing recorded, but not when it was put in.
+    is_empty
+        && if ends_section(paragraph) {
+            decision == RevisionDecision::Reject
+        } else {
+            goes
+        }
+}
+
+/// Whether the paragraph `id`, whose mark `decision` takes while something in
+/// it or its section break stays, has a table after it once the same is decided on the changes
+/// left: it joins none of the paragraphs that go until then. `removable` are
+/// the tables that can go too.
+pub(super) fn gets_above_a_table(
+    raw: &DocxXmlDocument,
+    id: XmlNodeId,
+    decision: RevisionDecision,
+    removable: impl FnOnce() -> HashSet<XmlNodeId>,
+) -> bool {
+    if raw
+        .element(id)
+        .is_none_or(|paragraph| nothing_stays(paragraph, decision))
+    {
+        return false;
+    }
+    let mut last = id;
+    while let Some(next) = next_paragraph(raw, last).and_then(|next| raw.element(next)) {
+        let mut marks = Vec::new();
+        collect_join_paragraph_mark_revision_ids(next, decision, None, None, &mut marks);
+        if marks.is_empty() || !what_goes(next, decision).1 {
+            return false;
+        }
+        last = next.id;
+    }
+    last != id
+        && next_block(raw, last)
+            .is_some_and(|next| local(&next.name) == "tbl" && !removable().contains(&next.id))
 }
 
 impl WordDocument {
@@ -240,6 +420,343 @@ impl WordDocument {
             }
         }
         None
+    }
+
+    /// Joins `paragraphs`, whose marks were decided before the tables below
+    /// them, with the paragraph after those tables. They go below the tables,
+    /// so the row changes are still there to decide, and the text is the same
+    /// in whichever order they are.
+    pub(super) fn join_below_tables(
+        &mut self,
+        paragraphs: &[XmlNodeId],
+        decision: RevisionDecision,
+    ) -> Result<(), String> {
+        for &id in paragraphs.iter().rev() {
+            let mut rewrite: rewrite::XmlRewrite = Box::new(move |xml, _| {
+                let Some((parent, at)) = xml.parent_with_child_position(id) else {
+                    return Ok(rewrite::CaretAfter::Keep);
+                };
+                let below = parent.children[at + 1..].iter().position(
+                    |node| matches!(node, XmlNode::Element(next) if local(&next.name) == "p"),
+                );
+                let parent = parent.id;
+                if let (Some(below), Some(parent)) = (below, xml.element_mut(parent)) {
+                    parent.children[at..=at + below].rotate_left(1);
+                    xml.rebuild_index();
+                }
+                Ok(rewrite::CaretAfter::Keep)
+            });
+            self.rewrite_document_xml(&mut rewrite)?;
+            if self.goes_with_its_mark(id, decision) {
+                self.move_into_next_paragraph(id)?;
+            } else if let Some(index) = self.surface_of(id) {
+                self.take_mark_left_by(id, decision)?;
+                self.join_reviewed_paragraph(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nothing stays of the paragraph `id`, whose mark `decision`
+    /// takes: the paragraph after it keeps its own formatting.
+    pub(super) fn goes_with_its_mark(&self, id: XmlNodeId, decision: RevisionDecision) -> bool {
+        self.raw_document.as_ref().is_some_and(|raw| {
+            raw.element(id)
+                .is_some_and(|paragraph| all_goes_with(paragraph, decision))
+                && next_paragraph(raw, id).is_some()
+        })
+    }
+
+    /// Gives the paragraph `id`, whose mark `decision` takes, the formatting
+    /// of the mark that stays when the decision is a rejection. Two
+    /// paragraphs whose mark is deleted join as they do with nothing
+    /// recorded, where the first keeps its formatting.
+    pub(super) fn take_mark_left_by(
+        &mut self,
+        id: XmlNodeId,
+        decision: RevisionDecision,
+    ) -> Result<(), String> {
+        fn formatting(paragraph: &XmlElement) -> Vec<XmlNode> {
+            child(paragraph, "pPr").map_or_else(Vec::new, |properties| {
+                properties
+                    .children
+                    .iter()
+                    .filter(|node| {
+                        matches!(node, XmlNode::Element(property)
+                            if !matches!(local(&property.name), "rPr" | "sectPr"))
+                    })
+                    .cloned()
+                    .collect()
+            })
+        }
+        let Some(raw) = self.raw_document.as_ref() else {
+            return Ok(());
+        };
+        let Some((paragraph, next)) = raw
+            .element(id)
+            .zip(next_paragraph(raw, id).and_then(|next| raw.element(next)))
+        else {
+            return Ok(());
+        };
+        let left = formatting(next);
+        if decision == RevisionDecision::Accept
+            || content_revisions::same_nodes(&formatting(paragraph), &left)
+        {
+            return Ok(());
+        }
+        let mut rewrite: rewrite::XmlRewrite = Box::new(move |xml, _| {
+            let properties = xml
+                .element(id)
+                .and_then(|paragraph| child(paragraph, "pPr"))
+                .map(|properties| properties.id);
+            let properties = match properties {
+                Some(properties) => properties,
+                None => {
+                    let properties = xml.create_element("w:pPr", Vec::new(), Vec::new());
+                    xml.insert_node(id, 0, XmlNode::Element(properties))
+                        .map_err(|error| error.to_string())?
+                        .ok_or("failed to create joined paragraph properties")?
+                }
+            };
+            if let Some(properties) = xml.element_mut(properties) {
+                // Those of the mark itself come after the formatting, and a
+                // recorded change of the formatting last.
+                properties.children.retain(|node| {
+                    matches!(node, XmlNode::Element(property)
+                        if matches!(local(&property.name), "rPr" | "sectPr"))
+                });
+                let (changes, formatting): (Vec<_>, Vec<_>) =
+                    left.iter().cloned().partition(|node| {
+                        matches!(node, XmlNode::Element(property)
+                            if local(&property.name) == "pPrChange")
+                    });
+                properties.children.splice(0..0, formatting);
+                properties.children.extend(changes);
+            }
+            xml.rebuild_index();
+            Ok(rewrite::CaretAfter::Keep)
+        });
+        self.rewrite_document_xml(&mut rewrite).map(|_| ())
+    }
+
+    /// The content controls among the blocks that hold nothing.
+    pub(super) fn empty_controls(&self) -> HashSet<XmlNodeId> {
+        fn collect(element: &XmlElement, empty: &mut HashSet<XmlNodeId>) {
+            for node in &element.children {
+                let XmlNode::Element(block) = node else {
+                    continue;
+                };
+                match local(&block.name) {
+                    "p" => {}
+                    "sdt" => {
+                        if child(block, "sdtContent").is_none_or(holds_nothing) {
+                            empty.insert(block.id);
+                        } else {
+                            collect(block, empty);
+                        }
+                    }
+                    _ => collect(block, empty),
+                }
+            }
+        }
+        let mut empty = HashSet::new();
+        if let Some(raw) = self.raw_document.as_ref() {
+            collect(raw.root(), &mut empty);
+        }
+        empty
+    }
+
+    /// Takes out the content controls that a decision left with nothing in
+    /// them: `before` were empty before it. The markers in one stay.
+    pub(super) fn remove_emptied_controls(&mut self, before: &HashSet<XmlNodeId>) {
+        loop {
+            let emptied: Vec<_> = self
+                .empty_controls()
+                .into_iter()
+                .filter(|id| !before.contains(id))
+                .collect();
+            let Some(raw) = self.raw_document.as_mut().filter(|_| !emptied.is_empty()) else {
+                return;
+            };
+            for id in emptied {
+                let markers = raw
+                    .element(id)
+                    .and_then(|control| child(control, "sdtContent"))
+                    .map_or_else(Vec::new, |content| content.children.clone());
+                let place = raw
+                    .parent_with_child_position(id)
+                    .map(|(parent, at)| (parent.id, at));
+                if let Some((parent, at)) = place {
+                    if let Some(parent) = raw.element_mut(parent) {
+                        parent.children.splice(at..=at, markers);
+                    }
+                }
+                raw.rebuild_index();
+            }
+        }
+    }
+
+    /// Takes the section break out of the paragraph `id`, which goes: the
+    /// section after it keeps the headers and footers it showed.
+    fn end_no_section(&mut self, id: XmlNodeId) -> Result<(), String> {
+        match self.surface_of(id) {
+            Some(index) => self.remove_section_break_at_paragraph(index).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Puts the content of the paragraph `id` in front of that of the one
+    /// after it, which keeps its mark.
+    pub(super) fn move_into_next_paragraph(&mut self, id: XmlNodeId) -> Result<(), String> {
+        self.end_no_section(id)?;
+        let mut rewrite: rewrite::XmlRewrite = Box::new(move |xml, _| {
+            if let Some(next) = next_paragraph(xml, id) {
+                let content = take_paragraph(xml, id);
+                if let Some(next) = xml.element_mut(next) {
+                    let at = usize::from(child(next, "pPr").is_some());
+                    next.children.splice(at..at, content);
+                }
+                xml.rebuild_index();
+            }
+            Ok(rewrite::CaretAfter::Keep)
+        });
+        self.rewrite_document_xml(&mut rewrite).map(|_| ())
+    }
+
+    /// Of paragraphs above a table whose marks all go, the first stays above
+    /// it, with its own mark, when nothing stays of those after it: they are
+    /// taken out of `joins`, the paragraphs that join the next one, into
+    /// `unjoined`.
+    pub(super) fn keep_marks_above_tables(
+        &mut self,
+        joins: &mut Vec<XmlNodeId>,
+        unjoined: &mut HashSet<XmlNodeId>,
+        decision: RevisionDecision,
+    ) -> Result<(), String> {
+        let Some(raw) = self.raw_document.as_ref() else {
+            return Ok(());
+        };
+        let mut pairs = Vec::new();
+        for &id in joins.iter().rev() {
+            let next = next_paragraph(raw, id).filter(|next| {
+                unjoined.contains(next)
+                    && (is_above_a_table(raw, *next) || pairs.iter().any(|(into, _)| into == next))
+                    && raw
+                        .element(*next)
+                        .is_some_and(|next| what_goes(next, decision).1)
+            });
+            if let Some(next) = next {
+                pairs.push((id, next));
+                unjoined.remove(&next);
+                unjoined.insert(id);
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        joins.retain(|id| !pairs.iter().any(|(into, _)| into == id));
+        for (_, next) in &pairs {
+            self.end_no_section(*next)?;
+        }
+        let mut rewrite: rewrite::XmlRewrite = Box::new(move |xml, _| {
+            for &(into, next) in &pairs {
+                let content = take_paragraph(xml, next);
+                if let Some(into) = xml.element_mut(into) {
+                    into.children.extend(content);
+                }
+                xml.rebuild_index();
+            }
+            Ok(rewrite::CaretAfter::Keep)
+        });
+        self.rewrite_document_xml(&mut rewrite).map(|_| ())
+    }
+
+    /// Puts what `decision` is still to take out of the paragraphs whose mark
+    /// it took before a table into the paragraph before each: an empty one
+    /// would be left above the table once the rest is decided too.
+    pub(super) fn join_pending_above_tables(
+        &mut self,
+        paragraphs: &HashSet<XmlNodeId>,
+        decision: RevisionDecision,
+    ) -> Result<(), String> {
+        let Some(raw) = self.raw_document.as_ref() else {
+            return Ok(());
+        };
+        let pending: Vec<XmlNodeId> = paragraphs
+            .iter()
+            .copied()
+            .filter(|&id| {
+                paragraph_above_a_table(raw, id)
+                    && raw.element(id).is_some_and(|paragraph| {
+                        let (goes, _) = what_goes(paragraph, decision);
+                        (goes || ends_section(paragraph)) && nothing_stays(paragraph, decision)
+                    })
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for &id in &pending {
+            self.end_no_section(id)?;
+        }
+        let mut rewrite: rewrite::XmlRewrite = Box::new(move |xml, _| {
+            for &id in &pending {
+                let Some((parent, at)) = xml.parent_with_child_position(id) else {
+                    continue;
+                };
+                // Between two tables it keeps them apart.
+                let before = parent.children[..at]
+                    .iter()
+                    .rev()
+                    .find_map(|node| match node {
+                        XmlNode::Element(before) if is_block(before) => Some(before),
+                        _ => None,
+                    })
+                    .filter(|before| local(&before.name) == "p")
+                    .map(|before| before.id);
+                let Some(before) = before else {
+                    continue;
+                };
+                let content = take_paragraph(xml, id);
+                if let Some(before) = xml.element_mut(before) {
+                    before.children.extend(content);
+                }
+                xml.rebuild_index();
+            }
+            Ok(rewrite::CaretAfter::Keep)
+        });
+        self.rewrite_document_xml(&mut rewrite).map(|_| ())
+    }
+
+    /// The cells that `decision` on the changes left would take out.
+    fn cells_leaving(&self, decision: RevisionDecision) -> HashSet<XmlNodeId> {
+        fn visit(element: &XmlElement, decision: RevisionDecision, out: &mut HashSet<XmlNodeId>) {
+            for node in &element.children {
+                let XmlNode::Element(child) = node else {
+                    continue;
+                };
+                if local(&element.name) == "tc" && local(&child.name) == "tcPr" {
+                    let leaves = child.children.iter().any(|node| {
+                        matches!(node, XmlNode::Element(change)
+                            if table_property_revisions::removes_cell(decision, local(&change.name)))
+                    });
+                    if leaves {
+                        out.insert(element.id);
+                    }
+                }
+                visit(child, decision, out);
+            }
+        }
+        let mut cells = HashSet::new();
+        if let Some(raw) = self.raw_document.as_ref() {
+            visit(raw.root(), decision, &mut cells);
+        }
+        cells
+    }
+
+    fn surface_of(&self, id: XmlNodeId) -> Option<usize> {
+        (0..self.paragraph_count())
+            .find(|index| self.paragraph(*index).and_then(|p| p.node_id) == Some(id))
     }
 
     /// Visits each bound table's paragraphs in document order. All tables
@@ -685,7 +1202,7 @@ impl WordDocument {
             let mut run_mark = row_mark.clone();
             run_mark.id = Some(self.allocate_revision_id().to_string());
             run_mark.insertion = None;
-            let text = self.apply_text_deletion_revision(index, 0, length, None, Some(&run_mark));
+            let text = self.apply_text_deletion_revision(index, 0, length, Some(&run_mark));
             let objects = self.mark_objects_deleted(index, None, Some(&run_mark));
             if text || objects {
                 self.sync_paragraph_text_preserving_drawings(index);
@@ -732,9 +1249,15 @@ impl WordDocument {
         range: Option<(usize, usize)>,
         targets: Option<&RevisionTargets>,
     ) -> Vec<(usize, usize, bool, bool)> {
+        let mut nth = Nth::default();
         self.table_row_revisions()
             .into_iter()
             .filter(|revision| {
+                let nth = nth.of((
+                    revision.paragraphs.first().copied(),
+                    row_change_kind(&revision.mark),
+                    revision.mark.id.clone(),
+                ));
                 kind_filter.is_none_or(|kind| kind == &revision.mark.kind)
                     && id_filter.is_none_or(|filter| filter.matches(revision.mark.id.as_deref()))
                     && range.is_none_or(|(start, end)| {
@@ -743,9 +1266,7 @@ impl WordDocument {
                             .iter()
                             .any(|paragraph| (start..=end).contains(paragraph))
                     })
-                    && targets.is_none_or(|targets| {
-                        targets.names_row(&revision.paragraphs, revision.mark.id.as_deref())
-                    })
+                    && targets.is_none_or(|targets| targets.names_row(revision, nth))
             })
             .map(|revision| {
                 let removes = revision.mark.is_deletion() == accept;
@@ -755,6 +1276,58 @@ impl WordDocument {
                     removes,
                     revision.mark.is_deletion(),
                 )
+            })
+            .collect()
+    }
+
+    /// The XML ids of the tables at the places `orders`.
+    pub(super) fn table_nodes(
+        &self,
+        orders: impl Iterator<Item = usize>,
+    ) -> HashMap<usize, XmlNodeId> {
+        let orders: HashSet<usize> = orders.collect();
+        let mut nodes = HashMap::new();
+        if orders.is_empty() {
+            return nodes;
+        }
+        let mut order = 0;
+        let _ = self.visit_body_tables(|table| {
+            if let Some(id) = table.node_id.filter(|_| orders.contains(&order)) {
+                nodes.insert(order, id);
+            }
+            order += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        nodes
+    }
+
+    /// `rows` with the places their tables have now. `nodes` are the ids of
+    /// the tables at the places they had; the rows of a table that is gone are
+    /// left out.
+    pub(super) fn rows_at_nodes(
+        &self,
+        rows: Vec<(usize, usize, bool, bool)>,
+        nodes: &HashMap<usize, XmlNodeId>,
+    ) -> Vec<(usize, usize, bool, bool)> {
+        if rows.is_empty() {
+            return rows;
+        }
+        let mut places = HashMap::new();
+        let mut order = 0;
+        let _ = self.visit_body_tables(|table| {
+            if let Some(id) = table.node_id {
+                places.insert(id, order);
+            }
+            order += 1;
+            ControlFlow::<()>::Continue(())
+        });
+        rows.into_iter()
+            .filter_map(|(table, row, removes, deletion)| {
+                let table = match nodes.get(&table) {
+                    Some(id) => *places.get(id)?,
+                    None => table,
+                };
+                Some((table, row, removes, deletion))
             })
             .collect()
     }
@@ -786,13 +1359,14 @@ impl WordDocument {
         });
         let ids = self.row_content_deletion_ids(restored_rows);
         if !ids.is_empty() {
-            self.decide_revisions_unguarded(
-                false,
+            self.apply_revision_decision(
+                RevisionDecision::Reject,
                 Some(RevisionKind::Deleted),
                 None,
                 None,
                 Some(RevisionIdFilter::Set(&ids)),
                 None,
+                false,
             )?;
         }
         for ((table, row), decisions) in grouped.into_iter().rev() {
@@ -807,7 +1381,12 @@ impl WordDocument {
                         .apply_untracked(&mut context)
                         .map_err(|error| error.to_string())?;
                 } else {
-                    self.delete_table_row(table, row)?;
+                    let decision = match decisions.iter().any(|&(removes, is)| removes && is) {
+                        true => RevisionDecision::Accept,
+                        false => RevisionDecision::Reject,
+                    };
+                    let leaving = self.cells_leaving(decision);
+                    self.delete_table_row_beside(table, row, &leaving)?;
                 }
             } else {
                 let mut mark = self

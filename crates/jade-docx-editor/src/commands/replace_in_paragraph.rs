@@ -7,6 +7,7 @@
 
 use super::insert_text::plain_body_text_len;
 use super::paragraph_undo::ParagraphRangeUndo;
+use super::shown_result::replace_in_result;
 use super::text_edit::{apply_text_edit, normalize_break_runs, ZeroWidthRuns};
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::word_document::WordDocument;
@@ -15,6 +16,8 @@ use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::collections::BTreeSet;
 
 struct Replacement {
+    /// What is replaced, with the ends it shares with `text`.
+    selected: (usize, usize),
     start: usize,
     end: usize,
     text: String,
@@ -25,8 +28,10 @@ struct Replacement {
 pub(crate) struct ReplaceInParagraphCommand {
     paragraph: usize,
     replacements: Vec<Replacement>,
-    /// What undo selects, as undoing the replacements one by one would.
-    first_range: SelectionRange,
+    /// What undo selects, as undoing the replacements one by one would: the
+    /// first match whole, with the text kept at its ends. After a redo, what
+    /// was selected before it.
+    previous_selection: Option<SelectionRange>,
     caret: usize,
     undo: Option<ParagraphRangeUndo>,
     keeps_undo: bool,
@@ -84,14 +89,15 @@ impl ReplaceInParagraphCommand {
             };
             let (prefix, suffix) = common_ends(selected, replacement);
             let kept = Replacement {
+                selected: (*start, *end),
                 start: start + prefix,
                 end: end - suffix,
                 text: replacement[prefix..replacement.len() - suffix].to_owned(),
             };
             first_range.get_or_insert_with(|| {
                 SelectionRange::new(
-                    TextPosition::new(paragraph, kept.start),
-                    TextPosition::new(paragraph, kept.end),
+                    TextPosition::new(paragraph, *start),
+                    TextPosition::new(paragraph, *end),
                 )
             });
             if kept.start < kept.end || !kept.text.is_empty() {
@@ -106,7 +112,7 @@ impl ReplaceInParagraphCommand {
             Self {
                 paragraph,
                 replacements,
-                first_range: first_range?,
+                previous_selection: Some(first_range?),
                 caret,
                 undo: None,
                 keeps_undo: true,
@@ -122,6 +128,7 @@ impl ReplaceInParagraphCommand {
 fn plain_text(document: &WordDocument, index: usize) -> Option<String> {
     plain_body_text_len(document, index)?;
     let paragraph = document.paragraph(index)?;
+    let zero_width = document.zero_width_runs(index);
     let plain = document.revision_session().is_none()
         && paragraph.comment_ranges.is_empty()
         && paragraph.comment_markers.is_empty()
@@ -135,7 +142,9 @@ fn plain_text(document: &WordDocument, index: usize) -> Option<String> {
                     .as_ref()
                     .is_none_or(|properties| properties.ruby.is_none())
         })
-        && document.zero_width_runs(index).is_empty()
+        && zero_width.is_empty()
+        // What the view leaves out stays when the text around it goes.
+        && !paragraph.runs.iter().any(|run| zero_width.hides(run))
         // A restriction can allow one match and refuse the next.
         && document
             .editing_restriction()
@@ -178,7 +187,10 @@ pub(crate) fn replaced_paragraphs(
         let only_text = paragraph.comment_ranges.is_empty()
             && paragraph.comment_markers.is_empty()
             && paragraph.runs.iter().all(|run| run.revision.is_none())
-            && document.zero_width_runs(*start_paragraph).is_empty();
+            && document.zero_width_runs(*start_paragraph).is_empty()
+            // An emptied content control shows its placeholder, from a style
+            // and XML that are not the paragraph's.
+            && !document.paragraph_may_hold_controls(*start_paragraph);
         only_text.then_some(())?;
     }
     Some(paragraphs.into_iter().collect())
@@ -216,6 +228,17 @@ impl Command for ReplaceInParagraphCommand {
         "insert_text"
     }
 
+    /// Lets a document with comments look for those this takes out in the one
+    /// paragraph, not in all of its XML for each paragraph of a Replace All.
+    fn deleted_text(&self) -> Option<SelectionRange> {
+        // The replacements are last first.
+        let (last, first) = (self.replacements.first()?, self.replacements.last()?);
+        Some(SelectionRange::new(
+            TextPosition::new(self.paragraph, first.start),
+            TextPosition::new(self.paragraph, last.end),
+        ))
+    }
+
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         if !self.replacements.is_empty() {
             let range = Some((self.paragraph, self.paragraph));
@@ -231,13 +254,18 @@ impl Command for ReplaceInParagraphCommand {
             };
             let zero_width = ZeroWidthRuns::default();
             for replacement in &self.replacements {
-                apply_text_edit(
-                    &mut paragraph.runs,
-                    replacement.start,
-                    replacement.end,
+                let changed = (replacement.start, replacement.end);
+                let runs = &mut paragraph.runs;
+                let in_result = replace_in_result(
+                    runs,
+                    replacement.selected,
+                    changed,
                     &replacement.text,
                     &zero_width,
                 );
+                if !in_result {
+                    apply_text_edit(runs, changed.0, changed.1, &replacement.text, &zero_width);
+                }
             }
             normalize_break_runs(&mut paragraph.runs);
             ctx.document
@@ -255,11 +283,16 @@ impl Command for ReplaceInParagraphCommand {
         Ok(())
     }
 
+    fn redo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.previous_selection = *ctx.selection;
+        self.apply(ctx)
+    }
+
     fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         if let Some(undo) = self.undo.take() {
             undo.undo(ctx)?;
         }
-        *ctx.selection = Some(self.first_range);
+        *ctx.selection = self.previous_selection;
         Ok(())
     }
 
@@ -277,8 +310,12 @@ impl Command for ReplaceInParagraphCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::word_document::WordDocument;
+    use crate::commands::snapshot_edit::{RunOnceEditCommand, SnapshotEditCommand};
+    use crate::commands::CommandExecutor;
+    use crate::headless_api::apply_headless_commands_with_executor_to_document;
+    use crate::word_document::{docx_with_body, AddCommentRequest};
     use futures::executor::block_on;
+    use jade_docx_headless_api::HeadlessEditRequest;
 
     #[test]
     fn only_replacements_that_stay_in_plain_paragraphs_list_them() {
@@ -325,6 +362,167 @@ mod tests {
         ] {
             let commands = [replace(plain, plain, "x"), refused];
             assert_eq!(replaced_paragraphs(&document, &commands), None);
+        }
+    }
+
+    fn replace(paragraph: usize, start: usize, end: usize, text: &str) -> HeadlessCommand {
+        HeadlessCommand::ReplaceRange {
+            start_paragraph: paragraph,
+            start_offset: start,
+            end_paragraph: paragraph,
+            end_offset: end,
+            text: text.into(),
+        }
+    }
+
+    fn document_of(body: &str) -> WordDocument {
+        let bytes = docx_with_body(body);
+        let mut document = block_on(WordDocument::load(&bytes, &Default::default())).expect("load");
+        document.ensure_roundtrip_xml().expect("round-trip XML");
+        document
+    }
+
+    fn xml_of(document: &WordDocument) -> String {
+        format!("{:?}", document.raw_document.as_ref().expect("XML").root())
+    }
+
+    /// The edit a Replace All makes of `commands`.
+    fn replace_all(document: &WordDocument, commands: Vec<HeadlessCommand>) -> Box<dyn Command> {
+        let changes = replaced_paragraphs(document, &commands);
+        let edit = move |document: &mut WordDocument| {
+            let mut executor = CommandExecutor::new();
+            executor.discard_history(true);
+            executor.begin_group();
+            let commands = commands.clone();
+            apply_headless_commands_with_executor_to_document(
+                document,
+                &mut executor,
+                None,
+                &HeadlessEditRequest { commands },
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+        };
+        match changes {
+            Some(changes) => Box::new(SnapshotEditCommand::in_paragraphs("test", changes, edit)),
+            None => Box::new(RunOnceEditCommand::new("test", edit)),
+        }
+    }
+
+    /// The step before makes its paragraph's XML anew when it is redone.
+    #[test]
+    fn a_replacement_after_a_new_paragraph_is_redone() {
+        let mut document = document_of("<w:p><w:r><w:t>abcabc</w:t></w:r></w:p>");
+        let text = |document: &WordDocument| -> Vec<String> {
+            (0..document.paragraph_count())
+                .map(|index| document.rendered_paragraph_text(index).to_string())
+                .collect()
+        };
+        let mut selection = None;
+        let mut executor = CommandExecutor::new();
+        let commands = vec![HeadlessCommand::InsertParagraphBreak {
+            paragraph: 0,
+            offset: 2,
+            count: 1,
+        }];
+        apply_headless_commands_with_executor_to_document(
+            &mut document,
+            &mut executor,
+            None,
+            &HeadlessEditRequest { commands },
+        )
+        .expect("a break");
+        let edit = replace_all(&document, vec![replace(1, 2, 3, "XY")]);
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        executor.execute(edit, &mut ctx).expect("edit");
+        let before = text(ctx.document);
+        assert_eq!(before[..2], ["ab", "caXYc"]);
+        for _ in 0..3 {
+            while executor.undo(&mut ctx).expect("undo") {}
+            assert_eq!(text(ctx.document)[0], "abcabc");
+            while executor.redo(&mut ctx).expect("redo") {}
+            assert_eq!(text(ctx.document), before);
+        }
+    }
+
+    /// An emptied content control shows its placeholder.
+    #[test]
+    fn a_replacement_that_empties_a_content_control_is_undone() {
+        let mut document = document_of(concat!(
+            r#"<w:p><w:r><w:t>ab</w:t></w:r><w:sdt><w:sdtPr><w:id w:val="5"/></w:sdtPr>"#,
+            "<w:sdtContent><w:r><w:t>c</w:t></w:r></w:sdtContent></w:sdt></w:p>"
+        ));
+        let before = xml_of(&document);
+        let edit = replace_all(&document, vec![replace(0, 2, 3, "")]);
+        let mut selection = None;
+        let mut executor = CommandExecutor::new();
+        let mut ctx = CommandContext::new(&mut document, &mut selection);
+        executor.execute(edit, &mut ctx).expect("edit");
+        let after = xml_of(ctx.document);
+        assert_ne!(after, before);
+        for _ in 0..2 {
+            assert!(executor.undo(&mut ctx).expect("undo"));
+            assert!(xml_of(ctx.document) == before, "undo");
+            assert!(executor.redo(&mut ctx).expect("redo"));
+            assert!(xml_of(ctx.document) == after, "redo");
+        }
+    }
+
+    /// The paragraph tells that no comment can go with a replacement in it, so
+    /// each one does not look for comments in the whole document.
+    #[test]
+    fn a_replacement_looks_for_comments_in_its_paragraph() {
+        let mut document = document_of(
+            "<w:p><w:r><w:t>ab ab</w:t></w:r></w:p><w:p><w:r><w:t>cd</w:t></w:r></w:p>",
+        );
+        document
+            .add_comment(AddCommentRequest {
+                start_paragraph: 1,
+                start_offset: 0,
+                end_paragraph: 1,
+                end_offset: 2,
+                text: "note".into(),
+                author: None,
+                initials: None,
+                date: None,
+            })
+            .expect("a comment");
+        let commands = [replace(0, 3, 5, "x"), replace(0, 0, 2, "")];
+        let (command, count) =
+            ReplaceInParagraphCommand::from_leading(&document, &commands, 2).expect("joined");
+        assert_eq!(count, 2);
+        let deleted = command.deleted_text().expect("the text it takes out");
+        assert_eq!(
+            deleted,
+            SelectionRange::new(TextPosition::new(0, 0), TextPosition::new(0, 5))
+        );
+        assert!(!document.deletion_may_take_comments(deleted));
+    }
+
+    /// Hidden text inside a match is not on the page to be replaced.
+    #[test]
+    fn text_the_view_hides_stays_in_a_replaced_match() {
+        let body = concat!(
+            "<w:p><w:r><w:t>ab</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>hid</w:t></w:r>",
+            "<w:r><w:t>cd ab</w:t></w:r></w:p>"
+        );
+        for commands in [
+            vec![replace(0, 0, 7, "X")],
+            vec![replace(0, 8, 10, "X"), replace(0, 0, 7, "X")],
+        ] {
+            let mut document = document_of(body);
+            document.left_out_of_layout().set(true, false);
+            let edit = replace_all(&document, commands);
+            let mut selection = None;
+            CommandExecutor::new()
+                .execute(
+                    edit,
+                    &mut CommandContext::new(&mut document, &mut selection),
+                )
+                .expect("edit");
+            let runs = &document.paragraph(0).expect("a paragraph").runs;
+            assert!(runs.iter().any(|run| run.text.contains("hid")), "{runs:?}");
+            assert!(runs.iter().any(|run| run.text.contains('X')), "{runs:?}");
         }
     }
 }

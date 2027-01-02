@@ -573,7 +573,7 @@ fn deleting_a_single_multibyte_line_keeps_the_paragraph_band() {
             break;
         }
         let (start, end) = lines.last().unwrap().logical_source_range().unwrap();
-        if &body[start..end] != "あ" {
+        if &body[start.get()..end.get()] != "あ" {
             continue;
         }
         let taken = renderer.band_redraw_stats().1;
@@ -632,7 +632,9 @@ fn two_line_tail_keeps_table_geometry_and_restores_the_whole_band_on_a_prefix_ed
             line.content_height,
             dpr,
         );
-        (y * dpr).floor() as u32
+        // The band also repaints one device pixel at the side of the page
+        // above its clip, which the rows count.
+        (y * dpr).floor() as u32 - 1
     };
     pages[2].clear();
     edit_page_end(&mut renderer, &mut document, 3, &format!("{body}ab"));

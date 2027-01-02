@@ -81,13 +81,13 @@ fn line(text: &str, slot: usize) -> LineLayout {
         start_x: 10.0,
         cursor_end_x: 30.0,
         fragments: Rc::from([FragmentLayout {
-            start: 0,
-            end: text.len(),
+            start: LayoutOffset::ZERO,
+            end: LayoutOffset::new(text.len()),
             x: 10.0,
             width: 20.0,
             glyphs: Rc::from([GlyphBox {
-                start: 0,
-                end: text.len(),
+                start: LayoutOffset::ZERO,
+                end: LayoutOffset::new(text.len()),
                 x: 0.0,
                 width: 20.0,
             }]),
@@ -335,7 +335,7 @@ fn check_history(commands: &[Command]) -> Result<(), TestCaseError> {
                     10.0
                 };
                 prop_assert_eq!(
-                    manager.caret_x_on_line(index, line_index, 0),
+                    manager.along_line((index, line_index), LayoutOffset::ZERO),
                     Some(caret_x),
                     "step {}: {:?}",
                     step,
@@ -343,7 +343,7 @@ fn check_history(commands: &[Command]) -> Result<(), TestCaseError> {
                 );
                 let top = *slot as f64 * 20.0;
                 prop_assert_eq!((actual_line.absolute_top, actual_line.height), (top, 10.0));
-                prop_assert_eq!(actual_line.fragments[0].end, text.len());
+                prop_assert_eq!(actual_line.fragments[0].end.get(), text.len());
                 for (x, offset) in [(10.0, 0), (30.0, text.len())] {
                     let hit = manager.hit_test_matching(x, top + 5.0, |p| p == index);
                     let expected_hit =

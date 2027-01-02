@@ -47,7 +47,9 @@
 //! paragraph that shows text, or none unless both it and the last have one.
 //! Behind a style separator it is always that one's, with its indents.
 
+use super::keep_next::first_of_group;
 use super::*;
+use crate::commands::text_edit::hides_as_styled;
 
 /// Body paragraphs drawn as one, planned before the first is rendered.
 pub(super) struct ParagraphJoin {
@@ -82,6 +84,9 @@ pub(super) struct JoinedRender {
     member_runs: Vec<usize>,
     /// Layout text offset where each member after the first starts.
     member_offsets: Vec<Option<usize>>,
+    /// How many hidden texts of the joined paragraph come before each member
+    /// after the first.
+    member_hidden: Vec<Option<usize>>,
     /// Content hash of the first member, keyed by the layout cache.
     pub(super) head_hash: ContentHash,
     /// The members are joined by hidden marks: every line that starts
@@ -93,6 +98,11 @@ pub(super) struct JoinedRender {
 }
 
 impl JoinedRender {
+    /// The first run of each member after the first, in the joined paragraph.
+    pub(super) fn member_runs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.member_runs.iter().copied()
+    }
+
     /// What a line that ends before the last member adds (px) to the
     /// joined paragraph's `line_height`.
     pub(super) fn earlier_line_advance_px(&self, line_height: f64) -> f64 {
@@ -120,11 +130,17 @@ impl JoinedRender {
 
     /// Called for every run of the joined paragraph as its layout text is
     /// built. Returns whether a hidden paragraph mark precedes this run.
-    pub(super) fn record_run_start(&mut self, run_index: usize, offset: usize) -> bool {
+    pub(super) fn record_run_start(
+        &mut self,
+        run_index: usize,
+        offset: usize,
+        hidden: usize,
+    ) -> bool {
         let mut begins_member = false;
         for (member, &first_run) in self.member_runs.iter().enumerate() {
             if first_run == run_index && self.member_offsets[member].is_none() {
                 self.member_offsets[member] = Some(offset);
+                self.member_hidden[member] = Some(hidden);
                 begins_member = true;
             }
         }
@@ -251,6 +267,171 @@ impl<P: Painter> CanvasRenderer<P>
 where
     P::Error: PainterError,
 {
+    /// What the view hides of paragraph `index` of `document`, in document
+    /// offsets, whether or not the paragraph is laid out: what the layout
+    /// leaves out of it.
+    pub fn hidden_text(
+        &self,
+        document: &WordDocument,
+        index: usize,
+        options: &Options,
+    ) -> Vec<std::ops::Range<usize>> {
+        let Some(paragraph) = document.paragraph(index) else {
+            return Vec::new();
+        };
+        let hides = |index: usize, paragraph: &Paragraph| -> Vec<bool> {
+            let table_switches = document.table_switches_hidden_text(index);
+            (paragraph.runs.iter())
+                .map(|run| self.hides_run(paragraph, run, table_switches, options))
+                .collect()
+        };
+        // A note or a text box goes with its place in the text.
+        if let Some((host, run)) = document.story_place(index) {
+            let hidden = document.paragraph(host).map(|it| hides(host, it));
+            if hidden.is_some_and(|hidden| hidden.get(run) == Some(&true)) {
+                let len = document.rendered_paragraph_len(index);
+                return std::iter::once(0..len)
+                    .filter(|all| len > all.start)
+                    .collect();
+            }
+        }
+        let hidden = hides(index, paragraph);
+        if !hidden.contains(&true) {
+            return Vec::new();
+        }
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for (range, hidden) in document
+            .rendered_run_ranges(index)
+            .into_iter()
+            .zip(hidden)
+            .filter(|(range, _)| !range.is_empty())
+        {
+            match ranges.last_mut() {
+                Some(last) if hidden && last.end == range.start => last.end = range.end,
+                _ if hidden => ranges.push(range),
+                _ => {}
+            }
+        }
+        ranges
+    }
+
+    /// Whether the view leaves `run` of `paragraph` out. `table_switches` says
+    /// whether the style of a table around it switches hidden text.
+    pub fn hides_run(
+        &self,
+        paragraph: &Paragraph,
+        run: &Run,
+        table_switches: bool,
+        options: &Options,
+    ) -> bool {
+        run_is_hidden_revision(run, options.render_changes, options.render_original)
+            || (options.render_changes
+                && (run.revision.as_ref()).is_some_and(|mark| options.revision_view().drops(mark)))
+            || (!options.shown_formatting_marks().hidden_text
+                && hides_as_styled(
+                    self.effective_run_properties_rc(paragraph, run.properties.as_ref())
+                        .as_deref(),
+                    run.properties.as_ref(),
+                    table_switches,
+                ))
+    }
+
+    /// The text of paragraph `index` of `document` that the view shows.
+    pub fn shown_text(
+        &self,
+        document: &WordDocument,
+        index: usize,
+        options: &Options,
+    ) -> crate::word::ShownText {
+        document.shown_paragraph_text(index, &self.hidden_text(document, index, options))
+    }
+
+    /// Whether the view hides the mark that ends `paragraph`.
+    fn hides_mark(&self, paragraph: &Paragraph, options: &Options) -> bool {
+        paragraph_mark_hidden(paragraph, options) || self.paragraph_mark_is_hidden_text(paragraph)
+    }
+
+    /// Where Backspace (`backward`) or Delete at the caret `position` of
+    /// `document` acts: past the hidden text and hidden paragraph marks next
+    /// to the caret ([`SelectionManager::delete_origin`]), those of paragraphs
+    /// that are not drawn as one included, and past a note's own number, which
+    /// Delete leaves.
+    pub fn delete_origin(
+        &self,
+        document: &WordDocument,
+        position: TextPosition,
+        backward: bool,
+        options: &Options,
+    ) -> TextPosition {
+        let mut at = self.selection.delete_origin(position, backward);
+        // Ends: every round goes on from the paragraph it was in to a later
+        // one the same way, never back.
+        loop {
+            if !backward {
+                // A note's own number stays, so the next thing is after it.
+                let number = document.rendered_note_marker_text(at.paragraph).len();
+                if at.offset < number {
+                    let after = TextPosition::new(at.paragraph, number);
+                    at = self.selection.delete_origin(after, false);
+                }
+            }
+            let len = document.rendered_paragraph_len(at.paragraph);
+            let at_edge = if backward {
+                at.offset == 0
+            } else {
+                at.offset >= len
+            };
+            let neighbor = document
+                .story_neighbor(at.paragraph, !backward)
+                .filter(|&next| {
+                    at_edge && document.paragraphs_share_a_container(at.paragraph, next)
+                });
+            let Some(next) = neighbor else {
+                return at;
+            };
+            let mark_owner = if backward { next } else { at.paragraph };
+            if !(document.paragraph(mark_owner))
+                .is_some_and(|paragraph| self.hides_mark(paragraph, options))
+            {
+                return at;
+            }
+            let edge = if backward {
+                document.rendered_paragraph_len(next)
+            } else {
+                0
+            };
+            let there = TextPosition::new(next, edge);
+            let past = self.selection.delete_origin(there, backward);
+            // A paragraph the layout has nothing for sends the caret back to
+            // one it has: go on from the paragraph itself.
+            let went_back = if backward {
+                past.paragraph > next
+            } else {
+                past.paragraph < next
+            };
+            at = if went_back { there } else { past };
+        }
+    }
+
+    /// Whether the view draws paragraph `index + 1` of `document` on in the
+    /// last line of paragraph `index`.
+    pub fn draws_next_paragraph_on(
+        &self,
+        document: &WordDocument,
+        index: usize,
+        options: &Options,
+    ) -> bool {
+        let (Some(paragraph), Some(next)) =
+            (document.paragraph(index), document.paragraph(index + 1))
+        else {
+            return false;
+        };
+        self.hides_mark(paragraph, options)
+            && document.is_consecutive_body_range(index, index + 1)
+            && joinable(paragraph)
+            && joinable(next)
+    }
+
     /// Plans the join that starts at body element `index` of `elements`
     /// (whose first element is body element `element_base`), or notes that
     /// the element belongs to a join planned earlier. Called for every body
@@ -275,6 +456,7 @@ where
                         .as_ref()
                         .is_none_or(|props| props.mark_revision.is_none())
                         && !mark_may_be_hidden_text(paragraph)
+                        && !self.field_code_hides_mark(paragraph)
                 })
         {
             return;
@@ -543,10 +725,12 @@ where
     }
 
     /// Whether Word lays `paragraph` out without its mark: the mark is
-    /// hidden text and hidden text is not shown. A style separator
+    /// hidden text and hidden text is not shown, or it is in the result of a
+    /// field that shows its code. A style separator
     /// (`w:specVanish`) stays joined when it is.
     fn paragraph_mark_is_hidden_text(&self, paragraph: &Paragraph) -> bool {
         mark_may_be_hidden_text(paragraph) && self.mark_run_is_hidden(paragraph)
+            || self.field_code_hides_mark(paragraph)
     }
 
     /// Whether neither the text nor the mark of `paragraph` is shown. Word for
@@ -644,6 +828,7 @@ where
         }
         self.joined_render = Some(JoinedRender {
             member_offsets: vec![None; join.member_runs.len()],
+            member_hidden: vec![None; join.member_runs.len()],
             member_runs: join.member_runs,
             head_hash: join.member_hashes[0],
             repeats_first_lines: join.repeats_first_lines,
@@ -684,15 +869,43 @@ where
             .selection
             .paragraphs()
             .get(paragraph_index)
-            .map_or(0, |layout| layout.text.len());
-        let pieces: Vec<(usize, usize)> = joined
+            .map_or(LayoutOffset::ZERO, |layout| layout.text.end());
+        let pieces: Vec<(usize, LayoutOffset)> = joined
             .member_offsets
             .iter()
             .enumerate()
-            .map(|(member, offset)| (paragraph_index + 1 + member, offset.unwrap_or(text_len)))
+            .map(|(member, offset)| {
+                let start = offset.map_or(text_len, LayoutOffset::new);
+                (paragraph_index + 1 + member, start)
+            })
             .collect();
+        let hidden = self
+            .selection
+            .paragraphs()
+            .get(paragraph_index)
+            .map_or_else(Vec::new, |layout| layout.hidden_text().to_vec());
         self.selection
             .split_joined_paragraph(paragraph_index, &pieces);
+        // Each member's own hidden text, in its own offsets.
+        let firsts = joined
+            .member_hidden
+            .iter()
+            .map(|first| first.unwrap_or(hidden.len()).min(hidden.len()));
+        let bounds: Vec<(usize, LayoutOffset)> = std::iter::once((0, LayoutOffset::ZERO))
+            .chain(firsts.zip(pieces.iter().map(|&(_, start)| start)))
+            .collect();
+        for (member, &(from, start)) in bounds.iter().enumerate() {
+            let to = bounds.get(member + 1).map_or(hidden.len(), |next| next.0);
+            let own: Vec<HiddenText> = hidden[from..to.max(from)]
+                .iter()
+                .map(|text| HiddenText {
+                    at: text.at.from_start(start),
+                    ..*text
+                })
+                .collect();
+            self.selection
+                .set_hidden_text(paragraph_index + member, &own);
+        }
         if self.incremental_layout_enabled && !self.skip_layout_cache_update {
             // Later members take no space of their own: they end where the
             // joined paragraph ends, so a cache walk lands on the next
@@ -738,11 +951,7 @@ where
     /// The first surface of the join holding `paragraph`, from the last
     /// render: an edit of any member lays the group out again from there.
     pub(super) fn paragraph_join_owner(&self, paragraph: usize) -> usize {
-        self.paragraph_join_surfaces
-            .range(..=paragraph)
-            .next_back()
-            .filter(|(_, last)| paragraph <= **last)
-            .map_or(paragraph, |(first, _)| *first)
+        first_of_group(&self.paragraph_join_surfaces, paragraph)
     }
 
     /// The surfaces drawn together with `paragraph`.
@@ -762,6 +971,15 @@ where
         let owner = self.keep_next_group_owner(self.paragraph_join_owner(paragraph));
         self.paragraph_join_owner(owner)
     }
+
+    /// The first surface that an edit can move to another page together with
+    /// `paragraph`: [`Self::layout_group_owner`] in the layout before the edit,
+    /// also once the edit has started.
+    pub(super) fn layout_block_owner(&self, paragraph: usize) -> usize {
+        let owner = self.layout_group_owner(paragraph);
+        let first = first_of_group(&self.keep_next_groups_before_edit, owner);
+        self.paragraph_join_owner(first)
+    }
 }
 
 #[cfg(test)]
@@ -769,8 +987,11 @@ mod tests {
     use super::super::recording_host::recording_renderer;
     use super::super::section_tests::build_docx_with_body;
     use super::*;
-    use crate::word_document::WordDocument;
-    use jade_docx_layout::selection::TextPosition;
+    use crate::commands::document_edit::DocumentEditCommand;
+    use crate::commands::snapshot_edit::{RunOnceEditCommand, SnapshotEditCommand};
+    use crate::commands::{Command, CommandContext, CommandExecutor, HistoryRenderFootprint};
+    use crate::word_document::{RevisionSession, WordDocument};
+    use jade_docx_layout::selection::{SelectionRange, TextPosition};
     use jade_painter::recording::RecordingPainter;
 
     const DELETED_MARK: &str = r#"<w:pPr><w:rPr><w:del w:id="1" w:author="A"/></w:rPr></w:pPr>"#;
@@ -830,8 +1051,8 @@ mod tests {
                             .iter()
                             .map(|fragment| {
                                 (
-                                    fragment.start,
-                                    fragment.end,
+                                    fragment.start.get(),
+                                    fragment.end.get(),
                                     fragment.x.round() as i64,
                                     (fragment.x + fragment.width).round() as i64,
                                 )
@@ -840,9 +1061,145 @@ mod tests {
                         (line.absolute_top.round() as i64, fragments)
                     })
                     .collect();
-                (paragraph.text.clone(), lines)
+                (paragraph.text.to_string(), lines)
             })
             .collect()
+    }
+
+    /// The paragraphs that take the caret.
+    fn caret_stops(renderer: &CanvasRenderer<RecordingPainter>, count: usize) -> Vec<bool> {
+        (0..count)
+            .map(|index| {
+                let position = TextPosition::new(index, 0);
+                renderer.selection.clamp_position(position) == position
+            })
+            .collect()
+    }
+
+    /// Moving a paragraph with recording on deletes it where it was. Undo and
+    /// redo have to lay it out again there, wherever the caret is.
+    #[test]
+    fn history_of_a_recorded_move_leaves_the_caret_stops_of_a_fresh_layout() {
+        const PARAGRAPHS: usize = 8;
+        let body: String = (0..PARAGRAPHS)
+            .map(|index| format!("<w:p><w:r><w:t>line {index}</w:t></w:r></w:p>"))
+            .collect();
+        let moves = [(1, 1, 3), (1, 2, 5), (0, 0, 2), (4, 4, 1), (3, 4, 2)];
+        for (first, last, before) in moves {
+            for (caret, redo_edits_again) in
+                [(0, false), (PARAGRAPHS - 1, false), (PARAGRAPHS - 1, true)]
+            {
+                let mut doc = load(&body);
+                doc.ensure_roundtrip_xml().expect("XML");
+                doc.set_revision_session(Some(RevisionSession {
+                    author: Some("A".into()),
+                    date: Some("2026-01-01T00:00:00Z".into()),
+                    date_utc: None,
+                }));
+                let mut renderer = recording_renderer();
+                let mut executor = CommandExecutor::new();
+                render(&mut renderer, &doc, true);
+                let mut selection = Some(SelectionRange {
+                    anchor: TextPosition::new(caret, 0),
+                    focus: TextPosition::new(caret, 0),
+                });
+                let step = |doc: &mut WordDocument, from: usize, renderer: &mut _, label: &str| {
+                    let renderer: &mut CanvasRenderer<RecordingPainter> = renderer;
+                    renderer.set_incremental_dirty_from(from);
+                    renderer.invalidate_layout_from(from);
+                    render(renderer, doc, true);
+                    let mut fresh = recording_renderer();
+                    render(&mut fresh, doc, true);
+                    let count = doc.paragraph_count();
+                    let moved = format!("{first}..={last} before {before}");
+                    let label = format!("{moved}, caret {caret}, {redo_edits_again}: {label}");
+                    assert_eq!(
+                        caret_stops(renderer, count),
+                        caret_stops(&fresh, count),
+                        "{label}"
+                    );
+                    assert_eq!(registrations(renderer), registrations(&fresh), "{label}");
+                };
+                for _ in 0..2 {
+                    renderer.drop_document_cache();
+                    let edit = move |document: &mut WordDocument| {
+                        document.recording_by_comparison(&mut None, |document, _| {
+                            document.move_body_elements(first, last, before)
+                        })
+                    };
+                    let edit: Box<dyn Command> = if redo_edits_again {
+                        let edit = Box::new(move |document: &mut _, _: &mut _| edit(document));
+                        Box::new(DocumentEditCommand::new("move", edit))
+                    } else {
+                        Box::new(RunOnceEditCommand::new("move", move |document| {
+                            edit(document)
+                        }))
+                    };
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    executor.execute(edit, &mut ctx).expect("move");
+                    step(&mut doc, 0, &mut renderer, "move");
+                }
+                for undo in [true, true, false, true, false, false, true, true] {
+                    renderer.drop_document_cache();
+                    let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                    let footprint = if undo {
+                        executor.undo_with_footprint(&mut ctx)
+                    } else {
+                        executor.redo_with_footprint(&mut ctx)
+                    };
+                    assert_eq!(
+                        footprint.expect("history"),
+                        Some(HistoryRenderFootprint::Structural)
+                    );
+                    let changed = executor.step_changed_paragraph(&doc).unwrap_or(caret);
+                    let label = if undo { "undo" } else { "redo" };
+                    step(&mut doc, changed.min(caret), &mut renderer, label);
+                }
+            }
+        }
+    }
+
+    /// What a pass resumes from holds the columns, which the section break
+    /// after it sets: they go when that changes.
+    #[test]
+    fn undoing_a_sections_columns_lays_its_text_out_over_the_page_again() {
+        let text = "one two three four five six seven eight nine ten ".repeat(6);
+        let text = format!("<w:r><w:t>{text}</w:t></w:r>");
+        for break_before_last in [false, true] {
+            let section = if break_before_last { "<w:sectPr/>" } else { "" };
+            let mut doc = load(&format!(
+                "<w:p>{text}</w:p><w:p><w:pPr>{section}</w:pPr>{text}</w:p><w:p>{text}</w:p>"
+            ));
+            doc.ensure_roundtrip_xml().expect("XML");
+            let mut renderer = recording_renderer();
+            let mut executor = CommandExecutor::new();
+            render(&mut renderer, &doc, false);
+            let before = registrations(&renderer);
+            let mut selection = None;
+            let edit = SnapshotEditCommand::new("columns", move |document| {
+                document.set_page_columns_in_section(break_before_last.then_some(0), 2, 20.0, false)
+            });
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            executor.execute(Box::new(edit), &mut ctx).expect("columns");
+            for undone in [false, true, false, true] {
+                renderer.drop_document_cache();
+                renderer.set_incremental_dirty_from(0);
+                renderer.invalidate_layout_from(0);
+                render(&mut renderer, &doc, false);
+                let laid_out = registrations(&renderer);
+                assert_eq!(
+                    laid_out == before,
+                    undone,
+                    "{break_before_last}: {laid_out:?}"
+                );
+                let mut ctx = CommandContext::new(&mut doc, &mut selection);
+                if undone {
+                    executor.redo(&mut ctx).expect("redo");
+                } else {
+                    executor.undo(&mut ctx).expect("undo");
+                }
+            }
+        }
     }
 
     #[test]
@@ -884,14 +1241,15 @@ mod tests {
                     fragment
                         .glyphs
                         .iter()
-                        .find(|glyph| glyph.start == offset)
+                        .find(|glyph| glyph.start == LayoutOffset::new(offset))
                         .map(|glyph| fragment.x + glyph.x + glyph.width * 0.2)
                 })
                 .expect("target glyph")
         };
         assert_eq!(
             selection.hit_test(click_at(3, 1), y),
-            Some(TextPosition::new(3, 1))
+            // Past the `W` the view hides.
+            Some(TextPosition::new(3, 2))
         );
         assert_eq!(
             selection.hit_test(click_at(0, 4), y),
@@ -995,6 +1353,131 @@ mod tests {
             .map(|(text, _)| text)
             .collect();
         assert_eq!(texts, ["Helloorld", "Next"]);
+    }
+
+    /// A host configures a decoration from each paragraph's own text. It is
+    /// drawn on that paragraph's part of the joined line.
+    #[test]
+    fn decorations_are_drawn_on_joined_paragraphs() {
+        use crate::plugins::{DecoratedRange, DecorationPlugin, DecorationStyle};
+        use jade_painter::recording::Op;
+        struct HostPlugin;
+        impl DecorationPlugin for HostPlugin {
+            fn name(&self) -> &str {
+                "host"
+            }
+            fn decorate(&self, _text: &str) -> Vec<DecoratedRange> {
+                Vec::new()
+            }
+        }
+        let doc = load(&joined_body());
+        let document = doc.document.as_ref().expect("document");
+        let painter = RecordingPainter::new();
+        let host = super::super::recording_host::RecordingHost {
+            painter: painter.clone(),
+        };
+        let mut renderer =
+            CanvasRenderer::with_host(Box::new(host), false).expect("recording renderer");
+        renderer.register_plugin(Box::new(HostPlugin));
+        renderer.render(document, &options(false)).expect("render");
+        let asked = renderer.take_pending_decorations();
+        for (text, color) in [("Hello", "#aa0001"), ("World", "#aa0002")] {
+            assert!(asked.iter().any(|asked| asked == text), "{asked:?}");
+            // `orld` of `World` is shown; the mark covers all of it.
+            renderer.apply_decoration_result(
+                text.into(),
+                vec![DecoratedRange {
+                    start: 0,
+                    end: text.len(),
+                    style: DecorationStyle::Highlight {
+                        color: color.into(),
+                    },
+                }],
+            );
+        }
+        let texts = ["Hello".to_string(), "World".to_string()];
+        assert!(renderer.invalidate_render_cache_for_decoration_texts(&texts) > 0);
+        renderer.mark_full_repaint();
+        painter.clear();
+        renderer.render(document, &options(false)).expect("render");
+        let mut fill = String::new();
+        let mut marks = Vec::new();
+        for op in painter.ops() {
+            match op {
+                Op::SetFillStyle(style) => fill = style,
+                Op::FillRect(x, _, width, _) if fill.starts_with("#aa000") => {
+                    marks.push((fill.clone(), x, x + width));
+                }
+                _ => {}
+            }
+        }
+        let caret = |paragraph, offset| {
+            renderer
+                .caret_metrics_at(TextPosition::new(paragraph, offset))
+                .expect("caret")
+                .x
+        };
+        let want = [
+            ("#aa0001".to_string(), caret(0, 0), caret(0, 5)),
+            ("#aa0002".to_string(), caret(3, 1), caret(3, 5)),
+        ];
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        for (mark, want) in marks.iter().zip(&want) {
+            assert_eq!(mark.0, want.0);
+            assert!(
+                (mark.1 - want.1).abs() < 1.0 && (mark.2 - want.2).abs() < 1.0,
+                "{mark:?} is not {want:?}"
+            );
+        }
+    }
+
+    /// The page break in the first of two joined paragraphs draws the next
+    /// page's header, a story of its own, before the second is laid out.
+    #[test]
+    fn a_header_drawn_between_joined_paragraphs_is_not_one_of_them() {
+        use crate::plugins::{DecoratedRange, DecorationPlugin};
+        struct HostPlugin;
+        impl DecorationPlugin for HostPlugin {
+            fn name(&self) -> &str {
+                "host"
+            }
+            fn decorate(&self, _text: &str) -> Vec<DecoratedRange> {
+                Vec::new()
+            }
+        }
+        // `Hello`, a page break, and `World`, with an empty header.
+        let data = include_bytes!("../../../../public/fixtures/hello.docx");
+        let mut doc = futures::executor::block_on(WordDocument::load(data, &Options::default()))
+            .expect("load");
+        doc.set_revision_session(Some(crate::word_document::RevisionSession {
+            author: Some("A".into()),
+            date: None,
+            date_utc: None,
+        }));
+        crate::headless_api::apply_headless_commands_with_executor_to_document(
+            &mut doc,
+            &mut crate::commands::CommandExecutor::new(),
+            None,
+            &jade_docx_headless_api::HeadlessEditRequest {
+                commands: vec![serde_json::from_value(serde_json::json!({
+                    "type": "delete_text", "paragraph": 1, "offset": 0,
+                    "direction": "backward", "count": 1,
+                }))
+                .expect("command")],
+            },
+        )
+        .expect("backspace");
+        let mut renderer = recording_renderer();
+        renderer.register_plugin(Box::new(HostPlugin));
+        renderer.sync_document_header_footer_stories(&doc);
+        render(&mut renderer, &doc, false);
+        let texts: Vec<_> = (renderer.selection.paragraphs().iter())
+            .map(|paragraph| paragraph.text.as_str().to_string())
+            .collect();
+        assert_eq!(texts, ["Hello\u{c}", "World"]);
+        let mut pending = renderer.take_pending_decorations();
+        pending.sort();
+        assert_eq!(pending, texts);
     }
 
     fn with_platform<T>(

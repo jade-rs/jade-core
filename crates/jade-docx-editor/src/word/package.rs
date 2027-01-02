@@ -11,7 +11,7 @@
 //! makes that one undo step, followed — in the same step — by any commands
 //! that act on the paragraphs (putting them in the list just defined).
 
-use crate::commands::snapshot_edit::package_edit_command;
+use crate::commands::snapshot_edit::{package_edit_command, PackageEditCaret};
 use crate::commands::{Command, CommandContext, CommandError, CommandExecutor, CommandResult};
 use crate::headless_api::apply_headless_commands_with_executor_to_document;
 use crate::word_document::WordDocument;
@@ -460,16 +460,14 @@ pub fn edit_package<S: WordSession + ?Sized>(
 ) -> Result<(), String> {
     let bytes = session
         .word_document()
-        .export_docx()
+        .export_docx_with_layout(&[], &[])
         .map_err(|error| error.to_string())?;
     let mut package = Package::open(&bytes)?;
     edit(&mut package)?;
     let edited = package.write()?;
-    let replacement = load(&edited)?
-        .into_replacement_snapshot()
-        .ok_or("the edited document is empty")?;
-    let caret = session.selection_range().map(|range| range.focus);
-    let mut steps = vec![package_edit_command(bytes, replacement, caret)];
+    let replacement = load(&edited)?.snapshot_to_replace(session.word_document())?;
+    let caret = (session.selection_range()).map(|range| PackageEditCaret::Offset(range.focus));
+    let mut steps = vec![package_edit_command(bytes, Vec::new(), replacement, caret)];
     steps.extend(then);
     session.execute_command(Box::new(Sequence { steps }), true)
 }

@@ -623,3 +623,40 @@ fn a_continued_vertical_merge_keeps_its_columns_inside_a_template_span() {
         [(None, None), (Some(2), Some("continue")), (None, None)]
     );
 }
+
+/// A block content control is one child of the body and holds several of its
+/// blocks: a table goes to its place among the blocks, not among the children.
+#[test]
+fn a_table_beside_a_block_content_control_stays_in_its_place() {
+    let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+    let body = format!(
+        r#"{}<w:sdt><w:sdtPr><w:id w:val="7"/></w:sdtPr><w:sdtContent>{}{}</w:sdtContent></w:sdt>{}{}"#,
+        paragraph("a"),
+        paragraph("b"),
+        paragraph("c"),
+        paragraph("d"),
+        paragraph("e")
+    );
+    let texts = |document: &jade_docx_editor::word_document::WordDocument| {
+        (0..document.paragraph_count())
+            .map(|index| document.body_paragraph_text(index).unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    for index in 0..4 {
+        let mut document = common::load(&common::package(&body, &[]));
+        document
+            .convert_text_to_table(index, index, "paragraph", None)
+            .unwrap();
+        let shown = texts(&document);
+        assert_eq!(shown, ["a", "b", "c", "d", "e"], "{index}");
+        let reopened = common::load(&document.export_docx().unwrap());
+        assert_eq!(texts(&reopened), shown, "{index}");
+    }
+    // The control stays around its blocks.
+    let mut document = common::load(&common::package(&body, &[]));
+    document.move_body_elements(3, 3, 1).unwrap();
+    assert_eq!(texts(&document), ["a", "d", "b", "c", "e"]);
+    let reopened = common::load(&document.export_docx().unwrap());
+    assert_eq!(texts(&reopened), ["a", "d", "b", "c", "e"]);
+    assert!(document.move_body_elements(2, 2, 0).is_err());
+}

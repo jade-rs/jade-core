@@ -491,6 +491,7 @@ dependencies = [
  "jade-ink",
  "jade-opc",
  "jade-selection",
+ "memchr",
  "png 0.17.16",
  "quick-xml",
  "rustc-hash",

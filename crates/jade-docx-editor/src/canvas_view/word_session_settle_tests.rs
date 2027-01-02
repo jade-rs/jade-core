@@ -239,6 +239,12 @@ impl Shell {
     /// visible pages of `document`, which may have changed.
     fn render(&mut self, document: &WordDocument) {
         self.renderer.sync_word_document(document);
+        self.draw(document);
+    }
+
+    /// [`Self::render`] after an edit of the body alone, which keeps the
+    /// renderer's styles and caches.
+    fn draw(&mut self, document: &WordDocument) {
         self.renderer
             .render_with_numbering_rc(
                 Rc::clone(document.document.as_ref().expect("document")),
@@ -835,4 +841,155 @@ fn a_full_repaint_reports_every_page() {
     assert!(shell.kept.is_empty());
     assert!(!shell.renderer.needs_full_repaint());
     assert!(shell.lazy_payload().is_empty());
+}
+
+/// Sixty headings, each with a line of text, over several pages.
+fn chapters() -> WordDocument {
+    let body: String = (1..=60)
+        .map(|n| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:hyperlink w:anchor="a{n}"><w:r><w:t>Chapter {n}</w:t></w:r></w:hyperlink></w:p><w:p><w:r><w:t>text</w:t></w:r></w:p>"#
+            )
+        })
+        .collect();
+    load(&package(&body, None, None))
+}
+
+/// A shell that shows no changes and no formatting marks: with them shown, a
+/// pass does not seek to the first changed paragraph.
+fn shell_without_marks() -> Shell {
+    let mut shell = Shell::new();
+    shell.options.show_formatting_marks = false;
+    shell.options.render_changes = false;
+    shell
+}
+
+/// Every paragraph answers where it is — its first line's origin, a caret
+/// at its start, its link — as in a layout made afresh.
+#[track_caller]
+fn assert_registered_as_laid_out_afresh(shell: &Shell, document: &WordDocument, step: &str) {
+    let mut fresh = shell_without_marks();
+    fresh.renderer.sync_word_document(document);
+    fresh.render(document);
+    assert!(shell.renderer.last_layout_complete(), "{step}");
+    for index in 0..document.paragraph_count() {
+        let origin = |shell: &Shell| shell.renderer.paragraph_layout_origin(index);
+        assert!(origin(&fresh).is_some());
+        assert_eq!(origin(shell), origin(&fresh), "{step}: origin of {index}");
+        let caret = |shell: &Shell| {
+            shell
+                .renderer
+                .caret_metrics_at(TextPosition::new(index, 0))
+                .map(|caret| (caret.x, caret.top))
+        };
+        assert_eq!(caret(shell), caret(&fresh), "{step}: caret in {index}");
+    }
+    let links = |shell: &Shell| -> std::collections::BTreeSet<usize> {
+        shell
+            .renderer
+            .hyperlink_regions()
+            .iter()
+            .map(|region| region.paragraph)
+            .collect()
+    };
+    assert_eq!(links(shell), links(&fresh), "{step}: links");
+}
+
+/// A table of contents put in a lazily opened document, as the view does it:
+/// the layout is completed, the edit is laid out through the window, the
+/// layout is completed again, and the page numbers go in the same way. The
+/// completed pass that finds the first pages unchanged skips them, and they
+/// keep what they registered. So do they when the edit is undone and when a
+/// host asks again for pages already laid out.
+#[test]
+fn a_completed_lazy_layout_places_every_paragraph() {
+    for (opened, window) in [(1, 1), (2, 3), (3, 1), (9, 1), (9, 2), (9, 3)] {
+        let mut shell = shell_without_marks();
+        let mut document = chapters();
+        shell.open_lazily(&document, 1);
+        let extend = |shell: &mut Shell, document: &WordDocument, page: usize| {
+            let options = shell.options.clone();
+            extend_renderer_layout(&mut shell.renderer, Some(page), &options, document)
+                .expect("extend");
+        };
+        // The host's background layout reached this page.
+        if opened > 1 {
+            extend(&mut shell, &document, opened);
+        }
+        // `apply_inline_style_anchored`'s, with the caret in `caret`.
+        let edit = |shell: &mut Shell, document: &WordDocument, caret: usize| {
+            let limit = shell.renderer.layout_page_limit();
+            shell.renderer.set_layout_page_limit(Some(window));
+            shell.renderer.set_visible_page_range(Some(1..=window));
+            shell
+                .renderer
+                .invalidate_paragraph_render_cache_range(0, caret);
+            shell.renderer.disable_seek_replay_once();
+            shell.renderer.skip_change_detection_once();
+            shell.renderer.set_incremental_dirty_from(0);
+            for paragraph in 0..=caret {
+                shell.renderer.mark_paragraph_dirty(paragraph);
+            }
+            shell.draw(document);
+            shell.lazy_payload();
+            shell.renderer.set_layout_page_limit(limit);
+        };
+        let step = |name: &str| format!("opened through {opened}, window {window}, {name}");
+        shell.complete_layout(&document);
+        let before = document.clone();
+        document
+            .insert_table_of_contents_at(
+                TextPosition::new(0, 0),
+                &crate::document::TocOptions::headings(1, 3),
+                "dot",
+            )
+            .expect("insert");
+        edit(&mut shell, &document, 0);
+        shell.complete_layout(&document);
+        assert_registered_as_laid_out_afresh(&shell, &document, &step("inserted"));
+        let pages = (30..=60)
+            .map(|n| (format!("_Toc{n}"), "3".to_string()))
+            .collect();
+        document
+            .refresh_toc_page_numbers(0, &pages)
+            .expect("number");
+        edit(&mut shell, &document, 60);
+        shell.complete_layout(&document);
+        assert_registered_as_laid_out_afresh(&shell, &document, &step("numbered"));
+        extend(&mut shell, &document, 2);
+        assert_registered_as_laid_out_afresh(&shell, &document, &step("asked for page 2"));
+        edit(&mut shell, &before, 60);
+        shell.complete_layout(&before);
+        assert_registered_as_laid_out_afresh(&shell, &before, &step("undone"));
+    }
+}
+
+/// A pass told of no edit finds the first changed paragraph itself and seeks
+/// to it, or to its page: the paragraphs it skips keep what they registered.
+#[test]
+fn a_seek_from_change_detection_keeps_the_skipped_paragraphs() {
+    let mut shell = shell_without_marks();
+    let mut document = chapters();
+    shell.open_lazily(&document, 1);
+    shell.complete_layout(&document);
+    let changed = (0..document.paragraph_count())
+        .find(|&index| shell.renderer.cached_paragraph_start_page(index) == Some(3))
+        .expect("a third page");
+    for paragraph in [changed, changed + 3] {
+        let model = Rc::make_mut(document.document.as_mut().expect("document"));
+        let element = &mut model.body.as_mut().expect("body").elements[paragraph];
+        let crate::document::BodyElement::Paragraph(paragraph) = element else {
+            unreachable!("a paragraph");
+        };
+        paragraph.runs[0].text.push('!');
+        shell.renderer.set_layout_page_limit(None);
+        shell.renderer.set_visible_page_range(Some(3..=3));
+        shell.renderer.clear_dirty_regions();
+        shell.draw(&document);
+        assert!(
+            shell.renderer.last_render_body_element_count() < document.paragraph_count() as u64,
+            "no seek"
+        );
+        assert_registered_as_laid_out_afresh(&shell, &document, "changed");
+    }
 }

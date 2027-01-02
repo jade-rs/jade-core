@@ -4288,6 +4288,34 @@ pub fn word_observed_unicode_advance_px(font_descriptor: &str, grapheme: &str) -
     }
 }
 
+/// How far Word for Mac 16.114 closes a pair of kana in Yu Mincho where it
+/// shapes the run: every pair it closes on the 88 pages of a pleading, in
+/// 2048ths of an em. The face macOS has closes fewer pairs, and by less, so a
+/// host's own measurement is no substitute.
+pub(crate) fn word_mac_kana_pair_kerning_px(
+    font_descriptor: &str,
+    previous: &str,
+    current: &str,
+) -> Option<f64> {
+    let units = match (previous, current) {
+        ("す", "。") | ("ず", "、") => -307.0,
+        ("ぎ", "、") => -266.0,
+        ("え", "で" | "て") => -143.0,
+        ("プ", "ル") | ("っ", "て") | ("げ", "の" | "た" | "が" | "る") | ("ダ", "ク") => {
+            -123.0
+        }
+        ("し", "て") | ("ど", "の" | "う") => -102.0,
+        ("す", "べ") => -82.0,
+        _ => return None,
+    };
+    match word_ascii_metrics_for_platform(font_descriptor, WordLayoutPlatform::Mac)? {
+        WordAsciiMetrics::YuMincho(unit_px, _) | WordAsciiMetrics::YuMinchoBold(unit_px, _, _) => {
+            Some(units * unit_px)
+        }
+        _ => None,
+    }
+}
+
 /// Whether a face has its kerning pairs in GPOS alone. Word for Mac 16.118
 /// reads those with `enableOpenTypeFeatures`, on by default from compatibility
 /// mode 15: with `w:kern`, `Wo` in 10.5pt Yu Mincho is 9.69pt apart then and
@@ -6036,12 +6064,15 @@ pub fn page_counter(run: &Run) -> bool {
 #[inline]
 pub fn line_sizing_text(run: &Run) -> &str {
     match run.field.as_ref() {
-        Some(field) if run.text.is_empty() => field_line_sizing_text(field),
+        Some(field) if run.text.is_empty() => field_line_sizing_text(run, field),
         _ => &run.text,
     }
 }
 
-fn field_line_sizing_text(field: &jade_docx_reader::document::RunField) -> &str {
+fn field_line_sizing_text<'a>(
+    run: &'a Run,
+    field: &jade_docx_reader::document::RunField,
+) -> &'a str {
     use jade_docx_reader::document::RunFieldKind;
     let kind = field.kind.base_kind();
     if kind.is_page_counter()
@@ -6058,12 +6089,7 @@ fn field_line_sizing_text(field: &jade_docx_reader::document::RunField) -> &str 
     {
         return "";
     }
-    // A locked field keeps its saved result.
-    let resolved = field
-        .resolved_value
-        .as_deref()
-        .filter(|_| !field.kind.is_locked());
-    resolved.or(field.cached_text.as_deref()).unwrap_or("")
+    run.cached_display_text()
 }
 
 /// Font slots used by a run, including neutral inline note rules. In East

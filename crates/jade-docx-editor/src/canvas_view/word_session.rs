@@ -11,11 +11,11 @@
 
 use super::*;
 use crate::canvas_renderer::HyperlinkRegion;
-use crate::commands::snapshot_edit::RunOnceEditCommand;
+use crate::commands::snapshot_edit::{RunOnceEditCommand, SnapshotEditCommand};
 use crate::word::{CellLayout, WordSession};
 use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// What the last layout knew, for the models that read it.
@@ -33,10 +33,24 @@ pub(super) struct LayoutFacts {
     has_page_labels: bool,
     /// Whether the layout reached the end of the document.
     layout_complete: bool,
+    /// The text the view hides, by paragraph.
+    hidden_text: HashMap<usize, Vec<std::ops::Range<usize>>>,
+    /// The paragraphs whose mark the view hides, the next drawn on in line.
+    hidden_marks: HashSet<usize>,
 }
 
 /// Where an action left the selection, and what it returned.
 type Outcome<T> = (Option<SelectionRange>, T);
+
+/// The actions that work on the header or footer being edited.
+const HEADER_FOOTER_SESSIONS: &[&str] = &[
+    "word_equation_edit",
+    "word_insert_break",
+    "word_insert_freeform",
+    "word_insert_picture",
+    "word_replace_all",
+    "word_replace_synonym",
+];
 
 /// A [`WordSession`] over a document taken out of the view for one action.
 pub(super) struct DetachedSession<'a> {
@@ -60,6 +74,18 @@ impl WordSession for DetachedSession<'_> {
 
     fn set_selection_range(&mut self, range: Option<SelectionRange>) {
         self.selection = range;
+    }
+
+    fn hidden_text(&self, paragraph: usize) -> Vec<std::ops::Range<usize>> {
+        self.facts
+            .hidden_text
+            .get(&paragraph)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn paragraph_mark_hidden(&self, paragraph: usize) -> bool {
+        self.facts.hidden_marks.contains(&paragraph)
     }
 
     fn apply_command(
@@ -112,6 +138,11 @@ impl WordSession for DetachedSession<'_> {
         command: Box<dyn Command>,
         keep_selection: bool,
     ) -> Result<(), String> {
+        // Marked, the text that goes stays beside the new: the selection
+        // moves on with what it is in.
+        let keep_selection = keep_selection
+            && !(self.document.revision_session().is_some()
+                && command.records_by_comparison(self.document));
         let kept = self.selection;
         let mut selection = self.selection;
         {
@@ -419,6 +450,13 @@ where
     let previous_visible_range = renderer.visible_page_range();
     let previous_limit = renderer.layout_page_limit();
     renderer.set_layout_page_limit(end_page);
+    // An edit may have completed the layout meanwhile. A walk to an earlier
+    // page would only drop what the pages after it registered.
+    if renderer.last_layout_complete() {
+        let settled = settle_drawn_pages(renderer)?;
+        renderer.clear_dirty_regions();
+        return Ok(settled);
+    }
     // Preserve the current viewport window while extending layout in the
     // background. Expanding the visible range to `1..=end_page` makes later
     // edit renders treat the whole laid-out prefix as visible, which causes
@@ -446,6 +484,13 @@ where
     let settled = settle_drawn_pages(renderer)?;
     renderer.clear_dirty_regions();
     Ok(settled)
+}
+
+/// The page to lay out through next, on the way to a paragraph on a page not
+/// known yet. A pass may start from the first page (one with footnotes does),
+/// so the steps grow, for all of them to cost a few layouts of the document.
+pub(super) fn next_layout_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(0).saturating_mul(2).max(1)
 }
 
 /// [`OffscreenDocumentView::complete_layout`]'s layout: lays the document
@@ -487,12 +532,26 @@ impl OffscreenDocumentView {
                 table_orders.insert(cell.table_id, order);
             }
         }
-        let paragraph_count = self
-            .state
-            .borrow()
+        let state = self.state.borrow();
+        let paragraph_count = state
             .word_doc
             .as_ref()
             .map_or(0, WordDocument::paragraph_count);
+        let mut hidden_text = HashMap::new();
+        let mut hidden_marks = HashSet::new();
+        if let Some(document) = state.word_doc.as_ref() {
+            // From the document, not the layout: a lazily opened one is laid
+            // out only as far as it was scrolled.
+            for index in 0..paragraph_count {
+                let hidden = renderer.hidden_text(document, index, &state.options);
+                if !hidden.is_empty() {
+                    hidden_text.insert(index, hidden);
+                }
+                if renderer.draws_next_paragraph_on(document, index, &state.options) {
+                    hidden_marks.insert(index);
+                }
+            }
+        }
         let paragraph_pages = (0..paragraph_count)
             .filter_map(|index| {
                 renderer
@@ -510,6 +569,8 @@ impl OffscreenDocumentView {
             page_labels: renderer.displayed_page_labels(),
             has_page_labels: renderer.has_page_labels(),
             layout_complete: renderer.last_layout_complete(),
+            hidden_text,
+            hidden_marks,
         }
     }
 
@@ -635,6 +696,49 @@ impl OffscreenDocumentView {
         self.run_word_session_at(name, None, action)
     }
 
+    pub(super) fn edits_header_footer(&self) -> bool {
+        self.state.borrow().editing_mode != EditingMode::Body
+    }
+
+    /// Runs a model action on the header or footer being edited, as one undo
+    /// step. Its document is the story, and its selection the story's.
+    pub(super) fn run_hf_session<T: serde::Serialize>(
+        &self,
+        name: &str,
+        action: impl FnOnce(&mut DetachedSession<'_>) -> Result<T, String>,
+    ) -> Result<JsValue, JsValue> {
+        let compared = WordDocument::records_session_by_comparison(name);
+        let mut outcome = None;
+        let payload = self.apply_hf_field_edit(|document, role, variant, range| {
+            document.edit_hf_story(role, variant, range, |story, selection| {
+                let run = |story: &mut WordDocument| {
+                    let mut session = DetachedSession {
+                        document: story,
+                        selection: *selection,
+                        executor: CommandExecutor::new(),
+                        facts: Rc::new(LayoutFacts::default()),
+                        cells_selected: None,
+                    };
+                    outcome = Some(action(&mut session)?);
+                    *selection = session.selection.or(*selection);
+                    Ok(())
+                };
+                if compared {
+                    story.without_recording(run)
+                } else {
+                    run(story)
+                }
+            })
+        })?;
+        if let (true, Some(outcome)) = (payload.is_object(), outcome) {
+            let value = outcome
+                .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+                .unwrap_or(JsValue::NULL);
+            let _ = Reflect::set(&payload, &JsValue::from_str("result"), &value);
+        }
+        Ok(payload)
+    }
+
     /// [`Self::run_word_session`] whose repaint keeps paragraph `anchor`'s
     /// page in view, as the headless path's does for an edit at the caret.
     pub(super) fn run_word_session_at<T: serde::Serialize + 'static>(
@@ -643,18 +747,26 @@ impl OffscreenDocumentView {
         anchor: Option<usize>,
         action: impl FnOnce(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
     ) -> Result<JsValue, JsValue> {
-        self.run_word_session_with(name, anchor, None, action)
+        let mut action = Some(action);
+        self.run_word_session_with(name, anchor, None, move |session| match action.take() {
+            Some(action) => action(session),
+            None => Err(format!("{name} runs once")),
+        })
     }
 
     /// [`Self::run_word_session_at`] for an action that changes the text of no
-    /// body paragraph but `changes`; see [`RunOnceEditCommand::changing_only`].
+    /// body paragraph but `changes`; redo runs it again. See
+    /// [`SnapshotEditCommand::in_paragraphs`].
     pub(super) fn run_word_session_with<T: serde::Serialize + 'static>(
         &self,
         name: &'static str,
         anchor: Option<usize>,
         changes: Option<Vec<usize>>,
-        action: impl FnOnce(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
+        mut action: impl FnMut(&mut DetachedSession<'_>) -> Result<T, String> + 'static,
     ) -> Result<JsValue, JsValue> {
+        if HEADER_FOOTER_SESSIONS.contains(&name) && self.edits_header_footer() {
+            return self.run_hf_session(name, action);
+        }
         let facts = Rc::new(self.layout_facts());
         let selection = self.current_selection();
         // Models that edit the package (themes, styles, the glossary) need
@@ -668,19 +780,35 @@ impl OffscreenDocumentView {
         let outcome: Rc<RefCell<Option<Outcome<T>>>> = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&outcome);
         let payload = self.apply_document_command_at(anchor, move |_| {
-            let edit = RunOnceEditCommand::new(name, move |document| {
-                let mut session = DetachedSession {
-                    document,
-                    selection: Some(selection),
-                    executor: CommandExecutor::new(),
-                    facts,
-                    cells_selected: None,
+            let edit = move |document: &mut WordDocument| {
+                let mut selection = Some(selection);
+                let mut run = |document: &mut WordDocument, selection: &mut Option<_>| {
+                    let mut session = DetachedSession {
+                        document,
+                        selection: *selection,
+                        executor: CommandExecutor::new(),
+                        facts: Rc::clone(&facts),
+                        cells_selected: None,
+                    };
+                    let result = action(&mut session)?;
+                    *selection = session.selection;
+                    Ok::<_, String>(result)
                 };
-                let result = action(&mut session)?;
-                *sink.borrow_mut() = Some((session.selection, result));
+                let recorded = document.revision_session().is_some()
+                    && (WordDocument::records_session_by_comparison(name)
+                        || WordDocument::records_by_comparison(name));
+                let result = if recorded {
+                    document.recording_by_comparison(&mut selection, run)?
+                } else {
+                    run(document, &mut selection)?
+                };
+                *sink.borrow_mut() = Some((selection, result));
                 Ok(())
-            });
-            Box::new(edit.changing_only(changes))
+            };
+            match changes {
+                Some(changes) => Box::new(SnapshotEditCommand::in_paragraphs(name, changes, edit)),
+                None => Box::new(RunOnceEditCommand::new(name, edit)),
+            }
         })?;
         let Some((selection, result)) = outcome.borrow_mut().take() else {
             return Ok(payload);
@@ -712,6 +840,122 @@ impl crate::word::markup::WordMarkupDisplay for DetachedSession<'_> {
     }
 }
 
+/// Runs the reference tool named `kind` on `document`, as the view does, for
+/// the tests this crate shares with the document core. All of the document is
+/// on its first page. `None` when there is no such tool.
+#[cfg(test)]
+pub(crate) fn reference_edit(
+    kind: &str,
+    document: &mut WordDocument,
+    selection: SelectionRange,
+) -> Option<Result<(), String>> {
+    use crate::document::TocOptions;
+    use crate::word::references::{captions::*, citations::*, crossref::*, index::*, toc::*};
+    use crate::word_document::BuiltInToc;
+    let facts = LayoutFacts {
+        paragraph_pages: (0..document.paragraph_count())
+            .map(|index| (index, 1))
+            .collect(),
+        page_labels: vec![crate::fields::PageLabel {
+            value: 1,
+            // What made the numbers there were found it otherwise.
+            text: if kind.starts_with("update") { "2" } else { "1" }.into(),
+        }],
+        has_page_labels: true,
+        page_count: Some(1),
+        layout_complete: true,
+        ..LayoutFacts::default()
+    };
+    let mut session = DetachedSession {
+        document,
+        selection: Some(selection),
+        executor: CommandExecutor::new(),
+        facts: Rc::new(facts),
+        cells_selected: None,
+    };
+    let leader = || "dot".to_string();
+    let refer = |session: &mut DetachedSession<'_>, kind, text| {
+        let targets = session.reference_targets(&kind);
+        let target = targets.first().ok_or("there is nothing to refer to")?;
+        let target = target.clone();
+        session
+            .insert_cross_reference(&target, text, true)
+            .map(|_| ())
+    };
+    Some(match kind {
+        "insert_toc" => session
+            .build_toc(
+                "insert_table_of_contents",
+                None,
+                TocOptions::headings(1, 3),
+                leader(),
+            )
+            .map(|_| ()),
+        "insert_built_in_toc" => session
+            .insert_built_in_toc(BuiltInToc::Automatic2)
+            .map(|_| ()),
+        "insert_manual_toc" => session.insert_manual_toc(),
+        "replace_toc" => session
+            .build_toc(
+                "replace_table_of_contents",
+                Some(0),
+                TocOptions::headings(1, 1),
+                "none".into(),
+            )
+            .map(|_| ()),
+        "update_toc" => session.update_toc_at(0, false).map(|_| ()),
+        "update_toc_pages" => session.update_toc_at(0, true).map(|_| ()),
+        "remove_toc" => session.remove_toc(Some(0)),
+        "insert_figure_caption" => {
+            let dialog = session.caption_dialog(&[]);
+            let anchor = selection.focus.paragraph;
+            session.insert_caption(&dialog, anchor, "words").map(|_| ())
+        }
+        "refer_to_heading" => refer(&mut session, ReferenceType::Heading, ReferenceText::Text),
+        "refer_to_heading_page" => refer(&mut session, ReferenceType::Heading, ReferenceText::Page),
+        "refer_to_footnote" => refer(&mut session, ReferenceType::Footnote, ReferenceText::Number),
+        "refer_to_caption" => refer(
+            &mut session,
+            ReferenceType::Caption("図".into()),
+            ReferenceText::Number,
+        ),
+        "mark_entry" => session.mark_index_entry(&MarkEntryDialog::for_text("fee")),
+        "mark_all_entries" => session
+            .mark_all_index_entries(&MarkEntryDialog::for_text("alpha"))
+            .map(|_| ()),
+        "make_index" => session.insert_index(&IndexDialog::default()).map(|_| ()),
+        "make_plain_index" => session
+            .insert_index(&IndexDialog {
+                columns: 1,
+                ..IndexDialog::default()
+            })
+            .map(|_| ()),
+        "update_indexes" => session.update_indexes().map(|_| ()),
+        "mark_authority" => session.mark_citation(&MarkCitationDialog {
+            long: "Case A".into(),
+            short: "A".into(),
+            category: 1,
+        }),
+        "make_authorities" => session.insert_table_of_authorities(&AuthoritiesDialog::default()),
+        "update_authorities" => session.update_tables_of_authorities().map(|_| ()),
+        "add_source" => session
+            .add_source(Source {
+                tag: "S".into(),
+                title: "Deeds".into(),
+                year: "2020".into(),
+                source_type: "Book".into(),
+                author: "Doe".into(),
+                publisher: None,
+                url: None,
+            })
+            .map(|_| ()),
+        "cite_source" => session.insert_citation("S").map(|_| ()),
+        "make_bibliography" => session.insert_bibliography(Some("文献")),
+        "restyle_bibliography" => session.set_bibliography_style(BibliographyStyle::Mla),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 #[path = "word_session_settle_tests.rs"]
 mod settle_tests;
@@ -720,6 +964,21 @@ mod settle_tests;
 mod tests {
     use super::*;
     use crate::fields::PageLabel;
+
+    #[test]
+    fn laying_out_to_a_far_page_costs_a_few_layouts_of_it() {
+        for page in [1, 2, 3, 40, 316, 5_000] {
+            let mut limits = vec![next_layout_limit(None)];
+            while *limits.last().unwrap() < page {
+                limits.push(next_layout_limit(limits.last().copied()));
+            }
+            assert!(
+                limits.iter().sum::<usize>() <= 4 * page,
+                "{page}: {limits:?}"
+            );
+            assert!(limits[limits.len() - 1] < 2 * page.max(2));
+        }
+    }
 
     /// The detached session hands out the last layout's label for each
     /// physical page, and none for a page the layout did not have.
@@ -755,6 +1014,63 @@ mod tests {
         assert_eq!(session.page_label(2), Some(labels[1].clone()));
         assert_eq!(session.page_label(0), None);
         assert_eq!(session.page_label(3), None);
+    }
+
+    /// The caret counts the mark of a note, the text does not.
+    #[test]
+    fn a_synonym_replaces_the_word_at_the_caret_behind_a_note_mark() {
+        use crate::commands::insert_footnote::InsertFootnoteCommand;
+        use crate::commands::insert_text::InsertTextCommand;
+        use crate::word::thesaurus::WordThesaurus;
+
+        let mut document = futures::executor::block_on(WordDocument::load(
+            &crate::word::new::blank_document(crate::word::new::Blank::Japanese),
+            &Options::default(),
+        ))
+        .expect("a blank document loads");
+        let at =
+            |paragraph, offset| SelectionRange::collapsed(TextPosition::new(paragraph, offset));
+        let mut session = DetachedSession {
+            document: &mut document,
+            selection: None,
+            executor: CommandExecutor::new(),
+            facts: Rc::default(),
+            cells_selected: None,
+        };
+        session
+            .execute_command(
+                Box::new(InsertTextCommand::new(at(0, 0), "あ glad い".into(), None)),
+                false,
+            )
+            .unwrap();
+        session
+            .execute_command(
+                Box::new(InsertFootnoteCommand::new(
+                    at(0, "あ ".len()),
+                    "う happy".into(),
+                )),
+                false,
+            )
+            .unwrap();
+        let note = (0..session.document.paragraph_count())
+            .find(|&index| session.document.is_note_paragraph_surface(index))
+            .unwrap();
+        for (paragraph, word) in [(0, "glad"), (note, "happy")] {
+            let shown = session.document.rendered_paragraph_text(paragraph);
+            let from = shown.find(word).unwrap();
+            for offset in 0..=shown.len() {
+                session.selection = Some(at(paragraph, offset));
+                let _ = session.word_for_thesaurus();
+            }
+            session.selection = Some(at(paragraph, from + 1));
+            let found = session.word_for_thesaurus().unwrap();
+            assert_eq!(found.2, word);
+            session.replace_with_synonym(&found, "merry").unwrap();
+            assert_eq!(
+                session.document.rendered_paragraph_text(paragraph),
+                shown.replace(word, "merry")
+            );
+        }
     }
 
     /// Replace All keeps no undo per paragraph, because the command around it
@@ -818,13 +1134,13 @@ mod tests {
                         paragraph.runs.iter().map(|run| run.text.as_str()).collect()
                     })
                     .collect();
-                let xml = document.raw_document.as_ref().unwrap().root().clone();
-                (text, format!("{xml:?}"))
+                let xml = document.raw_document.as_ref().unwrap();
+                (text, format!("{:?}", xml.root()), xml.to_string().unwrap())
             };
             let before = state(&document);
             let mut selection = None;
             let mut executor = CommandExecutor::new();
-            let edit = RunOnceEditCommand::new("word_replace_all", move |document| {
+            let edit = move |document: &mut WordDocument| {
                 let mut session = DetachedSession {
                     document,
                     selection: None,
@@ -833,14 +1149,21 @@ mod tests {
                     cells_selected: None,
                 };
                 if last {
-                    session.apply_final_commands(commands)
+                    session.apply_final_commands(commands.clone())
                 } else {
-                    session.apply_commands(commands, false)
+                    session.apply_commands(commands.clone(), false)
                 }
-            })
-            .changing_only(changes);
+            };
+            let edit: Box<dyn Command> = match changes {
+                Some(changes) => Box::new(SnapshotEditCommand::in_paragraphs(
+                    "word_replace_all",
+                    changes,
+                    edit,
+                )),
+                None => Box::new(RunOnceEditCommand::new("word_replace_all", edit)),
+            };
             let result = executor.execute(
-                Box::new(edit),
+                edit,
                 &mut CommandContext::new(&mut document, &mut selection),
             );
             let after = state(&document);
@@ -855,7 +1178,9 @@ mod tests {
             executor
                 .redo(&mut CommandContext::new(&mut document, &mut selection))
                 .unwrap();
-            assert_eq!(state(&document), after, "redo");
+            // An edit that runs again makes its nodes anew.
+            let redone = state(&document);
+            assert_eq!((redone.0, redone.2), (after.0.clone(), after.2.clone()));
             (after, true)
         };
 

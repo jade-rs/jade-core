@@ -209,17 +209,28 @@ impl OffscreenDocumentView {
         options: JsValue,
     ) -> Result<JsValue, JsValue> {
         let options = search_options(options)?;
-        let (count, commands, changes) = self
-            .read_word_session_knowing(Default::default(), |session| {
-                let (count, commands) =
-                    session.replace_every_commands(&query, &replacement, &options)?;
-                let changes = replaced_paragraphs(session.word_document(), &commands);
-                Ok((count, commands, changes))
+        // The header or footer being edited has text of its own, and a recorded
+        // edit marks it by comparing the stories.
+        let commands = if self.edits_header_footer() || self.is_recording_changes() {
+            None
+        } else {
+            self.read_word_session(|session| {
+                let found = session.replace_every_commands(&query, &replacement, &options)?;
+                Ok(found.map(|(count, commands)| {
+                    let changes = replaced_paragraphs(session.word_document(), &commands);
+                    (count, commands, changes)
+                }))
             })?
-            .map_err(|error: String| JsValue::from_str(&error))?;
+            .map_err(|error: String| JsValue::from_str(&error))?
+        };
+        let Some((count, commands, changes)) = commands else {
+            return self.run_word_session("word_replace_all", move |session| {
+                session.replace_every(&query, &replacement, &options)
+            });
+        };
         self.run_word_session_with("word_replace_all", None, changes, move |session| {
-            if count > 0 {
-                session.apply_final_commands(commands)?;
+            if !commands.is_empty() {
+                session.apply_final_commands(commands.clone())?;
             }
             Ok(count)
         })

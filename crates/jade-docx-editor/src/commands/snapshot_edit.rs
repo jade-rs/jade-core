@@ -14,10 +14,11 @@
 //! next to the body) and a journal of the round-trip XML instead.
 
 use super::body_element_undo::BodyElementUndo;
+use super::listed_paragraphs_undo::ListedParagraphsUndo;
 use super::paragraph_undo::ParagraphRangeUndo;
-use super::paragraphs_exchange::ParagraphsExchange;
 use super::{Command, CommandContext, CommandError, CommandResult};
-use crate::word_document::{WordDocument, WordDocumentSnapshot};
+use crate::docx_xml::XmlNodeId;
+use crate::word_document::{TextPlace, WordDocument, WordDocumentSnapshot};
 use jade_docx_layout::selection::{SelectionRange, TextPosition};
 use std::collections::HashSet;
 
@@ -51,6 +52,9 @@ pub enum EditScope {
 pub struct SnapshotEditCommand {
     name: &'static str,
     scope: EditScope,
+    /// The body paragraphs it changes, when they are listed; see
+    /// [`Self::in_paragraphs`]. `scope` then does not count.
+    paragraphs: Option<Vec<usize>>,
     mutate: DocumentMutation,
     undo: Option<EditCheckpoint>,
     previous_selection: Option<SelectionRange>,
@@ -64,6 +68,7 @@ pub(crate) enum EditCheckpoint {
         paragraph_count: usize,
     },
     BodyElement(Box<BodyElementUndo>),
+    ListedParagraphs(Box<ListedParagraphsUndo>),
 }
 
 impl EditCheckpoint {
@@ -121,6 +126,7 @@ impl EditCheckpoint {
                 );
             }
             Self::BodyElement(undo) => undo.finish(ctx),
+            Self::ListedParagraphs(undo) => undo.finish(ctx),
         }
         self
     }
@@ -131,6 +137,10 @@ impl EditCheckpoint {
             Self::Snapshot(snapshot) => ctx.document.restore_snapshot(*snapshot),
             Self::Paragraphs { undo, .. } => undo.abort(ctx),
             Self::BodyElement(undo) => return undo.abort(ctx),
+            Self::ListedParagraphs(mut undo) => {
+                undo.finish(ctx);
+                return undo.restore(ctx);
+            }
         }
         Ok(())
     }
@@ -144,6 +154,7 @@ impl EditCheckpoint {
             }
             Self::Paragraphs { undo, .. } => undo.undo(ctx),
             Self::BodyElement(undo) => undo.undo(ctx),
+            Self::ListedParagraphs(undo) => undo.restore(ctx),
         }
     }
 }
@@ -182,9 +193,26 @@ impl SnapshotEditCommand {
         Self {
             name,
             scope,
+            paragraphs: None,
             mutate: Box::new(mutate),
             undo: None,
             previous_selection: None,
+        }
+    }
+
+    /// A command whose mutation changes the text of no body paragraph but
+    /// `paragraphs` (ascending) and adds and removes none, so that only they
+    /// are copied for undo.
+    // Called by the browser view, which the headless core does not compile.
+    #[allow(dead_code)]
+    pub(crate) fn in_paragraphs(
+        name: &'static str,
+        paragraphs: Vec<usize>,
+        mutate: impl FnMut(&mut WordDocument) -> Result<(), String> + 'static,
+    ) -> Self {
+        Self {
+            paragraphs: Some(paragraphs),
+            ..Self::new(name, mutate)
         }
     }
 }
@@ -204,7 +232,19 @@ impl Command for SnapshotEditCommand {
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         self.undo = None;
         let previous_selection = *ctx.selection;
-        let checkpoint = EditCheckpoint::begin(ctx, self.scope)?;
+        // The journal can only cover round-trip XML that exists.
+        let listed = (self.paragraphs.as_deref()).filter(|_| ctx.document.raw_document.is_some());
+        let checkpoint = match listed {
+            Some(listed) => {
+                if let Some(&first) = listed.first() {
+                    ctx.document.note_step_paragraph_change(first);
+                }
+                EditCheckpoint::ListedParagraphs(Box::new(ListedParagraphsUndo::begin(
+                    ctx, listed,
+                )?))
+            }
+            None => EditCheckpoint::begin(ctx, self.scope)?,
+        };
         // Keep the undo data only once the mutation succeeded: a failed
         // command must leave neither the document changed nor a history entry
         // behind.
@@ -240,18 +280,9 @@ impl Command for SnapshotEditCommand {
 pub struct RunOnceEditCommand {
     name: &'static str,
     mutate: Option<RunOnceMutation>,
-    /// The body paragraphs the edit changes, if it changes no others; see
-    /// [`Self::changing_only`].
-    paragraphs: Option<Vec<usize>>,
     /// The document before the edit, or after it once it is undone.
-    other: Option<OtherSide>,
+    other: Option<Box<WordDocumentSnapshot>>,
     previous_selection: Option<SelectionRange>,
-}
-
-/// What a [`RunOnceEditCommand`] exchanges with the document.
-enum OtherSide {
-    Document(Box<WordDocumentSnapshot>),
-    Paragraphs(Box<ParagraphsExchange>),
 }
 
 type RunOnceMutation = Box<dyn FnOnce(&mut WordDocument) -> Result<(), String>>;
@@ -264,38 +295,13 @@ impl RunOnceEditCommand {
         Self {
             name,
             mutate: Some(Box::new(mutate)),
-            paragraphs: None,
             other: None,
             previous_selection: None,
         }
     }
 
-    /// Promises that the edit changes the text of no body paragraph but these
-    /// (ascending) and adds and removes none, so that only they are copied
-    /// for undo. `None` promises nothing: the whole document is copied.
-    // Called by the browser view, which the headless core does not compile.
-    #[allow(dead_code)]
-    pub(crate) fn changing_only(mut self, paragraphs: Option<Vec<usize>>) -> Self {
-        self.paragraphs = paragraphs;
-        self
-    }
-
     fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let other = self
-            .other
-            .take()
-            .ok_or_else(|| CommandError::Custom(format!("{} snapshot is missing", self.name)))?;
-        self.other = Some(match other {
-            OtherSide::Document(snapshot) => OtherSide::Document(Box::new(
-                ctx.document
-                    .exchange_snapshot(*snapshot)
-                    .ok_or(CommandError::DocumentUnavailable)?,
-            )),
-            OtherSide::Paragraphs(paragraphs) => {
-                OtherSide::Paragraphs(Box::new(paragraphs.exchange(ctx)?))
-            }
-        });
-        Ok(())
+        super::exchange_snapshot(&mut self.other, ctx)
     }
 }
 
@@ -304,36 +310,26 @@ impl Command for RunOnceEditCommand {
         self.name
     }
 
+    /// Its edit records itself: a caret it hands back past the command is
+    /// then the one in the text with its changes marked.
+    fn records_by_comparison(&self, _document: &WordDocument) -> bool {
+        false
+    }
+
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
         let Some(mutate) = self.mutate.take() else {
             self.previous_selection = *ctx.selection;
             return self.exchange(ctx);
         };
-        // The journal can only cover round-trip XML that exists.
-        let paragraphs = self
-            .paragraphs
-            .take()
-            .filter(|_| ctx.document.raw_document.is_some());
-        if let Some(paragraphs) = paragraphs {
-            let mut before = ParagraphsExchange::begin(ctx, &paragraphs)?;
-            let result = mutate(ctx.document);
-            before.finish(ctx)?;
-            if let Err(error) = result {
-                before.exchange(ctx)?;
-                return Err(CommandError::Custom(error));
-            }
-            self.other = Some(OtherSide::Paragraphs(Box::new(before)));
-        } else {
-            let before = ctx
-                .document
-                .snapshot_including_package()
-                .ok_or(CommandError::DocumentUnavailable)?;
-            if let Err(error) = mutate(ctx.document) {
-                ctx.document.restore_snapshot(before);
-                return Err(CommandError::Custom(error));
-            }
-            self.other = Some(OtherSide::Document(Box::new(before)));
+        let before = ctx
+            .document
+            .snapshot_including_package()
+            .ok_or(CommandError::DocumentUnavailable)?;
+        if let Err(error) = mutate(ctx.document) {
+            ctx.document.restore_snapshot(before);
+            return Err(CommandError::Custom(error));
         }
+        self.other = Some(Box::new(before));
         self.previous_selection = *ctx.selection;
         Ok(())
     }
@@ -352,37 +348,63 @@ impl Command for RunOnceEditCommand {
 /// after the pasted content, as in Word. Without one (or when it does not
 /// address the replacement) the caret goes to the document start, because a
 /// replacement can have fewer paragraphs and shorter runs.
+///
+/// `expected` is the package `replacement` was made from, as
+/// [`WordDocument::export_docx_with_layout`] saves it with `text_box_heights`.
 pub fn package_edit_command(
     expected: Vec<u8>,
+    text_box_heights: Vec<(XmlNodeId, f64)>,
     replacement: WordDocumentSnapshot,
-    caret: Option<TextPosition>,
+    caret: Option<PackageEditCaret>,
 ) -> Box<dyn Command> {
     Box::new(PackageEditCommand {
-        expected,
-        other: Some(Box::new(replacement)),
+        expected: Some(SavedPackage {
+            bytes: expected,
+            text_box_heights,
+        }),
+        other: Some(replacement),
         caret,
         selection: None,
     })
 }
 
+/// Where a [`package_edit_command`] leaves the caret.
+#[derive(Clone, Copy, Debug)]
+pub enum PackageEditCaret {
+    /// An offset of the document replaced, clamped to the replacement.
+    Offset(TextPosition),
+    /// A place in the replacement. Its offset is final once the replacement is
+    /// laid out: the caller reads it again then.
+    Place(TextPlace),
+}
+
+/// A package as saved with these heights of the text boxes laid out.
+struct SavedPackage {
+    bytes: Vec<u8>,
+    text_box_heights: Vec<(XmlNodeId, f64)>,
+}
+
 struct PackageEditCommand {
-    expected: Vec<u8>,
-    /// The replacement, or the document it replaced while the edit is applied.
-    other: Option<Box<WordDocumentSnapshot>>,
-    caret: Option<TextPosition>,
+    /// What the document must be saved as for the first edit. The history
+    /// keeps that for a redo, whatever the pages show by then.
+    expected: Option<SavedPackage>,
+    /// The document on the other side of the edit.
+    other: Option<WordDocumentSnapshot>,
+    caret: Option<PackageEditCaret>,
     selection: Option<SelectionRange>,
 }
 
 impl PackageEditCommand {
     fn exchange(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        if ctx.document.document.is_none() {
-            return Err(CommandError::DocumentUnavailable);
-        }
         let other = self
             .other
             .take()
             .ok_or_else(|| CommandError::Custom("replacement snapshot missing".into()))?;
-        self.other = ctx.document.exchange_snapshot(*other).map(Box::new);
+        self.other = Some(
+            ctx.document
+                .exchange_snapshot(other)
+                .ok_or(CommandError::DocumentUnavailable)?,
+        );
         Ok(())
     }
 }
@@ -392,20 +414,26 @@ impl Command for PackageEditCommand {
         "edit_document_package"
     }
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
-        let bytes = ctx
-            .document
-            .export_docx()
-            .map_err(|e| CommandError::Custom(e.to_string()))?;
-        if bytes != self.expected {
-            return Err(CommandError::Custom(
-                "The document changed while preparing the edit; try again".into(),
-            ));
+        if let Some(expected) = &self.expected {
+            let bytes = ctx
+                .document
+                .export_docx_with_layout(&[], &expected.text_box_heights)
+                .map_err(|e| CommandError::Custom(e.to_string()))?;
+            if bytes != expected.bytes {
+                return Err(CommandError::Custom(
+                    "The document changed while preparing the edit; try again".into(),
+                ));
+            }
         }
         self.exchange(ctx)?;
+        self.expected = None;
         self.selection = *ctx.selection;
         let caret = self
             .caret
-            .and_then(|caret| clamp_caret(ctx.document, caret))
+            .and_then(|caret| match caret {
+                PackageEditCaret::Offset(position) => clamp_caret(ctx.document, position),
+                PackageEditCaret::Place(place) => Some(ctx.document.position_of(place)),
+            })
             .unwrap_or_default();
         *ctx.selection = Some(SelectionRange::collapsed(caret));
         Ok(())
@@ -558,6 +586,52 @@ impl PackageSnapshotCommand {
     }
 }
 
+/// Deletes comments whose text the edit before it took out.
+pub(super) struct DeleteOrphanedCommentsCommand {
+    comments: Vec<String>,
+    undo: Option<ParagraphRangeUndo>,
+}
+
+impl DeleteOrphanedCommentsCommand {
+    pub(super) fn new(comments: Vec<String>) -> Self {
+        Self {
+            comments,
+            undo: None,
+        }
+    }
+}
+
+impl Command for DeleteOrphanedCommentsCommand {
+    fn name(&self) -> &'static str {
+        "delete_orphaned_comments"
+    }
+
+    fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        let doomed: HashSet<String> = self
+            .comments
+            .iter()
+            .flat_map(|id| ctx.document.comment_and_replies(id))
+            .collect();
+        let span = ctx.document.comment_anchor_paragraph_span(&doomed);
+        let mut undo = ParagraphRangeUndo::begin_with_package(ctx, span)?;
+        let comments: Vec<&String> = self.comments.iter().collect();
+        if let Err(error) = delete_orphaned_comments(ctx.document, &comments) {
+            undo.abort(ctx);
+            return Err(CommandError::Custom(error));
+        }
+        undo.finish(ctx);
+        self.undo = Some(undo);
+        Ok(())
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
+        self.undo
+            .take()
+            .ok_or_else(|| CommandError::Custom("missing comment backup for undo".into()))?
+            .undo(ctx)
+    }
+}
+
 /// Deletes the comments an edit unanchored. Deleting one takes its replies
 /// with it, so a reply orphaned together with its parent can be gone by the
 /// time its turn comes.
@@ -567,7 +641,8 @@ pub(crate) fn delete_orphaned_comments(
 ) -> Result<(), String> {
     let mut taken = HashSet::new();
     for &id in orphaned {
-        if taken.contains(id) {
+        // One a file has anchors for and no text is gone with them.
+        if taken.contains(id) || !document.has_comment(id) {
             continue;
         }
         taken.extend(document.comment_and_replies(id));
@@ -579,6 +654,14 @@ pub(crate) fn delete_orphaned_comments(
 impl Command for PackageSnapshotCommand {
     fn name(&self) -> &'static str {
         self.inner.name()
+    }
+
+    fn is_deletion(&self) -> bool {
+        self.inner.is_deletion()
+    }
+
+    fn records_by_comparison(&self, document: &crate::word_document::WordDocument) -> bool {
+        self.inner.records_by_comparison(document)
     }
 
     fn apply(&mut self, ctx: &mut CommandContext<'_>) -> CommandResult<()> {
@@ -749,42 +832,38 @@ mod tests {
         }
     }
 
-    fn body_address(doc: &WordDocument) -> *const crate::document::BodyElement {
-        let body = doc.document.as_ref().unwrap().body.as_ref().unwrap();
-        body.elements.as_ptr()
-    }
-
     #[test]
-    fn package_edits_move_the_document_through_undo_and_redo() {
+    fn package_edits_undo_and_redo_without_keeping_the_document_again() {
         let mut doc = load("contract.docx");
         let replacement = load("header-footer-sections.docx");
         let (before, after) = (state(&doc), state(&replacement));
         assert_ne!(before.0, after.0);
-        let (old_body, new_body) = (body_address(&doc), body_address(&replacement));
         let mut history = CommandExecutor::new();
         let mut selection = Some(SelectionRange::collapsed(TextPosition::new(1, 0)));
         let command = package_edit_command(
             before.0.clone(),
-            replacement.into_replacement_snapshot().unwrap(),
-            Some(TextPosition::new(2, 0)),
+            Vec::new(),
+            replacement.snapshot_to_replace(&doc).unwrap(),
+            Some(PackageEditCaret::Offset(TextPosition::new(2, 0))),
         );
         history
             .execute(command, &mut CommandContext::new(&mut doc, &mut selection))
             .unwrap();
-        for _ in 0..2 {
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            kept.push(doc.kept_bytes());
             assert_eq!(state(&doc), after);
-            assert_eq!(body_address(&doc), new_body, "the replacement was copied");
             assert_eq!(selection.unwrap().focus, TextPosition::new(2, 0));
             assert!(history
                 .undo(&mut CommandContext::new(&mut doc, &mut selection))
                 .unwrap());
             assert_eq!(state(&doc), before);
-            assert_eq!(body_address(&doc), old_body, "the document was copied");
             assert_eq!(selection.unwrap().focus, TextPosition::new(1, 0));
             assert!(history
                 .redo(&mut CommandContext::new(&mut doc, &mut selection))
                 .unwrap());
         }
+        assert_eq!(kept[1], kept[2], "a later undo and redo keep nothing new");
         // Undo past an edit of the replacement still puts the document back,
         // and redo both.
         let texts = |doc: &WordDocument| -> Vec<String> {
@@ -826,7 +905,8 @@ mod tests {
         let mut selection = None;
         let command = package_edit_command(
             b"another document".to_vec(),
-            replacement.into_replacement_snapshot().unwrap(),
+            Vec::new(),
+            replacement.snapshot_to_replace(&doc).unwrap(),
             None,
         );
         assert!(history
@@ -1289,24 +1369,33 @@ mod tests {
                 let mut doc = loaded();
                 let before = state(&doc);
                 let commands = commands.clone();
-                let edit = RunOnceEditCommand::new("word_test", move |document| {
+                let edit = move |document: &mut WordDocument| {
                     apply_headless_commands_with_executor_to_document(
                         document,
                         &mut CommandExecutor::new(),
                         None,
-                        &HeadlessEditRequest { commands },
+                        &HeadlessEditRequest {
+                            commands: commands.clone(),
+                        },
                     )
                     .map_err(|error| error.to_string())?;
                     if fails {
                         return Err("no".into());
                     }
                     Ok(())
-                })
-                .changing_only(changes);
+                };
+                let edit: Box<dyn Command> = match changes {
+                    Some(changes) => Box::new(SnapshotEditCommand::in_paragraphs(
+                        "word_test",
+                        changes,
+                        edit,
+                    )),
+                    None => Box::new(RunOnceEditCommand::new("word_test", edit)),
+                };
                 let mut executor = CommandExecutor::new();
                 let mut selection = None;
                 let mut ctx = CommandContext::new(&mut doc, &mut selection);
-                let result = executor.execute(Box::new(edit), &mut ctx);
+                let result = executor.execute(edit, &mut ctx);
                 assert_eq!(result.is_err(), fails, "{fixture}: {result:?}");
                 let after = state(ctx.document);
                 assert!((after == before) == fails, "{fixture}: edit");
@@ -1315,7 +1404,8 @@ mod tests {
                         assert!(executor.undo(&mut ctx).expect("undo"));
                         assert!(state(ctx.document) == before, "{fixture}: undo");
                         assert!(executor.redo(&mut ctx).expect("redo"));
-                        assert!(state(ctx.document) == after, "{fixture}: redo");
+                        // An edit that runs again makes its nodes anew.
+                        assert!(state(ctx.document).0 == after.0, "{fixture}: redo");
                     }
                 }
                 after

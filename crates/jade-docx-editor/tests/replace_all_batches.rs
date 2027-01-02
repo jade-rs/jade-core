@@ -13,6 +13,7 @@ struct Outcome {
     before: String,
     replaced: String,
     selection: Option<SelectionRange>,
+    undone_selection: Option<SelectionRange>,
     undone: String,
     redone: String,
     steps: usize,
@@ -44,6 +45,7 @@ fn run(bytes: &[u8], commands: &[HeadlessCommand], grouped: bool) -> Outcome {
     let steps = executor.undo_depth();
     let mut ctx = CommandContext::new(&mut document, &mut selection);
     while executor.undo(&mut ctx).unwrap() {}
+    let undone_selection = *ctx.selection;
     let undone = common::document_xml(ctx.document);
     while executor.redo(&mut ctx).unwrap() {}
     let redone = common::document_xml(ctx.document);
@@ -51,6 +53,7 @@ fn run(bytes: &[u8], commands: &[HeadlessCommand], grouped: bool) -> Outcome {
         before,
         replaced,
         selection: after,
+        undone_selection,
         undone,
         redone,
         steps,
@@ -98,6 +101,13 @@ fn assert_same(bytes: &[u8], query: &str, text: &str) -> usize {
     assert!(grouped.replaced == single.replaced, "{label}: replaced");
     assert_eq!(grouped.selection, single.selection, "{label}: caret");
     assert!(grouped.undone == grouped.before, "{label}: undone");
+    // The undo history is limited: of many single steps the first are lost.
+    if single.undone == single.before {
+        assert_eq!(
+            grouped.undone_selection, single.undone_selection,
+            "{label}: selection after undo"
+        );
+    }
     assert!(grouped.redone == grouped.replaced, "{label}: redone");
     let changed = grouped.replaced != grouped.before;
     assert_eq!(grouped.steps, usize::from(changed), "{label}: undo steps");

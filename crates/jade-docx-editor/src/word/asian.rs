@@ -219,7 +219,7 @@ pub trait WordAsian: WordSession {
             .run_span()
             .ok_or_else(|| "select the text for the ruby".to_string())?;
         let paragraph = start.0;
-        let text = self.text_of(paragraph).unwrap_or_default();
+        let text = self.word_document().rendered_paragraph_text(paragraph);
         let end_offset = if end.0 == paragraph {
             end.1
         } else {
@@ -235,9 +235,9 @@ pub trait WordAsian: WordSession {
         let mut size = None;
         let mut font = None;
         if let Some(model) = self.word_document().paragraph(paragraph) {
-            let mut at = 0;
-            for run in &model.runs {
-                let run_end = at + run.text.len();
+            let ranges = self.word_document().rendered_run_ranges(paragraph);
+            for (run, range) in model.runs.iter().zip(ranges) {
+                let (at, run_end) = (range.start, range.end);
                 if let Some(ruby) = run
                     .properties
                     .as_ref()
@@ -269,7 +269,6 @@ pub trait WordAsian: WordSession {
                         }
                     }
                 }
-                at = run_end;
             }
         }
         let align = align

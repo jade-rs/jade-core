@@ -5,696 +5,16 @@
 //! headings; citations marked with `TA` and the table of authorities built
 //! by category (`TOA \h \c \p \e`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use crate::word_document::{FieldBlockLine, WordDocument};
+use crate::word_document::{FieldBlock, FieldBlockLine, WordDocument};
 use jade_selection::TextPosition;
 
 use super::edit_document;
 use super::toc::WordToc;
 use crate::word::{Position, WordSession};
 
-/// A page as an index or a table of authorities writes it: the physical
-/// page (1-based), which orders and merges references, and the label its
-/// PAGE field displays there (its section's restart, number format and
-/// chapter prefix), which is the text written.
-pub type PageAt = (usize, String);
-/// A page reference: the physical page it sorts by, its text, and whether
-/// it is bold and italic.
-type PageRef = (usize, String, bool, bool);
-/// A subentry's reading, page references and cross-references (see).
-type SubEntry = (Option<String>, Vec<PageRef>, Vec<String>);
-
-/// 索引登録's ページ番号の書式 options other than the number itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntryReference {
-    /// 現在のページ.
-    CurrentPage,
-    /// 相互参照: `\t "→ 参照先"`.
-    CrossReference(String),
-    /// ページ範囲: the pages a bookmark spans (`\r`).
-    PageRange(String),
-}
-
-/// The 索引登録 dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MarkEntryDialog {
-    pub main: String,
-    pub main_reading: String,
-    pub sub: String,
-    pub sub_reading: String,
-    pub reference: EntryReference,
-    pub bold: bool,
-    pub italic: bool,
-}
-
-impl MarkEntryDialog {
-    /// Opened on the selected text.
-    pub fn for_text(text: &str) -> Self {
-        Self {
-            main: text.trim().to_string(),
-            main_reading: String::new(),
-            sub: String::new(),
-            sub_reading: String::new(),
-            reference: EntryReference::CurrentPage,
-            bold: false,
-            italic: false,
-        }
-    }
-
-    /// The `XE` instruction.
-    pub fn instruction(&self) -> Result<String, String> {
-        let clean = |text: &str| text.replace(['"', '\\', ':'], "").trim().to_string();
-        let main = clean(&self.main);
-        if main.is_empty() {
-            return Err("登録 (メイン) を入力してください".to_string());
-        }
-        let sub = clean(&self.sub);
-        let entry = if sub.is_empty() {
-            main
-        } else {
-            format!("{main}:{sub}")
-        };
-        let mut instruction = format!("XE \"{entry}\"");
-        let main_reading = clean(&self.main_reading);
-        let sub_reading = clean(&self.sub_reading);
-        if !main_reading.is_empty() || !sub_reading.is_empty() {
-            let reading = if sub.is_empty() || sub_reading.is_empty() {
-                main_reading
-            } else {
-                format!("{main_reading}:{sub_reading}")
-            };
-            instruction.push_str(&format!(" \\y \"{reading}\""));
-        }
-        match &self.reference {
-            EntryReference::CurrentPage => {}
-            EntryReference::CrossReference(target) => {
-                let target = target.replace(['"', '\\'], "");
-                instruction.push_str(&format!(" \\t \"{}\"", target.trim()));
-            }
-            EntryReference::PageRange(bookmark) => {
-                if bookmark.trim().is_empty() {
-                    return Err("ブックマークを選んでください".to_string());
-                }
-                instruction.push_str(&format!(" \\r {}", bookmark.trim()));
-            }
-        }
-        if self.bold {
-            instruction.push_str(" \\b");
-        }
-        if self.italic {
-            instruction.push_str(" \\i");
-        }
-        Ok(instruction)
-    }
-}
-
-/// A marked index entry, read back from its `XE` field.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexEntry {
-    pub main: String,
-    pub sub: Option<String>,
-    pub main_reading: Option<String>,
-    pub sub_reading: Option<String>,
-    pub see: Option<String>,
-    pub range: Option<String>,
-    pub bold: bool,
-    pub italic: bool,
-    /// The paragraph the field is in.
-    pub paragraph: usize,
-}
-
-/// Splits a field instruction into words, quoted ones kept whole.
-fn words(instruction: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    for ch in instruction.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                if !quoted {
-                    words.push(std::mem::take(&mut current));
-                }
-            }
-            ch if ch.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
-            }
-            ch => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
-/// Reads an `XE` instruction.
-pub fn parse_entry(instruction: &str, paragraph: usize) -> Option<IndexEntry> {
-    let words = words(instruction);
-    if !words.first()?.eq_ignore_ascii_case("XE") {
-        return None;
-    }
-    let text = words.get(1)?.clone();
-    let mut parts = text.splitn(2, ':');
-    let main = parts.next()?.trim().to_string();
-    let sub = parts
-        .next()
-        .map(|sub| sub.trim().to_string())
-        .filter(|sub| !sub.is_empty());
-    let mut entry = IndexEntry {
-        main,
-        sub,
-        main_reading: None,
-        sub_reading: None,
-        see: None,
-        range: None,
-        bold: false,
-        italic: false,
-        paragraph,
-    };
-    let mut index = 2;
-    while index < words.len() {
-        match words[index].to_ascii_lowercase().as_str() {
-            "\\y" => {
-                if let Some(reading) = words.get(index + 1) {
-                    let mut parts = reading.splitn(2, ':');
-                    entry.main_reading = parts.next().map(str::to_string).filter(|r| !r.is_empty());
-                    entry.sub_reading = parts.next().map(str::to_string).filter(|r| !r.is_empty());
-                    index += 1;
-                }
-            }
-            "\\t" => {
-                entry.see = words.get(index + 1).cloned();
-                index += 1;
-            }
-            "\\r" => {
-                entry.range = words.get(index + 1).cloned();
-                index += 1;
-            }
-            "\\b" => entry.bold = true,
-            "\\i" => entry.italic = true,
-            _ => {}
-        }
-        index += 1;
-    }
-    Some(entry)
-}
-
-/// 種類.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IndexLayout {
-    /// インデント: a subentry on a line of its own.
-    Indented,
-    /// 追い込み: subentries after the main entry on its line (`\r`).
-    RunIn,
-}
-
-/// 言語 for the order and the headings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IndexLanguage {
-    /// 日本語: reading order, あかさたな headings (`\z "1041"`).
-    Japanese,
-    /// 英語: alphabetical, A–Z headings (`\z "1033"`).
-    English,
-}
-
-/// The 索引 dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexDialog {
-    pub layout: IndexLayout,
-    /// 段数.
-    pub columns: u8,
-    pub language: IndexLanguage,
-    /// ページ番号を右揃えにする.
-    pub right_align: bool,
-    pub leader: &'static str,
-    /// 見出し (`\h`): a heading before each letter's or row's entries.
-    pub headings: bool,
-}
-
-impl Default for IndexDialog {
-    fn default() -> Self {
-        Self {
-            layout: IndexLayout::Indented,
-            columns: 2,
-            language: IndexLanguage::Japanese,
-            right_align: false,
-            leader: "dot",
-            headings: true,
-        }
-    }
-}
-
-impl IndexDialog {
-    /// The `INDEX` instruction.
-    pub fn instruction(&self) -> String {
-        let mut instruction = String::from("INDEX");
-        if self.right_align {
-            instruction.push_str(" \\e \"\t\"");
-        }
-        if self.headings {
-            let heading = match self.language {
-                IndexLanguage::Japanese => "あ",
-                IndexLanguage::English => "A",
-            };
-            instruction.push_str(&format!(" \\h \"{heading}\""));
-        }
-        instruction.push_str(&format!(" \\c \"{}\"", self.columns.max(1)));
-        if self.layout == IndexLayout::RunIn {
-            instruction.push_str(" \\r");
-        }
-        if self.language == IndexLanguage::Japanese {
-            instruction.push_str(" \\y");
-        }
-        instruction.push_str(match self.language {
-            IndexLanguage::Japanese => " \\z \"1041\"",
-            IndexLanguage::English => " \\z \"1033\"",
-        });
-        instruction
-    }
-}
-
-/// Katakana to hiragana and full-width to half-width, so readings sort as
-/// one alphabet.
-fn sort_key(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            'ァ'..='ヶ' => char::from_u32(ch as u32 - 0x60).unwrap_or(ch),
-            '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => {
-                char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)
-            }
-            other => other,
-        })
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// The あかさたな row (or the letter) an entry's reading files under.
-pub fn heading_of(key: &str, language: IndexLanguage) -> String {
-    let Some(first) = key.chars().next() else {
-        return String::new();
-    };
-    if first.is_ascii_alphabetic() {
-        return first.to_ascii_uppercase().to_string();
-    }
-    if language == IndexLanguage::Japanese {
-        const ROWS: [(char, char); 10] = [
-            ('あ', 'お'),
-            ('か', 'ご'),
-            ('さ', 'ぞ'),
-            ('た', 'ど'),
-            ('な', 'の'),
-            ('は', 'ぽ'),
-            ('ま', 'も'),
-            ('ゃ', 'よ'),
-            ('ら', 'ろ'),
-            ('ゎ', 'ん'),
-        ];
-        let first = match first {
-            'ぁ' => 'あ',
-            'ぃ' => 'い',
-            'ぅ' => 'う',
-            'ぇ' => 'え',
-            'ぉ' => 'お',
-            other => other,
-        };
-        for (start, end) in ROWS {
-            if (start..=end).contains(&first) {
-                let label = if start == 'ゃ' {
-                    'や'
-                } else if start == 'ゎ' {
-                    'わ'
-                } else {
-                    start
-                };
-                return label.to_string();
-            }
-        }
-    }
-    if first.is_ascii_digit() || !first.is_alphanumeric() {
-        return "記号".to_string();
-    }
-    first.to_string()
-}
-
-/// Page numbers as an index shows them: in physical page order (not the
-/// labels' order, which a restart or a roman front section breaks), each
-/// physical page once, a range with an en dash.
-fn page_text(pages: &[PageRef]) -> String {
-    let mut sorted: Vec<&PageRef> = pages.iter().collect();
-    sorted.sort_by_key(|page| page.0);
-    let mut seen: Vec<&PageRef> = Vec::new();
-    for page in sorted {
-        // Two pages showing the same label across a restart are two
-        // references, as the table of authorities and F9 count them; a
-        // range and a single page starting on one page are two too.
-        if !seen
-            .iter()
-            .any(|other| other.0 == page.0 && other.1 == page.1)
-        {
-            seen.push(page);
-        }
-    }
-    seen.iter()
-        .map(|(_, text, _, _)| text.clone())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The index's lines for `entries`, with `page_of` giving a paragraph's
-/// page and `range_of` a bookmark's first and last pages.
-pub fn index_lines(
-    entries: &[IndexEntry],
-    dialog: &IndexDialog,
-    page_of: &dyn Fn(usize) -> Option<PageAt>,
-    range_of: &dyn Fn(&str) -> Option<(PageAt, PageAt)>,
-) -> Vec<FieldBlockLine> {
-    // main → (reading, main pages, sub → (reading, pages), see)
-    #[derive(Default)]
-    struct Main {
-        reading: Option<String>,
-        pages: Vec<PageRef>,
-        see: Vec<String>,
-        subs: BTreeMap<String, SubEntry>,
-    }
-    let mut mains: BTreeMap<String, Main> = BTreeMap::new();
-    for entry in entries {
-        let page = match &entry.range {
-            // A range on one physical page collapses to it. One that
-            // crosses a numbering restart ("ii–1") is written as is: what
-            // Word writes there is unverified.
-            Some(bookmark) => range_of(bookmark).map(|((first, from), (last, to))| {
-                if first == last {
-                    (first, from)
-                } else {
-                    (first, format!("{from}–{to}"))
-                }
-            }),
-            None => page_of(entry.paragraph),
-        };
-        let main = mains.entry(entry.main.clone()).or_default();
-        if main.reading.is_none() {
-            main.reading = entry.main_reading.clone();
-        }
-        let (pages, see) = match &entry.sub {
-            Some(sub) => {
-                let slot = main.subs.entry(sub.clone()).or_default();
-                if slot.0.is_none() {
-                    slot.0 = entry.sub_reading.clone();
-                }
-                (&mut slot.1, &mut slot.2)
-            }
-            None => (&mut main.pages, &mut main.see),
-        };
-        match &entry.see {
-            Some(target) => {
-                if !see.contains(target) {
-                    see.push(target.clone());
-                }
-            }
-            None => {
-                if let Some((physical, text)) = page {
-                    pages.push((physical, text, entry.bold, entry.italic));
-                }
-            }
-        }
-    }
-    let order_key = |text: &str, reading: &Option<String>| match dialog.language {
-        IndexLanguage::Japanese => sort_key(reading.as_deref().unwrap_or(text)),
-        IndexLanguage::English => text.to_lowercase(),
-    };
-    let mut sorted: Vec<(String, String, Main)> = mains
-        .into_iter()
-        .map(|(text, main)| (order_key(&text, &main.reading), text, main))
-        .collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let separator = if dialog.right_align {
-        None
-    } else {
-        Some(", ".to_string())
-    };
-    let numbers = |pages: &[PageRef], see: &[String]| -> Option<String> {
-        let mut text = page_text(pages);
-        for target in see {
-            if !text.is_empty() {
-                text.push_str("; ");
-            }
-            text.push_str(target);
-        }
-        (!text.is_empty()).then_some(text)
-    };
-    let line = |text: String, page: Option<String>, level: u8| FieldBlockLine {
-        text,
-        separator: if page
-            .as_deref()
-            .is_some_and(|page| page.starts_with('→') || page.contains("参照"))
-        {
-            Some(" ".to_string())
-        } else {
-            separator.clone()
-        },
-        page,
-        leader: Some(dialog.leader.to_string()),
-        indent: 10.5 * f32::from(level.saturating_sub(1) + 1),
-        hanging: 10.5,
-        style: Some(format!("Index{level}")),
-        ..FieldBlockLine::default()
-    };
-    let mut lines = Vec::new();
-    let mut last_heading = None;
-    for (key, text, main) in sorted {
-        if dialog.headings {
-            let heading = heading_of(&key, dialog.language);
-            if last_heading.as_ref() != Some(&heading) {
-                lines.push(FieldBlockLine {
-                    text: heading.clone(),
-                    bold: true,
-                    space_before: if lines.is_empty() { 0.0 } else { 6.0 },
-                    style: Some("IndexHeading".to_string()),
-                    ..FieldBlockLine::default()
-                });
-                last_heading = Some(heading);
-            }
-        }
-        let mut subs: Vec<(String, String, SubEntry)> = main
-            .subs
-            .into_iter()
-            .map(|(sub, value)| (order_key(&sub, &value.0), sub, value))
-            .collect();
-        subs.sort_by(|a, b| a.0.cmp(&b.0));
-        match dialog.layout {
-            IndexLayout::Indented => {
-                lines.push(line(text, numbers(&main.pages, &main.see), 1));
-                for (_, sub, (_, pages, see)) in subs {
-                    lines.push(line(sub, numbers(&pages, &see), 2));
-                }
-            }
-            IndexLayout::RunIn => {
-                let mut run_in = text;
-                if let Some(numbers) = numbers(&main.pages, &main.see) {
-                    run_in.push_str(", ");
-                    run_in.push_str(&numbers);
-                }
-                for (index, (_, sub, (_, pages, see))) in subs.into_iter().enumerate() {
-                    run_in.push_str(if index == 0 { ": " } else { "; " });
-                    run_in.push_str(&sub);
-                    if let Some(numbers) = numbers(&pages, &see) {
-                        run_in.push_str(", ");
-                        run_in.push_str(&numbers);
-                    }
-                }
-                lines.push(line(run_in, None, 1));
-            }
-        }
-    }
-    lines
-}
-
-/// 引用文献の分類 Word for Mac lists, by `\c` number.
-pub const TOA_CATEGORIES: [&str; 7] = [
-    "判例",
-    "法令",
-    "その他の資料",
-    "規則",
-    "論文",
-    "規約",
-    "憲法規定",
-];
-
-/// The 引用文の登録 dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MarkCitationDialog {
-    /// 長い引用文.
-    pub long: String,
-    /// 短い引用文.
-    pub short: String,
-    /// 1-based category.
-    pub category: u8,
-}
-
-impl MarkCitationDialog {
-    pub fn instruction(&self) -> Result<String, String> {
-        let clean = |text: &str| text.replace(['"', '\\'], "").trim().to_string();
-        let long = clean(&self.long);
-        if long.is_empty() {
-            return Err("引用文を入力してください".to_string());
-        }
-        let short = clean(&self.short);
-        let short = if short.is_empty() {
-            long.clone()
-        } else {
-            short
-        };
-        Ok(format!(
-            "TA \\l \"{long}\" \\s \"{short}\" \\c {}",
-            self.category.clamp(1, 16)
-        ))
-    }
-}
-
-/// A citation marked for the table of authorities.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthorityEntry {
-    pub long: Option<String>,
-    pub short: Option<String>,
-    pub category: u8,
-    pub paragraph: usize,
-}
-
-pub fn parse_authority(instruction: &str, paragraph: usize) -> Option<AuthorityEntry> {
-    let words = words(instruction);
-    if !words.first()?.eq_ignore_ascii_case("TA") {
-        return None;
-    }
-    let mut entry = AuthorityEntry {
-        long: None,
-        short: None,
-        category: 1,
-        paragraph,
-    };
-    let mut index = 1;
-    while index < words.len() {
-        match words[index].to_ascii_lowercase().as_str() {
-            "\\l" => {
-                entry.long = words.get(index + 1).cloned();
-                index += 1;
-            }
-            "\\s" => {
-                entry.short = words.get(index + 1).cloned();
-                index += 1;
-            }
-            "\\c" => {
-                entry.category = words
-                    .get(index + 1)
-                    .and_then(|c| c.parse().ok())
-                    .unwrap_or(1);
-                index += 1;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    Some(entry)
-}
-
-/// The 引用文献一覧 dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthoritiesDialog {
-    /// The category, or every one (`None`).
-    pub category: Option<u8>,
-    /// "前掲" (passim) for a citation on five pages or more (`\p`).
-    pub passim: bool,
-    pub leader: &'static str,
-}
-
-impl Default for AuthoritiesDialog {
-    fn default() -> Self {
-        Self {
-            category: None,
-            passim: true,
-            leader: "dot",
-        }
-    }
-}
-
-/// The table of authorities' blocks: one per category, each its heading
-/// (`\h`) and its citations, long form, with their pages' labels in
-/// physical page order.
-pub fn authorities_lines(
-    entries: &[AuthorityEntry],
-    category: u8,
-    dialog: &AuthoritiesDialog,
-    page_of: &dyn Fn(usize) -> Option<PageAt>,
-) -> Vec<FieldBlockLine> {
-    // A short-form citation (`TA \s`) counts for the long one it shortens.
-    let mut long_of_short: BTreeMap<String, String> = BTreeMap::new();
-    for entry in entries {
-        if let (Some(long), Some(short)) = (&entry.long, &entry.short) {
-            long_of_short.insert(short.clone(), long.clone());
-        }
-    }
-    let mut citations: BTreeMap<String, Vec<PageAt>> = BTreeMap::new();
-    for entry in entries {
-        let long = entry.long.clone().or_else(|| {
-            entry
-                .short
-                .as_ref()
-                .and_then(|short| long_of_short.get(short).cloned())
-        });
-        let Some(long) = long else {
-            continue;
-        };
-        let category_of = entries
-            .iter()
-            .find(|other| other.long.as_ref() == Some(&long))
-            .map_or(entry.category, |other| other.category);
-        if category_of != category {
-            continue;
-        }
-        let pages = citations.entry(long).or_default();
-        if let Some(page) = page_of(entry.paragraph) {
-            if !pages.iter().any(|(physical, _)| *physical == page.0) {
-                pages.push(page);
-            }
-        }
-    }
-    let mut lines = vec![FieldBlockLine {
-        text: TOA_CATEGORIES
-            .get(category as usize - 1)
-            .copied()
-            .unwrap_or("その他")
-            .to_string(),
-        bold: true,
-        style: Some("TOAHeading".to_string()),
-        ..FieldBlockLine::default()
-    }];
-    for (long, mut pages) in citations {
-        pages.sort_unstable_by_key(|(physical, _)| *physical);
-        let page = if dialog.passim && pages.len() >= 5 {
-            "前掲".to_string()
-        } else {
-            pages
-                .into_iter()
-                .map(|(_, label)| label)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        lines.push(FieldBlockLine {
-            text: long,
-            page: Some(page),
-            leader: Some(dialog.leader.to_string()),
-            style: Some("TableofAuthorities".to_string()),
-            hanging: 10.5,
-            indent: 10.5,
-            ..FieldBlockLine::default()
-        });
-    }
-    lines
-}
+pub use crate::index_lines::*;
 
 /// Each laid-out paragraph's page label ([`WordToc::paragraph_page_labels`]),
 /// or `None` in a session without labels.
@@ -719,22 +39,6 @@ fn page_at<S: WordSession + ?Sized>(
         None => page.to_string(),
     };
     Some((page, label))
-}
-
-fn field_entries(document: &WordDocument) -> Vec<IndexEntry> {
-    document
-        .inline_fields("XE")
-        .into_iter()
-        .filter_map(|field| parse_entry(&field.instruction, field.paragraph))
-        .collect()
-}
-
-fn authority_entries(document: &WordDocument) -> Vec<AuthorityEntry> {
-    document
-        .inline_fields("TA")
-        .into_iter()
-        .filter_map(|field| parse_authority(&field.instruction, field.paragraph))
-        .collect()
 }
 
 /// Indexes and tables of authorities over every session.
@@ -869,15 +173,16 @@ pub trait WordIndex: WordSession {
             // made first: the field's paragraphs are written as they are,
             // and a break inserted beside them later would write them again
             // from the model, which has no field in it.
-            let section_end = if columns > 1 {
-                Some(open_section(document, after)?)
+            let (after, section_end) = if columns > 1 {
+                let after = document.paragraph_for_sections_after(after)?;
+                (after, Some(open_section(document, after)?))
             } else {
-                None
+                (after, None)
             };
             let caret = document.insert_field_block(after, &instruction, &lines)?;
             *selection = Some(caret);
-            if section_end.is_some() {
-                set_columns(document, after + 1, columns)?;
+            if let Some(index) = section_end {
+                set_columns(document, index, columns)?;
             }
             Ok(())
         })
@@ -896,17 +201,7 @@ pub trait WordIndex: WordSession {
         if blocks.is_empty() {
             return Err("更新する索引がありません".to_string());
         }
-        self.complete_layout_for_pages()?;
-        let entries = self.index_entries();
-        let labels = page_labels(self);
-        let rebuilt: Vec<_> = blocks
-            .iter()
-            .map(|block| {
-                let dialog = dialog_from_instruction(&block.instruction);
-                let lines = self.index_lines_with(&dialog, &entries, labels.as_ref());
-                (block.clone(), lines)
-            })
-            .collect();
+        let rebuilt = self.rebuilt_blocks(blocks)?;
         let count = rebuilt.len();
         edit_document(self, "update_index", true, move |document, _| {
             for (block, lines) in rebuilt.iter().rev() {
@@ -915,6 +210,27 @@ pub trait WordIndex: WordSession {
             Ok(())
         })?;
         Ok(count)
+    }
+
+    /// Each block with its lines at the current layout; one whose
+    /// instruction the generator does not know, or with nothing marked for
+    /// it, is left out.
+    fn rebuilt_blocks(
+        &mut self,
+        blocks: Vec<FieldBlock>,
+    ) -> Result<Vec<(FieldBlock, Vec<FieldBlockLine>)>, String> {
+        self.complete_layout_for_pages()?;
+        let labels = page_labels(self);
+        let document = self.word_document();
+        let japanese = document.uses_japanese_styles();
+        let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
+        Ok(blocks
+            .into_iter()
+            .filter_map(|block| {
+                let lines = generated_lines(document, &block.instruction, japanese, &page_of)?;
+                Some((block, lines))
+            })
+            .collect())
     }
 
     /// 引用文の登録: a `TA` field at the end of the selection.
@@ -986,7 +302,6 @@ pub trait WordIndex: WordSession {
     /// 引用文献一覧の更新: each table built again under its instruction,
     /// the layout completed first as [`Self::update_indexes`].
     fn update_tables_of_authorities(&mut self) -> Result<usize, String> {
-        let entries = authority_entries(self.word_document());
         let blocks: Vec<_> = self
             .word_document()
             .field_blocks()
@@ -996,28 +311,7 @@ pub trait WordIndex: WordSession {
         if blocks.is_empty() {
             return Err("更新する引用文献一覧がありません".to_string());
         }
-        self.complete_layout_for_pages()?;
-        let labels = page_labels(self);
-        let page_of = |paragraph: usize| page_at(self, labels.as_ref(), paragraph);
-        let rebuilt: Vec<_> = blocks
-            .into_iter()
-            .map(|block| {
-                let words = words(&block.instruction);
-                let category = words
-                    .iter()
-                    .position(|word| word.eq_ignore_ascii_case("\\c"))
-                    .and_then(|index| words.get(index + 1))
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(1);
-                let dialog = AuthoritiesDialog {
-                    category: Some(category),
-                    passim: words.iter().any(|word| word.eq_ignore_ascii_case("\\p")),
-                    leader: "dot",
-                };
-                let lines = authorities_lines(&entries, category, &dialog, &page_of);
-                (block, lines)
-            })
-            .collect();
+        let rebuilt = self.rebuilt_blocks(blocks)?;
         let count = rebuilt.len();
         edit_document(
             self,
@@ -1051,12 +345,19 @@ fn open_section(document: &mut WordDocument, after: usize) -> Result<usize, Stri
         .paragraph(after)
         .map(|paragraph| paragraph.runs.iter().map(|run| run.text.len()).sum())
         .unwrap_or(0);
-    let end = document
-        .model_to_rendered_text_position(TextPosition::new(after, end))
-        .offset;
-    document.insert_section_break_at(after, end, SectionBreakType::Continuous)?;
-    document.insert_section_break_at(after + 1, 0, SectionBreakType::Continuous)?;
-    Ok(after + 1)
+    let caret = document.rendered_paragraph_len(after);
+    let index = document.insert_recorded_section_break_at(
+        after,
+        end,
+        Some(caret),
+        SectionBreakType::Continuous,
+    )?;
+    let last =
+        document.insert_recorded_section_break_at(index, 0, None, SectionBreakType::Continuous)?;
+    document.clear_paragraph_formatting(index);
+    // It ends with the mark that was there before.
+    document.recording_paragraph_formats(|document| document.clear_paragraph_formatting(last));
+    Ok(index)
 }
 
 /// Lays the section holding paragraph `paragraph` out in `columns`
@@ -1089,50 +390,6 @@ fn set_columns(document: &mut WordDocument, paragraph: usize, columns: u8) -> Re
         .map_err(|error| format!("{error:?}"))
 }
 
-/// The dialog an `INDEX` instruction was built from.
-pub fn dialog_from_instruction(instruction: &str) -> IndexDialog {
-    let words = words(instruction);
-    let mut dialog = IndexDialog {
-        layout: IndexLayout::Indented,
-        columns: 1,
-        language: IndexLanguage::English,
-        right_align: false,
-        leader: "dot",
-        headings: false,
-    };
-    let mut index = 1;
-    while index < words.len() {
-        match words[index].to_ascii_lowercase().as_str() {
-            "\\c" => {
-                dialog.columns = words
-                    .get(index + 1)
-                    .and_then(|c| c.parse().ok())
-                    .unwrap_or(1);
-                index += 1;
-            }
-            "\\e" => {
-                dialog.right_align = words.get(index + 1).is_some_and(|e| e.contains('\t'));
-                index += 1;
-            }
-            "\\h" => {
-                dialog.headings = true;
-                index += 1;
-            }
-            "\\r" => dialog.layout = IndexLayout::RunIn,
-            "\\y" => dialog.language = IndexLanguage::Japanese,
-            "\\z" => {
-                if words.get(index + 1).is_some_and(|z| z == "1041") {
-                    dialog.language = IndexLanguage::Japanese;
-                }
-                index += 1;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    dialog
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,6 +404,7 @@ mod tests {
             range: None,
             bold: false,
             italic: false,
+            identifier: None,
             paragraph,
         }
     }

@@ -187,6 +187,10 @@ impl OffscreenDocumentView {
             "textWrapping" => PageBreak::TextWrapping,
             other => return Err(JsValue::from_str(&format!("unknown break {other}"))),
         };
+        // A header or footer has no pages or columns to break.
+        if kind != PageBreak::TextWrapping && self.edits_header_footer() {
+            return Ok(JsValue::NULL);
+        }
         if let Some(payload) = self.insert_break_at_visible_page(kind)? {
             return Ok(payload);
         }
