@@ -108,6 +108,32 @@ const BLOCKS: &[&str] = &[
     "summary",
 ];
 
+/// How deep elements nest before the next one is put beside the last instead
+/// of inside it, as browsers do: the tree is walked recursively.
+const MAX_DEPTH: usize = 256;
+
+/// Where `</name` starts in `source`, in any case, or its end.
+fn raw_text_end(source: &str, name: &str) -> usize {
+    source
+        .match_indices("</")
+        .map(|(at, _)| at)
+        .find(|at| {
+            source.as_bytes()[at + 2..]
+                .get(..name.len())
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(name.as_bytes()))
+        })
+        .unwrap_or(source.len())
+}
+
+/// Whether `inside`, a tag's attributes up to a final slash, ends in an
+/// unquoted value the slash belongs to (`href=https://example.com/`).
+fn ends_in_unquoted_value(inside: &str) -> bool {
+    inside
+        .rsplit(|ch: char| ch.is_ascii_whitespace() || ch == '"' || ch == '\'')
+        .next()
+        .is_some_and(|last| last.contains('='))
+}
+
 fn parse_html(source: &str) -> HtmlElement {
     let mut stack: Vec<HtmlElement> = vec![HtmlElement {
         tag: "#root".into(),
@@ -192,27 +218,30 @@ fn parse_html(source: &str) -> HtmlElement {
             }
             continue;
         }
-        let self_closing = inside.trim_end().ends_with('/');
-        let attributes = parse_attributes(inside.trim_end().trim_end_matches('/'));
+        let void = VOID.contains(&name.as_str());
+        let inside = inside.trim_end();
+        let self_closing = inside
+            .strip_suffix('/')
+            .is_some_and(|inside| void || !ends_in_unquoted_value(inside));
+        let attributes = parse_attributes(if self_closing {
+            inside.trim_end_matches('/')
+        } else {
+            inside
+        });
         auto_close(&mut stack, &name);
         let element = HtmlElement {
             tag: name.clone(),
             attributes,
             children: Vec::new(),
         };
-        if VOID.contains(&name.as_str()) || self_closing {
+        if void || self_closing {
             if let Some(top) = stack.last_mut() {
                 top.children.push(HtmlNode::Element(element));
             }
             continue;
         }
         if RAW.contains(&name.as_str()) {
-            let close = format!("</{name}");
-            let lower = source[at..].to_ascii_lowercase();
-            let end = lower
-                .find(&close)
-                .map(|offset| at + offset)
-                .unwrap_or(bytes.len());
+            let end = at + raw_text_end(&source[at..], &name);
             let mut element = element;
             element
                 .children
@@ -225,6 +254,9 @@ fn parse_html(source: &str) -> HtmlElement {
                 .map(|offset| end + offset + 1)
                 .unwrap_or(bytes.len());
             continue;
+        }
+        while stack.len() >= MAX_DEPTH {
+            close_top(&mut stack);
         }
         stack.push(element);
     }
@@ -495,7 +527,9 @@ fn decode_html(bytes: &[u8]) -> String {
             .chars()
             .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
             .collect();
+        // A page whose declaration reads as ASCII is not in UTF-16.
         TextEncoding::from_label(&label)
+            .filter(|encoding| !matches!(encoding, TextEncoding::Utf16Le | TextEncoding::Utf16Be))
     });
     declared
         .unwrap_or_else(|| detect_encoding(bytes))

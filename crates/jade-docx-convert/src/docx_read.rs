@@ -85,6 +85,12 @@ pub fn read_docx(bytes: &[u8]) -> Result<FlowDocument, String> {
     Ok(document)
 }
 
+/// Whether a colour attribute is `RRGGBB`, and not `auto` or something the
+/// writers could not take apart.
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// A section that names no header (or footer) of its own has the one
 /// before it, as Word links a new section's to the previous.
 fn inherit_stories(sections: &[FlowSection], properties: &Element, section: &mut FlowSection) {
@@ -219,7 +225,7 @@ impl ParagraphProperties {
             .child("shd")
             .and_then(|shading| shading.attr("w:fill"))
         {
-            if fill != "auto" && fill.len() == 6 {
+            if is_hex_color(fill) {
                 out.shading = Some(fill.to_ascii_uppercase());
             }
         }
@@ -302,7 +308,7 @@ impl RunProperties {
             out.east_asian_font = face("w:eastAsiaTheme", "w:eastAsia");
         }
         if let Some(color) = properties.child_val("color") {
-            if color != "auto" && color.len() == 6 {
+            if is_hex_color(color) {
                 out.color = Some(color.to_ascii_uppercase());
             }
         }
@@ -315,7 +321,7 @@ impl RunProperties {
             .child("shd")
             .and_then(|shading| shading.attr("w:fill"))
         {
-            if fill != "auto" && fill.len() == 6 {
+            if is_hex_color(fill) {
                 out.shading = Some(fill.to_ascii_uppercase());
             }
         }
@@ -1131,7 +1137,7 @@ impl Reader<'_> {
                 let shading = properties
                     .and_then(|properties| properties.child("shd"))
                     .and_then(|shading| shading.attr("w:fill"))
-                    .filter(|fill| *fill != "auto" && fill.len() == 6)
+                    .filter(|fill| is_hex_color(fill))
                     .map(|fill| fill.to_ascii_uppercase());
                 let mut blocks = Vec::new();
                 for child in cell.elements() {
