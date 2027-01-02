@@ -11,6 +11,7 @@ use crate::{
     calc_result::{CalcResult, Range},
     cell::CellValue,
     constants::{self, LAST_COLUMN, LAST_ROW},
+    deep::{put_off, Depth},
     expressions::{
         lexer::LexerMode,
         parser::{
@@ -270,6 +271,8 @@ pub struct Model<'a> {
     /// Whether this pass met a cell still being calculated: a circular
     /// reference, which iterative calculation goes round again.
     pub(crate) circular: bool,
+    /// How deep the evaluation is.
+    pub(crate) depth: Depth,
 }
 
 // FIXME: Maybe this should be the same as CellReference
@@ -891,7 +894,9 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        self.depth.nested += 1;
         let result = self.evaluate_node_in_context_inner(node, cell);
+        self.depth.nested -= 1;
         self.trace_range_result(cell, &result);
         result
     }
@@ -1938,7 +1943,7 @@ impl<'a> Model<'a> {
         }
         result
     }
-    fn evaluate_cell_inner(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
+    pub(crate) fn evaluate_cell_inner(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
         let original_cell = match self.fetch_cell(cell_reference) {
             Some(c) => c.clone(),
             None => return CalcResult::EmptyCell,
@@ -2044,6 +2049,9 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
+                if self.puts_off(cell_reference) {
+                    return put_off(cell_reference);
+                }
                 // mark cell as being evaluated
                 self.cells.insert(key, CellState::Evaluating);
                 let (node, _static_result) =
@@ -2105,6 +2113,9 @@ impl<'a> Model<'a> {
                 } else {
                     result
                 };
+                if let Some(value) = self.waits(cell_reference) {
+                    return value;
+                }
                 let result = self.as_displayed(cell_reference, result);
 
                 if let Err(e) = self.set_cells_with_result(cell_reference, &original_cell, &result)
@@ -2280,6 +2291,7 @@ impl<'a> Model<'a> {
             formula_query_array_caller: None,
             calculation: Default::default(),
             circular: false,
+            depth: Default::default(),
             read_trace: None,
             pivot_regions: Vec::new(),
             workbook,
@@ -3795,6 +3807,7 @@ impl<'a> Model<'a> {
     /// Phase 2 evaluates every remaining cell in natural order.  Because all spill areas have
     /// already been written, regular cells always read the correct spill values.
     pub fn evaluate(&mut self) {
+        self.depth = Depth::default();
         self.collect_spill_cells();
 
         let n = self.spill_cells.len();
@@ -3819,8 +3832,10 @@ impl<'a> Model<'a> {
                 let spill_cell = self.spill_cells[i];
                 self.evaluate_cell(spill_cell);
 
-                // Find every cell position written by this spill (anchor + spill cells).
-                let spill_area = self.get_spill_area(spill_cell);
+                // Find every cell position this spill wrote beside the anchor. The anchor
+                // itself was evaluated when it was first read, whoever read it.
+                let mut spill_area = self.get_spill_area(spill_cell);
+                spill_area.retain(|cell| *cell != spill_cell);
 
                 // If any of those positions is a dependency of a spill cell that was
                 // evaluated earlier (index j < i), the current cell must come first.

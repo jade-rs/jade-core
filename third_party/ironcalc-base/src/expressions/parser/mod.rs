@@ -273,6 +273,8 @@ pub enum Node {
 
 #[derive(Clone)]
 pub struct Parser<'a> {
+    /// Expressions being parsed, each inside the one before.
+    nesting: usize,
     lexer: lexer::Lexer<'a>,
     worksheets: Vec<String>,
     defined_names: Vec<DefinedNameS>,
@@ -289,6 +291,37 @@ pub struct Parser<'a> {
     /// function/name completion even when the surrounding parse succeeds (`SU`,
     /// `A1+F`) or fails for an unrelated reason (`IF(VLOOK`). See that method.
     trailing_name: Option<(String, usize)>,
+}
+
+/// How deep expressions may nest. Excel stops at 64 levels; what is parsed here
+/// is walked recursively, so a formula nested without end must not get through.
+const MAX_NESTING: usize = 128;
+
+/// The most operators a formula may have: as many as fit in the 8,192
+/// characters Excel allows with something to operate on. Each makes the parsed
+/// formula one deeper.
+const MAX_OPERATORS: usize = 4096;
+
+fn has_too_many_operators(formula: &str) -> bool {
+    if formula.len() <= MAX_OPERATORS {
+        return false;
+    }
+    let mut brackets = 0usize;
+    let mut operators = 0;
+    for char in formula.bytes() {
+        match char {
+            // The signs in `R[-1]C[-1]` are no operators.
+            b'[' => brackets += 1,
+            b']' => brackets = brackets.saturating_sub(1),
+            b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b'=' | b'<' | b'>' | b'%'
+                if brackets == 0 =>
+            {
+                operators += 1
+            }
+            _ => {}
+        }
+    }
+    operators > MAX_OPERATORS
 }
 
 pub fn new_parser_english<'a>(
@@ -316,6 +349,7 @@ impl<'a> Parser<'a> {
             row: 1,
         };
         Parser {
+            nesting: 0,
             lexer,
             worksheets,
             defined_names,
@@ -362,6 +396,15 @@ impl<'a> Parser<'a> {
         // At the top level a formula may start with an expression or a range.
         self.expecting_here = vec![ExpectedTokens::Range, ExpectedTokens::Other];
         self.trailing_name = None;
+        self.nesting = 0;
+        if has_too_many_operators(formula) {
+            return Node::ParseErrorKind {
+                formula: formula.to_string(),
+                position: 0,
+                message: "Too many operators".to_string(),
+                expecting: vec![ExpectedTokens::Other],
+            };
+        }
         self.parse_expr()
     }
 
@@ -466,6 +509,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Node {
+        if self.nesting >= MAX_NESTING {
+            return Node::ParseErrorKind {
+                formula: self.lexer.get_formula(),
+                position: self.lexer.get_position() as usize,
+                message: "Too many levels of nesting".to_string(),
+                expecting: vec![ExpectedTokens::Other],
+            };
+        }
+        self.nesting += 1;
+        let node = self.parse_comparison();
+        self.nesting -= 1;
+        node
+    }
+
+    fn parse_comparison(&mut self) -> Node {
         let mut t = self.parse_concat();
         if let Node::ParseErrorKind { .. } = t {
             return t;

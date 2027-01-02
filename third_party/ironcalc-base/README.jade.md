@@ -207,3 +207,16 @@ with `respell_formula()` and `share_formula()`. It refuses models with array
 formulas or conditional formats. A host that moves a kept model has to give the
 source texts of the formulas again. Tests are in
 `crates/jade-xlsx-headless-editor/tests/evaluating_moved_cells.rs`.
+
+Evaluation does not nest without bound (`deep.rs`). Upstream evaluates a cell
+inside the formula that reads it, which exhausts the stack on a column of a few
+thousand rows each reading the row below. Past a fixed depth the formulas
+waiting for a cell are kept in a list and evaluated again once it has its value,
+in the same order, so that values and circular references come out as before.
+The parser refuses expressions nested more than 128 deep; Excel stops at 64.
+It also refuses more than 4,096 operators, more than fit in a formula of the
+length Excel takes. Close to that many in a row (`1+1+…`) are still walked
+recursively and need a stack of several megabytes.
+The lexer keeps the last token peeked at, which the parser used to read again
+for every precedence level. A dynamic array is no longer evaluated before every
+other one that reads only its anchor, which took a restart for each.
