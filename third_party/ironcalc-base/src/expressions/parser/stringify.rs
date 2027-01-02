@@ -177,16 +177,20 @@ fn prefix_bound_variables(node: &mut Node, bound: &mut Vec<String>) {
                 prefix_bound_variables(area, bound);
             }
         }
-        Node::OpRangeKind { left, right }
-        | Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right }
-        | Node::CompareKind { left, right, .. } => {
+        Node::OpRangeKind { left, right } => {
             prefix_bound_variables(left, bound);
             prefix_bound_variables(right, bound);
         }
-        Node::UnaryKind { right, .. } => prefix_bound_variables(right, bound),
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            for operand in node.operands_mut() {
+                prefix_bound_variables(operand, bound);
+            }
+        }
         Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => {
             prefix_bound_variables(child, bound)
         }
@@ -514,6 +518,41 @@ fn stringify(
     locale: &Locale,
     language: &Language,
 ) -> String {
+    node.fold_chain(|node, operand| {
+        stringify_with_operand(
+            node,
+            operand,
+            context,
+            displace_data,
+            export_to_excel,
+            locale,
+            language,
+        )
+    })
+}
+
+/// `operand` is what the first operand of `node` is written as, if known.
+fn stringify_with_operand(
+    node: &Node,
+    operand: Option<String>,
+    context: Option<&CellReferenceRC>,
+    displace_data: &DisplaceData,
+    export_to_excel: bool,
+    locale: &Locale,
+    language: &Language,
+) -> String {
+    let first = |node: &Node| {
+        operand.unwrap_or_else(|| {
+            stringify(
+                node,
+                context,
+                displace_data,
+                export_to_excel,
+                locale,
+                language,
+            )
+        })
+    };
     use self::Node::*;
     match node {
         BooleanKind(value) => {
@@ -714,14 +753,7 @@ fn stringify(
         ),
         OpRangeKind { left, right } => format!(
             "{}:{}",
-            stringify(
-                left,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            ),
+            first(left),
             stringify(
                 right,
                 context,
@@ -733,14 +765,7 @@ fn stringify(
         ),
         OpConcatenateKind { left, right } => format!(
             "{}&{}",
-            stringify(
-                left,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            ),
+            first(left),
             stringify(
                 right,
                 context,
@@ -752,14 +777,7 @@ fn stringify(
         ),
         CompareKind { kind, left, right } => format!(
             "{}{}{}",
-            stringify(
-                left,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            ),
+            first(left),
             kind,
             stringify(
                 right,
@@ -778,26 +796,9 @@ fn stringify(
         } => {
             // CompareKind has lower precedence than +/-, so wrap it to preserve semantics
             let left_str = if matches!(**left, CompareKind { .. }) {
-                format!(
-                    "({})",
-                    stringify(
-                        left,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
+                format!("({})", first(left))
             } else {
-                stringify(
-                    left,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                )
+                first(left)
             };
             // if kind is minus then we need parentheses in the right side if they are OpSumKind or CompareKind
             let right_str = if (matches!(kind, OpSum::Minus) && matches!(**right, OpSumKind { .. }))
@@ -833,25 +834,8 @@ fn stringify(
         }
         OpProductKind { kind, left, right } => {
             let x = match **left {
-                OpSumKind { .. } | CompareKind { .. } => format!(
-                    "({})",
-                    stringify(
-                        left,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                ),
-                _ => stringify(
-                    left,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                ),
+                OpSumKind { .. } | CompareKind { .. } => format!("({})", first(left)),
+                _ => first(left),
             };
             let y = match **right {
                 OpSumKind { .. } | CompareKind { .. } | OpProductKind { .. } => format!(
@@ -890,14 +874,7 @@ fn stringify(
                 | NamedVariableKind { .. }
                 | WrongRangeKind { .. }
                 | ReferenceUnion(_)
-                | Range3DKind { .. } => stringify(
-                    left,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                ),
+                | Range3DKind { .. } => first(left),
                 OpRangeKind { .. }
                 | OpConcatenateKind { .. }
                 | OpProductKind { .. }
@@ -913,17 +890,7 @@ fn stringify(
                 | CompareKind { .. }
                 | ImplicitIntersection { .. }
                 | SpillRangeOperator { .. }
-                | EmptyArgKind => format!(
-                    "({})",
-                    stringify(
-                        left,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                ),
+                | EmptyArgKind => format!("({})", first(left)),
             };
             let y = match **right {
                 BooleanKind(_)
@@ -1066,43 +1033,13 @@ fn stringify(
                     OpPowerKind { .. } | OpSumKind { .. } | UnaryKind { .. } => true,
                 };
                 if needs_parentheses {
-                    format!(
-                        "{kind}({})",
-                        stringify(
-                            right,
-                            context,
-                            displace_data,
-                            export_to_excel,
-                            locale,
-                            language
-                        )
-                    )
+                    format!("{kind}({})", first(right))
                 } else {
-                    format!(
-                        "{kind}{}",
-                        stringify(
-                            right,
-                            context,
-                            displace_data,
-                            export_to_excel,
-                            locale,
-                            language
-                        )
-                    )
+                    format!("{kind}{}", first(right))
                 }
             }
             OpUnary::Percentage => {
-                format!(
-                    "{}%",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
+                format!("{}%", first(right))
             }
         },
         ErrorKind(kind) => format!("{kind}"),
@@ -1271,15 +1208,22 @@ pub(crate) fn delete_sheet_in_3d_ranges(
             }
             false
         }
-        Node::OpRangeKind { left, right }
-        | Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right }
-        | Node::CompareKind { left, right, .. } => {
+        Node::OpRangeKind { left, right } => {
             // Both operands must be visited even when the first one changed.
             let left_changed = delete_sheet_in_3d_ranges(left, deleted, sheet_names);
             delete_sheet_in_3d_ranges(right, deleted, sheet_names) || left_changed
+        }
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            let mut changed = false;
+            for operand in node.operands_mut() {
+                changed |= delete_sheet_in_3d_ranges(operand, deleted, sheet_names);
+            }
+            changed
         }
         Node::ReferenceUnion(args)
         | Node::FunctionKind { args, .. }
@@ -1290,8 +1234,7 @@ pub(crate) fn delete_sheet_in_3d_ranges(
             }
             changed
         }
-        Node::UnaryKind { right, .. }
-        | Node::ImplicitIntersection { child: right, .. }
+        Node::ImplicitIntersection { child: right, .. }
         | Node::SpillRangeOperator { child: right }
         | Node::LambdaDefKind { body: right, .. } => {
             delete_sheet_in_3d_ranges(right, deleted, sheet_names)
@@ -1389,31 +1332,6 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
             rename_sheet_in_node(left, sheet_index, new_name);
             rename_sheet_in_node(right, sheet_index, new_name);
         }
-        Node::OpConcatenateKind { left, right } => {
-            rename_sheet_in_node(left, sheet_index, new_name);
-            rename_sheet_in_node(right, sheet_index, new_name);
-        }
-        Node::OpSumKind {
-            kind: _,
-            left,
-            right,
-            ..
-        } => {
-            rename_sheet_in_node(left, sheet_index, new_name);
-            rename_sheet_in_node(right, sheet_index, new_name);
-        }
-        Node::OpProductKind {
-            kind: _,
-            left,
-            right,
-        } => {
-            rename_sheet_in_node(left, sheet_index, new_name);
-            rename_sheet_in_node(right, sheet_index, new_name);
-        }
-        Node::OpPowerKind { left, right } => {
-            rename_sheet_in_node(left, sheet_index, new_name);
-            rename_sheet_in_node(right, sheet_index, new_name);
-        }
         Node::FunctionKind { kind: _, args } => {
             for arg in args {
                 rename_sheet_in_node(arg, sheet_index, new_name);
@@ -1428,16 +1346,15 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
                 rename_sheet_in_node(arg, sheet_index, new_name);
             }
         }
-        Node::CompareKind {
-            kind: _,
-            left,
-            right,
-        } => {
-            rename_sheet_in_node(left, sheet_index, new_name);
-            rename_sheet_in_node(right, sheet_index, new_name);
-        }
-        Node::UnaryKind { kind: _, right } => {
-            rename_sheet_in_node(right, sheet_index, new_name);
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            for operand in node.operands_mut() {
+                rename_sheet_in_node(operand, sheet_index, new_name);
+            }
         }
         Node::ImplicitIntersection {
             automatic: _,
@@ -1503,31 +1420,6 @@ pub(crate) fn rename_defined_name_in_node(
             rename_defined_name_in_node(left, name, scope, new_name);
             rename_defined_name_in_node(right, name, scope, new_name);
         }
-        Node::OpConcatenateKind { left, right } => {
-            rename_defined_name_in_node(left, name, scope, new_name);
-            rename_defined_name_in_node(right, name, scope, new_name);
-        }
-        Node::OpSumKind {
-            kind: _,
-            left,
-            right,
-            ..
-        } => {
-            rename_defined_name_in_node(left, name, scope, new_name);
-            rename_defined_name_in_node(right, name, scope, new_name);
-        }
-        Node::OpProductKind {
-            kind: _,
-            left,
-            right,
-        } => {
-            rename_defined_name_in_node(left, name, scope, new_name);
-            rename_defined_name_in_node(right, name, scope, new_name);
-        }
-        Node::OpPowerKind { left, right } => {
-            rename_defined_name_in_node(left, name, scope, new_name);
-            rename_defined_name_in_node(right, name, scope, new_name);
-        }
         Node::FunctionKind { kind: _, args } => {
             for arg in args {
                 rename_defined_name_in_node(arg, name, scope, new_name);
@@ -1542,16 +1434,15 @@ pub(crate) fn rename_defined_name_in_node(
                 rename_defined_name_in_node(arg, name, scope, new_name);
             }
         }
-        Node::CompareKind {
-            kind: _,
-            left,
-            right,
-        } => {
-            rename_defined_name_in_node(left, name, scope, new_name);
-            rename_defined_name_in_node(right, name, scope, new_name);
-        }
-        Node::UnaryKind { kind: _, right } => {
-            rename_defined_name_in_node(right, name, scope, new_name);
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            for operand in node.operands_mut() {
+                rename_defined_name_in_node(operand, name, scope, new_name);
+            }
         }
         Node::ImplicitIntersection {
             automatic: _,

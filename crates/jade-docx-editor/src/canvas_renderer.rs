@@ -7818,9 +7818,14 @@ impl EditRenderKind {
     }
 }
 
-/// `CanvasRenderer::band_redraw_plan`). Page is 1-indexed; `local_top` /
-/// `local_bottom` are page-local Y coordinates (already padded by
-/// `BAND_PAD_PX`).
+/// The next block either does not exist or starts on a fixed page.
+#[derive(Debug, Clone, Copy)]
+enum BandPageEnd {
+    DocumentEnd,
+    BeforeBreak { block: usize },
+}
+
+/// Paint bounds and the conditions for retaining the rest of the page.
 #[derive(Debug, Clone, Copy)]
 struct BandRedrawPlan {
     /// 1-indexed page number carrying the edited paragraph's band.
@@ -7828,8 +7833,8 @@ struct BandRedrawPlan {
     /// An adjacent table must paint under the clip before the band can commit.
     pending_table: Option<usize>,
     retains_edited_line: bool,
-    /// Resizing the final paragraph cannot displace following body or note ink.
-    permits_terminal_resize: bool,
+    /// Resizing within this page cannot displace later body or note ink.
+    page_end: Option<BandPageEnd>,
     retain_chrome: bool,
     chrome_retained: bool,
     /// Page-local top Y of the band (padded), clamped to `>= 0`.
@@ -9151,6 +9156,24 @@ where
         self.try_prepare_visible_window_page_seek_with_band_retry(options, None)
     }
 
+    /// A spanning entry can be keyed by a page *after* its actual start.
+    /// A whole-page retry must use a true page top with current geometry.
+    fn exact_window_page_start(
+        &self,
+        page: usize,
+        options: &Options,
+    ) -> Option<PageStartSeekSnapshot> {
+        let top = self
+            .page_start_seek_cache_by_page
+            .borrow()
+            .get(&page)
+            .filter(|top| !top.spanning)
+            .cloned()?;
+        (self.edit_leaves_seek_start(&top)
+            && self.window_seek_snapshot_is_valid(&top, page, options))
+        .then_some(top)
+    }
+
     fn try_prepare_visible_window_page_seek_with_band_retry(
         &self,
         options: &Options,
@@ -9264,27 +9287,10 @@ where
             }
         }
 
-        // Prefer an exact snapshot recorded for the top of the first visible page.
-        // Non-spanning page-top snapshots only: a spanning snapshot keyed at this
-        // page resumes mid-page on an EARLIER page (`page_number < start_page`), so
-        // it is never a valid page-top exact hit. Filter it explicitly here — the
-        // same guard the other four page-top read sites use — rather than relying
-        // on `window_seek_snapshot_is_valid` rejecting it via the incidental
-        // `expected_page` (== start_page) vs `snapshot.page_number` mismatch.
-        if let Some(snapshot) = self
-            .page_start_seek_cache_by_page
-            .borrow()
-            .get(&start_page)
-            .filter(|s| !s.spanning)
-            .cloned()
-        {
-            if self.edit_leaves_seek_start(&snapshot)
-                && self.window_seek_snapshot_is_valid(&snapshot, start_page, options)
-            {
-                self.window_seek_exact_hits
-                    .set(self.window_seek_exact_hits.get() + 1);
-                return Some(snapshot);
-            }
+        if let Some(snapshot) = self.exact_window_page_start(start_page, options) {
+            self.window_seek_exact_hits
+                .set(self.window_seek_exact_hits.get() + 1);
+            return Some(snapshot);
         }
 
         // No valid exact snapshot: most real documents break pages mid-paragraph,
@@ -10438,8 +10444,36 @@ where
         paragraph_index: usize,
         old_height: f64,
     ) -> bool {
+        self.last_layout_complete
+            && self.prepare_visible_pagination_edit(paragraph_index, old_height)
+    }
+
+    /// The lazy editor can also keep a *prefix* of pages. Only edit
+    /// inside its laid-out part: the frontier page may still be missing
+    /// lines, registrations or a snapshot of the next page.
+    pub(crate) fn prepare_visible_pagination_edit(
+        &mut self,
+        paragraph_index: usize,
+        old_height: f64,
+    ) -> bool {
         if !self.last_layout_complete
-            || self.document_has_notes
+            && !self
+                .cached_paragraph_start_page(paragraph_index)
+                .is_some_and(|page| {
+                    page < self.host.page_count()
+                        && self
+                            .visible_page_range
+                            .as_ref()
+                            .is_some_and(|range| range.contains(&page))
+                        && self.page_section_indices.len() > page
+                        // The view drops last_document to edit in place. This
+                        // vector keeps one entry per section of the layout.
+                        && self.section_vertical_alignments.len() <= 1
+                })
+        {
+            return false;
+        }
+        if self.document_has_notes
             // Inline selection highlights belong to the page pixels. A
             // selection change can invalidate pages beyond the edited one.
             || self.inline_selection_paint_dirty
@@ -18946,15 +18980,78 @@ where
         })
     }
 
+    /// A cached start on the next page is not enough. A soft page break
+    /// can disappear on deletion. Require the next physical block to be
+    /// the authored break and verify both indexes against this document.
+    fn band_page_end(
+        &self,
+        document: &Document,
+        edited: usize,
+        paragraph: &Paragraph,
+        page: usize,
+    ) -> Option<BandPageEnd> {
+        if document.sections.len() > 1
+            || !document.footnotes.is_empty()
+            || !document.endnotes.is_empty()
+            || self.column_layout.count() != 1
+            || crate::word_document::manuscript::manuscript_is_vertical(self.current_text_direction)
+            || self.any_section_valign_enabled()
+            || self.structure.borrow().enabled
+            || !self.style_ref_style_ids.borrow().is_empty()
+        {
+            return None;
+        }
+        let body = document.body.as_ref()?;
+        let is_edit = |p: &Paragraph| std::ptr::eq(p, paragraph);
+        if body.elements.last()?.as_paragraph().is_some_and(is_edit) {
+            return Some(BandPageEnd::DocumentEnd);
+        }
+        if !self.preserve_completed_pagination_on_stable_edit
+            || !self.last_options.as_ref()?.collapsed_blocks().is_empty()
+            || self.measuring_notes
+            || self.rendering_note_story
+            || self.layout_group_owner(edited) != edited
+            || self.layout_group_owner(edited + 1) != edited + 1
+            // The full paragraph is drawn here, including plugin marks.
+            // Only retaining part of its ink requires plugins to be off.
+            || paragraph
+                .properties
+                .as_ref()
+                .is_some_and(|p| p.keep_next == Some(true))
+            || !paragraph_is_plain_for_trailing_band(paragraph)
+        {
+            return None;
+        }
+        let block = self
+            .paragraph_seek_cache
+            .borrow()
+            .get(&edited)?
+            .body_element_index;
+        let current = body.elements.get(block)?.as_paragraph()?;
+        let next = body.elements.get(block + 1)?.as_paragraph()?;
+        if !is_edit(current)
+            || next.properties.as_ref()?.page_break_before != Some(true)
+            || !paragraph_is_plain_for_trailing_band(next)
+            || self.cached_paragraph_start_page(edited + 1)? != page + 1
+        {
+            return None;
+        }
+        Some(BandPageEnd::BeforeBreak { block })
+    }
+
+    // Word suppresses an explicit break at the top of an empty page.
+    fn ends_before_page_break(&self) -> bool {
+        self.current_y <= self.effective_body_bottom()
+            && page_break_before_requires_advance(true, self.current_y, self.effective_body_top())
+    }
+
     fn plain_terminal_text(&self) -> Option<&Paragraph> {
-        let paragraph = self
-            .last_document
-            .as_ref()?
-            .body
-            .as_ref()?
-            .elements
-            .last()?
-            .as_paragraph()?;
+        let elements = &self.last_document.as_ref()?.body.as_ref()?.elements;
+        let paragraph = match self.band_redraw_plan?.page_end? {
+            BandPageEnd::DocumentEnd => elements.last()?,
+            BandPageEnd::BeforeBreak { block } => elements.get(block)?,
+        }
+        .as_paragraph()?;
         if paragraph.runs.len() > 8
             || self.has_active_decoration_plugins()
             || self.cell_rect_selection.is_some()
@@ -18984,7 +19081,7 @@ where
 
     fn terminal_prefix_matches(&self, prefix: &TerminalTextPrefix, options: &Options) -> bool {
         self.band_redraw_plan.is_some_and(|plan| {
-            plan.permits_terminal_resize
+            plan.page_end.is_some()
                 && plan.page == prefix.page
                 && plan.local_top < prefix.tail_top
                 && prefix.tail_top < plan.local_bottom
@@ -19166,7 +19263,7 @@ where
         // A verified final-line clip can start clear of even its outer ink.
         // In that case try the edited paragraph's own checkpoint first.
         if let (Some(top), Some(table)) = (self.band_tail_top, plan.pending_table) {
-            if plan.permits_terminal_resize
+            if plan.page_end.is_some()
                 && plan.first_repainted_paragraph == edited
                 && table >= page_top.body_element_index
                 && self
@@ -19702,11 +19799,12 @@ where
             return None;
         }
 
-        // A single auto-spaced line can change height when an edit switches
-        // font slots (e.g. a blank Latin mark gains a CJK glyph). Its known
-        // shared box proves the old band unstable before any clear/paint.
-        // Unknown faces, multiple lines and grid/exact spacing retain their
-        // existing checks; safe visible-window/span seeks are unaffected.
+        let page_end = trailing_join
+            .is_none()
+            .then(|| self.band_page_end(document, edited, paragraph, page))
+            .flatten();
+        let before_break = matches!(page_end, Some(BandPageEnd::BeforeBreak { .. }));
+        let mut extra_height = 0.0;
         if let Some(old_line) = paragraphs
             .get(edited)
             .filter(|paragraph| paragraph.lines.len() == 1)
@@ -19723,7 +19821,9 @@ where
                 if let Ok((_, Some(single_pt))) = self.paragraph_word_font_lines_pt(paragraph) {
                     let new_height =
                         sizing.line_height_px(Some(points_to_px(single_pt)), old_line.height);
-                    if (new_height - old_line.height).abs() > 0.01 {
+                    if before_break && new_height.is_finite() && new_height > 0.0 {
+                        extra_height = (new_height - old_line.height).max(0.0);
+                    } else if (new_height - old_line.height).abs() > 0.01 {
                         self.band_redraw_fallback_line_height
                             .set(self.band_redraw_fallback_line_height.get() + 1);
                         return None;
@@ -19873,38 +19973,32 @@ where
             },
         };
 
-        let permits_terminal_resize = trailing_join.is_none()
-            && matches!(body.elements.last(), Some(BodyElement::Paragraph(last)) if std::ptr::eq(last.as_ref(), paragraph))
-            && document.sections.len() <= 1
-            && document.footnotes.is_empty()
-            && document.endnotes.is_empty()
-            && self.column_layout.count() == 1
-            && !crate::word_document::manuscript::manuscript_is_vertical(
-                self.current_text_direction,
-            )
-            && !self.any_section_valign_enabled()
-            && !self.structure.borrow().enabled
-            && self.style_ref_style_ids.borrow().is_empty();
-        // Reserve one extra line only when an insertion near the right margin
-        // can wrap the final paragraph. This is a sizing hint. The clip still
-        // passes every object, neighbour and story check below, and the paint
-        // must prove that the new paragraph and all of its ink fit.
-        let mut local_bottom = local_bottom;
+        // Reserve one line near a wrap. A multi-character insertion before
+        // a hard break can grow a few lines at once. Bound that speculative
+        // clear and keep the object, neighbour and ink checks below.
+        let mut local_bottom = local_bottom + extra_height;
         if let Some((old, line)) = paragraphs
             .get(edited)
-            .filter(|_| permits_terminal_resize)
+            .filter(|_| page_end.is_some())
             .and_then(|old| old.lines.last().map(|line| (old, line)))
         {
             let remaining = self.page_width - self.margin_right - line.cursor_end_x;
-            if (-BAND_PAD_PX..=1.5 * line.height).contains(&remaining)
-                && paragraph
-                    .runs
-                    .iter()
-                    .map(|run| run.text.len())
-                    .sum::<usize>()
-                    > old.text.as_str().len()
+            let bytes = paragraph
+                .runs
+                .iter()
+                .map(|run| run.text.len())
+                .sum::<usize>();
+            let growth = bytes.saturating_sub(old.text.as_str().len());
+            if before_break && growth > 4 {
+                let bottom = end_local + 4.0 * (line.height + extra_height) + BAND_PAD_PX;
+                local_bottom = local_bottom.max(bottom.min(self.page_height - self.margin_bottom));
+            } else if growth > 0
+                && ((-BAND_PAD_PX..=1.5 * line.height).contains(&remaining)
+                // A change of script can pick a taller fallback font even
+                // without wrapping. Its ascent is known only after shaping.
+                || (before_break && (extra_height > 0.01 || growth > 1 && old.text.as_str().is_ascii())))
             {
-                let next_line = end_local + line.height + BAND_PAD_PX;
+                let next_line = end_local + line.height + extra_height + BAND_PAD_PX;
                 if next_line <= self.page_height {
                     local_bottom = local_bottom.max(next_line);
                 }
@@ -20094,7 +20188,7 @@ where
             page,
             pending_table: preceding_table,
             retains_edited_line,
-            permits_terminal_resize,
+            page_end,
             retain_chrome: false,
             chrome_retained: false,
             local_top,
@@ -22729,7 +22823,8 @@ where
         let preserve_stable_edit_pagination = self.preserve_completed_pagination_on_stable_edit;
         let previous_table_counter = self.table_counter;
         let previous_body_has_boxed_table = self.body_has_boxed_table;
-        self.last_completed_pagination_edit_candidate = preserve_stable_edit_pagination;
+        self.last_completed_pagination_edit_candidate =
+            self.last_layout_complete && preserve_stable_edit_pagination;
         self.last_completed_pagination_edit_preserved = false;
         let snapshot_authoritative_pagination =
             preserve_pixel_pagination || preserve_stable_edit_pagination;
@@ -23352,14 +23447,36 @@ where
         } else {
             None
         };
+        // The ordinary page seek has no prefix to skip on page one. A band
+        // can still skip blocks *within* the page. Keep its original anchor
+        // solely for a retry and leave the full walk unchanged on a miss.
+        let mut first_page_retry = None;
         let mid_page_seek = if float_seek_guard || preserve_pixel_pagination {
             None
         } else if preserve_stable_edit_pagination {
-            window_seek_snapshot
-                .as_ref()
-                .filter(|_| authoritative_layout_complete && trailing_join_band.is_none())
-                .and_then(|top| self.validated_text_band_seek(top, document, options))
-                .filter(|seek| owners_cover(self, seek))
+            if trailing_join_band.is_none() {
+                if window_seek_snapshot.is_none()
+                    && self.prefer_visible_window_seek_once
+                    && !explicit_disable
+                    && self.band_redraw_plan.is_some()
+                    && self
+                        .visible_page_range
+                        .as_ref()
+                        .is_some_and(|r| *r.start() == 1)
+                    && self.is_forward_window_seek_compatible_options(options)
+                {
+                    first_page_retry = self
+                        .exact_window_page_start(1, options)
+                        .filter(|top| top.paragraph_index == 0 && top.body_element_index == 0);
+                }
+                window_seek_snapshot
+                    .as_ref()
+                    .or(first_page_retry.as_ref())
+                    .and_then(|top| self.validated_text_band_seek(top, document, options))
+                    .filter(|seek| owners_cover(self, seek))
+            } else {
+                None
+            }
         } else {
             trailing_join_band.as_ref().and_then(|candidate| {
                 self.validated_terminal_band_seek(
@@ -23382,7 +23499,7 @@ where
                         plan.pending_table = None;
                     }
                 }
-                (Some(snapshot), window_seek_snapshot)
+                (Some(snapshot), window_seek_snapshot.or(first_page_retry))
             }
             None => (window_seek_snapshot, None),
         };
@@ -23397,7 +23514,7 @@ where
                     // A local edit of the final paragraph has the same
                     // story exclusion and a page-start retry as a tail join.
                     // Recheck the backing, stories and paint state on entry.
-                    (trailing_join_band.is_some() || plan.permits_terminal_resize)
+                    (trailing_join_band.is_some() || plan.page_end.is_some())
                         && band_page_retry.is_some()
                         && plan.page == chrome.page
                 })
@@ -23904,7 +24021,6 @@ where
                 // A trailing merge or restore verifies the completed walk.
                 trailing_join_band.is_none()
                     && preserve_stable_edit_pagination
-                    && authoritative_layout_complete
                     && sections.len() == 1
                     && self.column_layout.count() == 1
                     && !crate::word_document::manuscript::manuscript_is_vertical(
@@ -24394,7 +24510,11 @@ where
                                     && self.current_page_number == plan.page
                                     && self.paragraph_counter > plan.last_repainted_paragraph
                                     && self.paragraph_join_last.is_none()
-                                    && plan.paint_ends_above(self.current_y)
+                                    && (plan.paint_ends_above(self.current_y)
+                                        || matches!(
+                                            plan.page_end,
+                                            Some(BandPageEnd::BeforeBreak { .. })
+                                        ))
                             })
                             .is_some_and(|_| {
                                 // A positioned frame can paint back into the band.
@@ -24580,8 +24700,9 @@ where
                 }
                 self.invalidate_page_number_table();
                 self.page_origins.clone_from(&previous_page_origins);
-                self.last_completed_pagination_edit_preserved =
-                    preserve_stable_edit_pagination && self.last_fast_replay_stable;
+                self.last_completed_pagination_edit_preserved = authoritative_layout_complete
+                    && preserve_stable_edit_pagination
+                    && self.last_fast_replay_stable;
                 self.settle_page_totals(authoritative_page_count);
             } else {
                 // A pass that stopped on a proven-stable fast replay changed
@@ -24869,7 +24990,7 @@ where
         let completed_band_plan = self.band_redraw_plan;
         if !escalate {
             if let (Some(plan), Some(edited)) = (
-                completed_band_plan.filter(|plan| plan.permits_terminal_resize),
+                completed_band_plan.filter(|plan| plan.page_end.is_some()),
                 self.band_redraw_edited_paragraph,
             ) {
                 self.terminal_text_prefix =
@@ -34449,7 +34570,8 @@ where
         }
 
         // The clip clears the old paragraph, including lines removed at the
-        // document end. A shift of *following* content would leave stale pixels.
+        // page end. A shift of following content would leave stale pixels.
+        let mut resized_before_break = false;
         // Keep the page, column, start and ink checks even for the final block.
         // This check also runs for lazy edits without a fast replay trigger.
         if let Some(plan) = self
@@ -34468,13 +34590,17 @@ where
                         && self.column_index == old.end_column;
                     let new_start_abs = cache_start_y + cache_start_page_offset_y;
                     let stable_start = (new_start_abs - old.start_y).abs() < BAND_EPS;
-                    let resized_in_place = plan.permits_terminal_resize
+                    let stable_origin = stable_page && stable_column && stable_start;
+                    let fits = stable_origin
                         && new_height >= 0.0
                         && (new_height < old_height || self.current_y <= plan.local_bottom);
-                    (same_height || resized_in_place)
-                        && stable_page
-                        && stable_column
-                        && stable_start
+                    resized_before_break = !same_height
+                        && fits
+                        && matches!(plan.page_end, Some(BandPageEnd::BeforeBreak { .. }))
+                        && self.ends_before_page_break();
+                    (same_height && stable_origin)
+                        || (fits && matches!(plan.page_end, Some(BandPageEnd::DocumentEnd)))
+                        || resized_before_break
                 }
                 // No pre-edit layout to compare against — cannot prove stability,
                 // so escalate to be safe.
@@ -34523,14 +34649,15 @@ where
                     .map(|layout| layout.end_column);
                 let start_abs_delta = old_start_abs.map(|old| new_start_abs - old);
                 let end_abs_delta = old_end_abs.map(|old| new_end_abs - old);
-                let stable_cached_extent = cached_layout_before.as_ref().is_some_and(|old| {
+                let stable_cached_origin = cached_layout_before.as_ref().is_some_and(|old| {
                     old.start_page + 1 == cache_start_page
                         && old.end_page + 1 == self.current_page_number
                         && old.start_column == cache_start_column
                         && old.end_column == self.column_index
                         && (old.start_y - new_start_abs).abs() < EPS
-                        && (old.end_y - new_end_abs).abs() < EPS
                 });
+                let stable_cached_extent =
+                    stable_cached_origin && end_abs_delta.is_some_and(|d| d.abs() < EPS);
                 if options.debug {
                     let message = format!(
                         "fast_replay_check index={} old_height={:.3} new_height={:.3} same_height={} stable_page={} stable_column={} stable_offset={} old_start_page={:?} new_start_page={} old_end_page={:?} new_end_page={} old_start_column={:?} new_start_column={} old_end_column={:?} new_end_column={} old_start_abs={:?} new_start_abs={:.3} old_end_abs={:?} new_end_abs={:.3} start_abs_delta={:?} end_abs_delta={:?} old_page_offset={:?} new_page_offset={:.3}",
@@ -34593,15 +34720,35 @@ where
                         "fast_replay_check"
                     );
                 }
-                // A stable exit restores the previous pass's registrations
-                // after this paragraph, over the later members of a join.
-                let stable = same_height
+                // A stable exit restores downstream registrations, so joins
+                // must still walk the other members. A changed end Y is local to the edited page only when
+                // the next page still begins at its explicit break and all
+                // band checks (including table borders and marks) succeeded.
+                // A page with no resident pixels needs a full paint. We can
+                // still stop at the next forced page start if the new layout
+                // ends on the same page with an unchanged anchor.
+                let repainted_before_break = !same_height
+                    && self.preserve_completed_pagination_on_stable_edit
+                    && self.band_redraw_plan.is_none()
+                    && stable_cached_origin
+                    && new_height >= 0.0
+                    && !self.paragraph_break_pending
+                    && !self.has_any_line_numbering()
+                    && self.ends_before_page_break()
+                    && self.last_document.as_ref().is_some_and(|document| {
+                        matches!(self.band_page_end(document, paragraph_index, paragraph, cache_start_page),
+                            Some(BandPageEnd::BeforeBreak { block }) if block == body_element_index)
+                    });
+                let fixed_break =
+                    (resized_before_break || repainted_before_break) && !self.band_redraw_escalate;
+                let stable = (same_height || fixed_break)
                     && stable_page
                     && stable_column
                     && stable_offset
                     && self.joined_render.is_none()
                     && (!self.preserve_completed_pagination_on_stable_edit
-                        || (stable_cached_extent && !paragraph_has_floating_or_math(paragraph)));
+                        || ((stable_cached_extent || fixed_break)
+                            && !paragraph_has_floating_or_math(paragraph)));
                 if stable {
                     if self.paragraph_break_pending {
                         // For paragraph break operations where the edited paragraph's
@@ -60288,7 +60435,16 @@ where
     /// The section owning a 0-based physical page, for hosts routing a
     /// header/footer edit to that section's parts.
     pub fn section_index_for_zero_based_page(&self, zero_based_page: usize) -> usize {
-        self.section_index_for_page(zero_based_page.saturating_add(1))
+        // A bounded pass can finish just before a section boundary.
+        // Its live next-page measurement still uses the active section,
+        // while the host edits the already paginated page.
+        let page = zero_based_page.saturating_add(1);
+        if self.last_layout_complete {
+            if let Some(&section) = self.page_section_indices.get(zero_based_page) {
+                return self.page_top_section(page, section);
+            }
+        }
+        self.section_index_for_page(page)
     }
 
     /// Which pages show headers and footers of their own: the odd and even
@@ -60329,7 +60485,10 @@ where
         if page == 0 || page == self.current_page_number.saturating_add(1) {
             return self.active_section_index;
         }
-        let last_section = self.body_section_for_page(page);
+        self.page_top_section(page, self.body_section_for_page(page))
+    }
+
+    fn page_top_section(&self, page: usize, last_section: usize) -> usize {
         match self.mid_page_start(last_section) {
             Some(start) if start.page == page => start.page_top_section,
             _ => last_section,
@@ -68028,7 +68187,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
-            permits_terminal_resize: false,
+            page_end: None,
             retain_chrome: false,
             chrome_retained: false,
             page: 1,
@@ -68118,7 +68277,7 @@ mod tests {
             renderer.band_redraw_plan = Some(BandRedrawPlan {
                 pending_table: None,
                 retains_edited_line: false,
-                permits_terminal_resize: false,
+                page_end: None,
                 retain_chrome: false,
                 chrome_retained: false,
                 page: 1,
@@ -68289,7 +68448,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
-            permits_terminal_resize: false,
+            page_end: None,
             retain_chrome: false,
             chrome_retained: false,
             page: 2,
@@ -80540,7 +80699,7 @@ mod tests {
         renderer.band_redraw_plan = Some(BandRedrawPlan {
             pending_table: None,
             retains_edited_line: false,
-            permits_terminal_resize: false,
+            page_end: None,
             retain_chrome: false,
             chrome_retained: false,
             page: 2,
@@ -105096,6 +105255,31 @@ mod tests {
             title_page,
             ..SectionHeaderFooters::default()
         }
+    }
+
+    #[test]
+    fn header_edits_use_retained_page_owners_after_a_bounded_pass() {
+        let mut renderer = test_renderer();
+        // A completed document, after an edit stopped just before the next section.
+        renderer.page_section_indices = vec![0, 0, 1, 1];
+        renderer.last_layout_complete = true;
+        renderer.current_page_number = 2;
+        renderer.active_section_index = 0;
+        assert_eq!(renderer.section_index_for_zero_based_page(2), 1);
+        // Layout still needs the active section to measure its next page.
+        assert_eq!(renderer.section_index_for_page(3), 0);
+        // A continuous break changes the body owner but keeps the header
+        // of the section that started the page.
+        renderer.set_mid_page_section_start(
+            1,
+            Some(MidPageSectionStart {
+                page: 3,
+                page_top_section: 0,
+                content: MidPageContent::Placed,
+            }),
+        );
+        assert_eq!(renderer.section_index_for_zero_based_page(2), 0);
+        assert_eq!(renderer.section_index_for_zero_based_page(3), 1);
     }
 
     /// With per-section stories installed, each page reads the header of the

@@ -110,6 +110,22 @@ fn to_string_moved(
     locale: &Locale,
     language: &Language,
 ) -> String {
+    node.fold_chain(|node, operand| {
+        to_string_moved_with_operand(node, operand, move_context, locale, language)
+    })
+}
+
+/// `operand` is what the first operand of `node` is written as, if known.
+fn to_string_moved_with_operand(
+    node: &Node,
+    operand: Option<String>,
+    move_context: &MoveContext,
+    locale: &Locale,
+    language: &Language,
+) -> String {
+    let first = |node: &Node| {
+        operand.unwrap_or_else(|| to_string_moved(node, move_context, locale, language))
+    };
     use self::Node::*;
     match node {
         BooleanKind(value) => format!("{value}").to_uppercase(),
@@ -410,12 +426,12 @@ fn to_string_moved(
         ),
         OpRangeKind { left, right } => format!(
             "{}:{}",
-            to_string_moved(left, move_context, locale, language),
+            first(left),
             to_string_moved(right, move_context, locale, language),
         ),
         OpConcatenateKind { left, right } => format!(
             "{}&{}",
-            to_string_moved(left, move_context, locale, language),
+            first(left),
             to_string_moved(right, move_context, locale, language),
         ),
         OpSumKind {
@@ -426,7 +442,7 @@ fn to_string_moved(
         } => {
             let text = format!(
                 "{}{}{}",
-                to_string_moved(left, move_context, locale, language),
+                first(left),
                 kind,
                 to_string_moved(right, move_context, locale, language),
             );
@@ -438,15 +454,9 @@ fn to_string_moved(
         }
         OpProductKind { kind, left, right } => {
             let x = match **left {
-                OpSumKind { .. } => format!(
-                    "({})",
-                    to_string_moved(left, move_context, locale, language)
-                ),
-                CompareKind { .. } => format!(
-                    "({})",
-                    to_string_moved(left, move_context, locale, language)
-                ),
-                _ => to_string_moved(left, move_context, locale, language),
+                OpSumKind { .. } => format!("({})", first(left)),
+                CompareKind { .. } => format!("({})", first(left)),
+                _ => first(left),
             };
             let y = match **right {
                 OpSumKind { .. } => format!(
@@ -473,7 +483,7 @@ fn to_string_moved(
         }
         OpPowerKind { left, right } => format!(
             "{}^{}",
-            to_string_moved(left, move_context, locale, language),
+            first(left),
             to_string_moved(right, move_context, locale, language),
         ),
         NamedFunctionKind { name, args, id: _ } => {
@@ -529,23 +539,14 @@ fn to_string_moved(
         NamedVariableKind { name, id: _ } => name.to_string(),
         CompareKind { kind, left, right } => format!(
             "{}{}{}",
-            to_string_moved(left, move_context, locale, language),
+            first(left),
             kind,
             to_string_moved(right, move_context, locale, language),
         ),
         UnaryKind { kind, right } => match kind {
-            OpUnary::Plus => format!(
-                "+({})",
-                to_string_moved(right, move_context, locale, language)
-            ),
-            OpUnary::Minus => format!(
-                "-{}",
-                to_string_moved(right, move_context, locale, language)
-            ),
-            OpUnary::Percentage => format!(
-                "{}%",
-                to_string_moved(right, move_context, locale, language)
-            ),
+            OpUnary::Plus => format!("+({})", first(right)),
+            OpUnary::Minus => format!("-{}", first(right)),
+            OpUnary::Percentage => format!("{}%", first(right)),
         },
         ErrorKind(kind) => format!("{kind}"),
         ParseErrorKind { formula, .. } => formula.to_string(),

@@ -68,3 +68,26 @@ fn a_formula_nested_without_end_keeps_its_value() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn a_formula_of_thousands_of_operators_is_calculated() {
+    // Frames of an unoptimized build are several times as large.
+    let size = if cfg!(debug_assertions) { 8 } else { 1 };
+    let test = || {
+        // "1+1+…" is all that fits that often in what Excel allows.
+        let sum = format!("$A$1{}", "+1".repeat(4_000));
+        let mut book = book(&format!(
+            "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f>{sum}</f><v>7</v></c></row>"
+        ));
+        book.set(SHEET, "A1", CellInput::Number(2.0)).unwrap();
+        assert_eq!(shown(&book, "B1"), "4002");
+        book.set(SHEET, "C1", CellInput::Formula(sum)).unwrap();
+        assert_eq!(shown(&book, "C1"), "4002");
+    };
+    std::thread::Builder::new()
+        .stack_size(size << 20)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap();
+}

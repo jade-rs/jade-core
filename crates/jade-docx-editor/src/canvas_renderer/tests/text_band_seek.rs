@@ -67,7 +67,7 @@ fn edit_with_options(
 }
 
 fn assert_matches_full(renderer: &CanvasRenderer<RecordingPainter>, document: &Document) {
-    let (host, _) = PerPageRecordingHost::new(3);
+    let (host, _) = PerPageRecordingHost::new(renderer.page_count());
     let mut full = CanvasRenderer::with_host(Box::new(host), false).unwrap();
     full.render(document, &options_for_seek_tests()).unwrap();
     assert_eq!(
@@ -277,9 +277,21 @@ fn table_seek_keeps_only_contiguous_prefixes_in_place() {
 }
 
 #[test]
-fn shrinking_the_last_paragraph_only_needs_the_old_band() {
-    for (page, block, edited) in [(3, 26, LAST), (2, 13, PAGE_TWO_END)] {
+fn shrinking_a_page_tail_requires_a_fixed_boundary() {
+    for (page, block, edited, fixed) in [
+        (3, 26, LAST, true),
+        (2, 13, PAGE_TWO_END, true),
+        (2, 13, PAGE_TWO_END, false),
+    ] {
         let mut document = document_with_tables();
+        if !fixed {
+            let BodyElement::Paragraph(next) =
+                &mut document.body.as_mut().unwrap().elements[block + 1]
+            else {
+                unreachable!()
+            };
+            next.properties = None;
+        }
         let BodyElement::Paragraph(p) = &mut document.body.as_mut().unwrap().elements[block] else {
             unreachable!()
         };
@@ -295,14 +307,110 @@ fn shrinking_the_last_paragraph_only_needs_the_old_band() {
         assert!(renderer.selection.paragraphs()[edited].lines.len() > 1);
         edit_page_end(&mut renderer, &mut document, page, "end");
         assert_eq!(renderer.selection.paragraphs()[edited].lines.len(), 1);
-        assert_eq!(
-            renderer.band_redraw_stats().1,
-            if page == 3 { 1 } else { 0 }
-        );
+        assert_eq!(renderer.band_redraw_stats().1, u64::from(fixed));
         assert_matches_full(&renderer, &document);
         edit_page_end(&mut renderer, &mut document, page, "end!");
         assert_matches_full(&renderer, &document);
     }
+}
+
+#[test]
+fn a_full_page_repaint_can_still_retain_the_next_explicit_break() {
+    let mut document = document_with_tables();
+    let (host, pages) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(false);
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(1..=3));
+    for text in ["word ".repeat(30), "end".into()] {
+        pages[1].clear();
+        pages[2].clear();
+        edit_page_end(&mut renderer, &mut document, 2, &text);
+        assert_eq!(renderer.band_redraw_stats().1, 0);
+        assert!(renderer.last_completed_pagination_edit_preserved());
+        assert!(pages[1].count(|op| matches!(op, Op::ClearRect(..))) > 0);
+        assert_eq!(pages[2].count(|op| matches!(op, Op::ClearRect(..))), 0);
+        assert_matches_full(&renderer, &document);
+    }
+}
+
+#[test]
+fn rewrapping_before_a_page_break_keeps_the_following_registration_and_seek() {
+    let mut document = document_with_tables();
+    let (host, pages) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    struct Plugin;
+    impl crate::plugins::DecorationPlugin for Plugin {
+        fn name(&self) -> &str {
+            "page-break-test"
+        }
+
+        fn decorate(&self, _: &str) -> Vec<crate::plugins::DecoratedRange> {
+            Vec::new()
+        }
+    }
+    renderer.register_plugin(Box::new(Plugin));
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(1..=3));
+    // Cross the wrap boundary in both directions. A completed layout and
+    // its edit checkpoint must survive for the very next keystroke, too.
+    for words in 1..=130 {
+        pages[2].clear();
+        renderer.take_pending_decorations();
+        let text = "x ".repeat(words);
+        edit_page_end(&mut renderer, &mut document, 2, &text);
+        if renderer.selection.paragraphs()[PAGE_TWO_END].lines.len() < 2 {
+            continue;
+        }
+        assert!(renderer.take_pending_decorations().contains(&text));
+        assert!(renderer.last_completed_pagination_edit_preserved());
+        assert!(
+            renderer.last_render_body_element_count() <= 3,
+            "walked {} elements",
+            renderer.last_render_body_element_count()
+        );
+        assert_eq!(pages[2].count(|op| matches!(op, Op::ClearRect(..))), 0);
+        assert_matches_full(&renderer, &document);
+        for text in [format!("{text}q"), "end".into(), "end!".into()] {
+            let taken = renderer.band_redraw_stats().1;
+            edit_page_end(&mut renderer, &mut document, 2, &text);
+            assert!(renderer.last_completed_pagination_edit_preserved());
+            assert_eq!(renderer.band_redraw_stats().1, taken + 1);
+            assert!(
+                renderer.last_render_body_element_count() <= 3,
+                "walked {} elements",
+                renderer.last_render_body_element_count()
+            );
+            assert_matches_full(&renderer, &document);
+        }
+        // A paste can add several lines before a burst of deletions.
+        // Growth outside the reserved band must fall back to a full paint.
+        let taken = renderer.band_redraw_stats().1;
+        edit_page_end(&mut renderer, &mut document, 2, &"x ".repeat(words * 3));
+        assert!(renderer.selection.paragraphs()[PAGE_TWO_END].lines.len() >= 3);
+        assert_eq!(renderer.band_redraw_stats().1, taken + 1);
+        assert!(renderer.last_completed_pagination_edit_preserved());
+        assert_matches_full(&renderer, &document);
+        edit_page_end(&mut renderer, &mut document, 2, "end");
+        assert!(renderer.last_completed_pagination_edit_preserved());
+        assert_matches_full(&renderer, &document);
+        renderer.set_visible_page_range(Some(2..=3));
+        edit_page_end(&mut renderer, &mut document, 3, "later");
+        assert_matches_full(&renderer, &document);
+        let taken = renderer.band_redraw_stats().1;
+        edit_page_end(&mut renderer, &mut document, 2, &"x ".repeat(words * 7));
+        assert!(renderer.selection.paragraphs()[PAGE_TWO_END].lines.len() > 5);
+        assert_eq!(renderer.band_redraw_stats().1, taken);
+        assert_matches_full(&renderer, &document);
+        return;
+    }
+    panic!("fixture never wrapped");
 }
 
 #[test]
@@ -599,4 +707,119 @@ fn terminal_edits_reuse_only_unchanged_header_and_footer() {
     assert_eq!(renderer.band_redraw_retained_chrome_pages(), 4);
     assert!(renderer.hf_story_layout_count > 0);
     assert!(painted("N") && !painted("H"));
+}
+
+// The previous pass ended at a layout limit. A later keystroke may
+// reuse its laid-out pages but must not advertise them as the whole file.
+#[test]
+fn typing_on_a_bounded_page_stays_bounded_until_a_real_layout_extension() {
+    let mut document = document_with_tables();
+    let body = document.body.as_mut().unwrap();
+    body.elements.extend_from_within(14..);
+    let (host, pages) = PerPageRecordingHost::new(4);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    let options = options_for_seek_tests();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer.set_layout_page_limit(Some(3));
+    renderer.render(&document, &options).unwrap();
+    assert!(!renderer.last_layout_complete());
+    let count = renderer.page_count();
+    let cells = serde_json::to_value(renderer.selection.cell_layouts()).unwrap();
+    let edited = 7;
+    let height = renderer.cached_paragraph_height(edited).unwrap();
+    assert!(!renderer.prepare_completed_pagination_edit(edited, height));
+    renderer.set_visible_page_range(Some(2..=3));
+    for text in ["abc", "ab", "a"] {
+        let BodyElement::Paragraph(p) = &mut document.body.as_mut().unwrap().elements[edited]
+        else {
+            unreachable!()
+        };
+        p.runs[0].text = text.into();
+        pages[2].clear();
+        renderer.clear_dirty_regions();
+        renderer.set_layout_page_limit(Some(3));
+        renderer.prefer_visible_window_seek_once();
+        renderer.set_incremental_dirty_from(edited);
+        if !renderer.prepare_visible_pagination_edit(edited, height) {
+            renderer.invalidate_layout_from(edited);
+        }
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 3);
+        renderer.render(&document, &options).unwrap();
+        assert!(!renderer.last_layout_complete());
+        assert!(!renderer.last_completed_pagination_edit_preserved());
+        assert_eq!(renderer.page_count(), count);
+        assert_eq!(renderer.paragraph_debug_texts()[edited], text);
+        assert!(
+            renderer.last_render_body_element_count() <= 5,
+            "walked {} blocks",
+            renderer.last_render_body_element_count()
+        );
+        assert_eq!(
+            pages[2].count(|op| matches!(
+                op,
+                Op::ClearRect(..) | Op::FillText(..) | Op::FillShapedText(..)
+            )),
+            0
+        );
+        assert_eq!(
+            serde_json::to_value(renderer.selection.cell_layouts()).unwrap(),
+            cells
+        );
+    }
+
+    renderer.set_layout_page_limit(None);
+    renderer.set_visible_page_range(None);
+    renderer.render(&document, &options).unwrap();
+    assert!(renderer.last_layout_complete());
+    assert_matches_full(&renderer, &document);
+}
+
+#[test]
+fn visible_reflow_resumes_short_edits_before_the_layout_limit() {
+    let mut document = document_with_tables();
+    let (host, _) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    let options = options_for_seek_tests();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer.render(&document, &options).unwrap();
+    renderer.set_visible_page_range(Some(2..=2));
+    let edited = 7;
+    // The first edit changes the line count. The next edits leave
+    // it unchanged while the document is still being paginated.
+    let mut text = "x ".repeat(88);
+    for pass in 0..4 {
+        let height = renderer.cached_paragraph_height(edited).unwrap();
+        let BodyElement::Paragraph(p) = &mut document.body.as_mut().unwrap().elements[edited]
+        else {
+            unreachable!()
+        };
+        text.push('a');
+        p.runs[0].text = text.clone();
+        // The WASM view releases the old Rc<Document> for each mutation.
+        renderer.drop_document_cache();
+        renderer.clear_dirty_regions();
+        renderer.set_layout_page_limit(Some(2));
+        renderer.prefer_visible_window_seek_once();
+        renderer.set_incremental_dirty_from(edited);
+        assert!(renderer.prepare_visible_pagination_edit(edited, height));
+        renderer.invalidate_paragraph_wrap_cache_from(edited);
+        renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 2);
+        renderer.render(&document, &options).unwrap();
+        if pass == 0 {
+            assert!(renderer.selection.paragraphs()[edited].lines.len() > 1);
+        } else {
+            assert!(renderer.last_render_body_element_count() <= 5);
+        }
+        assert!(!renderer.last_layout_complete());
+        assert!(!renderer.last_completed_pagination_edit_preserved());
+        assert_eq!(renderer.paragraph_debug_texts()[edited], text);
+    }
+    renderer.set_layout_page_limit(None);
+    renderer.set_visible_page_range(None);
+    renderer.render(&document, &options).unwrap();
+    assert!(renderer.last_layout_complete());
+    assert_matches_full(&renderer, &document);
 }

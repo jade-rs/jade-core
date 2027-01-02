@@ -9571,13 +9571,13 @@ impl OffscreenDocumentView {
                 // renderer transparently falls back to the render-from-start policy.
                 renderer.prefer_visible_window_seek_once();
                 renderer.set_incremental_dirty_from(dirty_from);
-                let retained_completed_pagination = !editing_text_box
+                let retained_pagination = !editing_text_box
                     && selection_start.paragraph == selection_end.paragraph
                     && dirty_from == edited_paragraph_index
                     && old_height.is_some_and(|height| {
-                        renderer.prepare_completed_pagination_edit(edited_paragraph_index, height)
+                        renderer.prepare_visible_pagination_edit(edited_paragraph_index, height)
                     });
-                if !retained_completed_pagination {
+                if !retained_pagination {
                     renderer.invalidate_layout_from(dirty_from);
                 }
             } else {
@@ -19092,11 +19092,11 @@ impl OffscreenDocumentView {
             }
             // As for typing, the completed layout after the paragraph stays
             // until the render shows whether the paragraph kept its geometry.
-            let retained_completed_pagination = edits_one_body_paragraph
+            let retained_pagination = edits_one_body_paragraph
                 && old_height.is_some_and(|height| {
-                    renderer.prepare_completed_pagination_edit(edited_paragraph_index, height)
+                    renderer.prepare_visible_pagination_edit(edited_paragraph_index, height)
                 });
-            if !retained_completed_pagination {
+            if !retained_pagination {
                 renderer.invalidate_layout_from(dirty_from);
             }
         }
@@ -19156,7 +19156,9 @@ impl OffscreenDocumentView {
                     } else {
                         None
                     };
-                    if resumes_join && defer_snapshots {
+                    if lazy_mode && defer_snapshots && (resumes_join || edits_one_body_paragraph) {
+                        // A line disappearing can invalidate the band. As for typing,
+                        // let the worker present the edited page with this reply.
                         renderer.paint_lazy_edit_once(LazyEditPaint::Page(anchor_page));
                     } else if lazy_mode && (defer_snapshots || !merged_paragraphs || trailing_join)
                     {

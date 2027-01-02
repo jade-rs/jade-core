@@ -275,14 +275,15 @@ impl Model<'_> {
                     || args.iter().any(|arg| self.depends_on_place(arg))
             }
             Node::ReferenceUnion(nodes) => nodes.iter().any(|node| self.depends_on_place(node)),
-            Node::OpConcatenateKind { left, right }
-            | Node::OpSumKind { left, right, .. }
-            | Node::OpProductKind { left, right, .. }
-            | Node::OpPowerKind { left, right }
-            | Node::CompareKind { left, right, .. } => {
-                self.depends_on_place(left) || self.depends_on_place(right)
-            }
-            Node::UnaryKind { right, .. } => self.depends_on_place(right),
+            Node::OpConcatenateKind { .. }
+            | Node::OpSumKind { .. }
+            | Node::OpProductKind { .. }
+            | Node::OpPowerKind { .. }
+            | Node::CompareKind { .. }
+            | Node::UnaryKind { .. } => node
+                .operands()
+                .into_iter()
+                .any(|operand| self.depends_on_place(operand)),
             Node::ImplicitIntersection { child, .. } => self.depends_on_place(child),
             Node::DefinedNameKind((name, scope, _), _) => !matches!(
                 self.get_parsed_defined_name(name, *scope),

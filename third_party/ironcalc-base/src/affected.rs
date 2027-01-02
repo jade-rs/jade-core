@@ -484,14 +484,15 @@ impl Model<'_> {
             Node::ReferenceUnion(areas) => areas
                 .iter()
                 .all(|area| self.collect_reads(area, names, reads)),
-            Node::OpConcatenateKind { left, right }
-            | Node::OpSumKind { left, right, .. }
-            | Node::OpProductKind { left, right, .. }
-            | Node::OpPowerKind { left, right }
-            | Node::CompareKind { left, right, .. } => {
-                self.collect_reads(left, names, reads) && self.collect_reads(right, names, reads)
-            }
-            Node::UnaryKind { right, .. } => self.collect_reads(right, names, reads),
+            Node::OpConcatenateKind { .. }
+            | Node::OpSumKind { .. }
+            | Node::OpProductKind { .. }
+            | Node::OpPowerKind { .. }
+            | Node::CompareKind { .. }
+            | Node::UnaryKind { .. } => node
+                .operands()
+                .into_iter()
+                .all(|operand| self.collect_reads(operand, names, reads)),
             Node::ImplicitIntersection { child, .. } => self.collect_reads(child, names, reads),
             Node::FunctionKind { kind, args } => {
                 if !reads_only_its_arguments(kind) {
