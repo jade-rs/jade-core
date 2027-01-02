@@ -59,7 +59,7 @@ pub(crate) fn read(grid: &str, sheet: &Surroundings<'_>) -> Option<PlainRows> {
         };
         let (mut level, mut collapsed) = (0, false);
         let tag = scan.open_with(|key, value| match key {
-            "ht" => row.height_points = value.parse().ok(),
+            "ht" => row.height_points = crate::sheet::parse_size(value),
             "customHeight" => row.custom_height = on(value),
             "customFormat" => row.custom_format = on(value),
             "hidden" => row.hidden = on(value),

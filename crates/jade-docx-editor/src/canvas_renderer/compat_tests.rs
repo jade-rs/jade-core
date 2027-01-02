@@ -1946,6 +1946,58 @@ fn justified_line_without_a_gap_keeps_its_runs_together() {
     }
 }
 
+/// A comment on a formula or date put in with its result leaves a run of the
+/// field holding only the comment's mark. It drew the result once more.
+#[test]
+fn a_comment_on_an_inserted_field_does_not_repeat_its_result() {
+    use crate::headless_api::apply_headless_commands_to_document;
+    use jade_docx_headless_api::{HeadlessCommand, HeadlessEditRequest};
+    let body = r#"<w:p/><w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+    let date = |paragraph| HeadlessCommand::InsertDateTimeField {
+        start_paragraph: paragraph,
+        start_offset: 0,
+        end_paragraph: paragraph,
+        end_offset: 0,
+        time: false,
+        format: "yyyy/MM/dd".into(),
+        cached_text: "7".into(),
+    };
+    let formula = HeadlessCommand::InsertTableFormula {
+        paragraph: 1,
+        offset: 0,
+        formula: "=3+4".into(),
+        number_format: None,
+    };
+    for (paragraph, insert) in [(0, date(0)), (1, date(1)), (1, formula)] {
+        let mut word_doc = futures::executor::block_on(crate::word_document::WordDocument::load(
+            &super::section_tests::build_docx_with_body(body),
+            &Options::default(),
+        ))
+        .expect("load");
+        let name = format!("{insert:?}");
+        let commands = vec![
+            insert,
+            HeadlessCommand::AddComment {
+                start_paragraph: paragraph,
+                start_offset: Some(0),
+                end_paragraph: paragraph,
+                end_offset: Some(1),
+                text: "c".into(),
+                author: None,
+                initials: None,
+                date: None,
+            },
+        ];
+        apply_headless_commands_to_document(&mut word_doc, &HeadlessEditRequest { commands })
+            .expect("edit");
+        let shown = ops(word_doc.document.as_ref().expect("document"))
+            .iter()
+            .filter(|op| matches!(op, Op::FillText(text, ..) if text == "7"))
+            .count();
+        assert_eq!(shown, 1, "{name}");
+    }
+}
+
 /// A field whose result is not in its run sizes its line by that result, as
 /// the same characters typed do: beside Japanese text in a shorter face, a
 /// Calibri date was cut off at the bottom of its table row.

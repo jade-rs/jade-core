@@ -5,7 +5,7 @@ use jade_painter::recording::{Op, RecordingPainter};
 // paragraph on both visible pages. The heading keeps its next paragraph.
 fn document_with_tables() -> Document {
     let mut document = doc_with_paragraph_texts(&[
-        "first", "heading", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "first", "heading", "two", "three", "four", "five", "6th", "seven", "eight", "nine", "ten",
         "last", "end",
     ]);
     let elements = &mut document.body.as_mut().unwrap().elements;
@@ -91,6 +91,12 @@ fn assert_matches_full(renderer: &CanvasRenderer<RecordingPainter>, document: &D
         let x = (cell.left + cell.right) * 0.5;
         let y = (cell.top + cell.bottom) * 0.5;
         assert_eq!(renderer.selection.cell_at_point(x, y), Some(id));
+        for &paragraph in &cell.paragraphs {
+            assert_eq!(
+                renderer.selection.cell_id_for_paragraph(paragraph),
+                Some(id)
+            );
+        }
     }
 }
 
@@ -106,6 +112,8 @@ fn repeated_edits_keep_table_hits_and_repaint_the_visible_prefix_on_reflow() {
         .unwrap();
     renderer.set_visible_page_range(Some(2..=3));
     let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
+    let cell_text = |op: &Op| matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "x");
+    assert_eq!(pages[2].count(cell_text), 4);
     for text in ["end!", "end", "en"] {
         for page in &pages {
             page.clear();
@@ -116,6 +124,9 @@ fn repeated_edits_keep_table_hits_and_repaint_the_visible_prefix_on_reflow() {
         assert_eq!(renderer.seek_pass_record.borrow().from, BEFORE_TABLE);
         assert_eq!(pages[1].count(draws_text), 0);
         assert!(pages[2].count(draws_text) > 0);
+        // The first row's hard cell clips end above the band. Its text must
+        // stay on the backing without sending glyphs to the painter again.
+        assert!(pages[2].count(cell_text) <= 2);
         assert_matches_full(&renderer, &document);
     }
     assert_eq!(renderer.band_redraw_stats().1, 3);
@@ -202,6 +213,61 @@ fn unsafe_prefixes_keep_the_visible_page_start() {
         edit_page_end(&mut renderer, &mut document, 3, "end!");
         assert_eq!(renderer.seek_pass_record.borrow().from, 1);
         assert_eq!(renderer.band_redraw_stats().1, 1);
+        assert_matches_full(&renderer, &document);
+    }
+}
+
+#[test]
+fn table_seek_keeps_only_contiguous_prefixes_in_place() {
+    for (indexes, keep, reuse, moved) in [
+        (vec![0, 1, 1, 2], 2, true, true),
+        (vec![0, 2, 1, 2], 2, true, false),
+        (vec![0, 1, 2, 3], 1, true, false),
+        (vec![0, 1, 1, 2], 2, false, false),
+        (vec![0, 1, 1, 2], 3, true, true),
+    ] {
+        let mut entries: Vec<_> = indexes.iter().map(|&id| vec![id]).collect();
+        let allocation = entries[0].as_ptr();
+        let mut registry = TableSeekRegistry::take(&mut entries);
+        entries = registry.resume(true, reuse, |entry| entry[0] < keep);
+        let expected: Vec<_> = indexes.iter().filter(|&&id| id < keep).copied().collect();
+        assert_eq!(
+            entries.iter().flatten().copied().collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(entries[0].as_ptr() == allocation, moved);
+        entries.push(vec![99]);
+        registry.restore(&mut entries);
+        assert_eq!(entries[0].as_ptr(), allocation);
+        assert_eq!(entries.into_iter().flatten().collect::<Vec<_>>(), indexes);
+    }
+}
+
+#[test]
+fn shrinking_the_last_paragraph_only_needs_the_old_band() {
+    for (page, block, edited) in [(3, 26, LAST), (2, 13, PAGE_TWO_END)] {
+        let mut document = document_with_tables();
+        let BodyElement::Paragraph(p) = &mut document.body.as_mut().unwrap().elements[block] else {
+            unreachable!()
+        };
+        p.runs[0].text = "word ".repeat(30);
+        let (host, _) = PerPageRecordingHost::new(3);
+        let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+        renderer.set_band_redraw_enabled(true);
+        renderer.set_band_redraw_paints_band_page_only(true);
+        renderer
+            .render(&document, &options_for_seek_tests())
+            .unwrap();
+        renderer.set_visible_page_range(Some(2..=3));
+        assert!(renderer.selection.paragraphs()[edited].lines.len() > 1);
+        edit_page_end(&mut renderer, &mut document, page, "end");
+        assert_eq!(renderer.selection.paragraphs()[edited].lines.len(), 1);
+        assert_eq!(
+            renderer.band_redraw_stats().1,
+            if page == 3 { 1 } else { 0 }
+        );
+        assert_matches_full(&renderer, &document);
+        edit_page_end(&mut renderer, &mut document, page, "end!");
         assert_matches_full(&renderer, &document);
     }
 }

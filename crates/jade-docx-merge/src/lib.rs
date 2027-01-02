@@ -1540,4 +1540,17 @@ mod tests {
         assert!(packed.windows(2).any(|bytes| bytes == b"ux"));
         compared(&docx(&p("元の文")), packed);
     }
+
+    /// 本文と同じく、際限のない入れ子はスタックを使い切る前に断る。
+    #[test]
+    fn ヘッダーの深すぎる表を断る() {
+        let (open, close) = ("<w:tbl><w:tr><w:tc>", "</w:tc></w:tr></w:tbl>");
+        let deep = format!("{}{}{}", open.repeat(300), p("底"), close.repeat(300));
+        let old = with_notes(&p("本文"), &[], Some(&p("浅い")));
+        let new = with_notes(&p("本文"), &[], Some(&deep));
+        let options = DiffOptions::default();
+        let load = |bytes: &[u8]| load_document_bytes(bytes, &Limits::default()).unwrap();
+        let diff = diff_documents("old", "new", &load(&old), &load(&new), &options);
+        assert!(diff_stories(&old, &new, &diff, &options).is_err());
+    }
 }

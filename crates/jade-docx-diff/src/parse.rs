@@ -44,6 +44,7 @@ pub fn load_document(path: &Path, limits: &Limits) -> Result<DocumentIr> {
 
     let paragraphs = jade_docx_extract::extract_from_path(path)
         .map_err(|e| anyhow!("{}", readable_error(&e.to_string())))?;
+    check_table_depth(&paragraphs)?;
     Ok(build(paragraphs, limits))
 }
 
@@ -60,6 +61,7 @@ pub fn load_document_bytes(bytes: &[u8], limits: &Limits) -> Result<DocumentIr> 
 
     let paragraphs = jade_docx_extract::extract_from_bytes(bytes)
         .map_err(|e| anyhow!("{}", readable_error(&e.to_string())))?;
+    check_table_depth(&paragraphs)?;
     Ok(build(paragraphs, limits))
 }
 
@@ -74,7 +76,22 @@ pub fn load_document_parts(
     let paragraphs =
         jade_docx_extract::extract_from_xml_parts(document_xml, numbering_xml, styles_xml)
             .map_err(|e| anyhow!("{}", readable_error(&e.to_string())))?;
+    check_table_depth(&paragraphs)?;
     Ok(build(paragraphs, limits))
+}
+
+/// 表の入れ子の上限。木は再帰で辿るので、際限なく入れ子にしたファイルは
+/// スタックを使い切る前に断る。
+const MAX_TABLE_DEPTH: usize = 256;
+
+fn check_table_depth(paragraphs: &[Paragraph]) -> Result<()> {
+    if paragraphs
+        .iter()
+        .any(|paragraph| paragraph.table_path.len() > MAX_TABLE_DEPTH)
+    {
+        return Err(anyhow!("docx tables nest more than {MAX_TABLE_DEPTH} deep"));
+    }
+    Ok(())
 }
 
 /// 平らな段落の並びを、表の入れ子ごと組み直す。
@@ -306,6 +323,13 @@ mod tests {
             in_shape: false,
             para_id: None,
         }
+    }
+
+    #[test]
+    fn rejects_tables_nested_without_end() {
+        let at = |depth: usize| [paragraph("x", &vec![(0, 0, 0); depth])];
+        assert!(check_table_depth(&at(MAX_TABLE_DEPTH)).is_ok());
+        assert!(check_table_depth(&at(MAX_TABLE_DEPTH + 1)).is_err());
     }
 
     /// 木を "本文 / t1[r1c1: …]" のような読みやすい形に潰す。

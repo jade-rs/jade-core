@@ -3,6 +3,7 @@
 //! The crate aligns sheets, rows, and columns before comparing cells so that an
 //! insertion does not turn every following cell into a false-positive change.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
@@ -18,6 +19,7 @@ use calamine::{
 use clap::{Parser, ValueEnum};
 use html_escape::encode_text;
 use jade_diff_align::{Ruri30m, RuriEmbedding, ruri_score};
+use memchr::memmem;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::{BytesStart as XmlStart, Event as XmlEvent};
 use rust_xlsxwriter::{Color, Format, Workbook, XlsxError};
@@ -596,12 +598,12 @@ pub fn load_workbook_with_options(path: &Path, options: &DiffOptions) -> Result<
         input_size,
         &options.limits,
     )?;
-    let styles = load_xlsx_style_metadata(
+    let mut styles = load_xlsx_style_metadata(
         File::open(path).with_context(|| format!("failed to reopen xlsx: {}", path.display()))?,
     )?;
     let mut workbook: Xlsx<_> = open_workbook(path)
         .with_context(|| format!("failed to open xlsx workbook: {}", path.display()))?;
-    let mut loaded = load_workbook_from_xlsx(&mut workbook, options)?;
+    let mut loaded = load_workbook_from_xlsx(&mut workbook, &mut styles.merged_by_sheet, options)?;
     apply_xlsx_styles(&mut loaded, &styles);
     Ok(loaded)
 }
@@ -617,11 +619,11 @@ pub fn load_workbook_from_bytes_with_options(
 ) -> Result<WorkbookIr> {
     options.validate()?;
     validate_xlsx_container(Cursor::new(bytes), bytes.len() as u64, &options.limits)?;
-    let styles = load_xlsx_style_metadata(Cursor::new(bytes))?;
+    let mut styles = load_xlsx_style_metadata(Cursor::new(bytes))?;
     let reader = Cursor::new(bytes.to_vec());
     let mut workbook: Xlsx<_> =
         open_workbook_from_rs(reader).context("failed to open xlsx workbook from bytes")?;
-    let mut loaded = load_workbook_from_xlsx(&mut workbook, options)?;
+    let mut loaded = load_workbook_from_xlsx(&mut workbook, &mut styles.merged_by_sheet, options)?;
     apply_xlsx_styles(&mut loaded, &styles);
     Ok(loaded)
 }
@@ -663,6 +665,8 @@ where
 struct XlsxStyleMetadata {
     styles: Vec<String>,
     cells_by_sheet: BTreeMap<String, BTreeMap<(usize, usize), usize>>,
+    /// The merged regions of each sheet they could be read from directly.
+    merged_by_sheet: BTreeMap<String, Vec<CellRange>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -743,9 +747,9 @@ fn load_xlsx_style_metadata<R: Read + Seek>(reader: R) -> Result<XlsxStyleMetada
     };
 
     let mut cells_by_sheet = BTreeMap::new();
-    if has_non_default_cell_styles(&styles)
-        && let Some(sheets) = workbook.child("sheets")
-    {
+    let mut merged_by_sheet = BTreeMap::new();
+    let styled = has_non_default_cell_styles(&styles);
+    if let Some(sheets) = workbook.child("sheets") {
         for sheet in sheets.children_named("sheet") {
             let (Some(name), Some(relationship_id)) = (sheet.attr("name"), sheet.attr("r:id"))
             else {
@@ -760,13 +764,19 @@ fn load_xlsx_style_metadata<R: Read + Seek>(reader: R) -> Result<XlsxStyleMetada
             let Some(worksheet_xml) = read_zip_part(&mut archive, &relationship.target)? else {
                 continue;
             };
-            cells_by_sheet.insert(name.to_string(), parse_worksheet_style_ids(&worksheet_xml)?);
+            if let Some(ranges) = merged_ranges_after_cells(&worksheet_xml) {
+                merged_by_sheet.entry(name.to_string()).or_insert(ranges);
+            }
+            if styled {
+                cells_by_sheet.insert(name.to_string(), parse_worksheet_style_ids(&worksheet_xml)?);
+            }
         }
     }
 
     Ok(XlsxStyleMetadata {
         styles,
         cells_by_sheet,
+        merged_by_sheet,
     })
 }
 
@@ -1428,59 +1438,140 @@ fn canonical_ooxml_signature_with_theme(node: &OoxmlNode, theme: Option<&XlsxThe
 fn parse_worksheet_style_ids(xml: &[u8]) -> Result<BTreeMap<(usize, usize), usize>> {
     let mut reader = XmlReader::from_reader(xml);
     let mut styles = BTreeMap::new();
+    // Rows and cells may leave out their `r`: each then follows the last one.
+    let mut row = 1usize;
+    let mut column = 1usize;
     loop {
-        match reader
+        let event = reader
             .read_event()
-            .context("failed to parse xlsx worksheet styles")?
-        {
+            .context("failed to parse xlsx worksheet styles")?;
+        let ended = match &event {
             XmlEvent::Start(start) | XmlEvent::Empty(start) => {
-                let Some((position, style)) = worksheet_cell_style(&start) else {
-                    continue;
-                };
-                if style != 0 {
-                    styles.insert(position, style);
+                match start.local_name().as_ref() {
+                    b"row" => {
+                        if let Some(number) = worksheet_attribute(start, b"r") {
+                            row = number.parse().unwrap_or(row);
+                        }
+                    }
+                    b"c" => {
+                        let position = match worksheet_attribute(start, b"r") {
+                            Some(address) => parse_cell_position(&address),
+                            None => Some((row, column)),
+                        };
+                        if let Some(position) = position {
+                            column = position.1;
+                            let style = worksheet_attribute(start, b"s")
+                                .and_then(|style| style.parse().ok())
+                                .unwrap_or(0);
+                            if style != 0 {
+                                styles.insert(position, style);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+                matches!(event, XmlEvent::Empty(_)).then(|| start.local_name())
             }
+            XmlEvent::End(end) => Some(end.local_name()),
             XmlEvent::Eof => break,
+            _ => None,
+        };
+        match ended.as_ref().map(AsRef::as_ref) {
+            Some(b"row") => {
+                row = row.saturating_add(1);
+                column = 1;
+            }
+            Some(b"c") => column = column.saturating_add(1),
             _ => {}
         }
     }
     Ok(styles)
 }
 
-fn worksheet_cell_style(start: &XmlStart<'_>) -> Option<((usize, usize), usize)> {
-    if xml_local_name(start.name().as_ref()) != "c" {
+/// The value of an attribute by its name without a prefix.
+fn worksheet_attribute<'a>(start: &'a XmlStart<'_>, name: &[u8]) -> Option<Cow<'a, str>> {
+    start
+        .attributes()
+        .flatten()
+        .find(|attribute| attribute.key.local_name().as_ref() == name)
+        .and_then(|attribute| match attribute.value {
+            // Addresses and numbers hold no references to resolve.
+            Cow::Borrowed(value) if !value.contains(&b'&') => {
+                std::str::from_utf8(value).ok().map(Cow::Borrowed)
+            }
+            _ => attribute
+                .unescape_value()
+                .ok()
+                .map(|value| Cow::Owned(value.into_owned())),
+        })
+}
+
+/// The merged regions of a worksheet, read from what follows its cells.
+///
+/// Calamine finds them by parsing the whole sheet again. `None` leaves it to
+/// do so, for a sheet whose regions are not plainly after the cells or that
+/// it may have an error to report on.
+fn merged_ranges_after_cells(xml: &[u8]) -> Option<Vec<CellRange>> {
+    const CELLS_END: &[u8] = b"sheetData>";
+
+    let tail = memmem::rfind(xml, CELLS_END)? + CELLS_END.len();
+    let Some(regions) = memmem::find(xml, b"mergeCells") else {
+        return Some(Vec::new());
+    };
+    if regions < tail {
         return None;
     }
-    let mut address = None;
-    let mut style = None;
-    for attribute in start.attributes().flatten() {
-        match xml_local_name(attribute.key.as_ref()).as_str() {
-            "r" => {
-                address = attribute
-                    .unescape_value()
-                    .ok()
-                    .map(|value| value.into_owned())
+    let mut reader = XmlReader::from_reader(&xml[tail..]);
+    let config = reader.config_mut();
+    config.check_end_names = false;
+    config.allow_unmatched_ends = true;
+    let mut ranges = Vec::new();
+    let mut inside = false;
+    loop {
+        match reader.read_event().ok()? {
+            XmlEvent::Start(start) | XmlEvent::Empty(start)
+                if inside && start.local_name().as_ref() == b"mergeCell" =>
+            {
+                let reference = start
+                    .try_get_attribute("ref")
+                    .ok()?
+                    .map(|attribute| attribute.value)?;
+                ranges.push(parse_merged_range(std::str::from_utf8(&reference).ok()?)?);
             }
-            "s" => {
-                style = attribute
-                    .unescape_value()
-                    .ok()
-                    .and_then(|value| value.parse().ok())
+            XmlEvent::Start(start) if start.local_name().as_ref() == b"mergeCells" => {
+                inside = true;
             }
+            XmlEvent::Empty(start) if start.local_name().as_ref() == b"mergeCells" => {
+                return Some(ranges);
+            }
+            XmlEvent::End(end) if end.local_name().as_ref() == b"mergeCells" => {
+                return Some(ranges);
+            }
+            XmlEvent::Eof => return None,
             _ => {}
         }
-        if address.is_some() && style.is_some() {
-            break;
-        }
     }
-    match (address, style) {
-        (Some(address), Some(style)) => {
-            let position = parse_cell_position(&address)?;
-            Some((position, style))
-        }
-        _ => None,
-    }
+}
+
+fn parse_merged_range(reference: &str) -> Option<CellRange> {
+    let position = |address: &str| {
+        address
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+            .then(|| parse_cell_position(address))
+            .flatten()
+            .filter(|&(row, column)| row <= 1_048_576 && column <= 16_384)
+    };
+    let (start, end) = match reference.split_once(':') {
+        Some((start, end)) => (position(start)?, position(end)?),
+        None => (position(reference)?, position(reference)?),
+    };
+    (start.0 <= end.0 && start.1 <= end.1).then_some(CellRange {
+        start_row: start.0,
+        start_col: start.1,
+        end_row: end.0,
+        end_col: end.1,
+    })
 }
 
 fn parse_cell_position(address: &str) -> Option<(usize, usize)> {
@@ -1495,39 +1586,41 @@ fn apply_xlsx_styles(workbook: &mut WorkbookIr, metadata: &XlsxStyleMetadata) {
     workbook.default_style_signature = default_style.clone();
     workbook.explicit_cell_styles.clear();
     for sheet in &mut workbook.sheets {
-        let explicit = metadata.cells_by_sheet.get(&sheet.name);
-        if let Some(explicit) = explicit {
-            let resolved: BTreeMap<(usize, usize), String> = explicit
-                .iter()
-                .filter_map(|(position, style)| {
-                    let signature = metadata.styles.get(*style)?;
-                    (signature != &default_style).then(|| (*position, signature.clone()))
-                })
-                .collect();
-            if !resolved.is_empty() {
-                workbook
-                    .explicit_cell_styles
-                    .insert(sheet.name.clone(), resolved);
+        let Some(explicit) = metadata.cells_by_sheet.get(&sheet.name) else {
+            continue;
+        };
+        let mut resolved = BTreeMap::new();
+        for (&position, style) in explicit {
+            let Some(signature) = metadata.styles.get(*style) else {
+                continue;
+            };
+            if *signature == default_style {
+                continue;
+            }
+            resolved.insert(position, signature.clone());
+            let cell = position
+                .0
+                .checked_sub(sheet.start_row)
+                .and_then(|row| sheet.rows.get_mut(row))
+                .zip(position.1.checked_sub(sheet.start_col))
+                .and_then(|(row, column)| row.get_mut(column));
+            if let Some(cell) = cell {
+                cell.style_signature.clone_from(signature);
             }
         }
-        for (row_offset, row) in sheet.rows.iter_mut().enumerate() {
-            for (column_offset, cell) in row.iter_mut().enumerate() {
-                let position = (
-                    sheet.start_row + row_offset,
-                    sheet.start_col + column_offset,
-                );
-                cell.style_signature = explicit
-                    .and_then(|styles| styles.get(&position))
-                    .and_then(|style| metadata.styles.get(*style))
-                    .filter(|signature| *signature != &default_style)
-                    .cloned()
-                    .unwrap_or_default();
-            }
+        if !resolved.is_empty() {
+            workbook
+                .explicit_cell_styles
+                .insert(sheet.name.clone(), resolved);
         }
     }
 }
 
-fn load_workbook_from_xlsx<RS>(workbook: &mut Xlsx<RS>, options: &DiffOptions) -> Result<WorkbookIr>
+fn load_workbook_from_xlsx<RS>(
+    workbook: &mut Xlsx<RS>,
+    merged_by_sheet: &mut BTreeMap<String, Vec<CellRange>>,
+    options: &DiffOptions,
+) -> Result<WorkbookIr>
 where
     RS: Read + Seek,
 {
@@ -1535,12 +1628,15 @@ where
     let mut total_cells = 0usize;
 
     for name in workbook.sheet_names().to_owned() {
-        let merged_ranges = workbook
-            .merge_cells_by_sheet_name(&name)
-            .with_context(|| format!("failed to read merged regions from worksheet `{name}`"))?
-            .iter()
-            .map(CellRange::from)
-            .collect();
+        let merged_ranges = match merged_by_sheet.remove(&name) {
+            Some(ranges) => ranges,
+            None => workbook
+                .merge_cells_by_sheet_name(&name)
+                .with_context(|| format!("failed to read merged regions from worksheet `{name}`"))?
+                .iter()
+                .map(CellRange::from)
+                .collect(),
+        };
         let mut cell_reader = match workbook.worksheet_cells_reader(&name) {
             Ok(reader) => reader,
             Err(CalamineXlsxError::NotAWorksheet(_)) => {
@@ -8570,6 +8666,69 @@ mod tests {
         assert_eq!(
             parse_cell_styles(indexed, None).unwrap(),
             parse_cell_styles(direct, None).unwrap(),
+        );
+    }
+
+    #[test]
+    fn worksheet_styles_follow_the_last_cell_where_addresses_are_left_out() -> Result<()> {
+        let styles = parse_worksheet_style_ids(
+            br#"<x:worksheet xmlns:x="x"><x:sheetData><x:row><x:c s="1"/><x:c s="2"><x:v>1</x:v></x:c></x:row><x:row/><x:row r="7"><x:c/><x:c r="D7" s="3"/><x:c s="4"/></x:row><x:row><x:c s="5"/></x:row></x:sheetData></x:worksheet>"#,
+        )?;
+        assert_eq!(
+            styles,
+            BTreeMap::from([
+                ((1, 1), 1),
+                ((1, 2), 2),
+                ((7, 4), 3),
+                ((7, 5), 4),
+                ((8, 1), 5)
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merged_regions_are_read_from_what_follows_the_cells() {
+        let range = |start_row, start_col, end_row, end_col| CellRange {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+        };
+        for (after, expected) in [
+            ("", Some(vec![])),
+            ("<mergeCells/>", Some(vec![])),
+            (
+                r#"<x/><mergeCells count="2"><mergeCell ref="A1:C2"/><mergeCell ref="aa10"></mergeCell></mergeCells>"#,
+                Some(vec![range(1, 1, 2, 3), range(10, 27, 10, 27)]),
+            ),
+            (
+                r#"<x:mergeCells><x:mergeCell ref="B2:B3"/></x:mergeCells>"#,
+                Some(vec![range(2, 2, 3, 2)]),
+            ),
+            // What calamine has its own answer to, errors included.
+            (
+                r#"<mergeCells><mergeCell ref="A1:$B$2"/></mergeCells>"#,
+                None,
+            ),
+            (r#"<mergeCells><mergeCell ref="C3:A1"/></mergeCells>"#, None),
+            (r#"<mergeCells><mergeCell/></mergeCells>"#, None),
+            (r#"<mergeCells><mergeCell ref="A1:B2"/>"#, None),
+            (
+                r#"<mergeCells><mergeCell ref="A1:B2"/></mergeCells><!-- </sheetData> -->"#,
+                None,
+            ),
+        ] {
+            let xml = format!("<worksheet><sheetData><row/></sheetData>{after}</worksheet>");
+            assert_eq!(
+                merged_ranges_after_cells(xml.as_bytes()),
+                expected,
+                "{after}"
+            );
+        }
+        assert_eq!(
+            merged_ranges_after_cells(b"<worksheet><sheetData/></worksheet>"),
+            None
         );
     }
 

@@ -72,7 +72,7 @@ fn color_attribute(element: &BytesStart<'_>, key: &[u8]) -> Result<Option<[u8; 3
         let attribute = attribute?;
         if local_name(attribute.key.as_ref()) == key {
             let value = attribute.unescape_value()?;
-            if value.len() != 6 {
+            if value.len() != 6 || !value.is_ascii() {
                 return Ok(None);
             }
             let mut color = [0; 3];
@@ -111,6 +111,15 @@ fn theme_index(name: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_color_that_is_not_hexadecimal_is_no_color() {
+        let xml = r#"<a:theme xmlns:a="urn:test"><a:themeElements><a:clrScheme name="Custom">
+          <a:dk1><a:sysClr val="windowText" lastClr="あい"/></a:dk1>
+          <a:accent1><a:srgbClr val="赤色"/></a:accent1>
+        </a:clrScheme></a:themeElements></a:theme>"#;
+        assert!(parse_theme(xml).is_ok());
+    }
 
     #[test]
     fn parses_spreadsheet_theme_order_and_system_fallbacks() {

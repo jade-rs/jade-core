@@ -1,7 +1,8 @@
 use super::delete_text::{
     capture_paragraph_range, join_changes_following_section, join_tail_metadata,
     paragraph_mark_is_removable, range_tail_inline_xml, remove_whole_paragraphs,
-    restore_multi_paragraph_edit, DeleteDirection, DeleteTextCommand, FoldedSelection,
+    restore_multi_paragraph_edit, split_moved_tail, DeleteDirection, DeleteTextCommand,
+    FoldedSelection,
 };
 use super::paragraph_undo::{commented_body_paragraph, needs_inline_xml_undo, ParagraphRangeUndo};
 use super::raw_xml_undo::RawXmlUndo;
@@ -10,8 +11,8 @@ use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_run_properties, apply_text_edit,
     insert_after_inline_objects, insert_after_note_references, insert_before_leading_inline_object,
     joined_spans, normalize_break_runs, range_contains_deleted_revision,
-    rebase_comment_anchors_for_edit, record_cross_paragraph_deletion,
-    split_runs_at_preserving_source, unprotected_spans, CommentAnchors,
+    rebase_comment_anchors_for_edit, record_cross_paragraph_deletion, unprotected_spans,
+    CommentAnchors,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Paragraph, RevisionKind, Run, RunProperties};
@@ -985,10 +986,11 @@ impl InsertTextCommand {
                     .document
                     .paragraph_mut(end.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let mut tail = split_runs_at_preserving_source(
+                let mut tail = split_moved_tail(
                     &mut paragraph.runs,
                     end_offset,
                     &folded.zero_width,
+                    tail_inline_xml.first().and_then(Option::as_deref),
                 );
                 tail.retain(|run| !folded.drops(run));
                 paragraph.runs.clear();
