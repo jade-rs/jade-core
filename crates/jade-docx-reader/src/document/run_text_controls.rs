@@ -151,9 +151,21 @@ impl Run {
     }
 
     pub(crate) fn mark_in_field_result(&mut self) {
-        self.text_controls
-            .get_or_insert_with(Default::default)
-            .in_field_result = true;
+        self.set_in_field_result(true);
+    }
+
+    /// See [`RunTextControls::in_field_result`].
+    pub fn set_in_field_result(&mut self, inside: bool) {
+        if inside {
+            self.text_controls
+                .get_or_insert_with(Default::default)
+                .in_field_result = true;
+        } else if let Some(controls) = self.text_controls.as_mut() {
+            controls.in_field_result = false;
+            if controls.is_empty() {
+                self.text_controls = None;
+            }
+        }
     }
 
     pub fn source_alternate(&self) -> Option<XmlNodeId> {

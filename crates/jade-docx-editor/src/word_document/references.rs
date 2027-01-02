@@ -667,6 +667,7 @@ impl WordDocument {
                 instruction: instruction.to_string(),
             }
         };
+        let marks_field_results = self.marks_field_results();
         let zero_width = self.zero_width_runs(model.paragraph);
         let paragraph = self
             .paragraph_mut(model.paragraph)
@@ -681,6 +682,7 @@ impl WordDocument {
             source_field_id: None,
             resolved_value: (!hidden).then(|| text.clone()),
         });
+        run.set_in_field_result(marks_field_results);
         let run_index = paragraph.runs.len();
         paragraph.runs.push(run);
         paragraph.runs.extend(tail);
