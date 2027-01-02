@@ -1613,6 +1613,10 @@ fn start_override_joins_shared_list() -> bool {
         == crate::word_platform::WordLayoutPlatform::Windows
 }
 
+/// The deepest `w:ilvl` that is counted. A list has nine levels; a few more are
+/// counted alike, but a file must not decide how many counters are kept.
+const MAX_LIST_LEVEL: u32 = 255;
+
 /// Keeps track of numbering counters for every numbering instance and level.
 /// The structure mimics Word's behaviour where advancing one level resets the
 /// deeper levels automatically.
@@ -1674,7 +1678,7 @@ impl NumberingCounter {
         num_id: &str,
         level: u32,
     ) {
-        if level == 0 {
+        if level == 0 || level > MAX_LIST_LEVEL {
             return;
         }
         if self.counters.get(num_id).is_some_and(|levels| {
@@ -1761,6 +1765,9 @@ impl NumberingCounter {
         start: Option<u32>,
         has_start_override: bool,
     ) -> u32 {
+        if level > MAX_LIST_LEVEL {
+            return start.unwrap_or(1);
+        }
         let advance = |counters: &mut Vec<Option<u32>>, abstract_levels: &mut Vec<Option<u32>>| {
             let has_deeper_levels = level as usize + 1 < counters.len().max(abstract_levels.len());
             let instance = if has_deeper_levels
@@ -1825,7 +1832,8 @@ impl NumberingCounter {
                 ),
                 _ => (*counter, start),
             };
-            let value = previous.map_or_else(|| start.unwrap_or(1), |previous| previous + 1);
+            let value =
+                previous.map_or_else(|| start.unwrap_or(1), |previous| previous.saturating_add(1));
             *counter = Some(value);
 
             while abstract_levels.len() <= level as usize {
@@ -2490,6 +2498,23 @@ mod additional_word_number_format_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_level_no_list_has_keeps_no_counters() {
+        let mut counters = super::NumberingCounter::new();
+        assert_eq!(counters.increment("1", "1", 255, Some(3), false), 3);
+        for level in [256, u32::MAX] {
+            counters.initialize_ancestor_levels(Some(&Default::default()), "1", level);
+            assert_eq!(counters.increment("1", "1", level, Some(5), false), 5);
+            assert_eq!(counters.get_counter("1", level), 0);
+        }
+        assert_eq!(counters.increment("1", "1", 255, Some(3), false), 4);
+        assert_eq!(
+            counters.increment("2", "2", 0, Some(u32::MAX), false),
+            u32::MAX
+        );
+        assert_eq!(counters.increment("2", "2", 0, None, false), u32::MAX);
+    }
+
     use super::{NumberingCounter, NumberingPart};
 
     #[test]

@@ -707,7 +707,7 @@ pub fn text_theme_color(
         })
     })?;
     let hex = base.trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();

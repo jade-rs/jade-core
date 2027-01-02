@@ -110,7 +110,7 @@ fn process(
 
 fn rgb(color: &DrawingColor) -> Option<[f64; 3]> {
     let hex = color.rgb.as_deref()?.trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok().map(f64::from);

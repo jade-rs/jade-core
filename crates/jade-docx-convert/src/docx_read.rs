@@ -85,6 +85,13 @@ pub fn read_docx(bytes: &[u8]) -> Result<FlowDocument, String> {
     Ok(document)
 }
 
+/// The widest a column is read as: Word's widest page, 22 inches in twips.
+const MAX_COLUMN_WIDTH: u32 = 31_680;
+
+/// The most grid columns a cell is read as spanning. Word's tables have 63;
+/// what a file says must not decide how many columns are laid out.
+const MAX_SPAN: u32 = 1_000;
+
 /// Whether a colour attribute is `RRGGBB`, and not `auto` or something the
 /// writers could not take apart.
 fn is_hex_color(value: &str) -> bool {
@@ -1080,7 +1087,12 @@ impl Reader<'_> {
             .child("tblGrid")
             .map(|grid| {
                 grid.children_named("gridCol")
-                    .map(|column| column.attr("w:w").and_then(|w| w.parse().ok()).unwrap_or(0))
+                    .map(|column| {
+                        column
+                            .attr("w:w")
+                            .and_then(|w| w.parse::<u32>().ok())
+                            .map_or(0, |width| width.min(MAX_COLUMN_WIDTH))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1125,8 +1137,8 @@ impl Reader<'_> {
                 let properties = cell.child("tcPr");
                 let span = properties
                     .and_then(|properties| properties.child_val("gridSpan"))
-                    .and_then(|span| span.parse().ok())
-                    .unwrap_or(1);
+                    .and_then(|span| span.parse::<u32>().ok())
+                    .map_or(1, |span| span.min(MAX_SPAN));
                 let vertical_merge = match properties
                     .and_then(|properties| properties.child("vMerge"))
                 {

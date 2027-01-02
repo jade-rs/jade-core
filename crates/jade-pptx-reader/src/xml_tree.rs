@@ -52,6 +52,10 @@ fn local(name: &[u8]) -> String {
     String::from_utf8_lossy(jade_opc::local_name(name)).into_owned()
 }
 
+/// How deep elements may nest. The tree is walked recursively, so a file that
+/// nests without end must fail here and not exhaust the stack.
+const MAX_DEPTH: usize = 512;
+
 /// Parses `xml` into its root element.
 pub(crate) fn parse_tree(xml: &str) -> Result<XmlElement> {
     let mut reader = Reader::from_str(xml);
@@ -64,6 +68,11 @@ pub(crate) fn parse_tree(xml: &str) -> Result<XmlElement> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref element) => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(crate::PptxError::Malformed(format!(
+                        "elements nest more than {MAX_DEPTH} deep"
+                    )));
+                }
                 stack.push(read_element(element)?);
             }
             Event::Empty(ref element) => {
@@ -122,4 +131,16 @@ fn read_element(element: &quick_xml::events::BytesStart<'_>) -> Result<XmlElemen
         children: Vec::new(),
         text: String::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_elements_nested_too_deep() {
+        let nested = |depth: usize| format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(parse_tree(&nested(MAX_DEPTH)).is_ok());
+        assert!(parse_tree(&nested(MAX_DEPTH + 1)).is_err());
+    }
 }

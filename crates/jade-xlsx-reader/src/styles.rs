@@ -678,7 +678,7 @@ fn parse_argb(value: &str) -> Option<[u8; 4]> {
     };
     let mut out = [0u8; 4];
     for (index, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&bytes[index * 2..index * 2 + 2], 16).ok()?;
+        *slot = u8::from_str_radix(bytes.get(index * 2..index * 2 + 2)?, 16).ok()?;
     }
     Some(out)
 }
@@ -696,6 +696,15 @@ fn attribute_value(element: &BytesStart<'_>, key: &[u8]) -> Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_argb_that_is_not_hexadecimal_is_no_color() {
+        assert_eq!(parse_argb("FF102030"), Some([0xFF, 0x10, 0x20, 0x30]));
+        assert_eq!(parse_argb("102030"), Some([0xFF, 0x10, 0x20, 0x30]));
+        for value in ["赤色", "赤色ab", "é1234567", "GG102030", ""] {
+            assert_eq!(parse_argb(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn reads_both_diagonal_border_directions_and_their_shared_edge() {

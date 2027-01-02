@@ -43680,7 +43680,7 @@ where
         let color = color.unwrap_or("#000000");
         let opacity = opacity.clamp(0.0, 1.0);
         let hex = color.strip_prefix('#').unwrap_or(color);
-        if hex.len() == 6 {
+        if hex.len() == 6 && hex.is_ascii() {
             if let (Ok(red), Ok(green), Ok(blue)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
