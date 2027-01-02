@@ -156,7 +156,8 @@ fn file_url_path(target: &str) -> String {
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%' && at + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&path[at + 1..at + 3], 16) {
+            let digits = path.get(at + 1..at + 3);
+            if let Some(Ok(value)) = digits.map(|digits| u8::from_str_radix(digits, 16)) {
                 out.push(value);
                 at += 3;
                 continue;
@@ -427,6 +428,18 @@ fn last_section_properties_start(body: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::word::new::{blank_document, Blank};
+
+    #[test]
+    fn a_percent_sign_before_other_text_is_itself() {
+        for (url, path) in [
+            ("file:///a%20b.dotx", "/a b.dotx"),
+            ("file:///100%あ.dotx", "/100%あ.dotx"),
+            ("file:///a%aあ", "/a%aあ"),
+            ("file:///a%2", "/a%2"),
+        ] {
+            assert_eq!(file_url_path(url), path);
+        }
+    }
 
     fn styles(docx: &[u8]) -> String {
         OpcPackage::open(docx)

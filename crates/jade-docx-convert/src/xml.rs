@@ -125,6 +125,10 @@ impl Element {
     }
 }
 
+/// How deep elements may nest. The tree is walked recursively, so a file that
+/// nests without end must fail here and not exhaust the stack.
+const MAX_DEPTH: usize = 1024;
+
 /// Parses `xml` into its root element. Text outside elements, comments and
 /// processing instructions are dropped.
 pub fn parse(xml: &str) -> Result<Element, String> {
@@ -134,6 +138,9 @@ pub fn parse(xml: &str) -> Result<Element, String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(start)) => {
+                if stack.len() > MAX_DEPTH {
+                    return Err(format!("the XML nests more than {MAX_DEPTH} elements deep"));
+                }
                 stack.push(element_of(&start));
             }
             Ok(Event::Empty(start)) => {
@@ -278,6 +285,13 @@ mod tests {
     fn an_unclosed_tree_keeps_what_was_read() {
         let root = parse("<a><b>one</b><c>two").unwrap();
         assert_eq!(root.text(), "onetwo");
+    }
+
+    #[test]
+    fn elements_nested_too_deep_are_an_error() {
+        let nested = |depth: usize| format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(parse(&nested(MAX_DEPTH)).is_ok());
+        assert!(parse(&nested(MAX_DEPTH + 1)).is_err());
     }
 
     #[test]

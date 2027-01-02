@@ -46108,7 +46108,7 @@ impl WordDocument {
         Some((new_node_id, SplitTailCopies { copies, head }))
     }
 
-    fn find_element_node(node: &XmlNode, id: XmlNodeId) -> Option<&XmlNode> {
+    pub(crate) fn find_element_node(node: &XmlNode, id: XmlNodeId) -> Option<&XmlNode> {
         match node {
             XmlNode::Element(element) if element.id == id => Some(node),
             XmlNode::Element(element) => element

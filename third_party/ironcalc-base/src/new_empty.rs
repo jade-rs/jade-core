@@ -729,6 +729,7 @@ impl<'a> Model<'a> {
             formula_query_array_caller: None,
             calculation: Default::default(),
             circular: false,
+            depth: Default::default(),
             pivot_regions: Vec::new(),
             read_trace: None,
             workbook,

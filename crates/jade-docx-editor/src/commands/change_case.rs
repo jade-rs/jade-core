@@ -76,13 +76,17 @@ impl Command for ChangeCaseCommand {
                 continue;
             }
 
-            let new_len = transform_run_range(
+            let Some(new_len) = transform_run_range(
                 &mut paragraph.runs,
                 range_start,
                 range_end,
                 self.mode,
                 &zero_width,
-            );
+            ) else {
+                // Written again, the paragraph would count as changed.
+                ctx.document.close_note_edit();
+                continue;
+            };
             if paragraph_index == end.paragraph {
                 transformed_end.offset = end.offset + new_len - (range_end - range_start);
             }
@@ -124,13 +128,14 @@ fn normalized_range_with_direction(
     }
 }
 
+/// The length of the changed text. `None` when nothing changes.
 fn transform_run_range(
     runs: &mut Vec<Run>,
     start: usize,
     end: usize,
     mode: HeadlessChangeCaseMode,
     zero_width: &ZeroWidthRuns,
-) -> usize {
+) -> Option<usize> {
     let whole = runs.clone();
     let mut right = split_runs_at_preserving_source(runs, end, zero_width);
     let mut middle = split_runs_at_preserving_source(runs, start, zero_width);
@@ -151,7 +156,7 @@ fn transform_run_range(
         .collect();
     if unchanged.iter().all(|unchanged| *unchanged) {
         *runs = whole;
-        return transformed_len;
+        return None;
     }
     // A run whose selected part stays as it is stays in one piece: recorded,
     // the pieces would be a change.
@@ -172,7 +177,7 @@ fn transform_run_range(
     left.extend(middle);
     left.extend(right);
     *runs = left;
-    transformed_len
+    Some(transformed_len)
 }
 
 pub(crate) struct CaseState {
@@ -555,7 +560,7 @@ mod tests {
             HeadlessChangeCaseMode::Title,
             &ZeroWidthRuns::default(),
         );
-        assert_eq!(len, 11);
+        assert_eq!(len, Some(11));
         assert_eq!(runs[0].text, "Hello ");
         assert_eq!(runs[1].text, "World");
     }
@@ -571,7 +576,7 @@ mod tests {
             &ZeroWidthRuns::default(),
         );
         assert_eq!(runs[0].text, "STRASSE");
-        assert_eq!(len, 7);
+        assert_eq!(len, Some(7));
     }
 
     #[test]

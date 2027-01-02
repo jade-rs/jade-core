@@ -292,11 +292,13 @@ impl WordDocument {
         let offset = match last {
             None => 0,
             Some((run, shown)) => {
-                let before = content_before(element, run.node_id?)?;
-                let len = run_content_len(self.raw_document.as_ref()?.element(run.node_id?)?);
-                let is_text = run.field.is_none() && shown.len() == run.text.len();
+                let (before, holder) = run_holding(element, run.node_id?)?;
+                let len = run_content_len(holder);
+                let is_text = run.field.is_none()
+                    && run.node_id == Some(holder.id)
+                    && shown.len() == run.text.len();
                 if is_text && position.offset < shown.end {
-                    before + (position.offset - shown.start).min(len)
+                    before + content_before_text(holder, position.offset - shown.start).min(len)
                 } else {
                     before + len
                 }
@@ -314,7 +316,8 @@ impl WordDocument {
     fn caret_after_content(&self, paragraph: usize, length: usize) -> TextPosition {
         let offset = || {
             let model = self.paragraph(paragraph)?;
-            let element = self.raw_document.as_ref()?.element(model.node_id?)?;
+            let element_of = |id| self.raw_document.as_ref()?.element(id);
+            let element = element_of(model.node_id?)?;
             let (last, within) = run_after_content(element, length)?;
             let shown = self.rendered_run_ranges(paragraph);
             // What is not in the model, such as the end of a field, is right
@@ -326,11 +329,17 @@ impl WordDocument {
                     .is_some_and(|(run, last)| run <= last)
             })?;
             let (run, shown) = (&model.runs[at], &shown[at]);
-            Some(if run.node_id == Some(last) && run.field.is_none() {
-                shown.end.min(shown.start + within)
-            } else {
-                shown.end
-            })
+            let last_run = element_of(last)?;
+            let is_within = within < run_content_len(last_run);
+            Some(
+                if run.node_id == Some(last) && run.field.is_none() && is_within {
+                    shown
+                        .end
+                        .min(shown.start + text_before_content(last_run, within))
+                } else {
+                    shown.end
+                },
+            )
         };
         TextPosition::new(paragraph, offset().unwrap_or(0))
     }
@@ -369,10 +378,13 @@ impl WordDocument {
         renumber_copied_controls(&mut main, &before.main);
         renumber_copied_drawings(&mut main, &before.main);
         forget_carried_stories(&mut main, &before.main);
-        // An edit that changes nothing leaves the selection as it is.
-        let selects_the_same = recorder.marks == 0
-            && fingerprint(&main, Compared::Everything)
-                == fingerprint(&before.main, Compared::Everything);
+        // An edit that changes nothing leaves the selection as it is, also
+        // when the marks already there are put together anew.
+        let selects_the_same = recorder.marks == 0 && {
+            let was = fingerprint(&before.main, Compared::Everything);
+            fingerprint(&main, Compared::Everything) == was
+                || fingerprint(&after, Compared::Everything) == was
+        };
         let gone_comments = self.restore_comments(before, &main);
         let mut parts = Vec::new();
         for path in self.compared_part_paths() {
@@ -425,7 +437,10 @@ impl WordDocument {
             }
             Ok(CaretAfter::Keep)
         });
+        // The caret is told by what the page numbers before it take.
+        let values = self.shown_field_values();
         self.rewrite_document_xml(&mut rewrite)?;
+        self.carry_shown_field_values(values, None);
         #[cfg(debug_assertions)]
         if let Some(raw) = self.raw_document.as_ref() {
             Tally::of(&before.main).check(&Tally::of(raw.root()));
@@ -1531,21 +1546,98 @@ fn run_child_len(node: &XmlNode) -> usize {
     }
 }
 
-/// How much of `element` ([`run_content_len`]) comes before the element `id`
-/// in it.
-fn content_before(element: &XmlElement, id: XmlNodeId) -> Option<usize> {
-    fn walk(element: &XmlElement, id: XmlNodeId, before: &mut usize) -> bool {
+/// The bytes that `child` of a run has in the text of the run in the model.
+fn run_child_text_len(child: &XmlElement) -> usize {
+    match child.name.as_str() {
+        "w:tab" | "w:ptab" | "w:br" | "w:cr" => 1,
+        "w:softHyphen" => '\u{00AD}'.len_utf8(),
+        "w:noBreakHyphen" => '\u{2011}'.len_utf8(),
+        "w:sym" => WordDocument::symbol_char_from_element(child).map_or(0, char::len_utf8),
+        _ => 0,
+    }
+}
+
+/// Each child of `run` by how much it has in it ([`run_child_len`]) and how
+/// many bytes that is in the text of the run.
+fn run_child_lens(run: &XmlElement) -> impl Iterator<Item = (usize, usize)> + '_ {
+    run.children.iter().filter_map(|node| {
+        let XmlNode::Element(child) = node else {
+            return None;
+        };
+        let content = run_child_len(node);
+        let is_text = matches!(child.name.as_str(), "w:t" | "w:delText");
+        Some((
+            content,
+            if is_text {
+                content
+            } else {
+                run_child_text_len(child)
+            },
+        ))
+    })
+}
+
+/// How much of `run` ([`run_content_len`]) the first `text` bytes of its text
+/// are.
+fn content_before_text(run: &XmlElement, text: usize) -> usize {
+    same_place(
+        run_child_lens(run).map(|(content, text)| (text, content)),
+        text,
+    )
+}
+
+/// How many bytes of its text the first `content` of `run`
+/// ([`run_content_len`]) are.
+fn text_before_content(run: &XmlElement, content: usize) -> usize {
+    same_place(run_child_lens(run), content)
+}
+
+/// The place `at` in the first of two counts of the same `parts`, in the
+/// second.
+fn same_place(parts: impl Iterator<Item = (usize, usize)>, at: usize) -> usize {
+    let (mut from, mut to) = (0, 0);
+    for (len, other) in parts {
+        if at <= from {
+            break;
+        }
+        if at < from + len {
+            return to + if len == other { at - from } else { 0 };
+        }
+        from += len;
+        to += other;
+    }
+    to
+}
+
+/// How much of `element` ([`run_content_len`]) comes before the run `id` in
+/// it, and that run or, for the base of a ruby, the one holding the ruby.
+fn run_holding(element: &XmlElement, id: XmlNodeId) -> Option<(usize, &XmlElement)> {
+    fn holds(element: &XmlElement, id: XmlNodeId) -> bool {
+        element.id == id || elements(&element.children).any(|child| holds(child, id))
+    }
+    fn walk<'a>(
+        element: &'a XmlElement,
+        id: XmlNodeId,
+        before: &mut usize,
+    ) -> Option<&'a XmlElement> {
         if element.id == id {
-            return true;
+            return Some(element);
         }
         if matches!(&*element.name, "w:r" | "w:pPr") || is_equation(&element.name) {
+            if holds(element, id) {
+                return Some(element);
+            }
             *before += run_content_len(element);
-            return false;
+            return None;
         }
-        elements(&element.children).any(|child| walk(child, id, before))
+        elements(&element.children).find_map(|child| walk(child, id, before))
     }
     let mut before = 0;
-    walk(element, id, &mut before).then_some(before)
+    walk(element, id, &mut before).map(|run| (before, run))
+}
+
+fn content_before(element: &XmlElement, id: XmlNodeId) -> Option<usize> {
+    run_holding(element, id).map(|(before, _)| before)
 }
 
 /// The run with the last of the first `length` of what `element` has in it

@@ -12591,6 +12591,30 @@ where
             return Ok(());
         }
 
+        // Cell layout and hit testing are still required. Only omit plain
+        // one-pixel guides above the clip, never authored rules or diagonals.
+        if self.band_redraw_clip_active
+            && self
+                .band_redraw_plan
+                .is_some_and(|plan| plan.pending_table.is_some())
+            && !cell.has_separate_borders()
+            && cell.border_tl2br.is_none()
+            && cell.border_tr2bl.is_none()
+            && cell.border_top_segments.is_empty()
+            && cell.border_bottom_segments.is_empty()
+            && [
+                &cell.border_left,
+                &cell.border_right,
+                &cell.border_top,
+                &cell.border_bottom,
+            ]
+            .iter()
+            .all(|edge| edge.kind == BorderKind::None)
+            && self.clip_above_edit_band(y + height + 1.0 + 1.0 / self.host.device_pixel_ratio())
+        {
+            return Ok(());
+        }
+
         let (x, y, width, height) = if cell.has_separate_borders()
             && jade_docx_layout::line_metrics::word_layout_platform()
                 == jade_docx_layout::line_metrics::WordLayoutPlatform::Windows
@@ -21998,7 +22022,7 @@ fn border_conflict_weight(spec: &CellBorderSpec) -> u32 {
 /// brightness passes: R+B+2G, then B+2G, then G. Lower values win.
 fn border_color_brightness(color: &str) -> Option<(u16, u16, u16)> {
     let hex = color.trim().strip_prefix('#').unwrap_or(color.trim());
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let red = u16::from_str_radix(&hex[0..2], 16).ok()?;

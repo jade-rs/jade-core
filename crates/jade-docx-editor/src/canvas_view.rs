@@ -9747,16 +9747,7 @@ impl OffscreenDocumentView {
                 &JsValue::from_str("fastReplayStable"),
                 &JsValue::from_bool(renderer_ref.last_fast_replay_stable()),
             )?;
-            Reflect::set(
-                &result,
-                &JsValue::from_str("completedPaginationEditCandidate"),
-                &JsValue::from_bool(renderer_ref.last_completed_pagination_edit_candidate()),
-            )?;
-            Reflect::set(
-                &result,
-                &JsValue::from_str("completedPaginationEditPreserved"),
-                &JsValue::from_bool(renderer_ref.last_completed_pagination_edit_preserved()),
-            )?;
+            Self::write_completed_pagination_edit_metadata(&result, &renderer_ref)?;
             // Edit-pixel-reuse signal (gated in the worker by `?edit_pixel_reuse`,
             // default on since PR #711): tell the
             // worker the caret page's full canvas is valid after this edit render
@@ -9777,6 +9768,23 @@ impl OffscreenDocumentView {
         }
 
         Ok((result.into(), starts_list))
+    }
+
+    fn write_completed_pagination_edit_metadata(
+        result: &Object,
+        renderer: &CanvasRenderer,
+    ) -> Result<(), JsValue> {
+        Reflect::set(
+            result,
+            &JsValue::from_str("completedPaginationEditCandidate"),
+            &JsValue::from_bool(renderer.last_completed_pagination_edit_candidate()),
+        )?;
+        Reflect::set(
+            result,
+            &JsValue::from_str("completedPaginationEditPreserved"),
+            &JsValue::from_bool(renderer.last_completed_pagination_edit_preserved()),
+        )?;
+        Ok(())
     }
 
     fn write_edit_render_metadata(
@@ -18838,27 +18846,25 @@ impl OffscreenDocumentView {
             )
             .map(|(merged, removed)| merged + removed);
 
-        let (tail_edit_cache, trailing_join_band) = {
+        let (edit_cache, tail_edit_cache, trailing_join_band, history_revision_before) = {
             let state = self.state.borrow();
-            let can_join = state.lazy_mode
-                && selected_object.is_none()
-                && selection_before.is_collapsed()
-                && (will_merge_with_previous || direction == DeleteDirection::Forward);
-            state
+            let (edit, tail, band) = state
                 .word_doc
                 .as_ref()
-                .filter(|_| can_join)
+                .filter(|_| selected_object.is_none() && selection_before.is_collapsed())
                 .map(|word_doc| {
                     let renderer = self.renderer.borrow();
-                    (
-                        Some(
-                            renderer
-                                .local_text_edit_cache_for_trailing_body_edit(word_doc, dirty_from),
-                        ),
-                        renderer.trailing_join_band_candidate(word_doc, dirty_from),
-                    )
+                    let can_join = state.lazy_mode
+                        && (will_merge_with_previous || direction == DeleteDirection::Forward);
+                    let (edit, tail) =
+                        renderer.deletion_edit_caches(word_doc, dirty_from, can_join);
+                    let band = tail
+                        .as_ref()
+                        .and_then(|_| renderer.trailing_join_band_candidate(word_doc, dirty_from));
+                    (Some(edit), tail, band)
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (edit, tail, band, state.command_executor.history_revision())
         };
         // Whether everything before `dirty_from` stays as it is if the edit
         // takes paragraphs away. One that ends a section does not count: the
@@ -18877,21 +18883,6 @@ impl OffscreenDocumentView {
                     .word_doc
                     .as_ref()
                     .is_some_and(|doc| doc.body_paragraphs_end_no_section(dirty_from, last))
-        };
-        // Deleting at the caret changes one body paragraph, or joins it with
-        // the next; the recorded command and the paragraph count show which.
-        let (edit_cache, history_revision_before) = {
-            let state = self.state.borrow();
-            let cache = state
-                .word_doc
-                .as_ref()
-                .filter(|_| selected_object.is_none() && selection_before.is_collapsed())
-                .map(|word_doc| {
-                    self.renderer
-                        .borrow()
-                        .local_text_edit_cache_for_paragraph(word_doc, dirty_from)
-                });
-            (cache, state.command_executor.history_revision())
         };
         // Drop the renderer's document cache before mutating.
         let _document_cache = self.drop_renderer_document_cache();
@@ -19171,7 +19162,6 @@ impl OffscreenDocumentView {
                     {
                         renderer.paint_lazy_edit_once(LazyEditPaint::Nothing);
                     }
-                    // Use _rc variant to avoid cloning the document.
                     renderer.prepare_wrap_cache_capacity(word_doc);
                     if let Some(cache) = tail_edit_cache.filter(|_| trailing_join) {
                         renderer.restore_trailing_body_edit_cache(cache, word_doc, dirty_from);
@@ -19189,8 +19179,13 @@ impl OffscreenDocumentView {
                                 .restore_body_paragraphs_edit_cache(cache, word_doc, dirty_from, 1);
                         }
                     }
-                    renderer.render_with_numbering_rc(
-                        Rc::clone(document),
+                    // Resolve the band around the caret from the post-delete index,
+                    // including paragraph surfaces owned by intervening tables.
+                    renderer.render_with_numbering_source(
+                        RenderSource {
+                            document: Rc::clone(document),
+                            model: Some(word_doc),
+                        },
                         &options,
                         numbering_part.as_ref(),
                         header_lines.as_deref(),
@@ -19256,6 +19251,12 @@ impl OffscreenDocumentView {
         self.write_merge_state(&result)?;
         {
             let renderer_ref = self.renderer.borrow();
+            // A same-paragraph deletion can preserve the completed layout just
+            // like an insertion. Forward the renderer's decision so the host
+            // can retain current bitmaps on untouched pages across Backspace.
+            if lazy_mode && edits_one_body_paragraph {
+                Self::write_completed_pagination_edit_metadata(&result, &renderer_ref)?;
+            }
             if skip_snapshots {
                 Self::write_edit_render_metadata(
                     &result,

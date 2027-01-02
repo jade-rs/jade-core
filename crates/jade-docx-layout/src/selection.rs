@@ -69,6 +69,20 @@ impl FragmentLayout {
         0.0
     }
 
+    /// Whether `offset` is in or behind a glyph of no width with nothing but
+    /// such glyphs after it, as among the combining marks a fragment ends with.
+    fn is_among_closing_marks(&self, offset: LayoutOffset) -> bool {
+        let at = self
+            .glyphs
+            .iter()
+            .position(|glyph| glyph.start < offset && offset <= glyph.end);
+        at.is_some_and(|at| {
+            self.glyphs[at..]
+                .iter()
+                .all(|glyph| glyph.width <= 0.0 && glyph.start < glyph.end)
+        })
+    }
+
     pub fn relative_x_for_end(&self, offset: LayoutOffset) -> f64 {
         if self.glyphs.is_empty() {
             return 0.0;
@@ -3980,8 +3994,12 @@ fn caret_x_for_line(line: &LineLayout, offset: LayoutOffset) -> f64 {
             }
 
             if offset < fragment.end {
-                let rel = fragment.relative_x_for_end(offset);
-                caret_x = fragment.x + rel;
+                caret_x = fragment.x + fragment.relative_x_for_end(offset);
+                // Spacing measured before a combining mark of no width can
+                // put the mark past the end of its own fragment.
+                if fragment.is_among_closing_marks(offset) {
+                    caret_x = caret_x.min(fragment.x + fragment.width.max(0.0));
+                }
                 break;
             }
 
@@ -4936,6 +4954,43 @@ mod tests {
 
         let caret = caret_x_for_line(&line, LayoutOffset::new(4));
         assert!((caret - text_end_x).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn only_a_caret_among_closing_marks_is_kept_within_the_fragment() {
+        let caret = |glyphs: &[(usize, usize, f64)], offset| {
+            let mut x = 12.0;
+            let boxes = glyphs.iter().map(|&(start, end, width)| {
+                x += width;
+                GlyphBox {
+                    start: LayoutOffset::new(start),
+                    end: LayoutOffset::new(end),
+                    x: x - width,
+                    width,
+                }
+            });
+            let mut line = make_line("abc", 10.0, 0.0, 0.0);
+            line.cursor_end_x = 100.0;
+            line.fragments = vec![FragmentLayout {
+                baseline_shift_px: 0.0,
+                start: LayoutOffset::ZERO,
+                end: LayoutOffset::new(3),
+                x: 10.0,
+                width: 20.0,
+                glyphs: boxes.collect(),
+            }]
+            .into();
+            caret_x_for_line(&line, LayoutOffset::new(offset))
+        };
+        // The fragment is from 10 to 30. Two marks on a letter, as two glyphs
+        // and as one.
+        assert_eq!(caret(&[(0, 1, 9.0), (1, 2, 0.0), (2, 3, 0.0)], 2), 30.0);
+        assert_eq!(caret(&[(0, 1, 9.0), (1, 3, 0.0)], 2), 30.0);
+        // Letters that begin 12 into it, as behind a right tab.
+        let letters = [(0, 1, 9.0), (1, 2, 9.0), (2, 3, 9.0)];
+        assert_eq!(caret(&letters, 1), 31.0);
+        assert_eq!(caret(&letters, 2), 40.0);
+        assert_eq!(caret(&[(0, 1, 9.0), (1, 2, 9.0), (2, 3, 0.0)], 2), 40.0);
     }
 
     #[test]

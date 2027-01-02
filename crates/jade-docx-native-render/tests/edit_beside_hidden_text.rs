@@ -2126,6 +2126,35 @@ fn deleting_a_note_leaves_the_caret_beside_a_page_count() {
     }
 }
 
+/// One command with a count stops at the page number it selects, as it does
+/// with the caret beside one.
+#[test]
+fn several_deletes_stop_at_a_page_count() {
+    for recording in [false, true] {
+        for count in [2, 3, 4] {
+            let parts = [
+                Part::Note(false),
+                Part::Pages(false),
+                Part::Text("ab", false),
+            ];
+            let mut editor = open_story(&vec![(parts.to_vec(), false)], true);
+            if recording {
+                editor.0.set_change_tracking(true, "B").unwrap();
+            }
+            editor.at(TextPosition::default());
+            editor.press(CaretMovement::LineStart, false);
+            let at = editor.0.selection_range().unwrap().focus;
+            editor
+                .0
+                .delete_text(at.paragraph, at.offset, false, count, usize::MAX)
+                .unwrap();
+            let (text, anchor, focus) = shown_text(&editor);
+            assert!(text.ends_with("#ab"), "{count} {recording}: {text}");
+            assert_ne!(anchor, focus, "{count} {recording}: {text}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 48,

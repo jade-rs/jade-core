@@ -37,6 +37,16 @@ fn edit_page_end(
     page: usize,
     text: &str,
 ) {
+    edit_with_options(renderer, document, page, text, &options_for_seek_tests());
+}
+
+fn edit_with_options(
+    renderer: &mut CanvasRenderer<RecordingPainter>,
+    document: &mut Document,
+    page: usize,
+    text: &str,
+    options: &Options,
+) {
     let (edited, block) = match page {
         2 => (PAGE_TWO_END, 13),
         3 => (LAST, 26),
@@ -53,9 +63,7 @@ fn edit_page_end(
     assert!(renderer.prepare_completed_pagination_edit(edited, height));
     renderer.invalidate_paragraph_wrap_cache_from(edited);
     renderer.mark_dirty_from_paragraph_to_end_bounded(edited, 3);
-    renderer
-        .render(document, &options_for_seek_tests())
-        .unwrap();
+    renderer.render(document, options).unwrap();
 }
 
 fn assert_matches_full(renderer: &CanvasRenderer<RecordingPainter>, document: &Document) {
@@ -103,6 +111,11 @@ fn assert_matches_full(renderer: &CanvasRenderer<RecordingPainter>, document: &D
 #[test]
 fn repeated_edits_keep_table_hits_and_repaint_the_visible_prefix_on_reflow() {
     let mut document = document_with_tables();
+    // XML-backed tables with no authored rules use dashed editing guides.
+    let BodyElement::Table(table) = &mut document.body.as_mut().unwrap().elements[25] else {
+        unreachable!()
+    };
+    table.borders = Some(Default::default());
     let (host, pages) = PerPageRecordingHost::new(3);
     let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
     renderer.set_band_redraw_enabled(true);
@@ -114,6 +127,14 @@ fn repeated_edits_keep_table_hits_and_repaint_the_visible_prefix_on_reflow() {
     let draws_text = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
     let cell_text = |op: &Op| matches!(op, Op::FillText(text, ..) | Op::FillShapedText(text, ..) if text == "x");
     assert_eq!(pages[2].count(cell_text), 4);
+    let guides =
+        |op: &Op| matches!(op, Op::SetLineDash(pattern) if pattern.as_slice() == [1.2, 1.8]);
+    let crops = |op: &Op| matches!(op, Op::SetStrokeStyle(color) if color == CROP_MARK_COLOR);
+    let clears = |op: &Op| matches!(op, Op::ClearRect(..));
+    // Windows shares the inner vertical edge. Both rows have equal counts.
+    let all_guides = pages[2].count(guides);
+    assert!(matches!(all_guides, 14 | 16));
+    assert!(pages[2].count(crops) > 0);
     for text in ["end!", "end", "en"] {
         for page in &pages {
             page.clear();
@@ -127,6 +148,16 @@ fn repeated_edits_keep_table_hits_and_repaint_the_visible_prefix_on_reflow() {
         // The first row's hard cell clips end above the band. Its text must
         // stay on the backing without sending glyphs to the painter again.
         assert!(pages[2].count(cell_text) <= 2);
+        // The lower row touches the band and must keep its guide strokes.
+        assert_eq!(pages[2].count(guides) * 2, all_guides);
+        assert_eq!(pages[2].count(crops), 0);
+        // The seek arrives with the backing activated. A second band clip
+        // would leave the next paint clipped even after restoring this one.
+        assert_eq!(pages[2].count(clears), 1);
+        assert_eq!(
+            pages[2].count(|op| matches!(op, Op::Save)),
+            pages[2].count(|op| matches!(op, Op::Restore))
+        );
         assert_matches_full(&renderer, &document);
     }
     assert_eq!(renderer.band_redraw_stats().1, 3);
@@ -136,6 +167,8 @@ fn repeated_edits_keep_table_hits_and_repaint_the_visible_prefix_on_reflow() {
     edit_page_end(&mut renderer, &mut document, 3, &"word ".repeat(50));
     assert_eq!(renderer.band_redraw_stats().1, 3);
     assert_eq!(renderer.seek_pass_record.borrow().from, 1);
+    assert!(pages[2].count(guides) >= all_guides);
+    assert!(pages[2].count(crops) > 0);
     for (index, page) in pages.iter().enumerate().skip(1) {
         let painted: String = page
             .ops()
@@ -270,4 +303,300 @@ fn shrinking_the_last_paragraph_only_needs_the_old_band() {
         edit_page_end(&mut renderer, &mut document, page, "end!");
         assert_matches_full(&renderer, &document);
     }
+}
+
+#[test]
+fn last_paragraph_wraps_in_place_but_large_growth_still_repaints() {
+    let mut document = document_with_tables();
+    let (host, _) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(2..=3));
+
+    // Use the host's wrap point instead of hard-coding a font advance.
+    for words in 1..=120 {
+        let taken = renderer.band_redraw_stats().1;
+        edit_page_end(&mut renderer, &mut document, 3, &"x ".repeat(words));
+        if renderer.selection.paragraphs()[LAST].lines.len() < 2 {
+            continue;
+        }
+        assert_eq!(renderer.band_redraw_stats().1, taken + 1, "word {words}");
+        assert!(!renderer.last_completed_pagination_edit_preserved());
+        assert_matches_full(&renderer, &document);
+
+        let taken = renderer.band_redraw_stats().1;
+        edit_page_end(&mut renderer, &mut document, 3, &"x ".repeat(words * 4));
+        assert!(renderer.selection.paragraphs()[LAST].lines.len() >= 4);
+        assert_eq!(renderer.band_redraw_stats().1, taken);
+        assert_matches_full(&renderer, &document);
+        return;
+    }
+    panic!("expected a line wrap");
+}
+
+#[test]
+fn consecutive_edits_repaint_only_the_changed_tail_of_a_plain_paragraph() {
+    let mut document = document_with_tables();
+    let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[26]
+    else {
+        unreachable!()
+    };
+    let body = "word ".repeat(43);
+    paragraph.runs[0].text = body.clone();
+    let (host, pages) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(2..=3));
+    let text_ops = |op: &Op| matches!(op, Op::FillText(..) | Op::FillShapedText(..));
+    pages[2].clear();
+    edit_page_end(&mut renderer, &mut document, 3, &format!("{body}a"));
+    let (top, _) = renderer.last_edit_band_rows.unwrap();
+    let count = pages[2].count(text_ops);
+    assert!(renderer.selection.paragraphs()[LAST].lines.len() >= 3);
+    for suffix in ["ab", "abc", "ab", "a"] {
+        pages[2].clear();
+        edit_page_end(&mut renderer, &mut document, 3, &format!("{body}{suffix}"));
+        let (next, _) = renderer.last_edit_band_rows.unwrap();
+        assert!(
+            next > top + 10,
+            "expected a narrower paint, {next} vs {top}"
+        );
+        // No ink from the preceding table can reach this tail. Resume
+        // directly at the edited paragraph, keeping its table hit data.
+        assert_eq!(renderer.last_render_body_element_count(), 1);
+        assert_eq!(renderer.seek_pass_record.borrow().from, LAST);
+        assert!(pages[2].count(text_ops) < count);
+        assert_matches_full(&renderer, &document);
+    }
+    // Equal glyph advances do not imply equal pixels.
+    let changed = body.replacen("word", "wOrd", 1);
+    edit_page_end(&mut renderer, &mut document, 3, &format!("{changed}ab"));
+    assert_eq!(renderer.last_edit_band_rows.unwrap().0, top);
+    assert_matches_full(&renderer, &document);
+
+    let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[26]
+    else {
+        unreachable!()
+    };
+    paragraph.runs[0]
+        .properties
+        .get_or_insert_with(Default::default)
+        .color = Some("ff0000".into());
+    edit_page_end(&mut renderer, &mut document, 3, &format!("{changed}abc"));
+    assert_eq!(renderer.last_edit_band_rows.unwrap().0, top);
+    assert_matches_full(&renderer, &document);
+}
+
+#[test]
+fn wrapped_tail_with_marks_requires_a_consecutive_edit_in_the_same_environment() {
+    let mut document = document_with_tables();
+    let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[26]
+    else {
+        unreachable!()
+    };
+    let body = "word ".repeat(43);
+    paragraph.runs[0].text = body.clone();
+    let (host, _) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    let mut marks = options_for_seek_tests();
+    marks.show_formatting_marks = true;
+    renderer.render(&document, &marks).unwrap();
+    renderer.set_visible_page_range(Some(2..=3));
+    edit_with_options(&mut renderer, &mut document, 3, &format!("{body}a"), &marks);
+    let (top, _) = renderer.last_edit_band_rows.unwrap();
+    edit_with_options(
+        &mut renderer,
+        &mut document,
+        3,
+        &format!("{body}ab"),
+        &marks,
+    );
+    assert!(renderer.last_edit_band_rows.unwrap().0 > top + 10);
+
+    renderer.render(&document, &marks).unwrap();
+    edit_with_options(
+        &mut renderer,
+        &mut document,
+        3,
+        &format!("{body}abc"),
+        &marks,
+    );
+    assert_eq!(renderer.last_edit_band_rows.unwrap().0, top);
+    edit_page_end(&mut renderer, &mut document, 3, &format!("{body}abcd"));
+    assert!(renderer
+        .last_edit_band_rows
+        .is_none_or(|(next, _)| next <= top + 5));
+}
+
+#[test]
+fn deleting_a_single_multibyte_line_keeps_the_paragraph_band() {
+    let mut document = document_with_tables();
+    let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[26]
+    else {
+        unreachable!()
+    };
+    let mut body = "あ".repeat(175);
+    paragraph.runs[0].text = body.clone();
+    let (host, _) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(2..=3));
+
+    // The line ranges are byte offsets. One glyph can retire a whole line.
+    while body.pop().is_some() {
+        edit_page_end(&mut renderer, &mut document, 3, &body);
+        let lines = &renderer.selection.paragraphs()[LAST].lines;
+        let n = lines.len();
+        if n < 3 {
+            break;
+        }
+        let (start, end) = lines.last().unwrap().logical_source_range().unwrap();
+        if &body[start.get()..end.get()] != "あ" {
+            continue;
+        }
+        let taken = renderer.band_redraw_stats().1;
+        body.pop();
+        edit_page_end(&mut renderer, &mut document, 3, &body);
+        assert_eq!(renderer.selection.paragraphs()[LAST].lines.len(), n - 1);
+        assert_eq!(renderer.band_redraw_stats().1, taken + 1);
+        assert!(
+            renderer.last_edit_band_rows.is_some(),
+            "unexpected full repaint"
+        );
+        assert_matches_full(&renderer, &document);
+        return;
+    }
+    panic!("expected a final line containing one character");
+}
+
+#[test]
+fn two_line_tail_keeps_table_geometry_and_restores_the_whole_band_on_a_prefix_edit() {
+    let mut document = document_with_tables();
+    // XML-backed tables with no authored rules use dashed editing guides.
+    let BodyElement::Table(table) = &mut document.body.as_mut().unwrap().elements[25] else {
+        unreachable!()
+    };
+    table.borders = Some(Default::default());
+    let BodyElement::Paragraph(paragraph) = &mut document.body.as_mut().unwrap().elements[26]
+    else {
+        unreachable!()
+    };
+    let body = "word ".repeat(21);
+    paragraph.runs[0].text = body.clone();
+    let (host, pages) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(2..=3));
+    let guides =
+        |op: &Op| matches!(op, Op::SetLineDash(pattern) if pattern.as_slice() == [1.2, 1.8]);
+    edit_page_end(&mut renderer, &mut document, 3, &format!("{body}a"));
+    let (top, _) = renderer.last_edit_band_rows.unwrap();
+    assert_eq!(renderer.selection.paragraphs()[LAST].lines.len(), 2);
+    // Start on the last line's actual glyph clip. Clearing even one
+    // extra row can clip the antialiased baseline of the unchanged line.
+    let expected_top = {
+        let line = &renderer.selection.paragraphs()[LAST].lines[1];
+        let cache = renderer.paragraph_layout_cache.borrow();
+        let offset = cache.get_entry(LAST).unwrap().start_page_offset_y;
+        let dpr = renderer.host.device_pixel_ratio();
+        let (y, _) = <CanvasRenderer>::device_aligned_line_vertical_clip_bounds(
+            line.absolute_top - offset,
+            line.height,
+            line.absolute_content_top - offset,
+            line.content_height,
+            dpr,
+        );
+        // The band also repaints one device pixel at the side of the page
+        // above its clip, which the rows count.
+        (y * dpr).floor() as u32 - 1
+    };
+    pages[2].clear();
+    edit_page_end(&mut renderer, &mut document, 3, &format!("{body}ab"));
+    assert_eq!(renderer.last_edit_band_rows.unwrap().0, expected_top);
+    assert!(renderer.last_edit_band_rows.unwrap().0 > top);
+    assert_eq!(renderer.last_render_body_element_count(), 1);
+    assert_eq!(pages[2].count(guides), 0);
+    assert_matches_full(&renderer, &document);
+    edit_page_end(
+        &mut renderer,
+        &mut document,
+        3,
+        &body.replacen("word", "lead", 1),
+    );
+    assert_eq!(renderer.last_edit_band_rows.unwrap().0, top);
+    assert!(pages[2].count(guides) > 0);
+    assert_matches_full(&renderer, &document);
+}
+
+#[test]
+fn terminal_edits_reuse_only_unchanged_header_and_footer() {
+    let mut document = document_with_tables();
+    let (host, pages) = PerPageRecordingHost::new(3);
+    let mut renderer = CanvasRenderer::with_host(Box::new(host), false).unwrap();
+    renderer.set_band_redraw_enabled(true);
+    renderer.set_band_redraw_paints_band_page_only(true);
+    let stories = |renderer: &mut CanvasRenderer<_>, header| {
+        renderer.set_header_footer_bodies(
+            doc_with_paragraph_texts(&[header]).body.map(Rc::new),
+            doc_with_paragraph_texts(&["F"]).body.map(Rc::new),
+            None,
+            None,
+            None,
+            None,
+        );
+    };
+    stories(&mut renderer, "H");
+    renderer
+        .render(&document, &options_for_seek_tests())
+        .unwrap();
+    renderer.set_visible_page_range(Some(2..=3));
+    let lines = |renderer: &CanvasRenderer<_>| {
+        [true, false].map(|is_header| {
+            renderer.hf_story_layouts[&(2, is_header)]
+                .borrow()
+                .paragraphs()[0]
+                .lines
+                .clone()
+        })
+    };
+    let painted = |text: &str| {
+        pages[2].ops().iter().any(|op| {
+        matches!(op, Op::FillText(value, ..) | Op::FillShapedText(value, ..) if value == text)
+    })
+    };
+    assert!(painted("H") && painted("F"));
+    let before = lines(&renderer);
+    for (i, text) in ["end1", "end12", "end1", "end"].into_iter().enumerate() {
+        pages[2].clear();
+        renderer.hf_story_layout_count = 0;
+        edit_page_end(&mut renderer, &mut document, 3, text);
+        assert_eq!(renderer.band_redraw_retained_chrome_pages(), (i + 1) as u64);
+        assert_eq!(renderer.hf_story_layout_count, 0);
+        assert!(!painted("H") && !painted("F"));
+        assert_eq!(lines(&renderer), before);
+    }
+    stories(&mut renderer, "N");
+    pages[2].clear();
+    edit_page_end(&mut renderer, &mut document, 3, "end3");
+    assert_eq!(renderer.band_redraw_retained_chrome_pages(), 4);
+    assert!(renderer.hf_story_layout_count > 0);
+    assert!(painted("N") && !painted("H"));
 }

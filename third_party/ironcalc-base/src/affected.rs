@@ -562,6 +562,7 @@ impl Model<'_> {
             .into_iter()
             .map(|formula| reads.formulas[formula as usize])
             .collect();
+        self.depth = Default::default();
         self.support.clear();
         self.clear_variable_stack();
         self.clear_lambdas();

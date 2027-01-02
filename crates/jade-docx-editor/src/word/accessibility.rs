@@ -155,7 +155,7 @@ pub fn is_unclear_link_text(text: &str, address: Option<&str>) -> bool {
 /// `#RRGGBB` (or `RRGGBB`) as linear-light relative luminance (WCAG 2).
 fn luminance(color: &str) -> Option<f64> {
     let hex = color.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let channel = |at: usize| -> Option<f64> {
@@ -505,6 +505,12 @@ impl AltTextForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_color_that_is_not_hexadecimal_has_no_contrast() {
+        assert_eq!(contrast_ratio("赤色", "#FFFFFF"), None);
+        assert_eq!(crate::font_format::parse_hex("赤色"), None);
+    }
 
     #[test]
     fn contrast_follows_wcag() {

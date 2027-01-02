@@ -526,6 +526,10 @@ fn handle_end_event(
     }
 }
 
+/// The deepest `w:ilvl` that is counted. A list has nine levels; a few more are
+/// counted alike, but a file must not decide how many counters are kept.
+const MAX_LIST_LEVEL: u32 = 255;
+
 pub struct NumberingCounter {
     counters: HashMap<String, Vec<Option<u32>>>,
     abstract_counters: HashMap<String, Vec<Option<u32>>>,
@@ -540,6 +544,9 @@ impl NumberingCounter {
     }
 
     pub fn increment(&mut self, numbering: &NumberingDefinitions, num_id: &str, level: u32) -> u32 {
+        if level > MAX_LIST_LEVEL {
+            return numbering.start_value(num_id, level).unwrap_or(1);
+        }
         let abstract_num_id = numbering.abstract_num_id(num_id).unwrap_or_default();
         let restarts = |deeper: usize| {
             numbering
@@ -564,7 +571,7 @@ impl NumberingCounter {
         };
         let value = previous.map_or_else(
             || numbering.start_value(num_id, level).unwrap_or(1),
-            |value| value + 1,
+            |value| value.saturating_add(1),
         );
         entry[level as usize] = Some(value);
         let shared = self
@@ -616,4 +623,19 @@ fn attr_value(e: &BytesStart, key: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_no_list_has_keeps_no_counters() {
+        let numbering = NumberingDefinitions::default();
+        let mut counters = NumberingCounter::new();
+        assert_eq!(counters.increment(&numbering, "1", 255), 1);
+        assert_eq!(counters.increment(&numbering, "1", u32::MAX), 1);
+        assert_eq!(counters.get("1", u32::MAX), 0);
+        assert_eq!(counters.increment(&numbering, "1", 255), 2);
+    }
 }

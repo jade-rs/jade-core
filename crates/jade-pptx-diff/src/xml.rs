@@ -87,6 +87,10 @@ fn local_name(raw: &[u8]) -> String {
     }
 }
 
+/// 要素の入れ子の上限。木は再帰で辿るので、際限なく入れ子にしたファイルは
+/// スタックを使い切る前にここで断る。
+const MAX_DEPTH: usize = 512;
+
 /// XML を読んで木にする。ルート要素を返す。
 pub fn parse(bytes: &[u8]) -> Result<Node> {
     let text = String::from_utf8_lossy(bytes);
@@ -97,6 +101,10 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
     loop {
         match reader.read_event().context("failed to read xml event")? {
             Event::Start(start) => {
+                anyhow::ensure!(
+                    stack.len() <= MAX_DEPTH,
+                    "xml nests more than {MAX_DEPTH} elements deep"
+                );
                 let mut node = Node {
                     name: local_name(start.name().as_ref()),
                     ..Default::default()
@@ -167,6 +175,13 @@ mod tests {
         let sp = node.child("sp").unwrap();
         assert_eq!(sp.attr("id"), Some("2"));
         assert_eq!(sp.text_content(), "hello");
+    }
+
+    #[test]
+    fn rejects_elements_nested_too_deep() {
+        let nested = |depth: usize| format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(parse(nested(MAX_DEPTH).as_bytes()).is_ok());
+        assert!(parse(nested(MAX_DEPTH + 1).as_bytes()).is_err());
     }
 
     #[test]

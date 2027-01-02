@@ -911,7 +911,7 @@ fn chart_paragraphs(chart: &Node) -> Vec<ParagraphIr> {
                     let category = categories
                         .get(&index)
                         .cloned()
-                        .unwrap_or_else(|| (index + 1).to_string());
+                        .unwrap_or_else(|| index.saturating_add(1).to_string());
                     let value = values.get(&index).cloned().unwrap_or_default();
                     format!("{category}={value}")
                 })

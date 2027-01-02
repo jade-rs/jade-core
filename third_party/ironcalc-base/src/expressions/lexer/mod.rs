@@ -104,6 +104,9 @@ pub enum LexerMode {
 pub struct Lexer<'a> {
     position: usize,
     next_token_position: Option<usize>,
+    /// The last token peeked at: where the lexer was, the token and where it
+    /// ends. A parser peeks at the same token once for every precedence level.
+    peeked: Option<(usize, TokenType, usize)>,
     len: usize,
     chars: Vec<char>,
     mode: LexerMode,
@@ -125,6 +128,7 @@ impl<'a> Lexer<'a> {
             chars,
             position: 0,
             next_token_position: None,
+            peeked: None,
             len,
             mode,
             locale,
@@ -135,16 +139,19 @@ impl<'a> Lexer<'a> {
     /// Changes the lexer mode
     pub fn set_lexer_mode(&mut self, mode: LexerMode) {
         self.mode = mode;
+        self.peeked = None;
     }
 
     /// Sets the locale
     pub fn set_locale(&mut self, locale: &'a Locale) {
         self.locale = locale;
+        self.peeked = None;
     }
 
     /// Sets the language
     pub fn set_language(&mut self, language: &'a Language) {
         self.language = language;
+        self.peeked = None;
     }
 
     // FIXME: I don't think we should have `is_a1_mode` and   `get_formula`.
@@ -173,6 +180,7 @@ impl<'a> Lexer<'a> {
         self.len = self.chars.len();
         self.position = 0;
         self.next_token_position = None;
+        self.peeked = None;
     }
 
     /// Returns an error if the token is not the expected one.
@@ -188,10 +196,17 @@ impl<'a> Lexer<'a> {
     /// See also [advance_token](Self::advance_token)
     pub fn peek_token(&mut self) -> TokenType {
         let position = self.position;
-        let tk = self.next_token();
+        if let Some((start, token, end)) = &self.peeked {
+            if *start == position {
+                self.next_token_position = Some(*end);
+                return token.clone();
+            }
+        }
+        let token = self.read_token();
+        self.peeked = Some((position, token.clone(), self.position));
         self.next_token_position = Some(self.position);
         self.position = position;
-        tk
+        token
     }
 
     /// Advances position. This is used in conjunction with [`peek_token`](Self::peek_token)
@@ -206,6 +221,16 @@ impl<'a> Lexer<'a> {
     /// Returns the next token
     pub fn next_token(&mut self) -> TokenType {
         self.next_token_position = None;
+        match self.peeked.take() {
+            Some((start, token, end)) if start == self.position => {
+                self.position = end;
+                token
+            }
+            _ => self.read_token(),
+        }
+    }
+
+    fn read_token(&mut self) -> TokenType {
         self.consume_whitespace();
 
         match self.read_next_char() {

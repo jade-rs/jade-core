@@ -170,18 +170,16 @@ fn check_step(
                 "{context}: replacement count"
             );
             if !found.is_empty() {
-                // The reference groups the executor commands itself and always
-                // fully repaints; the native replace-all groups by match count.
-                reference
-                    .apply_commands(
-                        vec![HeadlessCommand::ReplacePlaceholder {
-                            placeholder: query.clone(),
-                            text: replacement.clone(),
-                            max_replacements: None,
-                        }],
-                        false,
-                    )
-                    .unwrap();
+                // The same commands, so both have the text in the same runs.
+                // The reference always fully repaints.
+                let replaced = found.iter().rev().map(|hit| HeadlessCommand::ReplaceRange {
+                    start_paragraph: hit.paragraph,
+                    start_offset: hit.start_offset,
+                    end_paragraph: hit.paragraph,
+                    end_offset: hit.end_offset,
+                    text: replacement.clone(),
+                });
+                reference.apply_commands(replaced.collect(), false).unwrap();
             }
             model.change(expected);
         }

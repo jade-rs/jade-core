@@ -2548,6 +2548,7 @@ dependencies = [
  "html-escape",
  "insta",
  "jade-diff-align",
+ "memchr",
  "proptest",
  "quick-xml 0.39.2",
  "rust_xlsxwriter",

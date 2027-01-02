@@ -4,6 +4,7 @@
 use jade_docx_convert::{
     flow::{Alignment, Block, CharFormat, FlowDocument, Paragraph},
     html::read_html,
+    odt::write_odt,
     read_docx,
     rtf::{read_rtf, write_rtf},
     text::read_text,
@@ -117,4 +118,61 @@ fn characters_xml_cannot_carry_are_left_out_of_a_docx() {
     let document = read_text("a\u{ffff}b\u{fffe}c".as_bytes(), None);
     let read = read_docx(&write_docx(&document).unwrap()).unwrap();
     assert_eq!(read.plain_text(), "abc\n");
+}
+
+/// A DOCX whose body is `body`.
+fn docx(body: &str) -> Vec<u8> {
+    use std::io::Write;
+
+    let source = write_docx(&read_text(b"x", None)).unwrap();
+    let mut source = zip::ZipArchive::new(std::io::Cursor::new(source)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..source.len() {
+        let mut part = source.by_index(index).unwrap();
+        let name = part.name().unwrap().into_owned();
+        out.start_file(name.as_str(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        if name == "word/document.xml" {
+            write!(out, r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#).unwrap();
+        } else {
+            std::io::copy(&mut part, &mut out).unwrap();
+        }
+    }
+    out.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_table_as_wide_as_a_number_can_say_is_still_written() {
+    let cell = |span: u32| {
+        format!(
+            r#"<w:tc><w:tcPr><w:gridSpan w:val="{span}"/></w:tcPr><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc>"#
+        )
+    };
+    let wide = r#"<w:gridCol w:w="4294967295"/>"#.repeat(2);
+    for (grid, row) in [
+        (wide, cell(1) + &cell(1)),
+        (String::new(), cell(u32::MAX) + &cell(u32::MAX)),
+    ] {
+        let document = read_docx(&docx(&format!(
+            "<w:tbl><w:tblGrid>{grid}</w:tblGrid><w:tr>{row}</w:tr></w:tbl>"
+        )))
+        .unwrap();
+        assert_eq!(
+            rtf(&write_rtf(&document)).plain_text().matches('x').count(),
+            2
+        );
+        assert!(write_docx(&document).is_ok());
+        assert!(write_odt(&document).is_ok());
+    }
+}
+
+#[test]
+fn a_docx_nested_without_end_is_an_error() {
+    let deep = 20_000;
+    let body = format!(
+        "{}<w:p/>{}",
+        "<w:tbl><w:tr><w:tc>".repeat(deep),
+        "</w:tc></w:tr></w:tbl>".repeat(deep)
+    );
+    assert!(read_docx(&docx(&body)).is_err());
 }

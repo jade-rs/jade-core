@@ -2061,27 +2061,6 @@ pub(crate) fn split_runs_at_preserving_source(
     split_runs_at_preserving_source_with(runs, offset, zero_width, DrawingAtSplit::After)
 }
 
-/// [`split_runs_at_preserving_source`] for runs whose text before `offset`
-/// goes: what is left of a run cut there is still the run of its element.
-pub(crate) fn split_off_kept_runs(
-    runs: &mut Vec<Run>,
-    offset: usize,
-    zero_width: &ZeroWidthRuns,
-) -> Vec<Run> {
-    split_runs_at_preserving_source_with_binding(
-        runs,
-        offset,
-        zero_width,
-        DrawingAtSplit::After,
-        |gone, kept| {
-            if gone.image.is_none() && gone.text_box.is_none() {
-                kept.node_id = gone.node_id.take();
-                kept.text_node_id = gone.text_node_id.take();
-            }
-        },
-    )
-}
-
 /// [`split_runs_at_preserving_source`], with `drawing_at_split` saying which
 /// side takes a drawing sitting right at a split inside a run
 /// ([`Run::split_off_text`]).

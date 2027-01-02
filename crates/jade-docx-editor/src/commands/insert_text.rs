@@ -2,7 +2,8 @@ use super::cut_field::{cut_by, outside_struck_start, typed_beside_field, Crossin
 use super::delete_text::{
     capture_paragraph_range, join_changes_following_section, join_tail_metadata,
     paragraph_mark_is_removable, range_tail_inline_xml, remove_whole_paragraphs,
-    restore_multi_paragraph_edit, DeleteDirection, DeleteTextCommand, FoldedSelection,
+    restore_multi_paragraph_edit, split_moved_tail, DeleteDirection, DeleteTextCommand,
+    FoldedSelection,
 };
 use super::paragraph_undo::ParagraphRangeUndo;
 use super::raw_xml_undo::RawXmlUndo;
@@ -17,7 +18,7 @@ use super::text_edit::{
     insert_before_leading_inline_object, insert_behind_deleted, joined_spans, normalize_break_runs,
     range_contains_protected_text, rebase_comment_anchors_for_edit,
     record_cross_paragraph_deletion, replace_behind_kept, run_at, run_carries_content,
-    split_off_kept_runs, template_run_for_edit, unprotected_spans, CommentAnchors, ZeroWidthRuns,
+    template_run_for_edit, unprotected_spans, CommentAnchors, ZeroWidthRuns,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 use crate::document::{Paragraph, Run, RunProperties};
@@ -168,8 +169,12 @@ impl InsertTextCommand {
     }
 
     /// Gives the text the format of what it replaces, which another command took
-    /// out, instead of the format beside the caret.
-    pub(crate) fn formatted_as(mut self, properties: Option<RunProperties>) -> Self {
+    /// out, instead of the format beside the caret. A phonetic guide is not
+    /// part of it.
+    pub(crate) fn formatted_as(mut self, mut properties: Option<RunProperties>) -> Self {
+        if let Some(properties) = &mut properties {
+            properties.ruby = None;
+        }
         self.replaced_format = Some(properties);
         self
     }
@@ -1294,8 +1299,12 @@ impl InsertTextCommand {
                     .document
                     .paragraph_mut(end.paragraph)
                     .ok_or(CommandError::ParagraphUnavailable)?;
-                let mut tail =
-                    split_off_kept_runs(&mut paragraph.runs, end_offset, &folded.zero_width);
+                let mut tail = split_moved_tail(
+                    &mut paragraph.runs,
+                    end_offset,
+                    &folded.zero_width,
+                    tail_inline_xml.first().and_then(Option::as_deref),
+                );
                 tail.retain(|run| !folded.drops(run));
                 paragraph.runs.clear();
                 tail

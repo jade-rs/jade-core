@@ -433,6 +433,7 @@ fn run(paragraphs: &[Paragraph], place: Place, view: View, recording: bool, step
     let mut done = Vec::new();
     for &step in steps {
         let before = editor.saved();
+        let selected = editor.selection();
         done.push(step);
         if let Err(problem) = take(&mut editor, &before, step) {
             panic!(
@@ -444,8 +445,11 @@ fn run(paragraphs: &[Paragraph], place: Place, view: View, recording: bool, step
             );
         }
         editor.typing = match step {
-            Step::Show(_) => editor.typing,
-            step => matches!(step, Step::Type(_)),
+            Step::Type(_) => true,
+            // Typing goes on where Backspace leaves the caret.
+            Step::Show(_) | Step::Backspace => editor.typing,
+            // A step that does nothing leaves the typing going on.
+            _ => editor.typing && editor.selection() == selected && editor.saved() == before,
         };
     }
     while editor.document.history_len() > editor.opened {
@@ -1333,6 +1337,162 @@ fn changing_case_leaves_hidden_text_alone() {
     let pieces = between(Piece::Text("gone"), State::Deleted);
     let changed = edited(pieces, View::Final, false, (1, 7), &[Step::UpperCase]);
     assert_eq!(changed, "aB[- gone]Cd¶");
+}
+
+/// `take` checks that the characters stay selected.
+#[test]
+fn changing_the_case_of_text_without_one_keeps_it_selected() {
+    let pieces = vec![
+        (Piece::Text("甲"), State::Inserted),
+        (Piece::Page, State::InsertedThenDeleted),
+    ];
+    let same = edited(pieces, View::All, true, (0, 1), &[Step::UpperCase]);
+    assert_eq!(same, "[+A 甲][-+A {PAGE}]¶");
+}
+
+#[test]
+fn the_caret_after_a_recorded_change_of_case_is_behind_the_text() {
+    let end = (Piece::Text("終。"), State::Plain);
+    for beside in [
+        (Piece::Ruby("漢", "かん"), State::Plain),
+        (Piece::Page, State::Plain),
+        (Piece::Page, State::Deleted),
+    ] {
+        let pieces = vec![(Piece::Text("cd"), State::Plain), beside, end];
+        let paragraphs = [plain(pieces)];
+        // Behind the ruby or page number, and behind the text after it.
+        for to in [3, 4] {
+            let mut editor = Editor::open(&paragraphs, Place::Body, View::All, true);
+            let before = editor.saved();
+            let first = before.starts[1];
+            editor.select(before.position(first), before.position(first + to));
+            take(&mut editor, &before, Step::UpperCase).unwrap();
+            // The two letters as they were stay in front, struck out.
+            let caret = editor.saved().index(editor.selection().focus);
+            assert_eq!(caret, first + 2 + to, "{paragraphs:?}");
+        }
+    }
+}
+
+/// One command with a count, over `x`, which is struck already.
+#[test]
+fn several_deletes_over_struck_text_stop_at_a_page_number() {
+    let (struck, page) = (
+        (Piece::Text("x"), State::Deleted),
+        (Piece::Page, State::Plain),
+    );
+    let text = |text| (Piece::Text(text), State::Plain);
+    for (pieces, backward, left) in [
+        (
+            [text("a"), struck, page, text("bc")],
+            false,
+            "[- ax]{PAGE}bc¶",
+        ),
+        (
+            [text("bc"), page, struck, text("a")],
+            true,
+            "bc{PAGE}[- xa]¶",
+        ),
+    ] {
+        let mut editor = Editor::open(&[plain(pieces.to_vec())], Place::Body, View::All, true);
+        let end = editor
+            .document
+            .word_document()
+            .rendered_paragraph_text(1)
+            .len();
+        let at = TextPosition::new(1, if backward { end } else { 0 });
+        editor.select(at, at);
+        let document = &mut editor.document;
+        document
+            .delete_text(1, at.offset, backward, 3, usize::MAX)
+            .unwrap();
+        assert!(!editor.selection().is_collapsed());
+        assert_eq!(show(&editor.saved().atoms), format!("始¶{left}終¶"));
+    }
+}
+
+/// From behind the first character of one paragraph to behind the first of
+/// the next.
+#[test]
+fn a_cut_into_a_ruby_or_reference_leaves_its_rest_as_it_was() {
+    let (text, ruby) = (Piece::Text("ab"), Piece::Ruby("漢字", "かん"));
+    let other_ruby = Piece::Ruby("東京", "とう");
+    let reference = Piece::SimpleReference("参照");
+    for (first, last, step, left) in [
+        (text, ruby, Step::Backspace, "a字(かん)¶"),
+        (text, ruby, Step::Type("X"), "aX字(かん)¶"),
+        (other_ruby, ruby, Step::Backspace, "東(とう)字(かん)¶"),
+        (text, reference, Step::Backspace, r"a{REF _Ref1 \h|照}¶"),
+        (text, reference, Step::Type("X"), r"aX{REF _Ref1 \h|照}¶"),
+    ] {
+        let paragraphs = [first, last].map(|piece| plain(vec![(piece, State::Plain)]));
+        let mut editor = Editor::open(&paragraphs, Place::Body, View::All, false);
+        let before = editor.saved();
+        let ends = [1, 2].map(|paragraph| before.position(before.starts[paragraph] + 1));
+        editor.select(ends[0], ends[1]);
+        take(&mut editor, &before, step).unwrap();
+        let shown = show(&editor.saved().atoms);
+        assert_eq!(shown, format!("始¶{left}終¶"));
+        common::with_document(&editor.document.export_docx().unwrap(), |xml| {
+            let rubies = xml.matches("<w:ruby>").count();
+            assert_eq!(rubies, left.matches('(').count(), "{xml}");
+            assert!(!xml.contains("w:dirty"), "{xml}");
+            xml.to_string()
+        });
+    }
+}
+
+/// Each is more bytes in the text of a run than it counts for in the XML.
+#[test]
+fn the_caret_after_a_recorded_change_of_case_is_behind_a_symbol() {
+    for symbol in [
+        "<w:noBreakHyphen/>",
+        "<w:softHyphen/>",
+        r#"<w:sym w:font="Wingdings" w:char="F0E0"/>"#,
+    ] {
+        let pieces = ["ab", "#12"].map(|text| (Piece::Text(text), State::Plain));
+        let file = package(&[plain(pieces.to_vec())], Place::Body);
+        let file = common::with_document(&file, |xml| {
+            let run = format!("<w:r>{symbol}<w:t>12</w:t></w:r>");
+            let at = xml.find("#12").unwrap();
+            let start = xml[..at].rfind("<w:r>").unwrap();
+            let end = at + xml[at..].find("</w:r>").unwrap() + "</w:r>".len();
+            format!("{}{run}{}", &xml[..start], &xml[end..])
+        });
+        let mut document = open_bytes(&file);
+        document.ensure_roundtrip_xml().unwrap();
+        document.set_change_tracking(true, "B").unwrap();
+        document.repaint_all().unwrap();
+        let text = document.word_document().rendered_paragraph_text(1);
+        let end = text.find("12").unwrap();
+        let ends = [TextPosition::new(1, 0), TextPosition::new(1, end)];
+        document.set_selection_range(Some(SelectionRange::new(ends[0], ends[1])));
+        let upper = HeadlessCommand::ChangeCase {
+            start_paragraph: 1,
+            start_offset: 0,
+            end_paragraph: 1,
+            end_offset: end,
+            mode: HeadlessChangeCaseMode::Upper,
+        };
+        document.apply_command(upper, false).unwrap();
+        let text = document.word_document().rendered_paragraph_text(1);
+        let caret = document.selection_range().unwrap().focus.offset;
+        assert_eq!(text.get(caret..), Some("12"), "{symbol} in {text:?}");
+    }
+}
+
+#[test]
+fn text_typed_over_a_note_does_not_take_the_ruby_before_it() {
+    let pieces = [Piece::Ruby("漢", "かん"), Piece::Picture, Piece::Note];
+    let pieces = pieces.map(|piece| (piece, State::Plain)).to_vec();
+    for (recording, left) in [
+        (false, "漢(かん)<picture 1>X¶"),
+        (true, "漢(かん)<picture 1>[- <note 1>][+B X]¶#注¶"),
+    ] {
+        let steps = [Step::Type("X")];
+        let typed = edited(pieces.clone(), View::All, recording, (2, 3), &steps);
+        assert_eq!(typed, left);
+    }
 }
 
 #[test]
