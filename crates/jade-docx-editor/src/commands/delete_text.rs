@@ -3124,8 +3124,10 @@ impl Command for DeleteTextRunCommand {
             self.apply_step(ctx, SelectionRange::collapsed(start))?;
             done = 1;
         }
+        // `start` is where the caret was before a mark went.
         let backward = self.direction == DeleteDirection::Backward;
-        if self.count > 0
+        if done == 0
+            && self.count > 0
             && ctx
                 .document
                 .computed_field_beside(start, backward)

@@ -2096,6 +2096,36 @@ fn a_mark_counts_the_same_whatever_number_it_shows() {
     check_keys(&story, &keys);
 }
 
+/// Deleting a note after joining a page count behind it leaves the caret
+/// between them, not the page count selected.
+/// A key that deletes a note's mark leaves the page count beside it alone:
+/// it is the next press that selects the page count.
+#[test]
+fn deleting_a_note_leaves_the_caret_beside_a_page_count() {
+    use CaretMovement::{Left, LineEnd, LineStart};
+    let (pages, note) = (Part::Pages(false), Part::Note(false));
+    for (parts, moves, key) in [
+        (
+            [note.clone(), pages.clone()],
+            vec![LineEnd, Left],
+            Key::Backspace,
+        ),
+        ([note.clone(), pages.clone()], vec![LineStart], Key::Delete),
+        ([pages, note], vec![LineEnd], Key::Backspace),
+    ] {
+        let story = vec![(parts.to_vec(), false)];
+        let mut editor = open_story(&story, true);
+        editor.at(TextPosition::default());
+        for movement in moves {
+            editor.press(movement, false);
+        }
+        strike(&mut editor, key);
+        let (text, anchor, focus) = shown_text(&editor);
+        assert_eq!(text, "#", "{key:?} in {story:?}");
+        assert_eq!(anchor, focus, "{key:?} in {story:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 48,
