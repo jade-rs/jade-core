@@ -614,6 +614,19 @@ fn insertion_point(
                 }
             }
         }
+        // At the start of such a field the text goes before it, for the same
+        // reason.
+        if position == cumulative
+            && len > 0
+            && run
+                .field
+                .as_ref()
+                .is_some_and(|field| !field.kind.keeps_result_in_run_text())
+        {
+            return Some(InsertionPoint::BeforeField {
+                index: zero_width_start.unwrap_or(index),
+            });
+        }
         if position < run_end || (position == run_end && len > 0) {
             return Some(InsertionPoint::Run {
                 index,

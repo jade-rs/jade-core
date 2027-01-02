@@ -1833,6 +1833,13 @@ fn resolve_fields_in_paragraph(
                 ..
             } => bookmark_text
                 .get(name)
+                // A bookmark around no text has nothing to refer to: Word
+                // goes on showing the result it saved.
+                .filter(|value| {
+                    !value.is_empty()
+                        || (run.text.is_empty()
+                            && field.cached_text.as_deref().is_none_or(str::is_empty))
+                })
                 .map(|value| apply_field_text_case(value, *case_format)),
             RunFieldKind::Ref {
                 numbering: true, ..

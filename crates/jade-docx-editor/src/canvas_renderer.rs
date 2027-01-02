@@ -11983,6 +11983,11 @@ where
         let saved_column = self.column_index;
         let saved_resume_offset = self.note_resume_offset.take();
         let saved_restart = self.paragraph_restart.take();
+        // A section mark's own line goes, not those of the notes.
+        let saved_section_mark = (
+            std::mem::take(&mut self.rendering_collapsed_section_mark),
+            std::mem::take(&mut self.rendering_hanging_section_mark),
+        );
         // Measuring renders the notes off-page; page breaks must not fire.
         self.rendering_page_footnotes = true;
         // Notes stack without interacting, so the area is the sum of each
@@ -12117,6 +12122,10 @@ where
         }
         self.note_resume = saved_resume;
         self.rendering_page_footnotes = saved_rendering;
+        (
+            self.rendering_collapsed_section_mark,
+            self.rendering_hanging_section_mark,
+        ) = saved_section_mark;
         self.drawing_uncached_paragraph = saved_uncached;
         self.band_redraw_in_edited_paragraph = saved_band;
         self.column_index = saved_column;
@@ -12850,6 +12859,10 @@ where
 
         self.footnote_carry = None;
         self.note_resume = carry;
+        let saved_section_mark = (
+            std::mem::take(&mut self.rendering_collapsed_section_mark),
+            std::mem::take(&mut self.rendering_hanging_section_mark),
+        );
         self.rendering_page_footnotes = true;
         let result = self.render_notes_section_from(
             &document,
@@ -12861,6 +12874,10 @@ where
             None,
         );
         self.rendering_page_footnotes = false;
+        (
+            self.rendering_collapsed_section_mark,
+            self.rendering_hanging_section_mark,
+        ) = saved_section_mark;
         self.note_resume = None;
 
         if result.is_ok() {
@@ -19165,6 +19182,16 @@ where
         }
         let retains_edited_line =
             trailing_join.is_some_and(|candidate| candidate.retained_line.is_some());
+        // A drop cap's letter is taller than its line and stands beside the
+        // text: its recorded line does not tell how far its ink reaches.
+        let is_drop_cap = |paragraph: &Paragraph| {
+            (paragraph.properties.as_ref()).is_some_and(|props| props.drop_cap.is_some())
+        };
+        if (window.paragraphs.iter().flatten()).any(|paragraph| is_drop_cap(paragraph)) {
+            self.band_redraw_fallback_neighbor_ink
+                .set(self.band_redraw_fallback_neighbor_ink.get() + 1);
+            return None;
+        }
         // A neighboring table's borders can extend beyond its cell text. A
         // paragraph band can clear those pixels without replaying the table.
         // Selection metadata only covers rendered pages. Use document-order
@@ -60530,6 +60557,15 @@ where
         let saved_line_number_page = self.line_number_page;
         let saved_render_skip_draw = self.render_skip_draw;
         let saved_rendering_story = self.rendering_header_footer_story;
+        // A section mark being laid out can start its page or make it paint
+        // again, chrome included: what takes the mark's line away must not
+        // take the story's lines.
+        let saved_section_mark = (
+            std::mem::take(&mut self.rendering_collapsed_section_mark),
+            std::mem::take(&mut self.rendering_hanging_section_mark),
+            self.section_mark_flow_page.take(),
+            self.continuous_anchor_advance.take(),
+        );
         let saved_body_element_count = self.last_render_body_element_count;
         // Story layout uses a fresh registry. Move the body registry aside
         // instead of deep-cloning every paragraph/cell for each page story;
@@ -60670,6 +60706,12 @@ where
         self.line_number_page = saved_line_number_page;
         self.render_skip_draw = saved_render_skip_draw;
         self.rendering_header_footer_story = saved_rendering_story;
+        (
+            self.rendering_collapsed_section_mark,
+            self.rendering_hanging_section_mark,
+            self.section_mark_flow_page,
+            self.continuous_anchor_advance,
+        ) = saved_section_mark;
         self.automatic_note_separator_offset = saved_note_separator_offset;
         self.last_render_body_element_count = saved_body_element_count;
         self.selection = saved_selection;

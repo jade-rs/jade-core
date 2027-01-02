@@ -232,6 +232,7 @@ impl WordDocument {
             .map_err(|error| error.to_string())?;
         if let Some(xml) = inserted.and_then(|id| raw.element(id)) {
             attach_paragraph_xml_ids(&mut cap_paragraph, xml, raw);
+            Self::recapture_run_props(&mut cap_paragraph, raw);
         }
         self.keep_bookmarks(edits);
         self.replace_body_paragraph(element, text, edits);
@@ -331,6 +332,7 @@ impl WordDocument {
         let raw = self.raw_document.as_mut().ok_or(NO_XML)?;
         *raw.element_mut(node).ok_or(NO_XML)? = xml;
         raw.rebuild_index_for_subtree(node);
+        Self::recapture_run_props(&mut paragraph, raw);
         self.replace_body_paragraph(cap, paragraph, edits);
         self.finish_drop_cap_edit();
         Ok(())
@@ -384,6 +386,7 @@ impl WordDocument {
             .map_err(|error| error.to_string())?;
         *raw.element_mut(body_node).ok_or(NO_XML)? = joined;
         raw.rebuild_index_for_subtree(body_node);
+        Self::recapture_run_props(&mut text, raw);
         self.keep_bookmarks(edits);
         self.replace_body_paragraph(body, text, edits);
         let document = self.document_mut().ok_or(NO_XML)?;
@@ -445,6 +448,7 @@ impl WordDocument {
         raw.rebuild_index_for_subtree(node);
         if let Some(xml) = raw.element(node) {
             attach_paragraph_xml_ids(&mut updated, xml, raw);
+            Self::recapture_run_props(&mut updated, raw);
         }
         self.replace_body_paragraph(cap, Box::new(updated), edits);
         self.finish_drop_cap_edit();
