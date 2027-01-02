@@ -510,8 +510,25 @@ fn two_line_tail_keeps_table_geometry_and_restores_the_whole_band_on_a_prefix_ed
     edit_page_end(&mut renderer, &mut document, 3, &format!("{body}a"));
     let (top, _) = renderer.last_edit_band_rows.unwrap();
     assert_eq!(renderer.selection.paragraphs()[LAST].lines.len(), 2);
+    // Start on the last line's actual glyph clip. Clearing even one
+    // extra row can clip the antialiased baseline of the unchanged line.
+    let expected_top = {
+        let line = &renderer.selection.paragraphs()[LAST].lines[1];
+        let cache = renderer.paragraph_layout_cache.borrow();
+        let offset = cache.get_entry(LAST).unwrap().start_page_offset_y;
+        let dpr = renderer.host.device_pixel_ratio();
+        let (y, _) = <CanvasRenderer>::device_aligned_line_vertical_clip_bounds(
+            line.absolute_top - offset,
+            line.height,
+            line.absolute_content_top - offset,
+            line.content_height,
+            dpr,
+        );
+        (y * dpr).floor() as u32
+    };
     pages[2].clear();
     edit_page_end(&mut renderer, &mut document, 3, &format!("{body}ab"));
+    assert_eq!(renderer.last_edit_band_rows.unwrap().0, expected_top);
     assert!(renderer.last_edit_band_rows.unwrap().0 > top);
     assert_eq!(renderer.last_render_body_element_count(), 1);
     assert_eq!(pages[2].count(guides), 0);

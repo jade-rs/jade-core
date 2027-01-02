@@ -702,6 +702,10 @@ const PAGE_GAP_PX: f64 = 16.0;
 /// `compute_paragraph_dirty_rect_with_y_bounds` (the reverted S2 precedent).
 const BAND_PAD_PX: f64 = 2.0;
 
+// Shared by the line clip and the terminal band's leading edge. Both
+// are snapped outwards by a further device pixel after this CSS guard.
+const LINE_CLIP_GUARD_PX: f64 = 0.5;
+
 /// Fraction of the trailing region below the edited paragraph's last baseline
 /// (`end_y - baseline`) that the band bottom may extend into. `end_y` is the
 /// paragraph advance bottom (== the next paragraph's start_y) and that trailing
@@ -8089,10 +8093,9 @@ where
     ) -> (f64, f64) {
         // Keep half a CSS pixel of vertical guard on both sides so fractional glyph ink does
         // not get clipped after device-pixel snapping.
-        const CLIP_GUARD_PX: f64 = 0.5;
-        let clip_top = top.min(content_top) - CLIP_GUARD_PX;
+        let clip_top = top.min(content_top) - LINE_CLIP_GUARD_PX;
         let clip_bottom =
-            (top + line_height).max(content_top + content_height.max(1.0)) + CLIP_GUARD_PX;
+            (top + line_height).max(content_top + content_height.max(1.0)) + LINE_CLIP_GUARD_PX;
         (clip_top, (clip_bottom - clip_top).max(1.0))
     }
 
@@ -18581,9 +18584,10 @@ where
         let layout = cache.get_entry(edited)?;
         let (top, _) =
             self.trailing_band_line_bounds(edited, last, layout, options.any_formatting_marks())?;
-        // Leave space for the outward-rounded glyph clip. The preceding
-        // line still paints its overlap with this band.
-        let tail_top = top - BAND_PAD_PX;
+        // Match the outer edge of the last line clip, including marks.
+        // The paragraph padding can cut through the preceding baseline,
+        // where clipping a glyph changes its antialiasing in Chromium.
+        let tail_top = top - LINE_CLIP_GUARD_PX;
         // The prefix has just been compared with the newly laid out lines.
         // Reuse its glyphs and styles across a burst unless the line count changed.
         if let Some(mut prefix) = retained.filter(|prefix| prefix.lines.len() == lines.len()) {
@@ -18639,7 +18643,7 @@ where
                     layout,
                     options.any_formatting_marks(),
                 )
-                .is_some_and(|(top, _)| top >= prefix.tail_top + 0.5)
+                .is_some_and(|(top, _)| top - LINE_CLIP_GUARD_PX >= prefix.tail_top)
             })
     }
 
