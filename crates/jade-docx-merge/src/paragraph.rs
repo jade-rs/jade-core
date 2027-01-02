@@ -164,7 +164,6 @@ pub fn rebuild_changed(
                     &mut instruction,
                     &mut changes,
                     &old,
-                    notes,
                     ids,
                     &mut out,
                 );
@@ -324,7 +323,8 @@ fn old_elements(pieces: &[OldPiece]) -> Vec<Range<usize>> {
 }
 
 /// 新の側の文字の位置で引ける形にした内訳。
-struct Changes {
+struct Changes<'a> {
+    notes: &'a NoteChanges,
     /// 新の文字ごとに、入った文字か。
     inserted: Vec<bool>,
     /// 消えたもの。新の側の位置、旧の側の位置、中身。
@@ -340,8 +340,8 @@ enum Deleted {
     Text(String),
 }
 
-impl Changes {
-    fn new(segments: &[Segment], notes: &NoteChanges) -> Self {
+impl<'a> Changes<'a> {
+    fn new(segments: &[Segment], notes: &'a NoteChanges) -> Self {
         let removed = &notes.removed;
         let mut cuts: Vec<usize> = removed.iter().map(|(at, _)| *at).collect();
         cuts.extend(notes.kept.values());
@@ -388,6 +388,7 @@ impl Changes {
             deleted.sort();
         }
         Self {
+            notes,
             inserted,
             deleted: deleted.into_iter().peekable(),
             at: 0,
@@ -470,12 +471,12 @@ fn rebuild_run(
     run: &str,
     already_inserted: bool,
     instruction: &mut usize,
-    changes: &mut Changes,
+    changes: &mut Changes<'_>,
     old: &[OldPiece],
-    notes: &NoteChanges,
     ids: &mut RevisionIds,
     out: &mut String,
 ) {
+    let notes = changes.notes;
     let (open, _) = open_and_close(run);
     let mut writer = RunWriter {
         open: &open,
