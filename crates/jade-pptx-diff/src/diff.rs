@@ -13,7 +13,7 @@ use diff_align::{
     pair_by_score, ruri_paragraph_score, ruri_score, Pairing, Ruri30m, RuriEmbedding, Step,
 };
 use diff_support::{trimmed_lcs_diff, TextProfile};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// 出力 JSON の契約バージョン。
@@ -1295,6 +1295,10 @@ fn diff_row(old: &[String], new: &[String], columns: &[ColumnPair]) -> Vec<Table
 }
 
 fn comparison_text(text: &str) -> String {
+    // Nearly all text is composed already; checking costs less than rebuilding.
+    if !text.contains('\u{ad}') && is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        return text.to_string();
+    }
     text.chars()
         .filter(|character| *character != '\u{ad}')
         .nfc()
@@ -2117,6 +2121,22 @@ mod tests {
                 .iter()
                 .filter(|cell| cell.kind == ChangeKind::Added)
                 .all(|cell| cell.new_column == Some(at + 1)));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn comparison_text_is_always_composed_without_soft_hyphens(
+            parts in prop::collection::vec(
+                prop::sample::select(vec![
+                    "a", "e", "\u{301}", "é", "か", "\u{3099}", "が", "\u{ad}", "한", "ᄒ", "ᅡ", "\u{2126}", "　",
+                ]),
+                0..16,
+            ),
+        ) {
+            let text = parts.concat();
+            let expected: String = text.chars().filter(|c| *c != '\u{ad}').nfc().collect();
+            prop_assert_eq!(comparison_text(&text), expected);
         }
     }
 

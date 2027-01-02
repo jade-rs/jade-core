@@ -356,14 +356,17 @@ impl RtfReader {
                 }
                 Token::Close => {
                     self.flush_text(&state);
+                    if stack.len() == 1 {
+                        self.end_document(&state);
+                    }
                     self.end_group(&state, stack.last());
                     if let Some(previous) = stack.pop() {
                         state = previous;
                     }
                     if stack.is_empty() {
                         // The document's group is closed: anything after is
-                        // not RTF.
-                        state.destination = Destination::Text;
+                        // not RTF (Word itself leaves a NUL there).
+                        return;
                     }
                     ignorable_next = false;
                 }
@@ -404,6 +407,19 @@ impl RtfReader {
             }
         }
         self.flush_text(&state);
+        self.end_document(&state);
+    }
+
+    /// Ends the last paragraph, which many writers leave without its `\par`,
+    /// with the formatting in force where the document ends.
+    fn end_document(&mut self, state: &GroupState) {
+        if state.story != 0 {
+            return;
+        }
+        // Text no `\cell` took is not in the table: it follows it.
+        let mut state = state.clone();
+        state.paragraph.in_table = false;
+        self.end_paragraph_if_open(&state);
     }
 
     fn encoding_for(&self, state: &GroupState) -> TextEncoding {
@@ -1482,8 +1498,12 @@ pub fn write_rtf(document: &FlowDocument) -> String {
     }
     out.push_str("}\n{\\colortbl;");
     for color in &writer.colors {
-        let value =
-            |range: std::ops::Range<usize>| u8::from_str_radix(&color[range], 16).unwrap_or(0);
+        let value = |range: std::ops::Range<usize>| {
+            color
+                .get(range)
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                .unwrap_or(0)
+        };
         let _ = write!(
             out,
             "\\red{}\\green{}\\blue{};",
@@ -1574,6 +1594,8 @@ struct RtfWriter {
     default_size: u32,
     fonts: Vec<String>,
     colors: Vec<String>,
+    /// Where each colour stands in `colors`.
+    color_indexes: HashMap<String, usize>,
     numbered_lists: usize,
     /// While writing: the `\ls` of the numbered list being continued.
     open_list: Option<usize>,
@@ -1592,11 +1614,14 @@ impl RtfWriter {
 
     fn color_index(&mut self, color: &str) -> usize {
         let color = color.trim_start_matches('#').to_ascii_uppercase();
-        if let Some(index) = self.colors.iter().position(|known| *known == color) {
-            return index + 1;
+        if let Some(index) = self.color_indexes.get(&color) {
+            return *index;
         }
-        self.colors.push(color);
-        self.colors.len()
+        self.colors.push(color.clone());
+        // `\cf0` is the automatic colour: the table counts from one.
+        let index = self.colors.len();
+        self.color_indexes.insert(color, index);
+        index
     }
 
     fn collect(&mut self, block: &Block) {
