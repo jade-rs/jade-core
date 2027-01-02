@@ -399,12 +399,13 @@ class NativeMacosWorkflowTest < Minitest::Test
     assert_includes upload.fetch("with").fetch("path"), "word-renderer-build.json"
     assert_operator steps.index(build), :<, steps.index(provenance)
     assert_operator steps.index(provenance), :<, steps.index(upload)
-    assert_operator steps.index(upload), :<,
-                    steps.index { |step| step["name"] == "Assert native shaping platform boundaries" }
+    comparison = steps.index { |step| step.fetch("run", "").include?("--native-executable") }
+    refute_nil comparison
+    assert_operator steps.index(upload), :<, comparison
   end
 
   def test_windows_native_assertions_stop_at_the_first_failed_command
-    %w[windows-word-baselines windows-native-editing].each do |name|
+    %w[windows-word-baselines windows-word-pages windows-word-layout windows-native-editing].each do |name|
       job = @workflow.fetch("jobs").fetch(name)
       assert_equal "bash", job.fetch("defaults").fetch("run").fetch("shell"), name
       job.fetch("steps").select { |step| step.key?("run") }.each do |step|
@@ -521,30 +522,114 @@ class NativeMacosWorkflowTest < Minitest::Test
     refute_includes step.fetch("run"), "|| true"
   end
 
-  def test_workspace_and_release_audit_have_bounded_individual_time_budgets
-    job = @workflow.fetch("jobs").fetch("test")
-    assert_equal 120, job.fetch("timeout-minutes")
-    refute job.fetch("continue-on-error", false)
-    steps = job.fetch("steps")
+  def test_windows_page_and_layout_comparisons_are_required_in_their_own_jobs
     {
-      "Install Rust toolchain" => 10,
-      "Cargo test" => 90,
-      "Audit edited DOCX fixture corpus" => 30
-    }.each do |name, minutes|
-      step = steps.find { |item| item["name"] == name }
-      refute_nil step, name
-      assert_equal minutes, step.fetch("timeout-minutes"), name
-      refute step.key?("if"), name
-      refute step.fetch("continue-on-error", false), name
+      "windows-word-pages" => {
+        "Assert Word picture-tab regressions" => [
+          "test_windows_picture_tab_selection.py",
+          "check_windows_manual_page_breaks.py --picture-tab-regressions only",
+          "check_windows_picture_tab_interior_space.py"
+        ],
+        "Assert native shaping platform boundaries" => ["--features native-shaping --lib"],
+        "Assert versioned Windows page breaks in paragraphs and tables" => [
+          "check_windows_manual_page_breaks.py --picture-tab-regressions skip",
+          "--test manual_page_break --test nested_table_resize"
+        ]
+      },
+      "windows-word-layout" => {
+        "Assert versioned Windows Word coordinates for column flow and aligned tabs" => [
+          "check_windows_unequal_column_flow.py", "check_windows_equal_column_tabs.py"
+        ],
+        "Assert versioned Windows text box autofit" => ["check_windows_textbox_autofit.py"],
+        "Assert versioned Windows table row justification" => [
+          "check_windows_table_rows.py", "check_windows_table_row_edits.py",
+          "check_windows_table_spacing_margins.py"
+        ],
+        "Assert versioned Windows section endnote printing" => ["check_windows_section_endnotes.py"],
+        "Assert versioned Windows Word section header stories" => ["check_windows_section_header_stories.py"],
+        "Assert versioned Windows Word page-layout features" => ["check_windows_layout_features.py"],
+        "Assert versioned Windows section footer unlink printing" => ["check_windows_footer_unlink.py"],
+        "Assert versioned Windows metafile picture frames" => [
+          "test_windows_wmf_reference.py", "check_windows_emf_frame.py"
+        ],
+        "Assert versioned Windows floating break clearance" => ["check_windows_floating_clear.py"]
+      }
+    }.each do |name, required|
+      job = @workflow.fetch("jobs").fetch(name)
+      assert_equal "windows-latest", job.fetch("runs-on"), name
+      refute job.key?("if"), name
+      refute job.key?("needs"), name
+      refute job.fetch("continue-on-error", false), name
+      steps = job.fetch("steps")
+      assert_equal "${{ github.event.pull_request.head.sha || github.sha }}",
+                   steps.fetch(0).fetch("with").fetch("ref"), name
+      build = steps.index { |step| step["id"] == "windows-coordinate-renderer" }
+      refute_nil build, name
+      required.each do |step_name, commands|
+        index = steps.index { |step| step["name"] == step_name }
+        refute_nil index, step_name
+        assert_operator build, :<, index, step_name
+        step = steps.fetch(index)
+        refute step.key?("if"), step_name
+        refute step.fetch("continue-on-error", false), step_name
+        commands.each { |command| assert_includes step.fetch("run"), command, step_name }
+      end
     end
-    cache = steps.find { |item| item["uses"]&.start_with?("Swatinem/rust-cache@") }
-    refute_nil cache
-    assert_equal 10, cache.fetch("timeout-minutes")
+  end
+
+  def test_workspace_and_release_audit_have_bounded_individual_time_budgets
+    {
+      "test" => [90, { "Cargo test" => 75 }],
+      "test-docx-editor" => [90, { "Cargo test" => 75 }],
+      "docx-corpus-audit" => [60, { "Audit edited DOCX fixture corpus" => 30 }]
+    }.each do |job_name, (job_minutes, budgets)|
+      job = @workflow.fetch("jobs").fetch(job_name)
+      assert_equal job_minutes, job.fetch("timeout-minutes"), job_name
+      refute job.key?("if"), job_name
+      refute job.key?("needs"), job_name
+      refute job.fetch("continue-on-error", false), job_name
+      steps = job.fetch("steps")
+      budgets.merge("Install Rust toolchain" => 10).each do |name, minutes|
+        step = steps.find { |item| item["name"] == name }
+        refute_nil step, name
+        assert_equal minutes, step.fetch("timeout-minutes"), name
+        refute step.key?("if"), name
+        refute step.fetch("continue-on-error", false), name
+      end
+      cache = steps.find { |item| item["uses"]&.start_with?("Swatinem/rust-cache@") }
+      refute_nil cache, job_name
+      assert_equal 10, cache.fetch("timeout-minutes"), job_name
+    end
+  end
+
+  # A crate left out of one job and not named in the other would go untested.
+  def test_the_two_cargo_test_jobs_cover_the_whole_workspace
+    rest, editor = %w[test test-docx-editor].map do |name|
+      steps = @workflow.fetch("jobs").fetch(name).fetch("steps")
+      steps.find { |step| step["name"] == "Cargo test" }.fetch("run")
+    end
+    assert_match(/\Acargo test --all /, rest)
+    excluded = rest.scan(/--exclude (\S+)/).flatten.sort
+    assert_includes excluded, "jade-docx-editor"
+    assert_equal excluded, editor.scan(/ -p (\S+)/).flatten.sort
+    [rest, editor].each do |command|
+      assert_includes command, "--all-features"
+      refute_includes command, "--ignored"
+      assert_equal %w[
+        text_extract::tests::extracts_expected_first_wrapped_line_from_yokohama_mini
+        text_extract::tests::line_layout_exposes_index_text_page_and_geometry
+      ], command.scan(/--skip (\S+)/).flatten.sort
+    end
+    # Every feature of an excluded crate that other crates build against.
+    manifest = File.read(File.join(REPOSITORY_ROOT, "crates/jade-docx-editor/Cargo.toml"))
+    features = manifest[/^\[features\]\n(.*?)\n\n/m, 1].scan(/^(\S+) =/).flatten - ["default"]
+    features.each { |feature| assert_includes rest, "jade-docx-editor/#{feature}" }
   end
 
   def test_edit_export_and_reopen_audit_is_a_required_current_head_step
-    job = @workflow.fetch("jobs").fetch("test")
+    job = @workflow.fetch("jobs").fetch("docx-corpus-audit")
     refute job.key?("if")
+    refute job.key?("needs")
     audit = job.fetch("steps").find { |item| item["name"] == "Audit edited DOCX fixture corpus" }
     refute_nil audit
     refute audit.key?("if")
@@ -615,7 +700,7 @@ class NativeMacosWorkflowTest < Minitest::Test
 
   def test_numeric_spacing_sources_and_platform_shaping_are_required
     jobs = @workflow.fetch("jobs")
-    %w[windows-word-baselines native-macos].each do |name|
+    %w[windows-word-pages native-macos].each do |name|
       step = jobs.fetch(name).fetch("steps").find { |item| item["name"] == "Assert native shaping platform boundaries" }
       refute_nil step, name
       refute step.key?("if"), name
