@@ -66356,6 +66356,7 @@ mod tests {
     mod cell_highlight_tests;
     mod completed_pagination_objects;
     mod decoration_histories;
+    mod deferred_field_lengths;
     mod enter_window_seek;
     mod float_seek_tests;
     mod float_wrap_witness_tests;
