@@ -54,11 +54,9 @@ fn wrapping_the_clipboard_paragraphs_keeps_their_xml_and_nested_geometry() {
     target.redo();
     assert_eq!(target.xml(), after);
 
-    assert!(
-        target
-            .try_run(Box::new(fragment.wrap_paragraphs(3)))
-            .is_err()
-    );
+    assert!(target
+        .try_run(Box::new(fragment.wrap_paragraphs(3)))
+        .is_err());
     assert_eq!(target.xml(), after);
 }
 
