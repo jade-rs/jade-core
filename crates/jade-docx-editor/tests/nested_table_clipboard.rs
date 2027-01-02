@@ -54,9 +54,11 @@ fn wrapping_the_clipboard_paragraphs_keeps_their_xml_and_nested_geometry() {
     target.redo();
     assert_eq!(target.xml(), after);
 
-    assert!(target
-        .try_run(Box::new(fragment.wrap_paragraphs(3)))
-        .is_err());
+    assert!(
+        target
+            .try_run(Box::new(fragment.wrap_paragraphs(3)))
+            .is_err()
+    );
     assert_eq!(target.xml(), after);
 }
 
@@ -127,10 +129,28 @@ fn copying_an_offset_rectangle_keeps_nested_grids_and_vertical_merges() {
 
 #[test]
 fn a_nested_layout_constructs_a_grid_for_pasted_paragraphs() {
-    use jade_docx_editor::word_document::NestedTableClipboard;
-
     let source = common::Session::open(SOURCE, &[]);
     let layout = source.document.table_by_order(0).unwrap().clone();
+    paste_layout(layout);
+}
+
+#[test]
+fn a_new_nested_table_does_not_consume_the_following_paragraph_slot() {
+    let source = common::Session::open(SOURCE, &[]);
+    let mut layout = source.document.table_by_order(0).unwrap().clone();
+    let jade_docx_editor::document::BodyElement::Table(inner) =
+        &mut layout.rows[0].cells[1].blocks[1]
+    else {
+        unreachable!()
+    };
+    // HTML import builds a layout without an existing XML subtree.
+    inner.node_id = None;
+    paste_layout(layout);
+}
+
+fn paste_layout(layout: jade_docx_editor::document::Table) {
+    use jade_docx_editor::word_document::NestedTableClipboard;
+
     let grid = NestedTableClipboard::from_layout(layout).unwrap();
     assert_eq!(grid.paragraph_count(), 4);
     assert_eq!(grid.layout().rows[0].cells.len(), 2);
@@ -144,6 +164,15 @@ fn a_nested_layout_constructs_a_grid_for_pasted_paragraphs() {
         reopened.table_by_order(1).unwrap().columns[0].width,
         Some(75.0)
     );
+    assert!(
+        reopened.table_by_order(2).is_none(),
+        "duplicate nested table"
+    );
+    let outer = reopened.table_by_order(0).unwrap();
+    assert!(matches!(
+        &outer.rows[0].cells[1].blocks[2],
+        jade_docx_editor::document::BodyElement::Paragraph(p) if p.runs[0].text == "D"
+    ));
     let inner = reopened.table_by_order(1).unwrap();
     assert_eq!(
         inner.rows[0].cells[0]
@@ -153,6 +182,8 @@ fn a_nested_layout_constructs_a_grid_for_pasted_paragraphs() {
         Some("#FFEEDD")
     );
     assert_eq!(reopened.paragraph(2).unwrap().runs[0].text, "C");
+    assert_eq!(reopened.paragraph(3).unwrap().runs[0].text, "D");
+    assert_eq!(reopened.paragraph(4).unwrap().runs[0].text, "After");
 }
 
 #[test]
