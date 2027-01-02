@@ -124,15 +124,29 @@ fn an_inserted_date_shows_its_text_once_when_broken_or_typed_into() {
                 .expect("document")
                 .as_ref()
                 .clone();
-            let shown: String = ops(&document)
-                .iter()
-                .filter_map(|op| match op {
-                    Op::FillText(text, ..) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let shown = shown.replace('↵', "");
-            assert_eq!(shown, "2026/01/0x9", "time {time} in {body}");
+            for print in [false, true] {
+                let mut renderer = recording_renderer();
+                renderer.set_spelling_export_mode(print);
+                renderer.set_current_datetime(Some(FieldDateTime {
+                    year: 2031,
+                    month: 5,
+                    day: 30,
+                    hour: 9,
+                    minute: 5,
+                    second: 0,
+                    weekday: 5,
+                }));
+                renderer.render(&document, &Options::default()).unwrap();
+                let drawn = renderer.host.painter().inner().ops();
+                let shown: String = (drawn.iter())
+                    .filter_map(|op| match op {
+                        Op::FillText(text, ..) => Some(text.replace('↵', "")),
+                        _ => None,
+                    })
+                    .collect();
+                let what = format!("time {time}, print {print}, in {body}");
+                assert_eq!(shown, "2026/01/0x9", "{what}");
+            }
             let paragraphs = |document: &crate::word_document::WordDocument| {
                 [0, 1].map(|index| {
                     let runs = &document.paragraph(index).unwrap().runs;

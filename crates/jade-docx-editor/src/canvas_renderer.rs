@@ -61656,6 +61656,13 @@ where
     /// prints a page and in a header or footer, which has offsets of its own.
     fn resolve_run(&self, run: &Run) -> Option<String> {
         let field = run.field.as_ref()?;
+        // A date put in with its result holds it as the run's text, which
+        // typing and deleting inside it change, and a break splits: the clock
+        // would show whole in each piece, on the page and in print. One read
+        // from a file has no text here.
+        if run.holds_written_date() {
+            return None;
+        }
         if !run.text.is_empty() && !self.rendering_header_footer_story {
             // Word for Mac 16 prints a body PAGEREF at its saved result: a
             // contents table whose entries all say 1 keeps them over a
@@ -61681,16 +61688,9 @@ where
             }
             return printed;
         }
-        // A field put in with its result (a date, a citation) holds it as the
-        // run's text, which typing and deleting inside it change, and a break
-        // splits; the result it was given, or the clock, would show whole in
-        // each piece. One read from a file has no text here.
-        if matches!(
-            run.field.as_ref()?.kind.base_kind(),
-            RunFieldKind::Unsupported { .. }
-                | RunFieldKind::Date { .. }
-                | RunFieldKind::Time { .. }
-        ) && !run.text.is_empty()
+        // So does a citation put in.
+        if matches!(field.kind.base_kind(), RunFieldKind::Unsupported { .. })
+            && !run.text.is_empty()
         {
             return None;
         }
