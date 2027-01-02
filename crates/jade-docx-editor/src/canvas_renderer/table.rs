@@ -749,6 +749,7 @@ struct CellParagraphAnchors {
     /// Paragraph surfaces of the paragraph's text boxes, numbered by the
     /// model right after the paragraph's own.
     text_box_surfaces: usize,
+    fields: Vec<super::ShownField>,
 }
 
 impl CellParagraphAnchors {
@@ -757,12 +758,18 @@ impl CellParagraphAnchors {
             objects: floating,
             text_box_surfaces,
             field_results: _,
+            shown_fields: fields,
         } = floats;
-        (!notes.is_empty() || !floating.is_empty() || text_box_surfaces > 0).then(|| {
+        let any = !notes.is_empty()
+            || !floating.is_empty()
+            || text_box_surfaces > 0
+            || !fields.is_empty();
+        any.then(|| {
             Box::new(Self {
                 notes,
                 floating,
                 text_box_surfaces,
+                fields,
             })
         })
     }
@@ -776,6 +783,7 @@ struct CollectedCellFloats {
     text_box_surfaces: usize,
     /// See [`ParagraphStyle::unspaced_field_results`].
     field_results: Vec<std::ops::Range<usize>>,
+    shown_fields: Vec<super::ShownField>,
 }
 
 #[derive(Clone, Debug)]
@@ -889,10 +897,17 @@ impl CellParagraph {
                         objects: floating,
                         text_box_surfaces: anchors.text_box_surfaces,
                         field_results: Vec::new(),
+                        shown_fields: anchors.fields.clone(),
                     },
                 )
             }),
         }
+    }
+
+    fn shown_fields(&self) -> &[super::ShownField] {
+        self.anchors
+            .as_ref()
+            .map_or(&[], |anchors| anchors.fields.as_slice())
     }
 
     fn note_anchors(&self) -> &[TableNoteAnchor] {
@@ -7547,6 +7562,7 @@ where
                             paragraph.segment_start,
                         );
                     }
+                    self.record_shown_fields(paragraph_index, paragraph.shown_fields());
 
                     // プラグインの装飾。本文の段落と同じ手順で引く。
                     // 表の中も文書の一部なので、ここを飛ばすと「表の中の変更
@@ -25251,7 +25267,13 @@ fn collect_paragraph_text_and_floats(
             // once authored or brought up to date, and a resolved value
             // replaces it — appended, a field in a cell drew twice.
             match field_text.as_deref().filter(|value| !value.is_empty()) {
-                Some(value) => text.push_str(value),
+                Some(value) => {
+                    text.push_str(value);
+                    if collect_floats {
+                        let field = super::ShownField::new(run_index, run, value);
+                        floats.shown_fields.push(field);
+                    }
+                }
                 None => text.push_str(&run.text),
             }
             let end = text.len();
