@@ -544,6 +544,10 @@ impl CanvasRenderHost for SkiaRenderHost {
         true
     }
 
+    fn band_edge_pixels(&self, page: usize, top: i32, bottom: i32) -> Option<Vec<u8>> {
+        self.pages.borrow().get(page)?.band_edge_pixels(top, bottom)
+    }
+
     fn requires_full_page_repaint_without_band(&self) -> bool {
         true
     }
@@ -1018,6 +1022,25 @@ mod tests {
         host.pass_covers_whole_document.set(true);
         host.begin_render(false).unwrap();
         assert_eq!(host.page_count(), 1);
+    }
+
+    #[test]
+    fn band_edges_detect_a_shifted_stroke_but_ignore_interior_edits() {
+        use jade_painter::Painter;
+        let host = SkiaRenderHost::new(32.0, 32.0).unwrap();
+        let painter = host.painter();
+        painter.set_fill_style_str("#000000");
+        painter.fill_rect(4.0, 2.0, 1.0, 28.0);
+        let edges = || host.band_edge_pixels(0, 8, 24).unwrap();
+        let before = edges();
+        painter.fill_rect(10.0, 9.0, 4.0, 14.0);
+        assert_eq!(edges(), before);
+        for row in [8.0, 23.0] {
+            painter.fill_rect(5.0, row, 1.0, 1.0);
+            assert_ne!(edges(), before);
+            painter.clear_rect(5.0, row, 1.0, 1.0);
+            assert_eq!(edges(), before);
+        }
     }
 
     #[test]

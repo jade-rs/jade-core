@@ -6488,6 +6488,7 @@ where
     /// The removed empty line's old page-local bounds, captured before the
     /// join invalidates that paragraph's layout and selection geometry.
     trailing_join_band_once: Option<TrailingJoinBandCandidate>,
+    band_edges: Option<(usize, i32, i32, Vec<u8>)>,
     /// True while a band-redraw clip is set on the canvas context and must be
     /// balanced by a `context.restore()` at render end (or before escalation).
     band_redraw_clip_active: bool,
@@ -12695,6 +12696,7 @@ where
             band_redraw_enabled: false,
             band_redraw_plan: None,
             trailing_join_band_once: None,
+            band_edges: None,
             band_redraw_clip_active: false,
             band_redraw_escalate: false,
             force_full_repaint_once: false,
@@ -14735,6 +14737,14 @@ where
                 context.begin_path();
                 context.rect(0.0, clip_top, self.page_width, clip_height);
                 context.clip();
+                // Use the actual device clip, including any retained prefix.
+                let top = (clip_top * dpr).round() as i32;
+                let bottom = ((clip_top + clip_height) * dpr).round() as i32;
+                let index = page.saturating_sub(1);
+                self.band_edges = self
+                    .host
+                    .band_edge_pixels(index, top, bottom)
+                    .map(|before| (index, top, bottom, before));
                 self.host.begin_page_raster_band();
                 // Clear the band (respecting the clip) so the edited paragraph's
                 // old pixels are erased before it repaints. Refill the band with
@@ -48365,6 +48375,12 @@ where
     fn restore_band_clip_if_active(&mut self) {
         if self.band_redraw_clip_active {
             self.host.painter().restore();
+            // A changed stroke on the boundary can join an old half-glyph
+            // outside the clip even when layout geometry held still.
+            if let Some((page, top, bottom, before)) = self.band_edges.take() {
+                self.band_redraw_escalate |=
+                    self.host.band_edge_pixels(page, top, bottom).as_ref() != Some(&before);
+            }
             self.host.end_page_raster_band();
             self.invalidate_context_state_tracking();
             self.band_redraw_clip_active = false;

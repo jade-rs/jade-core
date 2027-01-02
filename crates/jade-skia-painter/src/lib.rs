@@ -1934,6 +1934,26 @@ impl SkiaPainter {
         Some(band.map_or(RasterUpdate::Full, |_| RasterUpdate::Rows(rows)))
     }
 
+    /// Copy just the two raster rows inside a proposed clip. Rows on the
+    /// page boundary have no retained neighbor to compare against.
+    pub fn band_edge_pixels(&self, top: i32, bottom: i32) -> Option<Vec<u8>> {
+        let mut target = self.shared.surface.borrow_mut();
+        let PaintSurface::Raster(surface) = &mut *target else {
+            return None;
+        };
+        let map = surface.peek_pixels()?;
+        let bytes = map.bytes()?;
+        let width = map.width() as usize * 4;
+        let mut edges = Vec::with_capacity(width * 2);
+        for row in [top, bottom.saturating_sub(1)] {
+            if row > 0 && row < map.height() - 1 {
+                let start = row as usize * map.row_bytes();
+                edges.extend_from_slice(bytes.get(start..start + width)?);
+            }
+        }
+        Some(edges)
+    }
+
     /// The surface's pixels as BGRA with premultiplied alpha, plus its size.
     ///
     /// gpui's `RenderImage` accepts BGRA. Copy straight into that layout so

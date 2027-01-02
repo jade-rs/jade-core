@@ -122,7 +122,11 @@ impl State {
                 "</w:pPr><w:r><w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>"
             ));
         }
-        let mut input = zip::ZipArchive::new(Cursor::new(package(&body, ""))).unwrap();
+        Self::package_with_numbering(&body, NUMBERING)
+    }
+
+    fn package_with_numbering(body: &str, numbering: &str) -> Vec<u8> {
+        let mut input = zip::ZipArchive::new(Cursor::new(package(body, ""))).unwrap();
         let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..input.len() {
             let mut part = input.by_index(index).unwrap();
@@ -141,7 +145,7 @@ impl State {
         }
         for (name, xml) in [
             ("word/styles.xml", STYLES),
-            ("word/numbering.xml", NUMBERING),
+            ("word/numbering.xml", numbering),
         ] {
             output
                 .start_file(name, zip::write::SimpleFileOptions::default())
@@ -681,5 +685,52 @@ proptest! {
         operations in prop::collection::vec(operation(), 1..=16)
     ) {
         check_sequence(&operations);
+    }
+}
+
+#[test]
+fn ime_wrap_with_visible_breaks_matches_full_page() {
+    let body =
+        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr></w:p>"#
+            .repeat(11);
+    let numbering = NUMBERING.replacen("%1.", "(%1)", 1).replacen(
+        r#"<w:start w:val="1"/>"#,
+        r#"<w:start w:val="7"/>"#,
+        1,
+    );
+    let bytes = State::package_with_numbering(&body, &numbering);
+    let mut doc = open_bytes(&bytes);
+    let mut reference = open_bytes(&bytes);
+    for page in [&mut doc, &mut reference] {
+        page.set_raster_scale(2.0).unwrap();
+        page.set_dark_paper(true).unwrap();
+        page.set_formatting_marks(true).unwrap();
+    }
+    // Edit (12), (15), (16) without resetting the retained surface between candidates.
+    for paragraph in [5, 8, 9] {
+        let mut len = 0;
+        for text in [
+            "あ",
+            "あｓだｓｄ",
+            "日本語入力の変換候補を繰り返し置き換えながら行を折り返す",
+            "変換",
+        ] {
+            for page in [&mut doc, &mut reference] {
+                page.place_caret(paragraph, len).unwrap();
+                page.replace_range(paragraph, 0, len, text, 2).unwrap();
+            }
+            len = text.len();
+            let (actual, w, _) = doc.page_pixels(0).unwrap();
+            assert!(doc.page_pixels_if_changed(0, Some(&actual)).is_none());
+            reference.repaint_all().unwrap();
+            let expected = reference.page_pixels(0).unwrap().0;
+            if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                panic!(
+                    "paragraph {paragraph}, {text}: mismatch at ({}, {})",
+                    i / 4 % w as usize,
+                    i / 4 / w as usize
+                );
+            }
+        }
     }
 }
