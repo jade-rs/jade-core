@@ -6992,7 +6992,7 @@ impl WrappedLine {
     pub fn object_face_height_px(&self) -> f64 {
         self.clusters
             .iter()
-            .filter_map(|cluster| cluster.inline_object?.face_height.map(f64::from))
+            .filter_map(|cluster| cluster.inline_object.as_deref()?.face_height.map(f64::from))
             .fold(0.0, f64::max)
     }
 
@@ -7087,7 +7087,11 @@ impl WrappedLine {
         }
         if mac && include_objects && visible_text {
             if let Some((ascent, descent)) = extent.as_mut() {
-                for object in self.clusters.iter().filter_map(|c| c.inline_object) {
+                for object in self
+                    .clusters
+                    .iter()
+                    .filter_map(|c| c.inline_object.as_deref())
+                {
                     *ascent = ascent.max(object.ascent_beside_text(*descent));
                 }
             }
@@ -10457,7 +10461,9 @@ pub struct InlineCluster {
     pub auto_space_leading: f64,
     pub auto_space_trailing: f64,
     pub layout: Option<InlineClusterLayout>,
-    pub inline_object: Option<InlineObject>,
+    /// Boxed: a line holds a cluster for every character, and hardly any of
+    /// them is an object.
+    pub inline_object: Option<Box<InlineObject>>,
 }
 
 impl InlineCluster {
@@ -11376,7 +11382,7 @@ impl InlineCluster {
             auto_space_leading: 0.0,
             auto_space_trailing: 0.0,
             layout: None,
-            inline_object: Some(object),
+            inline_object: Some(Box::new(object)),
         }
     }
 
@@ -11385,7 +11391,7 @@ impl InlineCluster {
     /// text clusters and unpositioned objects require no additional storage.
     #[inline]
     pub fn inline_object_bounds_px(&self) -> Option<(f64, f64)> {
-        let object = self.inline_object?;
+        let object = self.inline_object.as_deref()?;
         Some(
             self.layout
                 .as_ref()
@@ -11401,7 +11407,7 @@ impl InlineCluster {
         let Some(position) = position_pt.filter(|value| value.is_finite() && *value != 0.0) else {
             return self;
         };
-        if let Some(object) = self.inline_object {
+        if let Some(object) = self.inline_object.as_deref() {
             let raise = points_to_px(position);
             self.layout = Some(InlineClusterLayout {
                 character_border_edges: 0,
@@ -12902,6 +12908,7 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
     // dozen on every vector growth is costly during incremental layout.
     // Bound both the initial allocation and the amount of text inspected.
     const CLUSTER_HINT_LIMIT: usize = 64;
+    const LINE_HINT_SLACK: usize = 4;
     let first_cluster_hint = if text.len() <= 3 * CLUSTER_HINT_LIMIT {
         text.chars().count().min(CLUSTER_HINT_LIMIT)
     } else {
@@ -15376,11 +15383,11 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                     );
                     pending_leading_width = 0.0;
                     // The preceding line is a better estimate once we know
-                    // how many glyphs this particular column can hold.
-                    let previous_count = current_line_clusters
-                        .len()
-                        .min(CLUSTER_HINT_LIMIT)
-                        .next_power_of_two();
+                    // how many glyphs this particular column can hold. The
+                    // wrapped lines are cached with their capacity, so leave
+                    // room for a few more glyphs only.
+                    let next_line_hint =
+                        (current_line_clusters.len() + LINE_HINT_SLACK).min(CLUSTER_HINT_LIMIT);
                     lines.push(WrappedLine {
                         segments: std::mem::take(&mut current_line),
                         break_kind: LineBreakKind::Soft,
@@ -15392,9 +15399,10 @@ fn wrap_runs_into_lines<C: LineWrapContext, const SHAPE_ARABIC: bool>(
                         clusters: std::mem::take(&mut current_line_clusters),
                         hyphen: None,
                     });
-                    let remaining_bytes =
-                        text.len().saturating_sub(grapheme_start_abs - base_offset);
-                    current_line_clusters.reserve_exact(previous_count.min(remaining_bytes));
+                    let remaining = text
+                        .get(grapheme_start_abs - base_offset..)
+                        .map_or(0, |rest| rest.chars().take(next_line_hint).count());
+                    current_line_clusters.reserve_exact(remaining);
                     if candidate_auto_space_leading > 0.0 && !is_whitespace {
                         dropped_auto_space.push((grapheme_start_abs, candidate_auto_space_leading));
                     }
@@ -35742,6 +35750,21 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<Option<InlineObject>>(),
             std::mem::size_of::<[f64; 4]>()
+        );
+        // A character, which has no object, pays for a pointer only.
+        let object_slot = |cluster: &InlineCluster| std::mem::size_of_val(&cluster.inline_object);
+        assert_eq!(
+            object_slot(&InlineCluster::inline_object(
+                0,
+                1,
+                InlineObject {
+                    width: 1.0,
+                    height: 1.0,
+                    descent: 0.0,
+                    face_height: None,
+                }
+            )),
+            std::mem::size_of::<usize>()
         );
     }
 

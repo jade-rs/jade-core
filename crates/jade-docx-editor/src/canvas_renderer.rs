@@ -37070,7 +37070,8 @@ where
         for cluster in band.iter().flat_map(|part| &part.clusters) {
             if let Some((top, bottom)) = cluster.inline_object_bounds_px() {
                 let shape = cluster
-                    .inline_object?
+                    .inline_object
+                    .as_deref()?
                     .face_height
                     .is_some_and(|height| height > 0.0);
                 if !shape
@@ -39949,7 +39950,11 @@ where
                     })
             };
             if has_inline_object && !prepared_segments.is_empty() && max_bottom_offset.is_finite() {
-                for object in wrapped_line.clusters.iter().filter_map(|c| c.inline_object) {
+                for object in wrapped_line
+                    .clusters
+                    .iter()
+                    .filter_map(|c| c.inline_object.as_deref())
+                {
                     min_top_offset =
                         min_top_offset.min(-object.ascent_beside_text(max_bottom_offset));
                 }
@@ -40758,6 +40763,7 @@ where
                 && wrapped_line.clusters.iter().all(|cluster| {
                     cluster
                         .inline_object
+                        .as_deref()
                         .is_none_or(|o| o.face_height.is_some_and(|h| h > 0.0))
                 });
             let print_page = if paragraph_style.word_platform
@@ -41645,9 +41651,10 @@ where
                                 baseline + object_shift,
                             ));
                         }
-                        if let (Some((run_index, image)), Some(object)) =
-                            (inline_images.get(&cluster.start), cluster.inline_object)
-                        {
+                        if let (Some((run_index, image)), Some(object)) = (
+                            inline_images.get(&cluster.start),
+                            cluster.inline_object.as_deref(),
+                        ) {
                             let story_offset = if object_bottom == 0.0 {
                                 short_story_picture_offset
                             } else {
@@ -41666,9 +41673,10 @@ where
                             );
                             inline_image_draws.push((*run_index, *image, x, y, width, height));
                         }
-                        if let (Some((run_index, text_box)), Some(object)) =
-                            (inline_text_boxes.get(&cluster.start), cluster.inline_object)
-                        {
+                        if let (Some((run_index, text_box)), Some(object)) = (
+                            inline_text_boxes.get(&cluster.start),
+                            cluster.inline_object.as_deref(),
+                        ) {
                             let effects = self.inline_text_box_effects(text_box);
                             inline_text_box_draws.push((
                                 *run_index,
@@ -41686,7 +41694,7 @@ where
                                 },
                             ));
                         }
-                        if let Some(object) = cluster.inline_object {
+                        if let Some(object) = cluster.inline_object.as_deref() {
                             if !prepared_at_cluster_start {
                                 let width = object.width.max(1.0);
                                 inline_object_fragments.push(SelectionFragmentLayout {
@@ -51139,7 +51147,7 @@ where
 
         let mut skip_blank_metrics = None;
         for (cluster_i, cluster) in segment_clusters.iter().enumerate() {
-            if let Some(object) = cluster.inline_object {
+            if let Some(object) = cluster.inline_object.as_deref() {
                 if let Some(slots) = glyph_slots.as_deref_mut() {
                     slots[cluster_i].write(GlyphBox {
                         start: cluster.start,
@@ -85804,7 +85812,7 @@ mod tests {
             let object = lines[0]
                 .clusters
                 .iter()
-                .find_map(|cluster| cluster.inline_object)
+                .find_map(|cluster| cluster.inline_object.as_deref())
                 .unwrap();
             assert_eq!((object.width, object.height), (width, height));
         }
