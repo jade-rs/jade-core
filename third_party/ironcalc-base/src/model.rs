@@ -894,6 +894,21 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        if let Some(value) = self.depth.take_operand(node) {
+            return value;
+        }
+        if let Some(chain) = node.long_chain() {
+            // Each operator evaluates its first operand first, and is handed
+            // the value it has.
+            for node in chain[1..].iter().rev() {
+                let value = self.evaluate_operator(node, cell);
+                self.depth.hand_operand(node, value);
+            }
+        }
+        self.evaluate_operator(node, cell)
+    }
+
+    fn evaluate_operator(&mut self, node: &Node, cell: CellReferenceIndex) -> CalcResult {
         self.depth.nested += 1;
         let result = self.evaluate_node_in_context_inner(node, cell);
         self.depth.nested -= 1;

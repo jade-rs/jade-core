@@ -9,7 +9,7 @@
 //! references the outcome, of evaluating them inside one another.
 use crate::{
     calc_result::CalcResult,
-    expressions::{token::Error, types::CellReferenceIndex},
+    expressions::{parser::Node, token::Error, types::CellReferenceIndex},
     model::Model,
 };
 
@@ -29,8 +29,24 @@ pub(crate) struct Depth {
     put_off: Option<CellReferenceIndex>,
     /// The formulas waiting for it, the one that reads it first.
     waiting: Vec<CellReferenceIndex>,
+    /// The value of the operand about to be evaluated, and where its node is.
+    operand: Option<(usize, CalcResult)>,
     /// Whether the formulas put off are being evaluated.
     resuming: bool,
+}
+
+impl Depth {
+    /// Has `value` returned when `node` is evaluated, which has to be next.
+    pub(crate) fn hand_operand(&mut self, node: &Node, value: CalcResult) {
+        self.operand = Some((std::ptr::from_ref(node) as usize, value));
+    }
+
+    #[inline]
+    pub(crate) fn take_operand(&mut self, node: &Node) -> Option<CalcResult> {
+        let (of, value) = self.operand.take()?;
+        debug_assert_eq!(of, std::ptr::from_ref(node) as usize);
+        (of == std::ptr::from_ref(node) as usize).then_some(value)
+    }
 }
 
 impl Model<'_> {
@@ -231,30 +247,64 @@ mod tests {
     }
 
     #[test]
-    fn only_a_formula_longer_than_excel_takes_has_too_many_operators() {
-        let size = if cfg!(debug_assertions) { 64 } else { 8 };
-        let test = || {
-            for (row, operators, parsed) in [(1, 4_095, true), (2, 20_000, false)] {
-                for operator in ["+A9", "&A9", "^A9", "=A9", "%"] {
-                    let mut model = Model::new_empty("model", "en", "UTC", "en").unwrap();
+    fn a_formula_may_have_as_many_operators_as_excel_takes() {
+        on_a_small_stack(|| {
+            for (operators, parsed) in [(4_095, true), (4_097, false), (20_000, false)] {
+                for operator in ["+A9", "-A9", "*A9", "&A9", "^A9", "=A9", "%"] {
                     let formula = format!("=A9{}", operator.repeat(operators));
-                    let _ = model.update_cell_with_formula(0, row, 1, formula);
+                    let mut model = model([(9, 1, "1".to_string())]);
+                    let _ = model.update_cell_with_formula(0, 1, 1, formula);
                     model.evaluate();
-                    let shown = value(&model, row, 1);
                     assert_eq!(
-                        shown != CellValue::String("#ERROR!".to_string()),
+                        value(&model, 1, 1) != CellValue::String("#ERROR!".to_string()),
                         parsed,
                         "{operators} {operator}"
                     );
                 }
             }
-        };
-        std::thread::Builder::new()
-            .stack_size(size << 20)
-            .spawn(test)
-            .unwrap()
-            .join()
-            .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_formula_of_many_operators_is_evaluated_and_edited() {
+        on_a_small_stack(|| {
+            let long = |reference: &str, operator: &str| {
+                format!(
+                    "={reference}{}",
+                    format!("{operator}{reference}").repeat(2_000)
+                )
+            };
+            let percent = format!("=$A$9{}", "%".repeat(4_001));
+            let mut model = model([
+                (9, 1, "1".to_string()),
+                (1, 1, long("$A$9", "+")),
+                (2, 1, long("$A$9", "&")),
+                (3, 1, percent),
+                (4, 1, format!("=LET(x,$A$9,{})", &long("x", "-")[1..])),
+                (5, 1, format!("=SUM({})", &long("$A$9", "*")[1..])),
+            ]);
+            model.new_sheet();
+            model.evaluate();
+            let check = |model: &Model<'_>| {
+                assert_eq!(value(model, 1, 1), CellValue::Number(2_001.0));
+                assert_eq!(value(model, 2, 1), CellValue::String("1".repeat(2_001)));
+                assert_eq!(value(model, 3, 1), CellValue::Number(0.0));
+                assert_eq!(value(model, 4, 1), CellValue::Number(-1_999.0));
+                assert_eq!(value(model, 5, 1), CellValue::Number(1.0));
+            };
+            check(&model);
+            let written = |model: &Model<'_>, row| model.get_cell_formula(0, row, 1).unwrap();
+            assert_eq!(written(&model, 1), Some(long("$A$9", "+")));
+            model.rename_sheet("Sheet1", "Renamed").unwrap();
+            model.insert_rows(0, 8, 1).unwrap();
+            model.delete_sheet(1).unwrap();
+            model.evaluate();
+            check(&model);
+            assert_eq!(written(&model, 1), Some(long("$A$10", "+")));
+            let mut model = self::model([(9, 1, "1".to_string()), (1, 1, long("$A$9", "+"))]);
+            model.evaluate();
+            assert!(model.formula_reads().is_some());
+        });
     }
 
     #[test]

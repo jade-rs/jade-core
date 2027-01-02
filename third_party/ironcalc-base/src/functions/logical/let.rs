@@ -57,15 +57,16 @@ pub(super) fn assign_variable_ids(node: &mut Node, target: &str, id: u32) {
                 }
             }
         }
-        Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right, .. }
-        | Node::CompareKind { left, right, .. }
-        | Node::OpConcatenateKind { left, right } => {
-            assign_variable_ids(left, target, id);
-            assign_variable_ids(right, target, id);
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            for operand in node.operands_mut() {
+                assign_variable_ids(operand, target, id);
+            }
         }
-        Node::UnaryKind { right, .. } => assign_variable_ids(right, target, id),
         Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => {
             assign_variable_ids(child, target, id);
         }

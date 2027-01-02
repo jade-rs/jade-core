@@ -278,16 +278,15 @@ fn add_implicit_intersection_in_context(node: &mut Node, add: bool, coordinate_a
         }
 
         // operations
-        Node::UnaryKind { right, .. } => {
-            add_implicit_intersection_in_context(right, add, coordinate_array)
-        }
-        Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right, .. }
-        | Node::CompareKind { left, right, .. } => {
-            add_implicit_intersection_in_context(left, add, coordinate_array);
-            add_implicit_intersection_in_context(right, add, coordinate_array);
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            for operand in node.operands_mut() {
+                add_implicit_intersection_in_context(operand, add, coordinate_array);
+            }
         }
 
         Node::DefinedNameKind(definition, qualifier) => {
@@ -449,16 +448,15 @@ fn remove_redundant_implicit_intersection_in_context(
         Node::SpillRangeOperator { child } => {
             remove_redundant_implicit_intersection_in_context(child, add, coordinate_array);
         }
-        Node::UnaryKind { right, .. } => {
-            remove_redundant_implicit_intersection_in_context(right, add, coordinate_array)
-        }
-        Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right, .. }
-        | Node::CompareKind { left, right, .. } => {
-            remove_redundant_implicit_intersection_in_context(left, add, coordinate_array);
-            remove_redundant_implicit_intersection_in_context(right, add, coordinate_array);
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => {
+            for operand in node.operands_mut() {
+                remove_redundant_implicit_intersection_in_context(operand, add, coordinate_array);
+            }
         }
         Node::FunctionKind { kind, args } => {
             let arg_count = args.len();
@@ -516,18 +514,21 @@ pub(crate) fn needs_excel_array_persistence(node: &Node) -> bool {
         Node::LambdaCallKind { lambda, args } => {
             needs_excel_array_persistence(lambda) || args.iter().any(needs_excel_array_persistence)
         }
-        Node::UnaryKind { right, .. }
-        | Node::LambdaDefKind { body: right, .. }
+        Node::LambdaDefKind { body: right, .. }
         | Node::ImplicitIntersection { child: right, .. }
         | Node::SpillRangeOperator { child: right } => needs_excel_array_persistence(right),
-        Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right, .. }
-        | Node::CompareKind { left, right, .. }
-        | Node::OpRangeKind { left, right } => {
+        Node::OpRangeKind { left, right } => {
             needs_excel_array_persistence(left) || needs_excel_array_persistence(right)
         }
+        Node::OpConcatenateKind { .. }
+        | Node::OpSumKind { .. }
+        | Node::OpProductKind { .. }
+        | Node::OpPowerKind { .. }
+        | Node::CompareKind { .. }
+        | Node::UnaryKind { .. } => node
+            .operands()
+            .into_iter()
+            .any(needs_excel_array_persistence),
         _ => false,
     }
 }
@@ -546,8 +547,7 @@ pub enum StaticResult {
     // what if the dimensions are unknown but bounded?
 }
 
-fn static_analysis_op_nodes(left: &Node, right: &Node) -> StaticResult {
-    let lhs = run_static_analysis_on_node(left);
+fn static_analysis_op_nodes(lhs: StaticResult, right: &Node) -> StaticResult {
     let rhs = run_static_analysis_on_node(right);
     match (lhs, rhs) {
         (StaticResult::Scalar, StaticResult::Scalar) => StaticResult::Scalar,
@@ -574,13 +574,19 @@ fn static_analysis_op_nodes(left: &Node, right: &Node) -> StaticResult {
 //  * Range(a, b) if we know it will be a a x b range.
 //  * Unknown if we cannot guaranty either
 pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
+    node.fold_chain(run_static_analysis_with_operand)
+}
+
+// `operand` is the result for the first operand of `node`, if known.
+fn run_static_analysis_with_operand(node: &Node, operand: Option<StaticResult>) -> StaticResult {
+    let first = |node: &Node| operand.unwrap_or_else(|| run_static_analysis_on_node(node));
     match node {
         Node::BooleanKind(_)
         | Node::NumberKind(_)
         | Node::StringKind(_)
         | Node::ErrorKind(_)
         | Node::EmptyArgKind => StaticResult::Scalar,
-        Node::UnaryKind { right, .. } => run_static_analysis_on_node(right),
+        Node::UnaryKind { right, .. } => first(right),
         Node::ParseErrorKind { .. } => {
             // StaticResult::Unknown is also valid
             StaticResult::Scalar
@@ -624,7 +630,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right, .. }
-        | Node::CompareKind { left, right, .. } => static_analysis_op_nodes(left, right),
+        | Node::CompareKind { left, right, .. } => static_analysis_op_nodes(first(left), right),
 
         // defined names
         Node::DefinedNameKind(..) => {

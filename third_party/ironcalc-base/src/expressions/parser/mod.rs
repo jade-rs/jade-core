@@ -50,6 +50,7 @@ use super::utils::number_to_column;
 
 use token::OpCompare;
 
+mod chain;
 mod lambda;
 pub mod move_formula;
 pub mod static_analysis;
@@ -140,7 +141,8 @@ pub struct CompletionContext {
     pub replace_from: usize,
 }
 
-#[derive(PartialEq, Clone, Debug)]
+// `Clone` is in `chain.rs`.
+#[derive(PartialEq, Debug)]
 pub enum Node {
     BooleanKind(bool),
     NumberKind(f64),
