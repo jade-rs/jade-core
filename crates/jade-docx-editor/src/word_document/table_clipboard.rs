@@ -518,7 +518,9 @@ fn write_layout(raw: &mut DocxXmlDocument, table: &mut Table) -> Option<XmlEleme
             })?;
     }
 
-    let mut grid = WordDocument::create_table_element(raw, table);
+    // The loop below inserts nested grids in block order, with their
+    // own cell shading. Leave only paragraph slots in each cell here.
+    let mut grid = WordDocument::create_table_grid(raw, table, false);
     for (grid_row, row) in elements_named_mut(&mut grid, "w:tr").zip(&mut table.rows) {
         for (grid_cell, cell) in elements_named_mut(grid_row, "w:tc").zip(&mut row.cells) {
             let mut contents = std::mem::take(&mut grid_cell.children)

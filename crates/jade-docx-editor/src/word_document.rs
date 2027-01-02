@@ -33300,6 +33300,14 @@ impl WordDocument {
     }
 
     fn create_table_element(raw: &mut DocxXmlDocument, table: &mut Table) -> XmlElement {
+        Self::create_table_grid(raw, table, true)
+    }
+
+    fn create_table_grid(
+        raw: &mut DocxXmlDocument,
+        table: &mut Table,
+        write_nested_tables: bool,
+    ) -> XmlElement {
         let mut table_children = Vec::new();
 
         let mut tbl_pr_children = Vec::new();
@@ -33425,7 +33433,7 @@ impl WordDocument {
                 for block in &mut cell.blocks {
                     if let BodyElement::Table(nested) = block {
                         // A table that has XML comes back with its cell's.
-                        if nested.node_id.is_none() {
+                        if write_nested_tables && nested.node_id.is_none() {
                             let nested = Self::create_table_element(raw, nested);
                             cell_children.push(XmlNode::Element(nested));
                             appended_paragraph = false;
