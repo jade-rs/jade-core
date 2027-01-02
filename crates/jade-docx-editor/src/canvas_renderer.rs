@@ -9918,14 +9918,18 @@ where
         {
             // The entry starts where the paragraph before ended. Keep with next
             // or widow control can move all its lines to the next page.
+            // A tall line before it can reach past the top of that page, and the
+            // entry then starts below its own lines.
             let first_line_page = self
                 .selection
                 .paragraphs()
                 .get(paragraph_index)
                 .and_then(|layout| layout.lines.first())
                 .map(|line| line.absolute_top)
-                .filter(|top| (entry.start_y..entry.end_y).contains(top))
-                .map(|top| self.page_for_y(top));
+                .filter(|top| *top < entry.end_y)
+                .map(|top| (top, self.page_for_y(top)))
+                .filter(|(top, page)| *top >= entry.start_y || *page > entry.start_page)
+                .map(|(_, page)| page);
             return Some(
                 first_line_page
                     .unwrap_or(entry.start_page)
