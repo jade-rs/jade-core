@@ -3160,6 +3160,15 @@ impl DrawingsToUpdate {
     }
 }
 
+/// The XML elements the model's head of a split paragraph points at.
+#[derive(Default)]
+struct HeadRuns {
+    /// Its `w:r`s and its fields' source elements.
+    elements: HashSet<XmlNodeId>,
+    /// Those of them whose date or time is text of the model's.
+    written_dates: HashSet<XmlNodeId>,
+}
+
 /// What [`WordDocument::split_paragraph_element`] copied into the new
 /// paragraph: each moved XML element mapped to its copy.
 #[derive(Default)]
@@ -20888,7 +20897,8 @@ impl WordDocument {
             .checked_sub(cached_text.len())
             .ok_or_else(|| "inserted field result is outside the target paragraph".to_string())?;
         let paragraph_index = model_end.paragraph;
-        let shows_saved = field_kind.shows_saved_result();
+        // A date put in shows the one it was given, as text to edit.
+        let shows_saved = field_kind.shows_saved_result() || field_kind.follows_clock();
         let shown = self.shown_field_values();
         self.open_simple_field_at(model_end);
         let inserted = self.recorded_insertion();
@@ -44837,15 +44847,20 @@ impl WordDocument {
                             let mapped_head =
                                 (index > 0).then_some(first).flatten().and_then(|first| {
                                     let mut paired_fields = 0;
-                                    let mapped_head = Self::text_box_runs(first)
+                                    let mut mapped_head = HeadRuns::default();
+                                    for ((run, instruction), other) in Self::text_box_runs(first)
                                         .into_iter()
                                         .zip(Self::pair_text_box_runs(first, copy))
-                                        .filter_map(|((run, instruction), other)| {
-                                            let other = other?;
-                                            paired_fields += usize::from(instruction.is_some());
-                                            head_runs.contains(&run.id).then_some(other.id)
-                                        })
-                                        .collect::<HashSet<_>>();
+                                    {
+                                        let Some(other) = other else { continue };
+                                        paired_fields += usize::from(instruction.is_some());
+                                        if head_runs.elements.contains(&run.id) {
+                                            mapped_head.elements.insert(other.id);
+                                        }
+                                        if head_runs.written_dates.contains(&run.id) {
+                                            mapped_head.written_dates.insert(other.id);
+                                        }
+                                    }
                                     let fields = Self::text_box_runs(copy)
                                         .into_iter()
                                         .filter(|(_, instruction)| instruction.is_some())
@@ -46023,7 +46038,7 @@ impl WordDocument {
         paragraph_id: XmlNodeId,
         offset: usize,
         objects_before: usize,
-        head_runs: Option<&HashSet<XmlNodeId>>,
+        head_runs: Option<&HeadRuns>,
     ) -> Option<(XmlNodeId, SplitTailCopies)> {
         let parent_id = raw.parent_id(paragraph_id)?;
         let path = raw.path(paragraph_id)?;
@@ -46226,19 +46241,22 @@ impl WordDocument {
         }
     }
 
-    /// The XML elements the runs of `head`, a split's first paragraph in the
-    /// model, point at: their `w:r`s and their fields' source elements.
-    fn split_head_run_ids(head: &Paragraph) -> HashSet<XmlNodeId> {
-        head.runs
-            .iter()
-            .flat_map(|run| {
-                [
-                    run.node_id,
-                    run.field.as_ref().and_then(|field| field.source_field_id),
-                ]
-            })
-            .flatten()
-            .collect()
+    /// What a split has to know of `head`, its first paragraph in the model.
+    fn split_head_run_ids(head: &Paragraph) -> HeadRuns {
+        let named = |run: &Run| {
+            [
+                run.node_id,
+                run.field.as_ref().and_then(|field| field.source_field_id),
+            ]
+        };
+        HeadRuns {
+            elements: head.runs.iter().flat_map(named).flatten().collect(),
+            written_dates: (head.runs.iter())
+                .filter(|run| run.holds_written_date())
+                .flat_map(named)
+                .flatten()
+                .collect(),
+        }
     }
 
     /// Splits a paragraph's children at text `offset`. `head_runs`, when
@@ -46249,19 +46267,20 @@ impl WordDocument {
         children: &[XmlNode],
         offset: usize,
         mut objects_before: usize,
-        head_runs: Option<&HashSet<XmlNodeId>>,
+        head_runs: Option<&HeadRuns>,
     ) -> (Vec<XmlNode>, Vec<XmlNode>) {
         /// The simple fields, and the runs of the result of complex ones,
         /// whose shown value is no text of the model's.
-        #[derive(Default)]
-        struct ShownValues {
+        struct ShownValues<'a> {
             ids: HashSet<XmlNodeId>,
+            /// The dates and times that are text of the model's after all.
+            written: Option<&'a HashSet<XmlNodeId>>,
             /// The instruction of each open field and, in its result, whether
             /// the result is such a value.
             open: Vec<(String, Option<bool>)>,
         }
 
-        impl ShownValues {
+        impl ShownValues<'_> {
             fn is_shown(instruction: &str) -> bool {
                 DocumentParser::parse_field_instruction(instruction)
                     .is_some_and(|kind| !kind.shows_saved_result())
@@ -46271,11 +46290,18 @@ impl WordDocument {
                 for child in content_revisions::elements(nodes) {
                     let value = |name| content_revisions::attribute(child, name);
                     match child.name.as_str() {
-                        "w:fldSimple" if value("w:instr").is_some_and(Self::is_shown) => {
+                        "w:fldSimple"
+                            if value("w:instr").is_some_and(Self::is_shown)
+                                && !self.written.is_some_and(|written| {
+                                    written.contains(&child.id) || holds_any(child, written)
+                                }) =>
+                        {
                             self.ids.insert(child.id);
                         }
                         "w:r" => {
-                            if self.open.iter().any(|(_, shown)| *shown == Some(true)) {
+                            if self.open.iter().any(|(_, shown)| *shown == Some(true))
+                                && !self.written.is_some_and(|ids| ids.contains(&child.id))
+                            {
                                 self.ids.insert(child.id);
                             }
                             self.collect(&child.children);
@@ -46305,7 +46331,7 @@ impl WordDocument {
             }
         }
 
-        fn text_len(doc: &DocxXmlDocument, node: &XmlNode, shown: &ShownValues) -> usize {
+        fn text_len(doc: &DocxXmlDocument, node: &XmlNode, shown: &ShownValues<'_>) -> usize {
             match node {
                 XmlNode::Text(_) | XmlNode::CData(_) => 0,
                 XmlNode::Element(element) if shown.ids.contains(&element.id) => 0,
@@ -46491,7 +46517,7 @@ impl WordDocument {
             doc: &'a DocxXmlDocument,
             offset: usize,
             head_runs: Option<&'a HashSet<XmlNodeId>>,
-            shown: &'a ShownValues,
+            shown: &'a ShownValues<'a>,
         }
 
         fn split<'a>(
@@ -46700,14 +46726,18 @@ impl WordDocument {
             (head, tail)
         }
 
-        let mut shown = ShownValues::default();
+        let mut shown = ShownValues {
+            ids: HashSet::new(),
+            written: head_runs.map(|head| &head.written_dates),
+            open: Vec::new(),
+        };
         shown.collect(children);
         split(
             children,
             &Split {
                 doc,
                 offset,
-                head_runs,
+                head_runs: head_runs.map(|head| &head.elements),
                 shown: &shown,
             },
             &mut 0,

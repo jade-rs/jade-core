@@ -94,7 +94,8 @@ fn laid_out(document: &WordDocument) -> Vec<String> {
                 for (offset, _) in run.text.match_indices('\n') {
                     breaks.push((start + offset, run.break_clear_at(offset)));
                 }
-                start += run.text.len();
+                // A date's result is text once put in and aside once read.
+                start += run.saved_result().len();
             }
             format!("{tabs:?} {breaks:?}")
         })

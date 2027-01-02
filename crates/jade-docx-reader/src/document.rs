@@ -2583,6 +2583,16 @@ impl Run {
             .unwrap_or(&self.text)
     }
 
+    /// Whether the run holds the result of a date or time put in here, as text
+    /// to edit. One read from a file is kept aside, for the clock to replace.
+    pub fn holds_written_date(&self) -> bool {
+        !self.text.is_empty()
+            && self
+                .field
+                .as_ref()
+                .is_some_and(|field| field.kind.follows_clock())
+    }
+
     /// Drops the values worked out for a field's whole result, which do not
     /// fit a result that was edited or cut.
     pub fn forget_worked_out_result(&mut self) {
@@ -2596,8 +2606,9 @@ impl Run {
     /// it, and drops a value worked out for the old one.
     pub fn set_field_result(&mut self, result: &str) {
         self.forget_worked_out_result();
+        let written = self.holds_written_date();
         if let Some(field) = self.field.as_mut() {
-            if field.cached_text.is_some() || !field.kind.shows_saved_result() {
+            if field.cached_text.is_some() || !(written || field.kind.shows_saved_result()) {
                 field.cached_text = Some(result.to_string());
                 return;
             }
@@ -2624,7 +2635,10 @@ impl Run {
         if let Some(shown) = field.check_box() {
             return shown;
         }
-        if field.kind.is_locked() || (field.kind.shows_saved_result() && !saved.is_empty()) {
+        if field.kind.is_locked()
+            || self.holds_written_date()
+            || (field.kind.shows_saved_result() && !saved.is_empty())
+        {
             return saved;
         }
         field.resolved_value.as_deref().unwrap_or(saved)
@@ -3507,6 +3521,11 @@ impl RunFieldKind {
                 | RunFieldKind::PageRef { .. }
                 | RunFieldKind::NoteRef { .. }
         ) || self.is_form_text()
+    }
+
+    /// Whether the value is the date or the time as it is now.
+    pub fn follows_clock(&self) -> bool {
+        matches!(self.base_kind(), Self::Date { .. } | Self::Time { .. })
     }
 
     /// Whether a field of this kind shows its saved result, as text to edit,

@@ -2107,17 +2107,19 @@ impl CanvasRenderHost for OffscreenRenderHost {
         if destination == *source {
             return Err(JsValue::from_str("Page copy requires a separate canvas"));
         }
+        let width = source.width();
         let height = source.height();
+        let resize_width = destination.width() != width;
+        let resize_height = destination.height() != height;
         let bottom = rows.1.min(height);
-        let partial = rows.0 < bottom
-            && (rows.0 > 0 || bottom < height)
-            && destination.width() == source.width()
-            && destination.height() == height;
-        if destination.width() != source.width() {
-            destination.set_width(source.width());
+        // Resizing either axis clears the entire surface.
+        let partial =
+            rows.0 < bottom && (rows.0 > 0 || bottom < height) && !resize_width && !resize_height;
+        if resize_width {
+            destination.set_width(width);
         }
-        if destination.height() != source.height() {
-            destination.set_height(source.height());
+        if resize_height {
+            destination.set_height(height);
         }
         target.save();
         let result = (|| {
@@ -2130,7 +2132,7 @@ impl CanvasRenderHost for OffscreenRenderHost {
             // Clear only the replaced rows so transparent source pixels erase old
             // glyphs. A clipped "copy" also needs a new path on every keystroke.
             let y = f64::from(rows.0);
-            let w = f64::from(source.width());
+            let w = f64::from(width);
             let h = f64::from(bottom - rows.0);
             target.set_global_composite_operation("source-over")?;
             target.clear_rect(0.0, y, w, h);
