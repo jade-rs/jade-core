@@ -627,7 +627,7 @@ mod tests {
                     .map(|run| {
                         let props = run.properties.as_ref();
                         (
-                            run.text.clone(),
+                            run.cached_display_text().to_string(),
                             props.and_then(|props| props.font_size),
                             props.and_then(|props| props.text_position),
                             props.and_then(|props| props.bold),
@@ -674,6 +674,49 @@ mod tests {
                 r#"<w:p w:rsidR="00A1"><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr><w:t>lpha beta</w:t></w:r></w:p>"#,
             )
         );
+        assert_matches_reload(&document);
+    }
+
+    /// A field put into the run splits it: each part keeps the formatting the
+    /// run's XML has now.
+    #[test]
+    fn a_field_in_the_cap_keeps_its_formatting() {
+        let insert_date = |document: &mut WordDocument, offset: usize| {
+            let position = TextPosition::new(0, offset);
+            let mut selection = None;
+            let mut context = CommandContext::new(document, &mut selection);
+            crate::commands::insert_field::InsertFieldCommand::new(
+                SelectionRange::collapsed(position),
+                jade_docx_headless_api::HeadlessFieldKind::Date,
+                "2026".to_string(),
+            )
+            .apply(&mut context)
+            .expect("insert the date");
+        };
+        let body = format!(
+            r#"<w:p><w:r><w:rPr><w:position w:val="6"/><w:sz w:val="24"/><w:lang w:val="en-GB"/></w:rPr><w:t>Alpha</w:t></w:r></w:p>{SECTION}"#
+        );
+        let count = |document: &WordDocument, tag: &str| body_xml(document).matches(tag).count();
+        for lines in [None, Some(2)] {
+            for offset in [0, 1] {
+                let mut document = load(&body);
+                set(&mut document, (0, 0), Some((DropCapKind::Margin, 3)));
+                if let Some(lines) = lines {
+                    set(&mut document, (0, 0), Some((DropCapKind::Margin, lines)));
+                }
+                insert_date(&mut document, offset);
+                // The date, the letter and the text beside them.
+                assert_eq!(count(&document, r#"<w:lang w:val="en-GB"/>"#), 3);
+                assert_eq!(count(&document, "<w:position "), 3);
+                assert_eq!(count(&document, r#"<w:position w:val="6"/>"#), 1);
+                assert_matches_reload(&document);
+            }
+        }
+        let mut document = load(&body);
+        set(&mut document, (0, 0), Some((DropCapKind::Margin, 3)));
+        set(&mut document, (0, 0), None);
+        insert_date(&mut document, 1);
+        assert_eq!(count(&document, r#"<w:position w:val="6"/>"#), 3);
         assert_matches_reload(&document);
     }
 

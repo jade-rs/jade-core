@@ -341,6 +341,26 @@ fn undrawn_pages_reuse_their_story_height_and_paint_the_same() {
     }
 }
 
+/// The paragraph that only ends a continuous section takes no room, and its
+/// layout can start the page's header and footer: they keep their height.
+#[test]
+fn a_story_keeps_its_height_inside_a_collapsed_section_mark() {
+    let document = long_document();
+    let mut recording = renderer(false, None);
+    render(&mut recording, &document);
+    let story = Rc::new(text_story("Footer"));
+    let mut measure = |collapsed: bool| {
+        let renderer = &mut recording.renderer;
+        renderer.rendering_collapsed_section_mark = collapsed;
+        let height = renderer.measure_header_footer_story(&story, 0.0, 9000);
+        assert_eq!(renderer.rendering_collapsed_section_mark, collapsed);
+        height.unwrap()
+    };
+    let height = measure(false);
+    assert!(height > 1.0, "{height}");
+    assert_eq!(measure(true), height);
+}
+
 #[test]
 fn a_story_depending_on_its_page_is_laid_out_on_every_page() {
     let mut page_field = run("1");

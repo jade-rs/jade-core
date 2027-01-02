@@ -28561,6 +28561,7 @@ impl WordDocument {
                 id.and_then(|id| raw.element(id)),
             ) {
                 attach_paragraph_xml_ids(paragraph, xml, raw);
+                Self::recapture_run_props(paragraph, raw);
             }
         }
     }
@@ -28853,6 +28854,11 @@ impl WordDocument {
             })
             .collect();
         for paragraph in &mut paragraphs {
+            for run in &mut paragraph.runs {
+                if let Some(props) = run.properties.as_mut() {
+                    props.capture_direct_font_properties();
+                }
+            }
             self.fill_load_defaults(paragraph);
         }
         Ok(paragraphs)
@@ -50174,6 +50180,31 @@ impl WordDocument {
                 BodyElement::Math(_) => {}
             }
         }
+    }
+
+    /// What a load records of the runs' own `w:rPr`, for a paragraph whose XML
+    /// was written just now. Without it an edit that splits such a run writes
+    /// the new ones without the position, language and other formatting the
+    /// run properties do not model, or with what they were before.
+    pub(crate) fn recapture_run_props(paragraph: &mut Paragraph, raw: &DocxXmlDocument) {
+        for run in &mut paragraph.runs {
+            if run.node_id.and_then(|id| raw.element(id)).is_none() {
+                continue;
+            }
+            if let Some(props) = run.properties.as_mut() {
+                let direct = &props.direct_font_properties;
+                let languages =
+                    (direct.known).then_some((direct.language, direct.east_asia_language));
+                props.capture_direct_font_properties();
+                if let Some((language, east_asia_language)) = languages {
+                    let direct = &mut props.direct_font_properties;
+                    direct.language = language;
+                    direct.east_asia_language = east_asia_language;
+                }
+                props.preserved_rpr = PreservedRunProps::default();
+            }
+        }
+        Self::capture_preserved_run_props_in_paragraph(paragraph, &|id| raw.element(id));
     }
 
     fn capture_preserved_run_props_in_paragraph<'a>(

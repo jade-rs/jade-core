@@ -1920,6 +1920,32 @@ mod tests {
         );
     }
 
+    /// The result of a field put in by a command is its run's text until the
+    /// document is read again. Word rewrites it on opening the file.
+    #[test]
+    fn typing_before_a_date_put_in_stays_out_of_the_field() {
+        let data = build_docx_with_body("<w:p/>");
+        let mut word_doc =
+            executor::block_on(WordDocument::load(&data, &Options::default())).expect("load docx");
+        let caret = SelectionRange::collapsed(TextPosition::new(0, 0));
+        let mut selection = Some(caret);
+        crate::commands::insert_field::InsertFieldCommand::new(
+            caret,
+            jade_docx_headless_api::HeadlessFieldKind::Date,
+            "2026/01/01".to_string(),
+        )
+        .apply(&mut CommandContext::new(&mut word_doc, &mut selection))
+        .expect("insert the date");
+
+        insert_text(&mut word_doc, 0, 0, "x");
+        insert_text(&mut word_doc, 0, 1, "y");
+
+        let xml = exported_document_xml(&mut word_doc);
+        let (before, field) = xml.split_once("<w:fldSimple").expect("the date field");
+        assert!(before.contains("xy</w:t>"), "{xml}");
+        assert!(field.contains(">2026/01/01</w:t>"), "{xml}");
+    }
+
     #[test]
     fn typing_into_editable_field_only_paragraph_edits_field_result() {
         let data = build_docx_with_body(
