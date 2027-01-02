@@ -3,7 +3,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::document::{BodyElement, Paragraph, RevisionKind, RevisionMark, Run};
+use crate::document::{BodyElement, DrawingAtSplit, Paragraph, RevisionKind, RevisionMark, Run};
 use crate::docx_xml::{XmlNode, XmlNodeId};
 use crate::word_document::{
     is_note_own_number, DeferredBodyParagraphRemovals, WordDocument, WordDocumentSnapshot,
@@ -16,8 +16,9 @@ use super::raw_xml_undo::RawXmlUndo;
 use super::text_edit::{
     append_rebased_tail_comment_anchors, apply_text_edit, is_empty_field_result, joined_spans,
     range_contains_deleted_revision, rebase_comment_anchors_for_edit,
-    record_cross_paragraph_deletion, split_runs_at_preserving_source, unprotected_spans,
-    CommentAnchors, DeletedFields, ZeroWidthRuns,
+    record_cross_paragraph_deletion, split_runs_at_preserving_source,
+    split_runs_at_preserving_source_with_binding, unprotected_spans, CommentAnchors, DeletedFields,
+    ZeroWidthRuns,
 };
 use super::{Command, CommandContext, CommandError, CommandResult, HistoryRenderFootprint};
 
@@ -1405,10 +1406,11 @@ impl DeleteTextCommand {
                 .document
                 .paragraph_mut(end.paragraph)
                 .ok_or(CommandError::ParagraphUnavailable)?;
-            let mut tail = split_runs_at_preserving_source(
+            let mut tail = split_moved_tail(
                 &mut paragraph.runs,
                 end_offset,
                 &folded.zero_width,
+                tail_inline_xml.first().and_then(Option::as_deref),
             );
             tail.retain(|run| !folded.drops(run));
             paragraph.runs.clear();
@@ -2242,6 +2244,46 @@ impl FoldedSelection {
             tail.splice(0..0, code);
         }
     }
+}
+
+/// Cuts off the runs from `offset` on, which join an earlier paragraph with
+/// their XML, `moved_xml`.
+///
+/// What is left of a run cut in two moves in its own `w:r`, so it stays bound
+/// to it, as the uncut runs do. Unbound, it was written as more of whatever the
+/// earlier paragraph ends with: text after a content control went into it.
+pub(super) fn split_moved_tail(
+    runs: &mut Vec<Run>,
+    offset: usize,
+    zero_width: &ZeroWidthRuns,
+    moved_xml: Option<&[XmlNode]>,
+) -> Vec<Run> {
+    split_runs_at_preserving_source_with_binding(
+        runs,
+        offset,
+        zero_width,
+        DrawingAtSplit::After,
+        |left, right| {
+            let is_ruby = left
+                .properties
+                .as_ref()
+                .is_some_and(|properties| properties.ruby.is_some());
+            if left.field.is_some() || is_ruby {
+                return;
+            }
+            let moves = left.node_id.is_some_and(|id| {
+                moved_xml
+                    .into_iter()
+                    .flatten()
+                    .any(|node| WordDocument::find_element_node(node, id).is_some())
+            });
+            if moves {
+                right.node_id = left.node_id;
+                right.text_node_id = left.text_node_id;
+                right.revision_node_id = left.revision_node_id;
+            }
+        },
+    )
 }
 
 /// The XML moving into the first paragraph of a range that spans
@@ -7753,5 +7795,57 @@ mod tests {
             doc.export_docx().expect("export") == original,
             "undo saves the field's code again"
         );
+    }
+
+    #[test]
+    fn text_joined_behind_a_content_control_stays_out_of_it() {
+        let control = r#"<w:sdt><w:sdtPr><w:id w:val="5"/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>ctl</w:t></w:r></w:sdtContent></w:sdt>"#;
+        let bytes = build_docx_with_body(&format!(
+            r#"<w:p><w:r><w:t>A</w:t></w:r>{control}</w:p><w:p><w:r w:rsidR="00AB12CD"><w:rPr><w:b/></w:rPr><w:t>next</w:t></w:r><w:r><w:t> one</w:t></w:r></w:p>"#
+        ));
+        // At the start of the second paragraph, then inside its first run.
+        for (offset, left, typed) in [
+            (0, "next", ""),
+            (2, "xt", ""),
+            (0, "next", "Z"),
+            (2, "xt", "Z"),
+        ] {
+            let mut doc =
+                executor::block_on(WordDocument::load(&bytes, &Options::default())).expect("load");
+            let original = doc.export_docx().expect("export");
+            let range = SelectionRange::new(TextPosition::new(0, 4), TextPosition::new(1, offset));
+            let mut selection = Some(range);
+            let mut executor = CommandExecutor::new();
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            let command: Box<dyn Command> = if typed.is_empty() {
+                Box::new(DeleteTextCommand::new(range, DeleteDirection::Backward))
+            } else {
+                Box::new(crate::commands::insert_text::InsertTextCommand::new(
+                    range,
+                    typed.to_string(),
+                    None,
+                ))
+            };
+            executor.execute(command, &mut ctx).expect("edit");
+
+            let saved = doc.export_docx().expect("export");
+            let mut xml = String::new();
+            ZipArchive::new(std::io::Cursor::new(saved))
+                .expect("package")
+                .by_name("word/document.xml")
+                .expect("document part")
+                .read_to_string(&mut xml)
+                .expect("document XML");
+            // Typed at the end of the control's text, it is the control's.
+            let control = control.replace("ctl", &format!("ctl{typed}"));
+            let joined = format!(
+                r#"{control}<w:r w:rsidR="00AB12CD"><w:rPr><w:b/></w:rPr><w:t>{left}</w:t></w:r><w:r><w:t"#
+            );
+            assert!(xml.contains(&joined), "{typed:?} from {offset}: {xml}");
+
+            let mut ctx = CommandContext::new(&mut doc, &mut selection);
+            executor.undo(&mut ctx).expect("undo");
+            assert!(doc.export_docx().expect("export") == original);
+        }
     }
 }
